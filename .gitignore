@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+.venv/
+reports/
 data/
 __pycache__/
 *.py[cod]

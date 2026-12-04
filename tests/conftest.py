@@ -1,0 +1,36 @@
+"""Shared pytest fixtures isolating agy-local-web state in temporary directories."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+# Isolate DATA_DIR before importing app modules so live /data is never touched.
+_TEST_DATA = Path(tempfile.mkdtemp(prefix="agy_web_test_"))
+os.environ["AGY_DATA_DIR"] = str(_TEST_DATA)
+os.environ["AGY_WEB_DB_PATH"] = str(_TEST_DATA / "agy_local.db")
+os.environ["AGY_WEB_UPLOAD_DIR"] = str(_TEST_DATA / "uploads")
+os.environ["AGY_WEB_USERNAME"] = "testadmin"
+os.environ["AGY_WEB_PASSWORD"] = "TestPassword123!"
+os.environ["AGY_SESSION_SECRET"] = "test-session-secret-key-for-agy-pytest-suite"
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app import auth, cache, db, main as web_main  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(db, "DB_PATH", data_dir / "agy_local.db")
+    monkeypatch.setattr(web_main, "UPLOAD_DIR", data_dir / "uploads")
+    db.init_db()
+    cache.cache_delete("")
+    auth._LOGIN_FAILURES.clear()
+    auth.ensure_initial_credentials()
+    yield data_dir
