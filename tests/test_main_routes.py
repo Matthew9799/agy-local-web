@@ -196,7 +196,7 @@ def test_main_personas_templates_artifacts_uploads_and_conversations(monkeypatch
     assert forked["id"] != cid
 
     # Chat & Stream & Queue & Cancel & Approvals
-    async def fake_sub(c_id: str):
+    async def fake_sub(c_id: str, gen: int | None = None):
         yield "event: idle\ndata: {\"running\": false}\n\n"
 
     monkeypatch.setattr(main.manager, "start_or_queue", lambda c_id, prompt: (None, False))
@@ -207,6 +207,10 @@ def test_main_personas_templates_artifacts_uploads_and_conversations(monkeypatch
     chat_res = client.post(f"/api/conversations/{cid}/chat", json={"prompt": "Hi"})
     assert chat_res.status_code == 200 and "event: idle" in chat_res.text
     assert client.get(f"/api/conversations/{cid}/stream").status_code == 200
+    assert client.get(f"/api/conversations/{cid}/stream?gen=3").status_code == 200
+    ctx_res = client.get(f"/api/conversations/{cid}/context")
+    assert ctx_res.status_code == 200 and "prompt_tokens" in ctx_res.json()
+    assert client.get("/api/conversations/missing/context").status_code == 404
     assert client.delete(f"/api/conversations/{cid}/queue").json()["ok"] is True
     assert client.post(f"/api/conversations/{cid}/cancel").json()["cancelled"] is True
     assert "pending" in client.get(f"/api/conversations/{cid}/approvals").json()

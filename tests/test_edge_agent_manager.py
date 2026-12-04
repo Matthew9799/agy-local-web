@@ -456,3 +456,68 @@ async def test_agent_manager_session_variants_hooks_and_wol_failures(monkeypatch
     _, _, proxy_name, _ = await mgr._get_or_create_session(conv_https, agent_manager.load_config())
     assert proxy_name == "openai_compat-proxy"
     await mgr.close_all()
+
+@pytest.mark.asyncio
+async def test_turn_generation_stale_streams_and_context_usage(monkeypatch, tmp_path: Path):
+    mgr = agent_manager.AgentManager()
+    monkeypatch.setattr(agent_manager, "USAGE_LOG_PATH", tmp_path / "usage.jsonl")
+
+    conv = db.create_conversation(title="Gen Test", workspace=str(tmp_path), backend="strata")
+    cid = conv["id"]
+
+    # Defaults: no turns yet -> gen 0, idle subscribe frame
+    assert mgr.get_turn_gen(cid) == 0
+    frames = [f async for f in mgr.subscribe_turn(cid, gen=None) if not f.startswith(":")]
+    assert frames and "event: idle" in frames[0]
+
+    # Mismatched generation -> stale frame, no replay
+    mgr._turn_gen[cid] = 5
+    frames = [f async for f in mgr.subscribe_turn(cid, gen=2)]
+    assert len(frames) == 1 and "event: stale" in frames[0] and '"gen": 5' in frames[0]
+
+    # cancel_turn bumps the generation
+    before = mgr.get_turn_gen(cid)
+    await mgr.cancel_turn(cid)
+    assert mgr.get_turn_gen(cid) == before + 1
+
+    # ---- context_usage: persisted message usage ----
+    db.add_message(cid, role="assistant", content="hi", usage={"prompt_tokens": 111, "completion_tokens": 22, "cache_n": 5, "context_native": 65536})
+    monkeypatch.setattr(agent_manager, "load_config", lambda: {"provider": {"type": "ollama"}, "desktop": {}, "strata": {}})
+    u = await mgr.context_usage(cid)
+    assert u["source"] == "message" and u["prompt_tokens"] == 111 and u["context_native"] == 65536
+
+    # ---- context_usage: usage.jsonl fallback (no messages with usage) ----
+    db.add_message(cid, role="assistant", content="no usage")
+    real_get_messages = db.get_messages
+    monkeypatch.setattr(db, "get_messages", lambda _cid: [])
+    usage_log = tmp_path / "usage.jsonl"
+    usage_log.write_text(json.dumps({"prompt_tokens": 7, "completion_tokens": 3, "cache_n": 1}) + "\n")
+    u = await mgr.context_usage(cid)
+    assert u["source"] == "usage_log" and u["prompt_tokens"] == 7 and u["completion_tokens"] == 3
+
+    # ---- context_usage: SDK session total_usage wins ----
+    class FakeSession:
+        class agent:
+            is_started = True
+
+            class conversation:
+                total_usage = SimpleNamespace(prompt_token_count=999, candidates_token_count=50, cached_content_token_count=10)
+
+    mgr._sessions[cid] = FakeSession()
+    u = await mgr.context_usage(cid)
+    assert u["source"] == "sdk" and u["prompt_tokens"] == 999 and u["completion_tokens"] == 50 and u["cache_n"] == 10
+
+    # ---- broken agent falls through without raising ----
+    class BrokenAgent:
+        is_started = True
+
+        @property
+        def conversation(self):
+            raise RuntimeError("boom")
+
+    mgr._sessions[cid] = SimpleNamespace(agent=BrokenAgent())
+    monkeypatch.setattr(db, "get_messages", real_get_messages)
+    usage_log.write_text("")
+    db.add_message(cid, role="assistant", content="again", usage={"prompt_tokens": 42})
+    u = await mgr.context_usage(cid)
+    assert u["source"] == "message" and u["prompt_tokens"] == 42

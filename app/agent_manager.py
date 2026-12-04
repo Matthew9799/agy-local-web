@@ -379,6 +379,7 @@ class AgentManager:
         self._live_turns: dict[str, LiveTurn] = {}
         self._queues: dict[str, deque[str]] = {}
         self._approvals: dict[str, PendingApproval] = {}
+        self._turn_gen: dict[str, int] = {}
         self._global_lock = asyncio.Lock()
         self.last_activity_ts: float = time.time()
         self.active_turns: int = 0
@@ -477,6 +478,9 @@ class AgentManager:
 
     async def cancel_turn(self, conversation_id: str) -> bool:
         self._queues.pop(conversation_id, None)
+        # Invalidate any client stream attached to the current turn so it
+        # re-syncs from the DB instead of replaying cancelled state.
+        self._turn_gen[conversation_id] = self._turn_gen.get(conversation_id, 0) + 1
         for aid, pend in list(self._approvals.items()):
             if pend.conversation_id == conversation_id:
                 self._approvals.pop(aid, None)
@@ -821,16 +825,102 @@ class AgentManager:
                 asyncio.create_task(self._interrupt_for_steering(conversation_id))
             return existing, True
 
+        # A finished (or missing) turn must never be reused: start a fresh one and
+        # bump the generation so in-flight reconnects can detect the handoff.
+        self._turn_gen[conversation_id] = self._turn_gen.get(conversation_id, 0) + 1
         turn = LiveTurn(conversation_id=conversation_id, prompt=prompt)
         self._live_turns[conversation_id] = turn
         turn.task = asyncio.create_task(self._run_turn(turn))
         return turn, False
 
-    async def subscribe_turn(self, conversation_id: str) -> AsyncIterator[str]:
-        """Replay buffered events from the active LiveTurn and stream live updates."""
+    def get_turn_gen(self, conversation_id: str) -> int:
+        """Monotonic generation counter for the conversation's current live turn.
+
+        Reconnect clients pass the generation they last saw; if the server's
+        counter has moved on, their stream attached to a stale turn.
+        """
+        return self._turn_gen.get(conversation_id, 0)
+
+    async def context_usage(self, conversation_id: str) -> dict[str, Any]:
+        """Live context-window usage for the context pill.
+
+        Prefers real token counts from the active SDK session (works while a
+        turn is streaming, unlike the persisted per-message usage), then
+        falls back to Strata's native context size so the meter always
+        reflects engine state instead of freezing at the last message.
+        """
+        out: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_n": 0,
+            "context_native": None,
+            "source": "none",
+            "running": self.is_running(conversation_id),
+        }
+        sess = self._sessions.get(conversation_id)
+        try:
+            if sess is not None and sess.agent.is_started:
+                conv = sess.agent.conversation
+                usage = getattr(conv, "total_usage", None)
+                if usage is not None:
+                    out["prompt_tokens"] = int(getattr(usage, "prompt_token_count", 0) or 0)
+                    out["completion_tokens"] = int(getattr(usage, "candidates_token_count", 0) or 0)
+                    out["cache_n"] = int(getattr(usage, "cached_content_token_count", 0) or 0)
+                    out["source"] = "sdk"
+        except Exception:
+            pass
+        if not out["prompt_tokens"]:
+            sz, last_u = _read_last_usage()
+            if isinstance(last_u, dict) and last_u.get("prompt_tokens"):
+                out["prompt_tokens"] = int(last_u["prompt_tokens"])
+                out["completion_tokens"] = int(last_u.get("completion_tokens") or 0)
+                out["cache_n"] = int(last_u.get("cache_n") or 0)
+                out["source"] = "usage_log"
+        if not out["prompt_tokens"]:
+            # Fall back to the persisted last assistant message usage
+            try:
+                msgs = db.get_messages(conversation_id)
+                for m in reversed(msgs):
+                    u = m.get("usage") or {}
+                    if u.get("prompt_tokens"):
+                        out["prompt_tokens"] = int(u["prompt_tokens"])
+                        out["completion_tokens"] = int(u.get("completion_tokens") or 0)
+                        out["cache_n"] = int(u.get("cache_n") or 0)
+                        out["context_native"] = u.get("context_native")
+                        out["source"] = "message"
+                        break
+            except Exception:
+                pass
+        if not out["context_native"]:
+            try:
+                cfg = load_config()
+                if providers.get_provider_upstream(cfg)["type"] == "strata":
+                    st = await strata.get_full_status(cfg)
+                    out["context_native"] = st.get("context_native")
+                    if out["source"] == "none":
+                        out["source"] = "strata"
+            except Exception:
+                pass
+        if not out["context_native"]:
+            out["context_native"] = 262144
+        return out
+
+    async def subscribe_turn(self, conversation_id: str, gen: int | None = None) -> AsyncIterator[str]:
+        """Replay buffered events from the active LiveTurn and stream live updates.
+
+        `gen` is the turn generation the client last observed. If the server's
+        generation has moved on (a queued follow-up took over, or the turn was
+        cancelled and restarted), the buffered log is stale — emit a `stale`
+        event instead of replaying it, so the client re-syncs from the DB
+        rather than freezing on outdated state.
+        """
+        current_gen = self._turn_gen.get(conversation_id, 0)
+        if gen is not None and gen != current_gen:
+            yield _sse("stale", {"gen": current_gen, "running": self.is_running(conversation_id)})
+            return
         turn = self._live_turns.get(conversation_id)
         if not turn:
-            yield _sse("idle", {"running": False})
+            yield _sse("idle", {"running": False, "gen": current_gen})
             return
 
         q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
@@ -937,7 +1027,7 @@ class AgentManager:
                 turn.finish()
                 return
 
-        is_manual_compact = prompt.strip().startswith("Summarize our entire conversation so far into a concise, durable State Snapshot")
+        is_manual_compact = "Summarize our entire conversation so far into a concise, durable State Snapshot" in prompt
         if is_manual_compact:
             turn.emit(
                 "compaction",
@@ -1229,10 +1319,13 @@ class AgentManager:
                 self.touch_activity()
                 turn.finish()
 
-        # Drain next queued follow-up prompt if any
+        # Drain next queued follow-up prompt if any. Register the new turn and
+        # bump its generation BEFORE any await so reconnecting clients never
+        # observe the finished turn as if it were still current.
         q = self._queues.get(cid)
         if q:
             next_prompt = q.popleft()
+            self._turn_gen[cid] = self._turn_gen.get(cid, 0) + 1
             next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt)
             self._live_turns[cid] = next_turn
             next_turn.task = asyncio.create_task(self._run_turn(next_turn))

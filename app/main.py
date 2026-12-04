@@ -1206,6 +1206,7 @@ async def get_conversation(
         "has_more": page["has_more"],
         "oldest_id": page["oldest_id"],
         "running": manager.is_running(cid),
+        "gen": manager.get_turn_gen(cid),
         "queue": manager.get_queue(cid),
         "artifacts": db.list_artifacts(cid),
         "pending_approvals": manager.list_pending_approvals(cid),
@@ -1289,7 +1290,7 @@ async def chat_stream(cid: str, body: ChatRequest, _: dict[str, Any] = Depends(a
         raise HTTPException(status_code=404, detail="Conversation not found")
     _, queued = manager.start_or_queue(cid, body.prompt)
     if queued:
-        return JSONResponse({"queued": True, "queue": manager.get_queue(cid)})
+        return JSONResponse({"queued": True, "queue": manager.get_queue(cid), "gen": manager.get_turn_gen(cid)})
     return StreamingResponse(
         manager.subscribe_turn(cid),
         media_type="text/event-stream",
@@ -1298,14 +1299,27 @@ async def chat_stream(cid: str, body: ChatRequest, _: dict[str, Any] = Depends(a
 
 
 @app.get("/api/conversations/{cid}/stream")
-async def reconnect_stream(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
+async def reconnect_stream(
+    cid: str,
+    gen: int | None = Query(default=None, ge=0),
+    _: dict[str, Any] = Depends(auth.require_session),
+):
     if not db.get_conversation(cid):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return StreamingResponse(
-        manager.subscribe_turn(cid),
+        manager.subscribe_turn(cid, gen=gen),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/api/conversations/{cid}/context")
+async def conversation_context(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    """Live context-window usage for the pill: real SDK counts while a session
+    is alive, Strata native context size, then persisted fallbacks."""
+    if not db.get_conversation(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return await manager.context_usage(cid)
 
 
 @app.delete("/api/conversations/{cid}/queue")

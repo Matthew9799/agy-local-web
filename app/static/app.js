@@ -25,6 +25,7 @@
     artifacts: [],
     attachments: [],
     queue: [],
+    turnGen: 0,
     streaming: false,
     abortController: null,
     filesPath: "/workspace",
@@ -1032,6 +1033,7 @@
     state.totalMessages = Number(data.total_messages || state.messages.length);
     state.promptHistoryIdx = -1;
     state.queue = data.queue || [];
+    state.turnGen = Number(data.gen || 0);
     state.artifacts = data.artifacts || [];
     state.selectedMcp = [...(conv.mcp_servers || [])];
     setSelectedWorkspace(conv.workspace);
@@ -1047,6 +1049,7 @@
     renderMessages();
     renderQueueBanner();
     updateContextPillFromMessages();
+    startContextPolling();
     restoreDraft(conv.id);
     saveBootCache();
 
@@ -1083,14 +1086,13 @@
     } catch (e) { showToast(e.message); }
   }
 
-  function updateContextPillFromMessages() {
+  function renderContextPill(usage) {
     const fill = $("context-bar-fill");
     const label = $("context-label");
     const meter = $("context-meter");
-    if (!fill || !label || !meter) return;
-    const last = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
-    const used = last ? Number(last.usage.prompt_tokens || 0) : 0;
-    const ctx = (last && last.usage.context_native) || 262144;
+    if (!fill || !label || !meter || !usage) return;
+    const used = Number(usage.prompt_tokens || 0);
+    const ctx = Number(usage.context_native) || 262144;
     const pctRaw = ctx > 0 ? (used / ctx) * 100 : 0;
     const pctClamped = Math.max(0, Math.min(100, pctRaw));
     const widthPct = used > 0 ? Math.max(2, pctClamped) : 0;
@@ -1104,10 +1106,47 @@
     const usedStr = used >= 1000 ? `${(used / 1000).toFixed(1)}k` : String(used);
     const ctxStr = `${Math.round(ctx / 1024)}k`;
     const pctStr = pctRaw < 10 && used > 0 ? pctRaw.toFixed(1) : Math.round(pctRaw);
-    const estPrefix = last && last.usage.estimated ? "~" : "";
+    const estPrefix = usage.estimated ? "~" : "";
     label.textContent = `${estPrefix}${usedStr} / ${ctxStr} (${pctStr}%)`;
-    const cacheInfo = last && last.usage.cache_n && used ? ` · ${Math.round((last.usage.cache_n / used) * 100)}% KV cache` : "";
-    meter.title = `Context: ${used.toLocaleString()} / ${ctx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${cacheInfo}`;
+    const cacheInfo = usage.cache_n && used ? ` · ${Math.round((usage.cache_n / used) * 100)}% KV cache` : "";
+    const srcNote = usage.source && usage.source !== "message" ? ` · live: ${usage.source}` : "";
+    meter.title = `Context: ${used.toLocaleString()} / ${ctx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${cacheInfo}${srcNote}`;
+  }
+
+  function updateContextPillFromMessages() {
+    const last = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
+    if (last) renderContextPill(last.usage);
+  }
+
+  // Live context tracking: poll the backend for real token counts (SDK session
+  // -> usage log -> Strata native context) so the pill never freezes on stale
+  // message usage. Runs on a shared interval and on demand after turns.
+  let _ctxPollTimer = null;
+  let _ctxLastFetch = 0;
+  async function refreshLiveContext(force = false) {
+    const cid = state.activeConvId;
+    if (!cid) return;
+    const now = Date.now();
+    if (!force && now - _ctxLastFetch < 2500) return;
+    _ctxLastFetch = now;
+    try {
+      const u = await api(`/api/conversations/${cid}/context`);
+      if (state.activeConvId !== cid) return;
+      renderContextPill(u);
+    } catch {}
+  }
+
+  function startContextPolling() {
+    stopContextPolling();
+    refreshLiveContext(true);
+    _ctxPollTimer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      refreshLiveContext();
+    }, 5000);
+  }
+
+  function stopContextPolling() {
+    if (_ctxPollTimer) { clearInterval(_ctxPollTimer); _ctxPollTimer = null; }
   }
 
   // ------------------------------------------------------------------ Attachments
@@ -1819,6 +1858,9 @@
 
           if (evName === "idle") {
             terminalEvent = "idle";
+          } else if (evName === "stale") {
+            // Server says this stream attached to a superseded turn — caller must re-sync
+            terminalEvent = "stale";
           } else if (evName === "start") {
             if (userMsg) userMsg.id = payload.user_message_id || userMsg.id;
             asstMsg.id = payload.assistant_message_id || asstMsg.id;
@@ -1883,7 +1925,10 @@
             }
             if (isActiveConv()) {
               stopStartupProgress();
-              $("compaction-banner").classList.add("hidden");
+              if (_compactionMode !== "manual") {
+                stopCompactionProgress(false);
+                $("compaction-banner").classList.add("hidden");
+              }
               const argHint = summarizeToolArgs(payload.name, payload.args);
               setLiveActivity(`Running tool: ${payload.name}`, argHint);
             }
@@ -1991,15 +2036,16 @@
     setStreamingUi(true, "Reconnected to live turn…");
     let term = null;
     try {
-      const res = await fetch(`/api/conversations/${cid}/stream`, { credentials: "same-origin", signal: ac.signal });
+      const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
       if (res.ok && res.body) {
         term = await consumeSseResponse(res, cid, asstMsg, null, asstRow);
       }
-      if (term === "idle" && state.activeConvId === cid) {
-        // Turn already finished on server — sync authoritative state cleanly
+      if ((term === "idle" || term === "stale") && state.activeConvId === cid) {
+        // Turn already finished or superseded on server — sync authoritative state cleanly
         const synced = await api(`/api/conversations/${cid}`).catch(() => null);
         if (synced?.messages) {
           state.messages = synced.messages;
+          state.turnGen = Number(synced.gen || state.turnGen);
           renderMessages();
         }
       } else {
@@ -2009,6 +2055,7 @@
         }
       }
       updateContextPillFromMessages();
+      refreshLiveContext(true);
       refreshStatus();
     } catch (e) {
       if (e.name !== "AbortError") showToast(e.message);
@@ -2283,6 +2330,7 @@
       const res = await api(`/api/conversations/${cid}/chat`, { method: "POST", body: JSON.stringify({ prompt }) });
       if (res && res.queued) {
         state.queue = res.queue || [];
+        if (res.gen != null) state.turnGen = Number(res.gen);
         renderQueueBanner();
         showToast("Follow-up queued");
       }
@@ -2340,12 +2388,16 @@
             const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
             if (asstRow.isConnected) { asstRow.replaceWith(freshRow); }
             asstRow.dataset.replaced = "1";
-            const r2 = await fetch(`/api/conversations/${cid}/stream`, { credentials: "same-origin", signal: ac.signal });
+            const r2 = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
             if (r2.ok && r2.body) {
               term = await consumeSseResponse(r2, cid, asstMsg, null, freshRow);
-              if (term === "idle") {
+              if (term === "idle" || term === "stale") {
                 const synced = await api(`/api/conversations/${cid}`).catch(() => null);
-                if (synced?.messages) { state.messages = synced.messages; renderMessages(); }
+                if (synced?.messages) {
+                  state.messages = synced.messages;
+                  state.turnGen = Number(synced.gen || state.turnGen);
+                  renderMessages();
+                }
               } else if (term) {
                 asstMsg.status = term === "error" ? "error" : "done";
                 finalizeAssistantRow(freshRow, asstMsg, state.messages.length - 1);
@@ -2367,13 +2419,22 @@
       }
 
       updateContextPillFromMessages();
+      refreshLiveContext(true);
       notifyTurnDone(asstMsg.content);
       refreshStatus();
 
-      // Check if server auto-started a queued follow-up
-      const check = await api(`/api/conversations/${cid}`).catch(() => null);
+      // Check if server auto-started a queued follow-up. Retry briefly: the
+      // drain task may not have registered the next turn yet when this turn's
+      // stream ends, and missing the handoff leaves the UI stuck until refresh.
+      let check = null;
+      for (let i = 0; i < 3; i++) {
+        check = await api(`/api/conversations/${cid}`).catch(() => null);
+        if (check && (check.running || !check.queue?.length)) break;
+        await new Promise((r) => setTimeout(r, 400));
+      }
       if (check && state.activeConvId === cid) {
         state.queue = check.queue || [];
+        if (check.gen != null) state.turnGen = check.gen;
         renderQueueBanner();
         if (check.running) {
           handingOffToQueue = true;
@@ -3565,6 +3626,7 @@
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && state.activeConvId) {
+        refreshLiveContext(true);
         if (state.streaming) {
           syncPendingApprovals(state.activeConvId);
         } else {
@@ -3577,7 +3639,11 @@
     });
 
     $("btn-stop").addEventListener("click", async () => {
-      if (state.activeConvId) await api(`/api/conversations/${state.activeConvId}/cancel`, { method: "POST" }).catch(() => {});
+      if (state.activeConvId) {
+        await api(`/api/conversations/${state.activeConvId}/cancel`, { method: "POST" }).catch(() => {});
+        state.turnGen += 1;
+        refreshLiveContext(true);
+      }
       if (state.abortController) state.abortController.abort();
     });
     $("btn-toggle-live-thought")?.addEventListener("click", () => {

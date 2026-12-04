@@ -42,7 +42,7 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
 
   globalThis.caches = {
     open: async () => fakeCache,
-    keys: async () => ["agy-local-v28", "agy-local-v29"],
+    keys: async () => ["agy-local-v29", "agy-local-v30"],
     delete: async (k) => {
       deletedKeys.push(k);
       return true;
@@ -75,7 +75,7 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
   // activate
   listeners.activate({ waitUntil: (pr) => (p = pr) });
   await p;
-  assert.deepEqual(deletedKeys, ["agy-local-v28"]);
+  assert.deepEqual(deletedKeys, ["agy-local-v29"]);
   assert.equal(claimed, true);
 
   // fetch: skip non-GET & /api/
