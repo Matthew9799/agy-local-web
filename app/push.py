@@ -160,7 +160,9 @@ async def send_push(title: str, body: str, url: str = "/", tag: str = "agy", ori
 
 
 def fire_and_forget_push(title: str, body: str, url: str = "/", tag: str = "agy") -> None:
+    coro = send_push(title, body, url=url, tag=tag)
     try:
-        asyncio.create_task(send_push(title, body, url=url, tag=tag))
+        asyncio.create_task(coro)
     except RuntimeError:
-        pass
+        # No running event loop: close the coroutine so it is not leaked un-awaited.
+        coro.close()
