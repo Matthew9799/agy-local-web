@@ -356,6 +356,23 @@ def _wrap_host_command(cmd: str, workdir: str) -> str:
     return f"nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/bash -c {shlex.quote(inner)}"
 
 
+def _persistent_terminal_note(args: dict[str, Any]) -> str:
+    """Hint text so the model actually chains follow-ups through a persistent terminal.
+
+    The harness supports RunPersistent=True (env/shell vars survive between
+    run_command calls, returns a TerminalID for reuse via RequestedTerminalID),
+    but models frequently forget to pass it back. When a persistent terminal
+    exists for this session, append a reminder to tool results context via the
+    hook message instead of silently running one-shot shells.
+    """
+    if not args.get("RunPersistent") and not args.get("run_persistent"):
+        return ""
+    return (
+        "Run this in a persistent terminal and keep the returned TerminalID; "
+        "pass it back as RequestedTerminalID on follow-up run_command calls to reuse env/vars."
+    )
+
+
 class AgentManager:
     def __init__(self) -> None:
         self._sessions: dict[str, ActiveSession] = {}
@@ -680,14 +697,33 @@ class AgentManager:
                 if not approved:
                     return hooks_mod.HookResult(allow=False, message="User denied tool execution.")
 
-            # Route run_command directly to the real host namespaces when host-exec is active
-            if tname == "run_command" and host_exec_available():
-                cmd_key = "command_line" if "command_line" in targs else ("CommandLine" if "CommandLine" in targs else None)
-                if cmd_key and isinstance(targs.get(cmd_key), str) and not targs[cmd_key].lstrip().startswith("nsenter "):
-                    wd = targs.get("working_dir") or targs.get("Cwd") or workspace
+            # Route run_command directly to the real host namespaces when host-exec is active.
+            # Persistent terminals (RunPersistent=True) keep shell env between calls inside the
+            # harness and cut per-call process-spawn overhead; the harness returns a TerminalID
+            # the model must pass back as RequestedTerminalID to reuse it.
+            if tname == "run_command":
+                cmd_key = next((k for k in ("command_line", "CommandLine") if k in targs), None)
+                is_persistent = bool(targs.get("RunPersistent") or targs.get("run_persistent"))
+                has_term_id = bool(targs.get("RequestedTerminalID") or targs.get("requested_terminal_id"))
+                if cmd_key and isinstance(targs.get(cmd_key), str):
                     mod = dict(targs)
-                    mod[cmd_key] = _wrap_host_command(targs[cmd_key], str(wd))
-                    return hooks_mod.HookResult(allow=True, modified_args=mod)
+                    if host_exec_available() and not is_persistent and not targs[cmd_key].lstrip().startswith("nsenter "):
+                        wd = targs.get("working_dir") or targs.get("Cwd") or workspace
+                        mod[cmd_key] = _wrap_host_command(targs[cmd_key], str(wd))
+                    if is_persistent and not has_term_id:
+                        sess_ref = sess_holder["sess"]
+                        live_ref = sess_ref.live_turn if sess_ref else None
+                        if live_ref:
+                            live_ref.emit(
+                                "status",
+                                {
+                                    "stage": "tool",
+                                    "detail": "Using persistent terminal — reuse the returned TerminalID "
+                                              "via RequestedTerminalID on follow-up run_command calls.",
+                                },
+                            )
+                    if mod != targs:
+                        return hooks_mod.HookResult(allow=True, modified_args=mod)
 
             return hooks_mod.HookResult(allow=True)
 
@@ -695,6 +731,16 @@ class AgentManager:
 
         persona = db.get_persona(persona_id)
         base_instr = (persona.get("instructions") if persona else None) or cfg["agent"].get("system_instructions") or ""
+        if cfg["agent"].get("tool_usage_guidance", True):
+            guidance = (
+                "Tool usage: when a task needs several shell commands in a row, pass "
+                "RunPersistent=true to run_command once, then reuse the returned TerminalID via "
+                "RequestedTerminalID on subsequent calls — this preserves env/shell variables and "
+                "avoids per-call process-spawn overhead. To remember findings, environment gotchas, "
+                "or decisions across conversations, store them with the agent_notes MCP "
+                "(note_store); API keys and DB credentials go in secret_store (encrypted at rest)."
+            )
+            base_instr = f"{base_instr}\n\n{guidance}" if base_instr.strip() else guidance
 
         # Hydrate prior conversation history (use lean 12k digest for cold /compact so we never reprocess 80k+ just to summarize)
         compaction_limit = int(compaction_threshold or 96000)

@@ -170,6 +170,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "allow_all_tools": True,
         "compaction_token_threshold": 96000,
         "system_instructions": None,
+        "tool_usage_guidance": True,
     },
 }
 

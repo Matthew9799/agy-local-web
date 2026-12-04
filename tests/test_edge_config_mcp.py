@@ -92,7 +92,7 @@ def test_normalize_invalid_transport_and_non_list_args():
 
 
 def test_seed_defaults_overseerr_default_urls(monkeypatch, tmp_path):
-    for k in ("AGY_AUDIT_MCP_PATH", "AGY_EMAILER_MCP_PATH", "AGY_WEB_SEARCH_MCP_PATH"):
+    for k in ("AGY_AUDIT_MCP_PATH", "AGY_EMAILER_MCP_PATH", "AGY_WEB_SEARCH_MCP_PATH", "AGY_AGENT_NOTES_MCP_PATH"):
         monkeypatch.setenv(k, str(tmp_path / "nope.py"))
     monkeypatch.setattr(mcp_registry.shutil, "which", lambda c: None)
     monkeypatch.delenv("AGY_OVERSEERR_URL", raising=False)
@@ -112,6 +112,20 @@ def test_seed_defaults_overseerr_default_urls(monkeypatch, tmp_path):
     monkeypatch.setenv("IN_DOCKER", "1")
     ws = next(i for i in mcp_registry._seed_defaults() if i["id"] == "web_search")
     assert ws["env"]["SEARXNG_URL"] == "http://searxng:8080"
+
+
+def test_seed_defaults_agent_notes_toggle(monkeypatch, tmp_path):
+    notes_py = tmp_path / "agent_notes_mcp.py"
+    notes_py.write_text("x")
+    monkeypatch.setenv("AGY_AGENT_NOTES_MCP_PATH", str(notes_py))
+    monkeypatch.setenv("AGY_ENABLE_AGENT_NOTES", "1")
+    item = next(i for i in mcp_registry._seed_defaults() if i["id"] == "agent_notes")
+    assert item["enabled"] is True
+    assert item["args"] == [str(notes_py)]
+    assert "secret_store" in item["description"]
+    monkeypatch.setenv("AGY_ENABLE_AGENT_NOTES", "0")
+    item = next(i for i in mcp_registry._seed_defaults() if i["id"] == "agent_notes")
+    assert item["enabled"] is False
 
 
 def test_upsert_replaces_existing_and_save_dedupes():

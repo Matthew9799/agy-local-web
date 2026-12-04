@@ -129,6 +129,23 @@ def _seed_defaults() -> list[dict[str, Any]]:
             "source": "builtin",
             "source_path": str(search_path),
         }))
+    notes_path = Path(os.environ.get("AGY_AGENT_NOTES_MCP_PATH", "/home/matt/agent_notes_mcp.py"))
+    if notes_path.exists():
+        items.append(normalize_server({
+            "id": "agent_notes",
+            "name": "Agent Notes & Secrets",
+            "transport": "stdio",
+            "command": "python3",
+            "args": [str(notes_path)],
+            "description": (
+                "SQLite-backed durable memory: note_store/note_search/note_recent/note_delete for "
+                "learnings, secret_store/secret_list/secret_get/secret_delete for encrypted API keys & "
+                "DB credentials (Fernet, key file never exposed)"
+            ),
+            "enabled": os.environ.get("AGY_ENABLE_AGENT_NOTES", "0") in ("1", "true", "yes"),
+            "source": "builtin",
+            "source_path": str(notes_path),
+        }))
     if shutil.which("npx"):
         items.append(normalize_server({
             "id": "memory",

@@ -25,6 +25,7 @@ services:
       - AGY_ENABLE_OVERSEERR=1
       - AGY_ENABLE_EMAILER=1
       - AGY_ENABLE_WEB_SEARCH=1
+      - AGY_ENABLE_AGENT_NOTES=1
       - TZ=America/New_York
     extra_hosts:
       - "host.docker.internal:host-gateway"
