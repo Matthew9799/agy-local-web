@@ -88,3 +88,31 @@ jobs:
         with:
           name: junit-report
           path: reports/junit.xml
+
+  e2e-ux:
+    runs-on: self-hosted
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python env + Playwright browser
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip -q
+          .venv/bin/pip install -r requirements.txt -q
+          .venv/bin/pip install -r requirements-dev-e2e.txt -q
+          .venv/bin/playwright install chromium
+
+      - name: Run E2E UX suite (mocked model, no ML traffic)
+        run: |
+          mkdir -p reports
+          .venv/bin/pytest tests/e2e -v --tb=short --junitxml=reports/junit-e2e.xml
+
+      - name: Publish E2E test results
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: AGY E2E UX Results
+          path: reports/junit-e2e.xml
+          reporter: java-junit
+          fail-on-error: true
