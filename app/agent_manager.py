@@ -1,0 +1,1210 @@
+"""Persistent Antigravity SDK Agent session manager with LiveTurn reconnection, message queuing, approvals, MCP, personas, and cloud fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shlex
+import shutil
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from google.antigravity import Agent, LocalAgentConfig, LocalOpenAIAgentConfig, types
+from google.antigravity.hooks import hooks as hooks_mod
+from google.antigravity.hooks import policy
+
+from . import db, mcp_registry, providers, push, strata
+from .config import get_default_workspace, get_host_user, host_exec_available, load_config
+
+SDK_SAVE_DIR = Path(os.environ.get("AGY_WEB_SDK_DIR", "/data/sdk_sessions"))
+USAGE_LOG_PATH = Path(os.environ.get("AGY_USAGE_LOG", "/var/log/mcp-agents/usage.jsonl"))
+
+
+def get_gemini_api_key() -> str:
+    cfg_saved = db.get_setting("llm_connection")
+    if isinstance(cfg_saved, dict) and cfg_saved.get("type") == "gemini" and cfg_saved.get("api_key"):
+        return str(cfg_saved["api_key"]).strip()
+    return str(db.get_setting("gemini_api_key", "") or os.environ.get("GEMINI_API_KEY", "") or "").strip()
+
+
+def available_mcp_servers() -> list[dict[str, Any]]:
+    return mcp_registry.list_servers()
+
+
+def _build_mcp_configs(selected_ids: list[str]) -> list[Any]:
+    return mcp_registry.build_enabled_sdk_configs(selected_ids)
+
+
+def _estimate_prefill_eta(prefill_toks: int, is_cold_resume: bool) -> tuple[int, int]:
+    """Estimate prefill ETA (seconds) and learned tok/s from live usage.jsonl telemetry."""
+    large_rates: list[float] = []
+    warm_latencies: list[float] = []
+    if USAGE_LOG_PATH.exists():
+        try:
+            size = USAGE_LOG_PATH.stat().st_size
+            with USAGE_LOG_PATH.open("rb") as f:
+                f.seek(max(0, size - 16384))
+                lines = [ln for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            for ln in lines[-30:]:
+                try:
+                    u = json.loads(ln)
+                except ValueError:
+                    continue
+                pn = float(u.get("prompt_n") or 0)
+                pms = float(u.get("prompt_ms") or 0)
+                if pn <= 0 or pms <= 0:
+                    continue
+                secs = pms / 1000.0
+                if pn >= 1000:
+                    large_rates.append(pn / secs)
+                elif pn >= 50:
+                    warm_latencies.append(secs)
+        except Exception:
+            pass
+
+    if large_rates:
+        large_rates.sort()
+        tps = large_rates[len(large_rates) // 2]
+    else:
+        tps = 1300.0  # sensible fallback for modern local GPUs
+
+    if warm_latencies:
+        warm_latencies.sort()
+        base_s = warm_latencies[len(warm_latencies) // 2]
+    else:
+        base_s = 1.2
+
+    if is_cold_resume:
+        est_s = base_s + (prefill_toks / max(100.0, tps))
+    else:
+        # Warm KV-cached turn: mostly fixed overhead + small delta prefill
+        est_s = base_s + (max(0, prefill_toks - 200) / max(200.0, tps * 0.7))
+
+    return max(1, min(300, int(round(est_s)))), int(round(tps))
+
+
+def _estimate_compaction_eta() -> int:
+    """Estimate compaction pass duration (seconds) using real generation speed from usage.jsonl."""
+    gen_rates: list[float] = []
+    if USAGE_LOG_PATH.exists():
+        try:
+            size = USAGE_LOG_PATH.stat().st_size
+            with USAGE_LOG_PATH.open("rb") as f:
+                f.seek(max(0, size - 16384))
+                lines = [ln for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            for ln in lines[-25:]:
+                try:
+                    u = json.loads(ln)
+                except ValueError:
+                    continue
+                pps = float(u.get("predicted_per_second") or 0)
+                if pps > 5:
+                    gen_rates.append(pps)
+        except Exception:
+            pass
+    gen_tps = sorted(gen_rates)[len(gen_rates) // 2] if gen_rates else 60.0
+    # Typical compaction summarizes into ~900-1400 output tokens + ~2s prefill overhead
+    return max(5, min(120, int(round(2.5 + (1150.0 / max(10.0, gen_tps))))))
+
+
+def _read_last_usage() -> tuple[int, dict[str, Any] | None]:
+    if not USAGE_LOG_PATH.exists():
+        return 0, None
+    try:
+        size = USAGE_LOG_PATH.stat().st_size
+        if size == 0:
+            return 0, None
+        with USAGE_LOG_PATH.open("rb") as f:
+            f.seek(max(0, size - 4096))
+            lines = [ln for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            return size, None
+        return size, json.loads(lines[-1])
+    except Exception:
+        return 0, None
+
+
+@dataclass
+class PendingApproval:
+    approval_id: str
+    conversation_id: str
+    name: str
+    args: dict[str, Any]
+    future: asyncio.Future[bool]
+    kind: str = "tool"
+    diff: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class LiveTurn:
+    conversation_id: str
+    prompt: str
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    subscribers: set[asyncio.Queue[tuple[str, dict[str, Any]] | None]] = field(default_factory=set)
+    done: bool = False
+    task: asyncio.Task[None] | None = None
+    running_tools: int = 0
+    interrupt_for_queue: bool = False
+    interrupted_for_queue: bool = False
+    approvals_log: list[dict[str, Any]] = field(default_factory=list)
+
+    def emit(self, event: str, data: dict[str, Any]) -> None:
+        item = (event, data)
+        self.events.append(item)
+        for q in list(self.subscribers):
+            q.put_nowait(item)
+
+    def finish(self) -> None:
+        self.done = True
+        for q in list(self.subscribers):
+            q.put_nowait(None)
+
+
+@dataclass
+class ActiveSession:
+    conversation_id: str
+    agent: Agent
+    workspace: str
+    backend: str
+    proxy_mode: str
+    model: str
+    persona_id: str
+    lightweight: bool
+    allow_all_tools: bool
+    allow_outside_reads: bool
+    review_file_edits: bool
+    mcp_servers: tuple[str, ...]
+    provider_sig: str = ""
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    active_response: Any = None
+    live_turn: LiveTurn | None = None
+
+
+def _is_file_modify_tool(name: str) -> bool:
+    n = name.lower()
+    return any(k in n for k in ("write", "edit", "replace", "delete", "patch", "create_file", "remove_file"))
+
+
+def _compute_approval_diff(tool_name: str, args: dict[str, Any], workspace: str) -> str:
+    """Build a compact unified diff comparing existing file on disk vs proposed edit."""
+    import difflib
+
+    raw_path = args.get("path") or args.get("Path") or args.get("TargetFile") or args.get("file_path") or ""
+    if not raw_path or not isinstance(raw_path, str):
+        return ""
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = Path(workspace) / p
+
+    old_text = ""
+    existed = False
+    if p.exists() and p.is_file():
+        try:
+            old_text = p.read_text(encoding="utf-8", errors="replace")
+            existed = True
+        except Exception:
+            return ""
+
+    new_text: str | None = None
+    # 1. Full file write / overwrite
+    if isinstance(args.get("Content"), str) or isinstance(args.get("content"), str) or isinstance(args.get("CodeContent"), str):
+        content = args.get("Content") if isinstance(args.get("Content"), str) else (
+            args.get("content") if isinstance(args.get("content"), str) else args.get("CodeContent", "")
+        )
+        if args.get("Append") or args.get("append"):
+            new_text = old_text + content
+        else:
+            new_text = content
+    # 2. Single Target -> Replacement edit
+    elif isinstance(args.get("Target"), str) and isinstance(args.get("Replacement"), str):
+        tgt = args["Target"]
+        rep = args["Replacement"]
+        if tgt in old_text:
+            new_text = old_text.replace(tgt, rep)
+    elif isinstance(args.get("TargetContent"), str) and isinstance(args.get("ReplacementContent"), str):
+        tgt = args["TargetContent"]
+        rep = args["ReplacementContent"]
+        if tgt in old_text:
+            new_text = old_text.replace(tgt, rep, 1)
+    # 3. Multi-edit list
+    elif isinstance(args.get("Edits"), list) or isinstance(args.get("ReplacementChunks"), list):
+        chunks = args.get("Edits") or args.get("ReplacementChunks") or []
+        candidate = old_text
+        changed = False
+        for ch in chunks:
+            if not isinstance(ch, dict):
+                continue
+            tgt = ch.get("Target") or ch.get("TargetContent")
+            rep = ch.get("Replacement") if "Replacement" in ch else ch.get("ReplacementContent")
+            if isinstance(tgt, str) and isinstance(rep, str) and tgt in candidate:
+                candidate = candidate.replace(tgt, rep, 1)
+                changed = True
+        if changed:
+            new_text = candidate
+    # 4. File delete
+    elif "delete" in tool_name.lower() or "remove" in tool_name.lower():
+        new_text = ""
+
+    if new_text is None:
+        return ""
+
+    diff_lines = list(difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile=f"a/{p.name}" if existed else "/dev/null",
+        tofile=f"b/{p.name}",
+        n=3,
+    ))
+    return "".join(diff_lines)[:20000]
+
+
+def _build_resume_history(
+    conversation_id: str,
+    *,
+    exclude_message_ids: set[str] | None = None,
+    token_budget: int = 80000,
+    compact_digest: bool = False,
+) -> tuple[str, int, int]:
+    """Build a token-budgeted transcript of prior messages (newest-first fit) to hydrate a resumed Agent.
+
+    Returns (formatted_block, included_message_count, estimated_tokens).
+    """
+    exclude = exclude_message_ids or set()
+    msgs = [
+        m for m in db.get_messages(conversation_id)
+        if m["id"] not in exclude and m.get("status") != "streaming"
+    ]
+    anchor = db.get_setting(f"compaction_anchor:{conversation_id}")
+    if isinstance(anchor, dict) and anchor.get("after_msg_id") and anchor.get("summary"):
+        aid = str(anchor["after_msg_id"])
+        idx = next((i for i, m in enumerate(msgs) if m["id"] == aid), -1)
+        if idx >= 0:
+            msgs = [{"role": "assistant", "content": f"[COMPACTED STATE SNAPSHOT]\n{anchor['summary']}", "tools": []}] + msgs[idx + 1:]
+    if not msgs:
+        return "", 0, 0
+
+    chars_per_tok = 3.3
+    max_chars = max(4000, int(token_budget * chars_per_tok))
+    selected_rev: list[str] = []
+    used_chars = 0
+
+    for m in reversed(msgs):
+        role = "USER" if m["role"] == "user" else "ASSISTANT"
+        parts: list[str] = [f"### {role}"]
+        if m.get("tools"):
+            for t in m["tools"]:
+                tname = t.get("name", "tool")
+                if compact_digest:
+                    # For cold /compact, keep only concise 1-line tool records instead of giant outputs
+                    targs = json.dumps(t.get("args") or {}, ensure_ascii=False)[:180]
+                    terr = (t.get("error") or "")[:160]
+                    line = f"[Tool `{tname}` args={targs}" + (f" ERROR={terr}" if terr else " -> ok") + "]"
+                else:
+                    targs = json.dumps(t.get("args") or {}, ensure_ascii=False)[:600]
+                    tres = (t.get("result") or "")[:1500]
+                    terr = (t.get("error") or "")[:400]
+                    line = f"[Tool `{tname}` args={targs}"
+                    if tres:
+                        line += f" -> {tres}"
+                    if terr:
+                        line += f" ERROR={terr}"
+                    line += "]"
+                parts.append(line)
+        content = (m.get("content") or "").strip()
+        if content:
+            parts.append(content)
+        block = "\n".join(parts)
+        if used_chars + len(block) + 4 > max_chars:
+            # Always include at least the most recent turn clipped if needed
+            if not selected_rev:
+                selected_rev.append(block[:max_chars])
+                used_chars = len(selected_rev[0])
+            break
+        selected_rev.append(block)
+        used_chars += len(block) + 4
+
+    selected = list(reversed(selected_rev))
+    omitted = len(msgs) - len(selected)
+    header = (
+        "The user is resuming an existing conversation. Below is the prior conversation history "
+        f"({len(selected)} message(s)"
+        + (f", {omitted} older message(s) omitted to stay under the compaction limit" if omitted > 0 else "")
+        + "). Continue naturally from this context without repeating prior answers.\n\n"
+        "<prior_conversation_history>\n"
+    )
+    body = "\n\n".join(selected) + "\n</prior_conversation_history>"
+    full = header + body
+    return full, len(selected), int(len(full) / chars_per_tok)
+
+
+def _wrap_host_command(cmd: str, workdir: str) -> str:
+    """Wrap a shell command to execute in the real host namespaces when host-exec is active."""
+    if not host_exec_available():
+        return cmd
+    default_ws = get_default_workspace()
+    cwd = workdir or default_ws
+    inner = f"cd {shlex.quote(cwd)} 2>/dev/null || cd {shlex.quote(default_ws)}; {cmd}"
+    host_user = get_host_user()
+    if host_user:
+        return f"nsenter --target 1 --mount --uts --ipc --net --pid -- su -s /bin/bash {shlex.quote(host_user)} -c {shlex.quote(inner)}"
+    return f"nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/bash -c {shlex.quote(inner)}"
+
+
+class AgentManager:
+    def __init__(self) -> None:
+        self._sessions: dict[str, ActiveSession] = {}
+        self._live_turns: dict[str, LiveTurn] = {}
+        self._queues: dict[str, deque[str]] = {}
+        self._approvals: dict[str, PendingApproval] = {}
+        self._global_lock = asyncio.Lock()
+        self.last_activity_ts: float = time.time()
+        self.active_turns: int = 0
+
+    def touch_activity(self) -> None:
+        self.last_activity_ts = time.time()
+
+    def is_running(self, conversation_id: str) -> bool:
+        t = self._live_turns.get(conversation_id)
+        return bool(t and not t.done)
+
+    def get_queue(self, conversation_id: str) -> list[str]:
+        return list(self._queues.get(conversation_id, ()))
+
+    def clear_queue(self, conversation_id: str) -> None:
+        self._queues.pop(conversation_id, None)
+        live = self._live_turns.get(conversation_id)
+        if live and not live.done:
+            live.interrupt_for_queue = False
+            live.emit("queue_update", {"queue": []})
+
+    async def _interrupt_for_steering(self, conversation_id: str) -> None:
+        sess = self._sessions.get(conversation_id)
+        live = self._live_turns.get(conversation_id)
+        if not live or live.done or not live.interrupt_for_queue or live.interrupted_for_queue:
+            return
+        if live.running_tools > 0:
+            return
+        live.interrupted_for_queue = True
+        live.emit("status", {"stage": "steering", "detail": "Switching to your queued message…"})
+        if sess and sess.active_response is not None:
+            try:
+                await sess.active_response.cancel()
+            except Exception:
+                pass
+
+    def list_pending_approvals(self, conversation_id: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for pend in list(self._approvals.values()):
+            if pend.conversation_id == conversation_id and not pend.future.done():
+                out.append({
+                    "approval_id": pend.approval_id,
+                    "name": pend.name,
+                    "args": pend.args,
+                    "kind": pend.kind,
+                    "diff": pend.diff,
+                    "created_at": pend.created_at,
+                })
+        return out
+
+    def resolve_approval(self, approval_id: str, allow: bool) -> bool:
+        pending = self._approvals.pop(approval_id, None)
+        if not pending or pending.future.done():
+            return False
+        pending.future.set_result(bool(allow))
+        return True
+
+    async def close_session(self, conversation_id: str) -> None:
+        self._queues.pop(conversation_id, None)
+        live = self._live_turns.pop(conversation_id, None)
+        if live and live.task and not live.task.done():
+            live.task.cancel()
+        async with self._global_lock:
+            sess = self._sessions.pop(conversation_id, None)
+        for aid, pend in list(self._approvals.items()):
+            if pend.conversation_id == conversation_id:
+                self._approvals.pop(aid, None)
+                if not pend.future.done():
+                    pend.future.set_result(False)
+        if sess is not None:
+            if sess.active_response is not None:
+                try:
+                    await sess.active_response.cancel()
+                except Exception:
+                    pass
+            try:
+                await sess.agent.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    async def close_all(self) -> None:
+        async with self._global_lock:
+            ids = list(set(self._sessions.keys()) | set(self._live_turns.keys()))
+        for cid in ids:
+            await self.close_session(cid)
+
+    async def close_idle_sessions(self) -> None:
+        """Close cached sessions that do NOT have an active running turn (active turns pick up new config on their next turn)."""
+        async with self._global_lock:
+            idle_ids = [
+                cid for cid in list(self._sessions.keys())
+                if not self.is_running(cid)
+            ]
+        for cid in idle_ids:
+            await self.close_session(cid)
+
+    async def cancel_turn(self, conversation_id: str) -> bool:
+        self._queues.pop(conversation_id, None)
+        for aid, pend in list(self._approvals.items()):
+            if pend.conversation_id == conversation_id:
+                self._approvals.pop(aid, None)
+                if not pend.future.done():
+                    pend.future.set_result(False)
+        sess = self._sessions.get(conversation_id)
+        if sess and sess.active_response is not None:
+            try:
+                await sess.active_response.cancel()
+                return True
+            except Exception:
+                pass
+        live = self._live_turns.get(conversation_id)
+        if live and live.task and not live.task.done():
+            live.task.cancel()
+            return True
+        return False
+
+    async def _get_or_create_session(
+        self,
+        conv: dict[str, Any],
+        cfg: dict[str, Any],
+        *,
+        exclude_message_ids: set[str] | None = None,
+        compact_mode: bool = False,
+    ) -> tuple[ActiveSession, str, str, tuple[int, int]]:
+        cid = conv["id"]
+        workspace = conv["workspace"]
+        backend = conv.get("backend", "strata")
+        proxy_mode = conv["proxy_mode"]
+        persona_id = conv.get("persona_id", "default")
+        lightweight = bool(conv["lightweight"])
+        allow_all_tools = bool(conv["allow_all_tools"])
+        allow_outside_reads = bool(conv.get("allow_outside_reads", True))
+        review_file_edits = bool(conv.get("review_file_edits", True))
+        registry_enabled = [s["id"] for s in mcp_registry.list_servers() if s.get("enabled")]
+        mcp_tuple = tuple(sorted(set(conv.get("mcp_servers") or []) | set(registry_enabled)))
+
+        up = providers.get_provider_upstream(cfg)
+        active_provider = up["type"]
+        use_gemini = (backend == "gemini") or (active_provider == "gemini")
+        provider_sig = f"{active_provider}|{up['base_url']}|{bool(up['api_key'])}|{up['model']}"
+
+        if use_gemini:
+            api_key = get_gemini_api_key()
+            if not api_key:
+                raise RuntimeError("Gemini Cloud requires GEMINI_API_KEY (configure it in Settings -> LLM Connection).")
+            default_gem_model = up["model"] if (active_provider == "gemini" and up["model"] and up["model"] != "auto") else "gemini-2.5-flash"
+            model = conv["model"] if conv["model"] and conv["model"] != "auto" else default_gem_model
+            base_url, proxy_name = "gemini-api", "gemini-cloud"
+        elif active_provider == "strata":
+            base_url, proxy_name = await strata.resolve_proxy_url(cfg, preferred_mode=proxy_mode)
+            if proxy_name == "direct" and (up["api_key"] or up["extra_headers"]):
+                base_url = providers.get_internal_proxy_base_url()
+                proxy_name = "direct-auth"
+            st = await strata.ensure_loaded(cfg)
+            cfg_model = up["model"] if up["model"] and up["model"] != "auto" else ""
+            model = conv["model"] if conv["model"] and conv["model"] != "auto" else (
+                cfg_model or st.get("model") or cfg["strata"].get("fallback_model") or "default"
+            )
+        else:
+            # llama_cpp, ollama, lm_studio, openai_compat
+            st = await providers.get_unified_status(cfg)
+            if not st.get("desktop_reachable"):
+                raise RuntimeError(f"{up['label']} at {up['base_url']} is unreachable: {st.get('error') or 'connection failed'}")
+            detected = st.get("model") or (st.get("models") or [None])[0]
+            cfg_model = up["model"] if up["model"] and up["model"] != "auto" else ""
+            model = conv["model"] if conv["model"] and conv["model"] != "auto" else (cfg_model or detected or "default")
+            # Always route through internal auth/header proxy when api_key or extra_headers are set (or for remote HTTPS)
+            if up["api_key"] or up["extra_headers"] or up["base_url"].startswith("https://"):
+                base_url = providers.get_internal_proxy_base_url()
+                proxy_name = f"{active_provider}-proxy"
+            else:
+                base_url = up["base_url"]
+                proxy_name = active_provider
+
+        async with self._global_lock:
+            existing = self._sessions.get(cid)
+            if existing is not None:
+                same = (
+                    existing.workspace == workspace
+                    and existing.backend == backend
+                    and existing.proxy_mode == proxy_name
+                    and existing.model == model
+                    and existing.persona_id == persona_id
+                    and existing.lightweight == lightweight
+                    and existing.allow_all_tools == allow_all_tools
+                    and existing.allow_outside_reads == allow_outside_reads
+                    and existing.review_file_edits == review_file_edits
+                    and existing.mcp_servers == mcp_tuple
+                    and existing.provider_sig == provider_sig
+                )
+                if same and existing.agent.is_started:
+                    return existing, base_url, proxy_name, (0, 0)
+                self._sessions.pop(cid, None)
+                try:
+                    await existing.agent.__aexit__(None, None, None)
+                except Exception:
+                    pass
+
+        SDK_SAVE_DIR.mkdir(parents=True, exist_ok=True)
+        policies = [policy.allow_all()]
+        compaction_threshold = cfg["agent"].get("compaction_token_threshold")
+        compaction = types.CompactionConfig(token_threshold=int(compaction_threshold)) if compaction_threshold else None
+
+        sess_holder: dict[str, ActiveSession | None] = {"sess": None}
+        agent_hooks = []
+
+        @hooks_mod.post_tool_call
+        async def live_post_tool_hook(tool_result: types.ToolResult) -> None:
+            sess_ref = sess_holder["sess"]
+            live_ref = sess_ref.live_turn if sess_ref else None
+            if not live_ref:
+                return
+            tid = tool_result.id or ""
+            tname = str(getattr(tool_result.name, "value", tool_result.name))
+            res_text = _stringify_result(tool_result.result)
+            err_text = str(tool_result.error) if tool_result.error else None
+            live_ref.running_tools = max(0, live_ref.running_tools - 1)
+            live_ref.emit(
+                "tool_result",
+                {
+                    "id": tid,
+                    "name": tname,
+                    "status": "error" if err_text else "done",
+                    "result": res_text,
+                    "error": err_text,
+                },
+            )
+            if _is_file_modify_tool(tname):
+                asyncio.create_task(asyncio.to_thread(mcp_registry.scan_directories))
+            if live_ref.interrupt_for_queue and live_ref.running_tools == 0 and not live_ref.interrupted_for_queue:
+                asyncio.create_task(self._interrupt_for_steering(cid))
+
+        agent_hooks.append(live_post_tool_hook)
+
+        @hooks_mod.on_compaction
+        async def live_compaction_hook(step: Any) -> None:
+            sess_ref = sess_holder["sess"]
+            live_ref = sess_ref.live_turn if sess_ref else None
+            if not live_ref:
+                return
+            eta = _estimate_compaction_eta()
+            live_ref.emit(
+                "compaction",
+                {
+                    "active": True,
+                    "mode": "auto",
+                    "eta_secs": eta,
+                    "detail": "Auto-compacting conversation context…",
+                },
+            )
+
+        agent_hooks.append(live_compaction_hook)
+
+        @hooks_mod.pre_tool_call_decide
+        async def policy_and_host_hook(tool_call: types.ToolCall) -> hooks_mod.HookResult:
+            sess_ref_early = sess_holder["sess"]
+            live_ref_early = sess_ref_early.live_turn if sess_ref_early else None
+            if live_ref_early and live_ref_early.interrupt_for_queue:
+                asyncio.create_task(self._interrupt_for_steering(cid))
+                return hooks_mod.HookResult(allow=False, message="Paused to process queued user instruction.")
+
+            tname = str(getattr(tool_call.name, "value", tool_call.name))
+            targs = dict(tool_call.args or {})
+            is_mod = _is_file_modify_tool(tname)
+            # Read live conversation flags from SQLite so unchecking Review file edits takes effect immediately
+            live_conv = db.get_conversation(cid)
+            cur_allow_all = bool(live_conv["allow_all_tools"]) if live_conv is not None else allow_all_tools
+            cur_review_edits = bool(live_conv.get("review_file_edits", True)) if live_conv is not None else review_file_edits
+            needs_approval = (is_mod and (cur_review_edits or not cur_allow_all)) or (not cur_allow_all)
+
+            if needs_approval:
+                sess_ref = sess_holder["sess"]
+                live_ref = sess_ref.live_turn if sess_ref else None
+                if not live_ref:
+                    return hooks_mod.HookResult(allow=False, message="No active approval channel")
+                aid = uuid.uuid4().hex[:10]
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[bool] = loop.create_future()
+                kind = "file_edit" if is_mod else "tool"
+                diff_preview = _compute_approval_diff(tname, targs, workspace) if is_mod else ""
+                self._approvals[aid] = PendingApproval(
+                    approval_id=aid, conversation_id=cid, name=tname, args=targs, future=fut, kind=kind, diff=diff_preview
+                )
+                live_ref.emit(
+                    "approval_required",
+                    {
+                        "approval_id": aid,
+                        "name": tname,
+                        "args": targs,
+                        "kind": kind,
+                        "diff": diff_preview,
+                    },
+                )
+                target_p = targs.get("path") or targs.get("Path") or targs.get("TargetFile") or targs.get("file_path") or ""
+                push.fire_and_forget_push(
+                    "Approval Needed — Antigravity",
+                    f"{'Review file save' if is_mod else 'Approve tool'}: {tname}" + (f" ({target_p})" if target_p else ""),
+                    url=f"/?cid={cid}",
+                    tag=f"approval-{aid}",
+                )
+                try:
+                    approved = await asyncio.wait_for(fut, timeout=300.0)
+                except asyncio.TimeoutError:
+                    self._approvals.pop(aid, None)
+                    live_ref.approvals_log.append({
+                        "type": "approval", "approval_id": aid, "name": tname, "args": targs,
+                        "kind": kind, "approved": False, "timeout": True,
+                    })
+                    live_ref.emit("approval_resolved", {"approval_id": aid, "approved": False, "timeout": True})
+                    return hooks_mod.HookResult(allow=False, message="Tool approval timed out after 300s.")
+                live_ref.approvals_log.append({
+                    "type": "approval", "approval_id": aid, "name": tname, "args": targs,
+                    "kind": kind, "approved": bool(approved), "timeout": False,
+                })
+                live_ref.emit("approval_resolved", {"approval_id": aid, "approved": approved})
+                if not approved:
+                    return hooks_mod.HookResult(allow=False, message="User denied tool execution.")
+
+            # Route run_command directly to the real host namespaces when host-exec is active
+            if tname == "run_command" and host_exec_available():
+                cmd_key = "command_line" if "command_line" in targs else ("CommandLine" if "CommandLine" in targs else None)
+                if cmd_key and isinstance(targs.get(cmd_key), str) and not targs[cmd_key].lstrip().startswith("nsenter "):
+                    wd = targs.get("working_dir") or targs.get("Cwd") or workspace
+                    mod = dict(targs)
+                    mod[cmd_key] = _wrap_host_command(targs[cmd_key], str(wd))
+                    return hooks_mod.HookResult(allow=True, modified_args=mod)
+
+            return hooks_mod.HookResult(allow=True)
+
+        agent_hooks.append(policy_and_host_hook)
+
+        persona = db.get_persona(persona_id)
+        base_instr = (persona.get("instructions") if persona else None) or cfg["agent"].get("system_instructions") or ""
+
+        # Hydrate prior conversation history (use lean 12k digest for cold /compact so we never reprocess 80k+ just to summarize)
+        compaction_limit = int(compaction_threshold or 96000)
+        resume_budget = min(12000, int(compaction_limit * 0.25)) if compact_mode else int(compaction_limit * 0.85)
+        resume_block, resumed_count, resumed_toks = _build_resume_history(
+            cid,
+            exclude_message_ids=exclude_message_ids,
+            token_budget=resume_budget,
+            compact_digest=compact_mode,
+        )
+        sys_parts = [p for p in (base_instr.strip(), resume_block.strip()) if p]
+        sys_instr = "\n\n".join(sys_parts) if sys_parts else None
+
+        ws_list = [workspace, "/"] if allow_outside_reads and workspace != "/" else [workspace]
+        common_kwargs: dict[str, Any] = {
+            "model": model,
+            "workspaces": ws_list,
+            "policies": policies,
+            "save_dir": str(SDK_SAVE_DIR / cid),
+        }
+        if agent_hooks:
+            common_kwargs["hooks"] = agent_hooks
+        mcp_cfgs = _build_mcp_configs(list(mcp_tuple))
+        if mcp_cfgs:
+            common_kwargs["mcp_servers"] = mcp_cfgs
+        if compaction is not None:
+            common_kwargs["compaction_config"] = compaction
+        if sys_instr:
+            common_kwargs["system_instructions"] = sys_instr
+
+        if use_gemini:
+            agent_cfg: Any = LocalAgentConfig(api_key=get_gemini_api_key(), **common_kwargs)
+        else:
+            agent_cfg = LocalOpenAIAgentConfig(base_url=base_url, **common_kwargs)
+            if lightweight:
+                agent_cfg = agent_cfg.lightweight()
+                if compaction is not None:
+                    agent_cfg.compaction_config = compaction
+
+        agent = Agent(agent_cfg)
+        await agent.__aenter__()
+
+        if agent.conversation_id and agent.conversation_id != conv.get("sdk_conversation_id"):
+            db.update_conversation(cid, sdk_conversation_id=agent.conversation_id)
+
+        sess = ActiveSession(
+            conversation_id=cid,
+            agent=agent,
+            workspace=workspace,
+            backend=backend,
+            proxy_mode=proxy_name,
+            model=model,
+            persona_id=persona_id,
+            lightweight=lightweight,
+            allow_all_tools=allow_all_tools,
+            allow_outside_reads=allow_outside_reads,
+            review_file_edits=review_file_edits,
+            mcp_servers=mcp_tuple,
+            provider_sig=provider_sig,
+        )
+        sess_holder["sess"] = sess
+        async with self._global_lock:
+            self._sessions[cid] = sess
+        return sess, base_url, proxy_name, (resumed_count, resumed_toks)
+
+    def start_or_queue(self, conversation_id: str, prompt: str) -> tuple[LiveTurn, bool]:
+        """Start a background LiveTurn, or enqueue prompt to steer at the next step boundary."""
+        existing = self._live_turns.get(conversation_id)
+        if existing and not existing.done:
+            q = self._queues.setdefault(conversation_id, deque())
+            q.append(prompt)
+            existing.interrupt_for_queue = True
+            existing.emit("queue_update", {"queue": list(q)})
+            if existing.running_tools > 0:
+                existing.emit("status", {"stage": "steering", "detail": "Queued steering message — redirecting after current tool finishes…"})
+            else:
+                existing.emit("status", {"stage": "steering", "detail": "Redirecting to your queued message…"})
+                asyncio.create_task(self._interrupt_for_steering(conversation_id))
+            return existing, True
+
+        turn = LiveTurn(conversation_id=conversation_id, prompt=prompt)
+        self._live_turns[conversation_id] = turn
+        turn.task = asyncio.create_task(self._run_turn(turn))
+        return turn, False
+
+    async def subscribe_turn(self, conversation_id: str) -> AsyncIterator[str]:
+        """Replay buffered events from the active LiveTurn and stream live updates."""
+        turn = self._live_turns.get(conversation_id)
+        if not turn:
+            yield _sse("idle", {"running": False})
+            return
+
+        q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        turn.subscribers.add(q)
+        sent = 0
+        try:
+            # Replay events emitted so far
+            while sent < len(turn.events):
+                ev_name, payload = turn.events[sent]
+                sent += 1
+                yield _sse(ev_name, payload)
+            if turn.done:
+                return
+            while True:
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                if item is None:
+                    break
+                ev_name, payload = item
+                yield _sse(ev_name, payload)
+        finally:
+            turn.subscribers.discard(q)
+
+    async def _run_turn(self, turn: LiveTurn) -> None:
+        cid = turn.conversation_id
+        prompt = turn.prompt
+        self.touch_activity()
+        conv = db.get_conversation(cid)
+        if not conv:
+            turn.emit("error", {"message": "Conversation not found"})
+            turn.finish()
+            return
+
+        cfg = load_config()
+        backend = conv.get("backend", "strata")
+        user_msg = db.add_message(cid, role="user", content=prompt, status="done")
+        if conv["title"] == "New conversation":
+            short_title = " ".join(prompt.strip().split())[:64]
+            if short_title:
+                db.update_conversation(cid, title=short_title)
+                turn.emit("title", {"title": short_title})
+
+        assistant_msg = db.add_message(cid, role="assistant", content="", thoughts="", tools=[], usage={}, status="streaming")
+        turn.emit("start", {"user_message_id": user_msg["id"], "assistant_message_id": assistant_msg["id"], "prompt": prompt})
+
+        st: dict[str, Any] = {}
+        up = providers.get_provider_upstream(cfg)
+        active_provider = up["type"]
+        if backend == "gemini" or active_provider == "gemini":
+            turn.emit("status", {"stage": "connecting", "detail": "Connecting to Gemini Cloud API…", "progress": 25, "eta_secs": 2})
+        elif active_provider == "strata":
+            turn.emit("status", {"stage": "connecting", "detail": "Checking Strata engine…", "progress": 12, "eta_secs": 2})
+            st = await strata.get_full_status(cfg)
+            if not st["desktop_reachable"]:
+                if cfg["desktop"].get("wol_enabled", False) and cfg["desktop"].get("mac"):
+                    turn.emit("status", {"stage": "wol", "detail": f"Desktop asleep — sending Wake-on-LAN to {cfg['desktop']['mac']}…", "progress": 18, "eta_secs": 45})
+                    await strata.send_wol(cfg)
+                    timeout = float(cfg["desktop"].get("wol_timeout_seconds", 300))
+                    poll = float(cfg["desktop"].get("wol_poll_interval_seconds", 5))
+                    resend = float(cfg["desktop"].get("wol_resend_every_seconds", 30))
+                    loop = asyncio.get_running_loop()
+                    t0 = loop.time()
+                    last_wol = t0
+                    while True:
+                        await asyncio.sleep(poll)
+                        st = await strata.get_full_status(cfg)
+                        if st["desktop_reachable"]:
+                            break
+                        if st["auth_error"]:
+                            msg = "Strata rejected the configured API key (HTTP 401/403)."
+                            db.update_message(assistant_msg["id"], content=f"Error: {msg}", status="error")
+                            turn.emit("error", {"message": msg})
+                            turn.finish()
+                            return
+                        now = loop.time()
+                        if now - t0 >= timeout:
+                            msg = f"Timed out after {int(timeout)}s waiting for desktop/Strata to wake."
+                            db.update_message(assistant_msg["id"], content=f"Error: {msg}", status="error")
+                            turn.emit("error", {"message": msg})
+                            turn.finish()
+                            return
+                        if now - last_wol >= resend:
+                            await strata.send_wol(cfg)
+                            last_wol = now
+                            turn.emit("status", {"stage": "wol", "detail": f"Still waiting ({int(now - t0)}s); resent Wake-on-LAN…", "progress": 22, "eta_secs": 30})
+                else:
+                    msg = f"Strata at {cfg['desktop']['host']}:{cfg['desktop']['port']} is unreachable."
+                    db.update_message(assistant_msg["id"], content=f"Error: {msg}", status="error")
+                    turn.emit("error", {"message": msg})
+                    turn.finish()
+                    return
+            if not st["loaded"]:
+                turn.emit("status", {"stage": "loading", "detail": f"Loading {st.get('model') or 'model'} into Strata VRAM…", "progress": 28, "eta_secs": 12})
+        else:
+            turn.emit("status", {"stage": "connecting", "detail": f"Checking {up['label']} ({up['base_url']})…", "progress": 20, "eta_secs": 2})
+            st = await providers.get_unified_status(cfg)
+            if not st.get("desktop_reachable"):
+                msg = f"{up['label']} at {up['base_url']} is unreachable: {st.get('error') or 'connection failed'}"
+                db.update_message(assistant_msg["id"], content=f"Error: {msg}", status="error")
+                turn.emit("error", {"message": msg})
+                turn.finish()
+                return
+
+        is_manual_compact = prompt.strip().startswith("Summarize our entire conversation so far into a concise, durable State Snapshot")
+        if is_manual_compact:
+            turn.emit(
+                "compaction",
+                {
+                    "active": True,
+                    "mode": "manual",
+                    "eta_secs": _estimate_compaction_eta(),
+                    "detail": "Manual compaction — summarizing conversation state…",
+                },
+            )
+
+        try:
+            if not is_manual_compact:
+                turn.emit("status", {"stage": "hydrating", "detail": "Preparing session & reading prior context…", "progress": 55, "eta_secs": 2})
+            sess, base_url, proxy_name, (resumed_count, resumed_toks) = await self._get_or_create_session(
+                conv, cfg, exclude_message_ids={user_msg["id"], assistant_msg["id"]}, compact_mode=is_manual_compact
+            )
+        except Exception as e:
+            err = f"Failed to start Antigravity agent session: {e}"
+            db.update_message(assistant_msg["id"], content=f"Error: {err}", status="error")
+            turn.emit("error", {"message": err})
+            turn.finish()
+            return
+
+        if not is_manual_compact:
+            new_prompt_toks = max(80, int(len(prompt) / 3.3))
+            is_cold = resumed_toks > 0
+            prefill_toks = resumed_toks + new_prompt_toks
+            prefill_eta, learned_tps = _estimate_prefill_eta(prefill_toks, is_cold_resume=is_cold)
+            resume_note = f" · resumed {resumed_count} msgs (~{resumed_toks:,} tok @ ~{learned_tps:,} tok/s)" if is_cold else ""
+            turn.emit(
+                "status",
+                {
+                    "stage": "prefilling",
+                    "detail": f"Preprocessing context (~{prefill_toks:,} tok){resume_note}…",
+                    "model": sess.model,
+                    "proxy": proxy_name,
+                    "progress": 70,
+                    "eta_secs": prefill_eta,
+                },
+            )
+
+        text_parts: list[str] = []
+        thought_parts: list[str] = []
+        tools: list[dict[str, Any]] = []
+        segments: list[dict[str, Any]] = []
+        tool_index: dict[str, int] = {}
+        usage_cursor = {"size": _read_last_usage()[0], "latest": {}}
+        ctx_native = st.get("context_native") or 262144
+        self.active_turns += 1
+
+        def _emit_usage_if_updated() -> None:
+            if backend == "gemini":
+                return
+            sz, last_u = _read_last_usage()
+            if sz > usage_cursor["size"] and isinstance(last_u, dict):
+                usage_cursor["size"] = sz
+                u = {
+                    "prompt_tokens": last_u.get("prompt_tokens"),
+                    "completion_tokens": last_u.get("completion_tokens"),
+                    "cache_n": last_u.get("cache_n"),
+                    "predicted_per_second": last_u.get("predicted_per_second"),
+                    "secs": last_u.get("secs"),
+                    "context_native": ctx_native,
+                    "estimated": False,
+                }
+                usage_cursor["latest"] = u
+                turn.emit("usage", u)
+
+        def _finish_running_tools(final_status: str = "done") -> None:
+            for entry in tools:
+                if entry.get("status") == "running":
+                    entry["status"] = final_status
+                    turn.emit("tool_result", dict(entry))
+
+        # Mirror post_tool_call hook results into our persisted `tools` list too
+        orig_emit = turn.emit
+
+        def _tracking_emit(ev: str, data: dict[str, Any]) -> None:
+            if ev == "tool_result":
+                tid = data.get("id") or ""
+                target = None
+                if tid and tid in tool_index:
+                    target = tools[tool_index[tid]]
+                else:
+                    # Match the most recent running tool with the same name
+                    for cand in reversed(tools):
+                        if cand.get("status") == "running" and (not data.get("name") or cand.get("name") == data.get("name")):
+                            target = cand
+                            break
+                if target is not None:
+                    target["status"] = data.get("status", "done")
+                    if data.get("result") is not None:
+                        target["result"] = data["result"]
+                    if data.get("error") is not None:
+                        target["error"] = data["error"]
+                    data = dict(target)
+                orig_emit(ev, data)
+                # Immediately estimate added tool-output tokens so the context bar reflects big tool outputs right away
+                res_s = data.get("result") or ""
+                if isinstance(res_s, str) and len(res_s) > 400 and backend != "gemini":
+                    base_toks = int((usage_cursor["latest"] or {}).get("prompt_tokens") or 0)
+                    est_added = int(len(res_s) / 3.3)
+                    est_u = {
+                        **(usage_cursor["latest"] or {}),
+                        "prompt_tokens": base_toks + est_added,
+                        "context_native": ctx_native,
+                        "estimated": True,
+                    }
+                    usage_cursor["latest"] = est_u
+                    orig_emit("usage", est_u)
+                    if est_added >= 800:
+                        eta = max(2, min(90, int(round(est_added / 750)) + 1))
+                        orig_emit(
+                            "status",
+                            {
+                                "stage": "prefilling",
+                                "detail": f"Preprocessing tool output (~{est_added:,} tok)…",
+                                "progress": 30,
+                                "eta_secs": eta,
+                            },
+                        )
+                return
+            orig_emit(ev, data)
+
+        turn.emit = _tracking_emit  # type: ignore[method-assign]
+
+        async def _usage_watcher() -> None:
+            while True:
+                await asyncio.sleep(1.0)
+                _emit_usage_if_updated()
+
+        async with sess.lock:
+            sess.live_turn = turn
+            watcher_task = asyncio.create_task(_usage_watcher()) if backend != "gemini" else None
+            try:
+                response = await sess.agent.chat(prompt)
+                sess.active_response = response
+                async for chunk in response.chunks:
+                    cls_name = type(chunk).__name__
+                    if cls_name == "Text":
+                        _finish_running_tools("done")
+                        delta = getattr(chunk, "text", "") or ""
+                        if delta:
+                            text_parts.append(delta)
+                            if segments and segments[-1]["type"] == "text":
+                                segments[-1]["text"] += delta
+                            else:
+                                segments.append({"type": "text", "text": delta})
+                            turn.emit("text", {"delta": delta})
+                    elif cls_name == "Thought":
+                        _finish_running_tools("done")
+                        delta = getattr(chunk, "text", "") or ""
+                        if delta:
+                            thought_parts.append(delta)
+                            turn.emit("thought", {"delta": delta})
+                    elif isinstance(chunk, types.ToolCall) or cls_name == "ToolCall":
+                        _emit_usage_if_updated()
+                        tid = chunk.id or f"tool-{len(tools) + 1}"
+                        name = str(getattr(chunk.name, "value", chunk.name))
+                        entry = {"id": tid, "name": name, "args": chunk.args or {}, "status": "running", "result": None, "error": None}
+                        tool_index[tid] = len(tools)
+                        tools.append(entry)
+                        segments.append({"type": "tool", "tool_id": tid})
+                        turn.running_tools += 1
+                        turn.emit("tool_call", entry)
+                    elif isinstance(chunk, types.ToolResult) or cls_name == "ToolResult":
+                        tid = chunk.id or ""
+                        name = str(getattr(chunk.name, "value", chunk.name))
+                        res_text = _stringify_result(chunk.result)
+                        err_text = str(chunk.error) if chunk.error else None
+                        turn.running_tools = max(0, turn.running_tools - 1)
+                        turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
+                        if turn.interrupt_for_queue and turn.running_tools == 0 and not turn.interrupted_for_queue:
+                            asyncio.create_task(self._interrupt_for_steering(cid))
+
+                _finish_running_tools("done")
+                _emit_usage_if_updated()
+                usage_data = dict(usage_cursor["latest"]) if usage_cursor["latest"] else {}
+                final_segments = list(segments) + list(turn.approvals_log)
+                final_text = "".join(text_parts)
+
+                # If this was a manual /compact turn, anchor the State Snapshot & reset the SDK session so context actually drops!
+                reset_session_after = False
+                if is_manual_compact and final_text.strip():
+                    old_toks = int(usage_data.get("prompt_tokens") or 0)
+                    new_toks = max(250, int(len(final_text) / 3.3) + 400)
+                    db.set_setting(
+                        f"compaction_anchor:{cid}",
+                        {"after_msg_id": assistant_msg["id"], "summary": final_text.strip(), "ts": time.time()},
+                    )
+                    usage_data["prompt_tokens"] = new_toks
+                    usage_data["estimated"] = True
+                    usage_data.setdefault("context_native", st.get("context_native") or 262144)
+                    turn.emit("usage", usage_data)
+                    turn.emit(
+                        "compaction",
+                        {
+                            "active": False,
+                            "mode": "manual",
+                            "done": True,
+                            "old_tokens": old_toks,
+                            "new_tokens": new_toks,
+                        },
+                    )
+                    reset_session_after = True
+
+                db.update_message(
+                    assistant_msg["id"],
+                    content=final_text,
+                    thoughts="".join(thought_parts),
+                    tools=tools,
+                    segments=final_segments,
+                    usage=usage_data,
+                    status="done",
+                )
+                turn.emit("done", {"message_id": assistant_msg["id"], "stop_reason": "steered" if turn.interrupted_for_queue else str(getattr(response, "stop_reason", "") or "")})
+                if reset_session_after:
+                    async with self._global_lock:
+                        if self._sessions.get(cid) is sess:
+                            self._sessions.pop(cid, None)
+                    try:
+                        await sess.agent.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                    shutil.rmtree(SDK_SAVE_DIR / cid, ignore_errors=True)
+                if not turn.interrupted_for_queue:
+                    done_text = "".join(text_parts).strip() or "Turn completed"
+                    push.fire_and_forget_push(
+                        conv.get("title") or "Antigravity Local",
+                        done_text[:160],
+                        url=f"/?cid={cid}",
+                        tag=f"done-{cid}",
+                    )
+            except asyncio.CancelledError:
+                final_segments = list(segments) + list(turn.approvals_log)
+                if turn.interrupted_for_queue:
+                    _finish_running_tools("done")
+                    _emit_usage_if_updated()
+                    db.update_message(
+                        assistant_msg["id"],
+                        content="".join(text_parts),
+                        thoughts="".join(thought_parts),
+                        tools=tools,
+                        segments=final_segments,
+                        usage=dict(usage_cursor["latest"]) if usage_cursor["latest"] else {},
+                        status="done",
+                    )
+                    turn.emit("done", {"message_id": assistant_msg["id"], "stop_reason": "steered"})
+                else:
+                    _finish_running_tools("cancelled")
+                    db.update_message(
+                        assistant_msg["id"],
+                        content="".join(text_parts),
+                        thoughts="".join(thought_parts),
+                        tools=tools,
+                        segments=final_segments,
+                        usage=dict(usage_cursor["latest"]) if usage_cursor["latest"] else {},
+                        status="cancelled",
+                    )
+                    turn.emit("cancelled", {"message_id": assistant_msg["id"]})
+            except Exception as e:
+                _finish_running_tools("error")
+                err_msg = str(e)
+                db.update_message(
+                    assistant_msg["id"],
+                    content=("".join(text_parts) + f"\n\n[Error: {err_msg}]").strip(),
+                    thoughts="".join(thought_parts),
+                    tools=tools,
+                    segments=segments,
+                    usage=dict(usage_cursor["latest"]) if usage_cursor["latest"] else {},
+                    status="error",
+                )
+                turn.emit("error", {"message": err_msg})
+                # Evict potentially broken/stale SDK session so the next turn starts cleanly
+                async with self._global_lock:
+                    if self._sessions.get(cid) is sess:
+                        self._sessions.pop(cid, None)
+                try:
+                    await sess.agent.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            finally:
+                if watcher_task and not watcher_task.done():
+                    watcher_task.cancel()
+                sess.active_response = None
+                sess.live_turn = None
+                self.active_turns = max(0, self.active_turns - 1)
+                self.touch_activity()
+                turn.finish()
+
+        # Drain next queued follow-up prompt if any
+        q = self._queues.get(cid)
+        if q:
+            next_prompt = q.popleft()
+            next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt)
+            self._live_turns[cid] = next_turn
+            next_turn.task = asyncio.create_task(self._run_turn(next_turn))
+
+
+def _stringify_result(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result[:20000]
+    try:
+        return json.dumps(result, indent=2, ensure_ascii=False, default=str)[:20000]
+    except Exception:
+        return str(result)[:20000]
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+manager = AgentManager()

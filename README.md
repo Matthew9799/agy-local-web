@@ -1,0 +1,65 @@
+# Antigravity Local Web (`agy-local-web`)
+
+A self-hosted, mobile-friendly agentic web console for **llama.cpp (`llama-server`)**, **Ollama**, **LM Studio**, **vLLM / OpenAI / OpenRouter / any OpenAI-compatible endpoint**, **Strata**, and **Google Gemini**.
+
+## Recent Changes & Improvements
+- **Accurate Preprocessing & Compaction ETAs (`app/agent_manager.py`)**: Added `_estimate_prefill_eta` and `_estimate_compaction_eta` backed by real recorded throughput from `usage.jsonl` instead of fixed estimates.
+- **Fast, Non-Bloated Manual `/compact` & Context-Drop Fix (`app/agent_manager.py`)**:
+  - Cold `/compact` now uses `compact_digest` mode (capped at `min(12000, 25% of compaction_limit)`) with concise 1-line tool summaries rather than reprocessing the entire conversation history just to summarize.
+  - Persists `compaction_anchor:<conversation_id>` in the DB so continuing a conversation after compaction resumes from the compacted anchor and actually reduces active context usage.
+- **Live Compaction Progress & Banner UI Fixes (`app/static/index.html`, `app/static/app.js`, `app/static/styles.css`, `app/static/sw.js`)**:
+  - Wired `@hooks_mod.on_compaction` (`live_compaction_hook`) to stream live compaction progress and ETA events to the UI.
+  - Matched `.stream-banner` width to the chat column (`860px`), fixed text overflow inside `.compaction-banner`, and fixed vertical stacking so simultaneous prompt-processing and compaction banners never collide.
+
+## Features
+- **Multi-Provider LLM Connection Settings**: Switch between `llama.cpp`, `Ollama`, `LM Studio`, `OpenAI-Compatible` (vLLM, OpenAI, OpenRouter, Groq, DeepSeek, LiteLLM, custom), `Strata`, and `Gemini Cloud` right from **Settings (⚙️) → LLM Connection** with live model discovery (`↻ Fetch`) and connection testing (`⚡ Test Connection`).
+- **Built-in Auth & Header Proxy**: Works seamlessly with authenticated endpoints (`Authorization: Bearer ...` and custom headers like OpenRouter's `HTTP-Referer`/`X-Title`) without needing an external proxy.
+- **Full Agent Workspace**: Interleaved thinking + tool calls, inline file-edit approval (`Review file edits`), terminal-style `/` slash commands & `!cmd` inline shell execution, PTY web terminal (`xterm.js`), file browser + editor, git diff viewer, Docker panel, and one-click `.zip` backups.
+- **Zero-Friction Security**: Built-in login, Passkeys (Face ID / Touch ID), TOTP 2FA, per-IP rate limiting, and automatic first-boot credential generation if env vars aren't set.
+- **Gmail Emailer MCP**: The `emailer` server (`/home/matt/emailer_mcp.py`) exposes `send_email`, `preview_email`, `mailer_status` and `mailer_log` to agent conversations. Seeded into the MCP registry when `AGY_ENABLE_EMAILER=1`; credentials come from the host env file (`~/bin/.env` → `~/.config/audit-mailer.env`), so no secrets are stored in this repo. Not part of the portable compose file, since it depends on host-local paths.
+- **Web Search MCP**: The `web_search` server (`/home/matt/web_search_mcp.py`) exposes `web_search`, `web_fetch`, `search_engines` and `search_history`, backed by a local SearXNG instance (no outbound API keys). Seeded when `AGY_ENABLE_WEB_SEARCH=1`. It resolves SearXNG per runtime context — `http://localhost:8080` on the host, `http://searxng:8080` (Docker embedded DNS) inside the container — override with `AGY_SEARXNG_URL` / `SEARXNG_URL`. Fetched web text is sanitized and marked `"untrusted": true`, and private/loopback fetches are refused unless `ALLOW_LOCAL_FETCH=1`.
+
+---
+
+## Quick Start (60 seconds)
+
+### Option A: `docker compose` (Recommended)
+1. Save `docker-compose.portable.yml` as `docker-compose.yml` (and optionally copy `.env.example` to `.env`).
+2. Start the container:
+   ```bash
+   docker compose up -d
+   ```
+3. Check the generated first-run login password (if you didn't set `AGY_WEB_PASSWORD`):
+   ```bash
+   docker logs agy-local-web
+   ```
+4. Open **`http://localhost:8090`**, sign in, click **⚙️ Settings → LLM Connection**, pick your provider, click **⚡ Test Connection**, and **Save Connection**.
+
+### Option B: Single `docker run`
+```bash
+docker run -d \
+  --name agy-local-web \
+  --restart unless-stopped \
+  -p 8090:8090 \
+  --add-host=host.docker.internal:host-gateway \
+  -v agy_data:/data \
+  -v "$PWD:/workspace" \
+  -e LLM_PROVIDER=llama_cpp \
+  -e LLM_BASE_URL=http://host.docker.internal:8080/v1 \
+  mattlew42/agy-local-web:latest
+```
+
+---
+
+## Provider Setup Tips
+
+| Provider | Connection Type | Typical Base URL (from Docker) | Notes |
+| --- | --- | --- | --- |
+| **llama.cpp** | `llama_cpp` | `http://host.docker.internal:8080/v1` | Start `llama-server --host 0.0.0.0 --port 8080`. Supports `--api-key` and auto-detects `n_ctx` from `/props`. |
+| **Ollama** | `ollama` | `http://host.docker.internal:11434/v1` | Bind Ollama with `OLLAMA_HOST=0.0.0.0`. Click **↻ Fetch** to list installed models. |
+| **LM Studio** | `lm_studio` | `http://host.docker.internal:1234/v1` | Enable **Local Server** and **Serve on Local Network**. |
+| **OpenAI / OpenRouter / vLLM / Groq** | `openai_compat` | `https://openrouter.ai/api/v1` | Enter your Bearer API key (and optional Extra Headers JSON). |
+| **Google Gemini** | `gemini` | *(built-in)* | Enter your `GEMINI_API_KEY`. |
+
+## Optional: Full Host Execution (Homelab Mode)
+By default the container runs safely isolated against `/workspace`. If you want the agent and web terminal to run commands directly on the Linux host via `nsenter`, add `pid: host`, `privileged: true`, and `-e AGY_HOST_USER=<your-linux-user>` to your compose file.

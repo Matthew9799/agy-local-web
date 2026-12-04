@@ -1,0 +1,950 @@
+"""SQLite persistence for conversations, messages, sessions, settings, personas, templates, and artifacts."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+DB_PATH = Path(os.environ.get("AGY_WEB_DB_PATH", "/data/agy_local.db"))
+_LOCK = threading.Lock()
+
+BUILTIN_PERSONAS = [
+    ("default", "Default", ""),
+    (
+        "homelab-ops",
+        "Systems & Ops",
+        "You are a senior Linux & Docker systems engineer managing this environment. "
+        "Be concise, verify live system state with tools before recommending changes, and present findings in clean Markdown tables.",
+    ),
+    (
+        "code-reviewer",
+        "Code Reviewer",
+        "You are a thorough code reviewer. Focus on bugs, edge cases, security issues, performance, and maintainability. "
+        "Cite exact file paths and line numbers, and propose minimal, surgical fixes.",
+    ),
+    (
+        "concise-cli",
+        "Concise CLI",
+        "Answer as tersely as possible with exact commands, code snippets, or compact tables. Skip filler and preamble.",
+    ),
+]
+
+BUILTIN_TEMPLATES = [
+    ("docker-health", "Docker Health Audit", "Check `docker ps` and highlight any unhealthy, restarting, or exited containers in a clean Markdown table."),
+    ("git-status", "Repo Status & Recent Commits", "Run `git status` and `git log -n 10 --oneline` in the active workspace and summarize pending changes."),
+    ("sys-resources", "System Resources", "Show CPU load, RAM, disk usage (`df -h`), and top 5 memory-consuming processes in a table."),
+    ("project-overview", "Project Overview", "Inspect the active workspace directory structure and summarize key files, dependencies, and how to build/run it."),
+]
+
+
+def _connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def init_db() -> None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    proxy_mode TEXT NOT NULL DEFAULT 'lms2-proxy',
+                    backend TEXT NOT NULL DEFAULT 'strata',
+                    model TEXT NOT NULL DEFAULT 'auto',
+                    persona_id TEXT NOT NULL DEFAULT 'default',
+                    lightweight INTEGER NOT NULL DEFAULT 1,
+                    allow_all_tools INTEGER NOT NULL DEFAULT 1,
+                    mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+                    sdk_conversation_id TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    thoughts TEXT NOT NULL DEFAULT '',
+                    tools_json TEXT NOT NULL DEFAULT '[]',
+                    usage_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'done',
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+                    ON messages(conversation_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    ip TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS personas (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    instructions TEXT NOT NULL DEFAULT '',
+                    is_builtin INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    is_builtin INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'markdown',
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS passkeys (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    public_key TEXT NOT NULL,
+                    sign_count INTEGER NOT NULL DEFAULT 0,
+                    transports_json TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    last_used_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    cron_expr TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    workspace TEXT NOT NULL DEFAULT '/home/matt',
+                    backend TEXT NOT NULL DEFAULT 'strata',
+                    persona_id TEXT NOT NULL DEFAULT 'homelab-ops',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at REAL,
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_output TEXT NOT NULL DEFAULT '',
+                    last_conversation_id TEXT,
+                    next_run_at REAL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+            conv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+            if "mcp_servers_json" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN mcp_servers_json TEXT NOT NULL DEFAULT '[]'")
+            if "backend" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN backend TEXT NOT NULL DEFAULT 'strata'")
+            if "persona_id" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'default'")
+            if "pinned" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            if "allow_outside_reads" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN allow_outside_reads INTEGER NOT NULL DEFAULT 1")
+            if "review_file_edits" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN review_file_edits INTEGER NOT NULL DEFAULT 1")
+
+            msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "usage_json" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
+            if "segments_json" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN segments_json TEXT NOT NULL DEFAULT '[]'")
+
+            now = time.time()
+            for pid, pname, pinstr in BUILTIN_PERSONAS:
+                conn.execute(
+                    "INSERT OR IGNORE INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?, ?, ?, 1, ?)",
+                    (pid, pname, pinstr, now),
+                )
+            for tid, tname, tprompt in BUILTIN_TEMPLATES:
+                conn.execute(
+                    "INSERT OR IGNORE INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?, ?, ?, 1, ?)",
+                    (tid, tname, tprompt, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ Settings / KV
+def get_setting(key: str, default: Any = None) -> Any:
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return default
+            try:
+                return json.loads(row["value"])
+            except ValueError:
+                return row["value"]
+        finally:
+            conn.close()
+
+
+def set_setting(key: str, value: Any) -> None:
+    raw = json.dumps(value)
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, raw),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def delete_setting(key: str) -> None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ Sessions
+def create_session(session_id: str, *, username: str, ip: str, user_agent: str, expires_at: float) -> None:
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO sessions (id, username, ip, user_agent, created_at, last_seen, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                (session_id, username, ip[:120], user_agent[:240], now, now, expires_at),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def touch_session(session_id: str) -> dict[str, Any] | None:
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row or row["revoked"] or row["expires_at"] < now:
+                return None
+            if now - row["last_seen"] > 30:
+                conn.execute("UPDATE sessions SET last_seen = ? WHERE id = ?", (now, session_id))
+                conn.commit()
+            return dict(row)
+        finally:
+            conn.close()
+
+
+def list_sessions(username: str) -> list[dict[str, Any]]:
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, username, ip, user_agent, created_at, last_seen, expires_at FROM sessions WHERE username = ? AND revoked = 0 AND expires_at > ? ORDER BY last_seen DESC",
+                (username, now),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def revoke_session(session_id: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (session_id,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def revoke_other_sessions(username: str, keep_session_id: str) -> int:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE sessions SET revoked = 1 WHERE username = ? AND id != ? AND revoked = 0",
+                (username, keep_session_id),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ Personas & Templates
+def list_personas() -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM personas ORDER BY is_builtin DESC, name ASC").fetchall()
+            return [dict(r, is_builtin=bool(r["is_builtin"])) for r in rows]
+        finally:
+            conn.close()
+
+
+def get_persona(pid: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM personas WHERE id = ?", (pid,)).fetchone()
+            return dict(row, is_builtin=bool(row["is_builtin"])) if row else None
+        finally:
+            conn.close()
+
+
+def create_persona(name: str, instructions: str) -> dict[str, Any]:
+    pid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
+                (pid, name.strip(), instructions, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return get_persona(pid)  # type: ignore[return-value]
+
+
+def delete_persona(pid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM personas WHERE id = ? AND is_builtin = 0", (pid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def list_templates() -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM templates ORDER BY is_builtin DESC, name ASC").fetchall()
+            return [dict(r, is_builtin=bool(r["is_builtin"])) for r in rows]
+        finally:
+            conn.close()
+
+
+def create_template(name: str, prompt: str) -> dict[str, Any]:
+    tid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
+                (tid, name.strip(), prompt, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {"id": tid, "name": name.strip(), "prompt": prompt, "is_builtin": False, "created_at": now}
+
+
+def delete_template(tid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM templates WHERE id = ? AND is_builtin = 0", (tid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ Artifacts
+def list_artifacts(conversation_id: str | None = None) -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        try:
+            if conversation_id:
+                rows = conn.execute(
+                    "SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at DESC",
+                    (conversation_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def create_artifact(conversation_id: str, *, title: str, content: str, kind: str = "markdown") -> dict[str, Any]:
+    aid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO artifacts (id, conversation_id, title, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (aid, conversation_id, title.strip() or "Untitled artifact", kind, content, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {"id": aid, "conversation_id": conversation_id, "title": title.strip() or "Untitled artifact", "kind": kind, "content": content, "created_at": now}
+
+
+def delete_artifact(aid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (aid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ Conversations & Messages
+def create_conversation(
+    *,
+    title: str = "New conversation",
+    workspace: str = "",
+    proxy_mode: str = "direct",
+    backend: str = "primary",
+    model: str = "auto",
+    persona_id: str = "default",
+    lightweight: bool = True,
+    allow_all_tools: bool = True,
+    allow_outside_reads: bool = True,
+    review_file_edits: bool = True,
+    mcp_servers: list[str] | None = None,
+) -> dict[str, Any]:
+    if not workspace:
+        from .config import get_default_workspace
+        workspace = get_default_workspace()
+    cid = uuid.uuid4().hex[:12]
+    now = time.time()
+    mcp_json = json.dumps(mcp_servers or [])
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO conversations (
+                    id, title, workspace, proxy_mode, backend, model, persona_id,
+                    lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
+                    mcp_servers_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid, title, workspace, proxy_mode, backend, model, persona_id,
+                    int(lightweight), int(allow_all_tools), int(allow_outside_reads), int(review_file_edits),
+                    mcp_json, now, now,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return get_conversation(cid)  # type: ignore[return-value]
+
+
+def list_conversations(query: str = "") -> list[dict[str, Any]]:
+    q = query.strip().lower()
+    with _LOCK:
+        conn = _connect()
+        try:
+            if not q:
+                rows = conn.execute(
+                    """
+                    SELECT c.*,
+                           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+                    FROM conversations c
+                    ORDER BY c.pinned DESC, c.updated_at DESC
+                    """
+                ).fetchall()
+            else:
+                like = f"%{q}%"
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT c.*,
+                           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+                    FROM conversations c
+                    LEFT JOIN messages m ON m.conversation_id = c.id
+                    WHERE LOWER(c.title) LIKE ? OR LOWER(c.workspace) LIKE ? OR LOWER(m.content) LIKE ?
+                    ORDER BY c.pinned DESC, c.updated_at DESC
+                    """,
+                    (like, like, like),
+                ).fetchall()
+            return [_row_to_conv(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def get_conversation(cid: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
+            return _row_to_conv(row) if row else None
+        finally:
+            conn.close()
+
+
+def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
+    allowed = {
+        "title", "workspace", "proxy_mode", "backend", "model", "persona_id",
+        "lightweight", "allow_all_tools", "allow_outside_reads", "review_file_edits",
+        "pinned", "mcp_servers", "sdk_conversation_id",
+    }
+    updates: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k not in allowed or v is None:
+            continue
+        if k == "mcp_servers":
+            updates["mcp_servers_json"] = json.dumps(list(v))
+        elif k in ("lightweight", "allow_all_tools", "allow_outside_reads", "review_file_edits", "pinned"):
+            updates[k] = int(bool(v))
+        else:
+            updates[k] = v
+    if not updates:
+        return get_conversation(cid)
+    updates["updated_at"] = time.time()
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [cid]
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(f"UPDATE conversations SET {set_clause} WHERE id = ?", vals)
+            conn.commit()
+        finally:
+            conn.close()
+    return get_conversation(cid)
+
+
+def delete_conversation(cid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def add_message(
+    conversation_id: str,
+    *,
+    role: str,
+    content: str = "",
+    thoughts: str = "",
+    tools: list[dict[str, Any]] | None = None,
+    segments: list[dict[str, Any]] | None = None,
+    usage: dict[str, Any] | None = None,
+    status: str = "done",
+) -> dict[str, Any]:
+    mid = uuid.uuid4().hex[:12]
+    now = time.time()
+    tools_json = json.dumps(tools or [], ensure_ascii=False)
+    segments_json = json.dumps(segments or [], ensure_ascii=False)
+    usage_json = json.dumps(usage or {}, ensure_ascii=False)
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (mid, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, now),
+            )
+            conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "id": mid, "conversation_id": conversation_id, "role": role,
+        "content": content, "thoughts": thoughts, "tools": tools or [],
+        "segments": segments or [], "usage": usage or {}, "status": status, "created_at": now,
+    }
+
+
+def update_message(
+    mid: str,
+    *,
+    content: str | None = None,
+    thoughts: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    segments: list[dict[str, Any]] | None = None,
+    usage: dict[str, Any] | None = None,
+    status: str | None = None,
+) -> None:
+    updates: dict[str, Any] = {}
+    if content is not None:
+        updates["content"] = content
+    if thoughts is not None:
+        updates["thoughts"] = thoughts
+    if tools is not None:
+        updates["tools_json"] = json.dumps(tools, ensure_ascii=False)
+    if segments is not None:
+        updates["segments_json"] = json.dumps(segments, ensure_ascii=False)
+    if usage is not None:
+        updates["usage_json"] = json.dumps(usage, ensure_ascii=False)
+    if status is not None:
+        updates["status"] = status
+    if not updates:
+        return
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [mid]
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(f"UPDATE messages SET {set_clause} WHERE id = ?", vals)
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_messages(conversation_id: str) -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+                (conversation_id,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                try:
+                    tools = json.loads(r["tools_json"] or "[]")
+                except ValueError:
+                    tools = []
+                try:
+                    usage = json.loads(r["usage_json"] or "{}")
+                except ValueError:
+                    usage = {}
+                try:
+                    segments = json.loads(r["segments_json"] or "[]")
+                except (ValueError, KeyError, IndexError):
+                    segments = []
+                out.append({
+                    "id": r["id"], "conversation_id": r["conversation_id"], "role": r["role"],
+                    "content": r["content"], "thoughts": r["thoughts"], "tools": tools,
+                    "segments": segments, "usage": usage, "status": r["status"], "created_at": r["created_at"],
+                })
+            return out
+        finally:
+            conn.close()
+
+
+def get_messages_page(
+    conversation_id: str,
+    *,
+    limit: int = 25,
+    before_id: str | None = None,
+    max_tool_preview: int = 3000,
+) -> dict[str, Any]:
+    """Return a paginated slice of messages (newest N or N before before_id) with large tool outputs truncated for fast transfer."""
+    all_msgs = get_messages(conversation_id)
+    total = len(all_msgs)
+    end_idx = total
+    if before_id:
+        for i, m in enumerate(all_msgs):
+            if m["id"] == before_id:
+                end_idx = i
+                break
+    start_idx = max(0, end_idx - max(1, limit)) if limit > 0 else 0
+    sliced = all_msgs[start_idx:end_idx]
+
+    if max_tool_preview > 0:
+        for m in sliced:
+            for t in m.get("tools") or []:
+                res = t.get("result")
+                if isinstance(res, str) and len(res) > max_tool_preview:
+                    t["full_size"] = len(res)
+                    t["truncated"] = True
+                    t["result"] = res[:max_tool_preview]
+
+    return {
+        "messages": sliced,
+        "total_messages": total,
+        "has_more": start_idx > 0,
+        "oldest_id": sliced[0]["id"] if sliced else None,
+    }
+
+
+def get_tool_output(message_id: str, tool_id: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT tools_json FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if not row:
+                return None
+            try:
+                tools = json.loads(row["tools_json"] or "[]")
+            except ValueError:
+                return None
+            for t in tools:
+                if str(t.get("id") or "") == tool_id:
+                    return t
+            return None
+        finally:
+            conn.close()
+
+
+def fork_conversation(cid: str, up_to_message_id: str | None = None) -> dict[str, Any] | None:
+    orig = get_conversation(cid)
+    if not orig:
+        return None
+    msgs = get_messages(cid)
+    kept = []
+    for m in msgs:
+        if up_to_message_id and m["id"] == up_to_message_id:
+            break
+        kept.append(m)
+    new_conv = create_conversation(
+        title=f"{orig['title']} (fork)",
+        workspace=orig["workspace"],
+        proxy_mode=orig["proxy_mode"],
+        backend=orig.get("backend", "strata"),
+        model=orig["model"],
+        persona_id=orig.get("persona_id", "default"),
+        lightweight=orig["lightweight"],
+        allow_all_tools=orig["allow_all_tools"],
+        mcp_servers=orig.get("mcp_servers", []),
+    )
+    for m in kept:
+        add_message(
+            new_conv["id"],
+            role=m["role"], content=m["content"], thoughts=m["thoughts"],
+            tools=m["tools"], usage=m.get("usage"), status=m["status"],
+        )
+    return new_conv
+
+
+def delete_last_turn(cid: str) -> str | None:
+    msgs = get_messages(cid)
+    if not msgs:
+        return None
+    to_delete: list[str] = []
+    prompt: str | None = None
+    if msgs[-1]["role"] == "assistant":
+        to_delete.append(msgs[-1]["id"])
+        msgs = msgs[:-1]
+    if msgs and msgs[-1]["role"] == "user":
+        prompt = msgs[-1]["content"]
+        to_delete.append(msgs[-1]["id"])
+    if to_delete:
+        with _LOCK:
+            conn = _connect()
+            try:
+                for mid in to_delete:
+                    conn.execute("DELETE FROM messages WHERE id = ?", (mid,))
+                conn.commit()
+            finally:
+                conn.close()
+    return prompt
+
+
+def _row_to_conv(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["lightweight"] = bool(d.get("lightweight", 1))
+    d["allow_all_tools"] = bool(d.get("allow_all_tools", 1))
+    d["allow_outside_reads"] = bool(d.get("allow_outside_reads", 1))
+    d["review_file_edits"] = bool(d.get("review_file_edits", 1))
+    d["pinned"] = bool(d.get("pinned", 0))
+    d.setdefault("backend", "strata")
+    d.setdefault("persona_id", "default")
+    try:
+        d["mcp_servers"] = json.loads(d.pop("mcp_servers_json", "[]") or "[]")
+    except ValueError:
+        d["mcp_servers"] = []
+    return d
+
+
+# ------------------------------------------------------------------ Passkeys (WebAuthn)
+def add_passkey(*, cred_id: str, username: str, name: str, public_key: str, sign_count: int = 0, transports: list[str] | None = None) -> dict[str, Any]:
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO passkeys (id, username, name, public_key, sign_count, transports_json, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (cred_id, username, name.strip() or "Passkey", public_key, int(sign_count), json.dumps(transports or []), now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return get_passkey(cred_id)  # type: ignore[return-value]
+
+
+def get_passkey(cred_id: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM passkeys WHERE id = ?", (cred_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["transports"] = json.loads(d.pop("transports_json", "[]") or "[]")
+            return d
+        finally:
+            conn.close()
+
+
+def list_passkeys(username: str) -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM passkeys WHERE username = ? ORDER BY created_at DESC", (username,)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["transports"] = json.loads(d.pop("transports_json", "[]") or "[]")
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+
+def update_passkey_usage(cred_id: str, sign_count: int) -> None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", (int(sign_count), time.time(), cred_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def delete_passkey(cred_id: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM passkeys WHERE id = ?", (cred_id,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ Scheduled Agent Jobs
+def list_schedules() -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
+            return [dict(r, enabled=bool(r["enabled"])) for r in rows]
+        finally:
+            conn.close()
+
+
+def get_schedule(sid: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sid,)).fetchone()
+            return dict(row, enabled=bool(row["enabled"])) if row else None
+        finally:
+            conn.close()
+
+
+def create_schedule(
+    *,
+    name: str,
+    cron_expr: str,
+    prompt: str,
+    workspace: str = "",
+    backend: str = "primary",
+    persona_id: str = "homelab-ops",
+    enabled: bool = True,
+    next_run_at: float | None = None,
+) -> dict[str, Any]:
+    if not workspace:
+        from .config import get_default_workspace
+        workspace = get_default_workspace()
+    sid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO schedules (
+                    id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sid, name.strip(), cron_expr.strip(), prompt, workspace, backend, persona_id, int(enabled), next_run_at, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return get_schedule(sid)  # type: ignore[return-value]
+
+
+def update_schedule(sid: str, **fields: Any) -> dict[str, Any] | None:
+    allowed = {"name", "cron_expr", "prompt", "workspace", "backend", "persona_id", "enabled", "last_run_at", "last_status", "last_output", "last_conversation_id", "next_run_at"}
+    updates = {k: (int(bool(v)) if k == "enabled" else v) for k, v in fields.items() if k in allowed and v is not None}
+    if not updates:
+        return get_schedule(sid)
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [sid]
+    with _LOCK:
+        conn = _connect()
+        try:
+            conn.execute(f"UPDATE schedules SET {set_clause} WHERE id = ?", vals)
+            conn.commit()
+        finally:
+            conn.close()
+    return get_schedule(sid)
+
+
+def delete_schedule(sid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def backup_sqlite_to_file(dest_path: Path) -> None:
+    with _LOCK:
+        src = _connect()
+        dst = sqlite3.connect(str(dest_path))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
