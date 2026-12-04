@@ -20,8 +20,8 @@ jobs:
           mkdir -p reports
           python3 -m venv .venv
           .venv/bin/pip install --upgrade pip -q
-          .venv/bin/pip install -r requirements.txt pytest pytest-asyncio -q
-          .venv/bin/pytest -v --tb=short --junitxml=reports/junit.xml
+          .venv/bin/pip install -r requirements.txt pytest pytest-asyncio pytest-cov -q
+          .venv/bin/pytest -v --tb=short --cov=app --cov-report=term-missing --junitxml=reports/junit.xml
 
       - name: Publish granular test summary to GitHub Step Summary
         if: always()
