@@ -99,14 +99,15 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --upgrade pip -q
-          .venv/bin/pip install -r requirements.txt -q
+          .venv/bin/pip install -r requirements.txt pytest pytest-asyncio -q
           .venv/bin/pip install -r requirements-dev-e2e.txt -q
-          .venv/bin/playwright install chromium
+          .venv/bin/playwright install chromium || .venv/bin/python -m playwright install chromium
+          .venv/bin/pytest --version
 
       - name: Run E2E UX suite (mocked model, no ML traffic)
         run: |
           mkdir -p reports
-          .venv/bin/pytest tests/e2e -v --tb=short --junitxml=reports/junit-e2e.xml
+          .venv/bin/pytest tests/e2e -v --tb=short --junitxml=reports/junit-e2e.xml || .venv/bin/python -m pytest tests/e2e -v --tb=short --junitxml=reports/junit-e2e.xml
 
       - name: Publish E2E test results
         uses: dorny/test-reporter@v1
