@@ -1,0 +1,175 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mountApp, sseBody } from "./helpers.mjs";
+
+const okJson = (obj, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: () => "application/json" },
+  json: async () => obj,
+  text: async () => JSON.stringify(obj),
+});
+
+test("load-earlier pagination, grouped workspaces, drag-drop, stop, jump, and templates", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    ctx.setRoute("GET /api/conversations/c1", (opts, u) => {
+      if (u.searchParams.get("before")) {
+        return okJson({
+          conversation: { id: "c1", title: "Chat", workspace: "/workspace", backend: "strata", proxy_mode: "direct", model: "auto", persona_id: "default", lightweight: true, allow_all_tools: true, allow_outside_reads: true, review_file_edits: true, pinned: false, mcp_servers: [] },
+          messages: [{ id: "m0", role: "user", content: "Older msg", status: "done", tools: [] }],
+          total_messages: 3, has_more: false, oldest_id: "m0", running: false, queue: [], artifacts: [], pending_approvals: [],
+        });
+      }
+      return okJson({
+        conversation: { id: "c1", title: "Chat", workspace: "/workspace", backend: "strata", proxy_mode: "direct", model: "auto", persona_id: "default", lightweight: true, allow_all_tools: true, allow_outside_reads: true, review_file_edits: true, pinned: false, mcp_servers: [] },
+        messages: [
+          { id: "m1", role: "user", content: "Hi", status: "done", tools: [] },
+          { id: "m2", role: "assistant", content: "Done", status: "done", tools: [] },
+        ],
+        total_messages: 3, has_more: true, oldest_id: "m1", running: false, queue: [], artifacts: [], pending_approvals: [],
+      });
+    });
+    await ctx.flush(15);
+    const doc = ctx.document;
+
+    // Load earlier messages button
+    const loadBtn = doc.querySelector(".load-earlier-btn");
+    assert.ok(loadBtn);
+    loadBtn.click();
+    await ctx.flush(15);
+    assert.ok(doc.getElementById("messages").textContent.includes("Older msg"));
+
+    // Toggle workspace grouping
+    const grp = doc.getElementById("toggle-group-ws");
+    grp.checked = true;
+    grp.dispatchEvent(new ctx.window.Event("change"));
+    await ctx.flush();
+    assert.ok(doc.querySelector(".ws-group-header"));
+
+    // Templates popover & add template
+    doc.getElementById("btn-templates").click();
+    await ctx.flush();
+    doc.getElementById("btn-add-template").click();
+    await ctx.flush();
+
+    // Drag & drop upload on chat-drop-zone
+    ctx.setRoute("POST /api/uploads", () => okJson({ name: "drop.txt", path: "/tmp/drop.txt", size: 4, binary: false, is_image: false, text: "drop" }));
+    const dz = doc.getElementById("chat-drop-zone");
+    dz.dispatchEvent(new ctx.window.Event("dragover", { bubbles: true, cancelable: true }));
+    dz.dispatchEvent(new ctx.window.Event("dragleave", { bubbles: true }));
+    const dropEv = new ctx.window.Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEv, "dataTransfer", { value: { files: [new ctx.window.File(["drop"], "drop.txt", { type: "text/plain" })] } });
+    dz.dispatchEvent(dropEv);
+    await ctx.flush(10);
+
+    // Jump to bottom
+    doc.getElementById("btn-jump-bottom").click();
+
+    // Mid-stream drop auto-reconnect to /stream + cancelled/queue_update
+    let chatCalls = 0;
+    ctx.setRoute("POST /api/conversations/c1/chat", () => {
+      chatCalls++;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([["start", { user_message_id: "u5", assistant_message_id: "a5" }]]), // ends without terminal event!
+      };
+    });
+    ctx.setRoute("GET /api/conversations/c1/stream", () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: sseBody([
+        ["queue_update", { queue: ["next"] }],
+        ["cancelled", { message_id: "a5" }],
+      ]),
+    }));
+
+    doc.getElementById("prompt-input").value = "drop stream";
+    doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+    // Wait past the 900ms reconnect delay inside sendPrompt
+    await new Promise((r) => setTimeout(r, 980));
+    await ctx.flush(20);
+    assert.equal(chatCalls, 1);
+    assert.ok(ctx.fetchCalls.some((c) => c.path === "/api/conversations/c1/stream"));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("slash /compact, /export, /regen, /stop, PTY ws events, push disable, MCP actions, ops actions", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    const inp = doc.getElementById("prompt-input");
+
+    // Slash /compact, /export, /regen, /stop
+    ctx.setRoute("POST /api/conversations/c1/regenerate", () => okJson({ prompt: "Retry prompt", messages: [] }));
+    ctx.setRoute("POST /api/conversations/c1/chat", () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: sseBody([["start", { user_message_id: "u6", assistant_message_id: "a6" }], ["text", { delta: "ok" }], ["done", { message_id: "a6" }]]),
+    }));
+    for (const cmd of ["/compact", "/export", "/regen", "/stop"]) {
+      inp.value = cmd;
+      doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+      await ctx.flush(15);
+    }
+
+    // PTY WebSocket message, resize, close, reconnect
+    doc.getElementById("btn-terminal").click();
+    await ctx.flush(5);
+    const ws = ctx.wsInstances[ctx.wsInstances.length - 1];
+    if (ws) {
+      ws.onmessage && ws.onmessage({ data: "shell$ " });
+      ws.onerror && ws.onerror({});
+      ws.close();
+    }
+    doc.getElementById("btn-pty-reconnect").click();
+    await ctx.flush(5);
+
+    // Ops panel actions: fail2ban unban, script run, schedule create/toggle/run/delete
+    ctx.setRoute("GET /api/ops/summary", () => okJson({ load: [0.5, 0.4, 0.3], ram: { used_gb: 8, total_gb: 32 }, disks: [{ path: "/", used_gb: 20, total_gb: 100, pct: 20 }], fail2ban: [{ name: "sshd", banned_count: 1, banned_ips: ["1.2.3.4"] }], scripts: [{ script: "server_audit.sh", label: "Audit", log_source: "file:audit.log" }] }));
+    ctx.setRoute("GET /api/schedules", () => okJson({ schedules: [{ id: "s1", name: "Audit", cron_expr: "0 * * * *", prompt: "check", enabled: true, last_status: "done", last_output: "ok" }] }));
+    doc.querySelector('.tab-btn[data-tab="ops"]').click();
+    await ctx.flush(10);
+    for (const sel of [".f2b-unban-btn", ".ops-script-btn", ".sched-run-btn", ".sched-toggle-btn", ".sched-del-btn"]) {
+      const btn = doc.querySelector(sel);
+      if (btn) { btn.click(); await ctx.flush(5); }
+    }
+
+    // Profile switcher & MCP table toggle/delete & push disable & gemini key save
+    const profSel = doc.getElementById("profile-switcher");
+    if (profSel && profSel.options.length > 0) {
+      profSel.dispatchEvent(new ctx.window.Event("change"));
+      await ctx.flush();
+    }
+
+    ctx.setRoute("GET /api/mcp/servers", () => okJson({ servers: [{ id: "audit", name: "Audit", transport: "stdio", command: "python3", args: [], enabled: true }], scan_dirs: ["/workspace"] }));
+    doc.getElementById("btn-security").click();
+    await ctx.flush(8);
+    doc.querySelector('.settings-tab[data-stab="mcp"]').click();
+    await ctx.flush(8);
+    const mcpToggle = doc.querySelector('#mcp-servers-table input[type="checkbox"]');
+    if (mcpToggle) { mcpToggle.checked = false; mcpToggle.dispatchEvent(new ctx.window.Event("change")); await ctx.flush(); }
+    const mcpDel = doc.querySelector("#mcp-servers-table .mcp-del-btn");
+    if (mcpDel) { mcpDel.click(); await ctx.flush(); }
+
+    doc.querySelector('.settings-tab[data-stab="general"]').click();
+    await ctx.flush();
+    const gemInp = doc.getElementById("gemini-key-input");
+    if (gemInp) {
+      gemInp.value = "gem-key-abc";
+      doc.getElementById("btn-save-gemini-key").click();
+      await ctx.flush();
+    }
+    doc.getElementById("btn-close-security").click();
+    await ctx.flush(15);
+  } finally {
+    ctx.cleanup();
+  }
+});
