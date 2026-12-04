@@ -14,6 +14,10 @@ _TEST_DATA = Path(tempfile.mkdtemp(prefix="agy_web_test_"))
 os.environ["AGY_DATA_DIR"] = str(_TEST_DATA)
 os.environ["AGY_WEB_DB_PATH"] = str(_TEST_DATA / "agy_local.db")
 os.environ["AGY_WEB_UPLOAD_DIR"] = str(_TEST_DATA / "uploads")
+# Strip credential/provider vars the host runner may export so tests stay hermetic.
+for _var in ("AGY_WEB_PASSWORD_HASH", "STRATA_API_KEY", "AGY_WEB_SECRET", "LLM_API_KEY", "LLM_PROVIDER"):
+    os.environ.pop(_var, None)
+
 os.environ["AGY_WEB_USERNAME"] = "testadmin"
 os.environ["AGY_WEB_PASSWORD"] = "TestPassword123!"
 os.environ["AGY_SESSION_SECRET"] = "test-session-secret-key-for-agy-pytest-suite"
