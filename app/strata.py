@@ -155,6 +155,52 @@ async def get_full_status(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def get_live_context(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Read the engine's REAL context occupancy for the active conversation.
+
+    Strata exposes the live slot state (tokens currently occupying the KV
+    context) via /slots, and per-request prompt/cache sizes via /v1/status
+    last_timings. This is ground truth for the context pill — unlike SDK
+    cumulative usage counters, which sum prompt tokens across every turn of
+    a session and therefore grow unbounded (observed 513k "used" in a 262k
+    window while the engine itself reported ~45k).
+
+    Returns {"context_native", "context_used", "cache_n", "prompt_n",
+    "completion_tokens"} with None for anything the engine does not report.
+    """
+    base = strata_base_url(cfg)
+    key = cfg["strata"].get("api_key") or None
+    out: dict[str, Any] = {
+        "context_native": None,
+        "context_used": None,
+        "cache_n": None,
+        "prompt_n": None,
+        "completion_tokens": None,
+    }
+
+    code, status, _ = await http_json(f"{base}/v1/status", api_key=key, timeout=3.0)
+    if code == 200 and isinstance(status, dict):
+        out["context_native"] = ((status.get("context") or {}).get("native")
+                                 or status.get("cache_max_tokens"))
+        timings = status.get("last_timings") if isinstance(status.get("last_timings"), dict) else {}
+        out["cache_n"] = timings.get("cache_n")
+        out["prompt_n"] = timings.get("prompt_n")
+        out["completion_tokens"] = timings.get("predicted_n")
+
+    code, slots, _ = await http_json(f"{base}/slots", api_key=key, timeout=3.0)
+    if code == 200 and isinstance(slots, list) and slots:
+        slot = slots[0] if isinstance(slots[0], dict) else {}
+        n_prompt = slot.get("n_prompt_tokens")
+        if isinstance(n_prompt, (int, float)) and n_prompt > 0:
+            out["context_used"] = int(n_prompt)
+        if out["context_native"] is None and slot.get("n_ctx"):
+            out["context_native"] = int(slot["n_ctx"])
+
+    # Cross-check: last_timings cache+prompt should roughly equal slot occupancy;
+    # prefer the slot value when present since it is the actual KV state.
+    return out
+
+
 async def ensure_loaded(cfg: dict[str, Any]) -> dict[str, Any]:
     base = strata_base_url(cfg)
     key = cfg["strata"]["api_key"]

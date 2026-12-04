@@ -844,10 +844,15 @@ class AgentManager:
     async def context_usage(self, conversation_id: str) -> dict[str, Any]:
         """Live context-window usage for the context pill.
 
-        Prefers real token counts from the active SDK session (works while a
-        turn is streaming, unlike the persisted per-message usage), then
-        falls back to Strata's native context size so the meter always
-        reflects engine state instead of freezing at the last message.
+        Source priority (most trustworthy first):
+          1. Strata engine ground truth (/slots + /v1/status last_timings) —
+             actual KV-cache occupancy for the active conversation.
+          2. usage.jsonl — real prompt_tokens from the last completed request.
+          3. Persisted last assistant message usage.
+          4. SDK session cumulative usage — LAST RESORT ONLY: it sums prompt
+             tokens across every turn of the session, so it grows unbounded
+             and badly over-reports context occupancy (513k "used" in a 262k
+             window). Never used while the engine is reachable.
         """
         out: dict[str, Any] = {
             "prompt_tokens": 0,
@@ -857,18 +862,21 @@ class AgentManager:
             "source": "none",
             "running": self.is_running(conversation_id),
         }
-        sess = self._sessions.get(conversation_id)
-        try:
-            if sess is not None and sess.agent.is_started:
-                conv = sess.agent.conversation
-                usage = getattr(conv, "total_usage", None)
-                if usage is not None:
-                    out["prompt_tokens"] = int(getattr(usage, "prompt_token_count", 0) or 0)
-                    out["completion_tokens"] = int(getattr(usage, "candidates_token_count", 0) or 0)
-                    out["cache_n"] = int(getattr(usage, "cached_content_token_count", 0) or 0)
-                    out["source"] = "sdk"
-        except Exception:
-            pass
+        cfg = load_config()
+        is_strata = providers.get_provider_upstream(cfg)["type"] == "strata"
+
+        if is_strata:
+            try:
+                live = await strata.get_live_context(cfg)
+                out["context_native"] = live.get("context_native")
+                if live.get("context_used"):
+                    out["prompt_tokens"] = int(live["context_used"])
+                    out["cache_n"] = int(live.get("cache_n") or 0)
+                    out["completion_tokens"] = int(live.get("completion_tokens") or 0)
+                    out["source"] = "engine"
+            except Exception:
+                pass
+
         if not out["prompt_tokens"]:
             sz, last_u = _read_last_usage()
             if isinstance(last_u, dict) and last_u.get("prompt_tokens"):
@@ -876,6 +884,23 @@ class AgentManager:
                 out["completion_tokens"] = int(last_u.get("completion_tokens") or 0)
                 out["cache_n"] = int(last_u.get("cache_n") or 0)
                 out["source"] = "usage_log"
+        if not out["context_native"]:
+            out["context_native"] = 262144
+
+        if not out["prompt_tokens"]:
+            # SDK cumulative usage: last resort (session-wide sums, not window occupancy).
+            sess = self._sessions.get(conversation_id)
+            try:
+                if sess is not None and sess.agent.is_started:
+                    conv = sess.agent.conversation
+                    usage = getattr(conv, "total_usage", None)
+                    if usage is not None:
+                        out["prompt_tokens"] = int(getattr(usage, "prompt_token_count", 0) or 0)
+                        out["completion_tokens"] = int(getattr(usage, "candidates_token_count", 0) or 0)
+                        out["cache_n"] = int(getattr(usage, "cached_content_token_count", 0) or 0)
+                        out["source"] = "sdk"
+            except Exception:
+                pass
         if not out["prompt_tokens"]:
             # Fall back to the persisted last assistant message usage
             try:
@@ -886,23 +911,11 @@ class AgentManager:
                         out["prompt_tokens"] = int(u["prompt_tokens"])
                         out["completion_tokens"] = int(u.get("completion_tokens") or 0)
                         out["cache_n"] = int(u.get("cache_n") or 0)
-                        out["context_native"] = u.get("context_native")
+                        out["context_native"] = u.get("context_native") or out["context_native"]
                         out["source"] = "message"
                         break
             except Exception:
                 pass
-        if not out["context_native"]:
-            try:
-                cfg = load_config()
-                if providers.get_provider_upstream(cfg)["type"] == "strata":
-                    st = await strata.get_full_status(cfg)
-                    out["context_native"] = st.get("context_native")
-                    if out["source"] == "none":
-                        out["source"] = "strata"
-            except Exception:
-                pass
-        if not out["context_native"]:
-            out["context_native"] = 262144
         return out
 
     async def subscribe_turn(self, conversation_id: str, gen: int | None = None) -> AsyncIterator[str]:

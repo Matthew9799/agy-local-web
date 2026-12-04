@@ -73,6 +73,33 @@ async def test_strata_http_wol_status_load_unload_and_proxy(monkeypatch: pytest.
         st = await strata.get_full_status(_sample_cfg())
         assert st["desktop_reachable"] is True and st["loaded"] is True and st["gpu"] == "3090"
 
+    # get_live_context: status last_timings + slots occupancy
+    async def _fake_http(url, **kw):
+        if url.endswith("/v1/status"):
+            return 200, {"context": {"native": 262144}, "last_timings": {"cache_n": 44000, "prompt_n": 1123, "predicted_n": 77}}, ""
+        if url.endswith("/slots"):
+            return 200, [{"id": 0, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 45123}], ""
+        return 0, None, "unreachable"
+
+    with patch("app.strata.http_json", side_effect=_fake_http):
+        live = await strata.get_live_context(_sample_cfg())
+        assert live == {"context_native": 262144, "context_used": 45123, "cache_n": 44000, "prompt_n": 1123, "completion_tokens": 77}
+
+    # get_live_context: slots-only (status down) -> n_ctx fallback, no occupancy
+    async def _slots_only(url, **kw):
+        if url.endswith("/v1/status"):
+            return 500, None, "err"
+        return 200, [{"n_ctx": 65536, "n_prompt_tokens": 0}], ""
+
+    with patch("app.strata.http_json", side_effect=_slots_only):
+        live = await strata.get_live_context(_sample_cfg())
+        assert live["context_native"] == 65536 and live["context_used"] is None
+
+    # get_live_context: engine unreachable -> all None, no raise
+    with patch("app.strata.http_json", new_callable=AsyncMock, return_value=(0, None, "down")):
+        live = await strata.get_live_context(_sample_cfg())
+        assert live["context_used"] is None and live["context_native"] is None
+
     # ensure_loaded: 401, already loaded, load POST
     with patch("app.strata.http_json", new_callable=AsyncMock, return_value=(401, None, "denied")):
         with pytest.raises(RuntimeError, match="rejected API key"):

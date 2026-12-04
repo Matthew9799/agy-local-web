@@ -495,7 +495,7 @@ async def test_turn_generation_stale_streams_and_context_usage(monkeypatch, tmp_
     u = await mgr.context_usage(cid)
     assert u["source"] == "usage_log" and u["prompt_tokens"] == 7 and u["completion_tokens"] == 3
 
-    # ---- context_usage: SDK session total_usage wins ----
+    # ---- context_usage: SDK cumulative usage is the last resort (no engine, no log, no messages) ----
     class FakeSession:
         class agent:
             is_started = True
@@ -504,8 +504,22 @@ async def test_turn_generation_stale_streams_and_context_usage(monkeypatch, tmp_
                 total_usage = SimpleNamespace(prompt_token_count=999, candidates_token_count=50, cached_content_token_count=10)
 
     mgr._sessions[cid] = FakeSession()
+    monkeypatch.setattr(db, "get_messages", lambda _cid: [])
+    usage_log.write_text("")
     u = await mgr.context_usage(cid)
     assert u["source"] == "sdk" and u["prompt_tokens"] == 999 and u["completion_tokens"] == 50 and u["cache_n"] == 10
+
+    # ---- context_usage: strata engine ground truth wins over everything ----
+    async def _fake_live(cfg):
+        return {"context_native": 262144, "context_used": 45123, "cache_n": 44000, "prompt_n": 1123, "completion_tokens": 77}
+
+    monkeypatch.setattr(agent_manager.strata, "get_live_context", _fake_live)
+    monkeypatch.setattr(
+        agent_manager.providers, "get_provider_upstream", lambda cfg: {"type": "strata"}
+    )
+    u = await mgr.context_usage(cid)
+    assert u["source"] == "engine" and u["prompt_tokens"] == 45123
+    assert u["context_native"] == 262144 and u["cache_n"] == 44000
 
     # ---- broken agent falls through without raising ----
     class BrokenAgent:
@@ -519,5 +533,10 @@ async def test_turn_generation_stale_streams_and_context_usage(monkeypatch, tmp_
     monkeypatch.setattr(db, "get_messages", real_get_messages)
     usage_log.write_text("")
     db.add_message(cid, role="assistant", content="again", usage={"prompt_tokens": 42})
+
+    async def _dead_live(cfg):
+        raise RuntimeError("engine down")
+
+    monkeypatch.setattr(agent_manager.strata, "get_live_context", _dead_live)
     u = await mgr.context_usage(cid)
     assert u["source"] == "message" and u["prompt_tokens"] == 42
