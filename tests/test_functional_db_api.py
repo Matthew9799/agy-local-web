@@ -91,3 +91,53 @@ def test_api_health_auth_and_crud_endpoints():
         # Logout invalidates session
         assert client.post("/api/auth/logout").status_code == 200
         assert client.get("/api/conversations").status_code == 401
+
+
+def test_agent_resume_note_db_and_api_roundtrip():
+    """Resume notes are the agent's durable scratchpad: they must survive
+    connection pool reuse, be scoped per conversation, appear in the
+    conversation payload, and be cleaned up on delete."""
+    from fastapi.testclient import TestClient
+
+    from app import auth, db, main as web_main
+
+    conv = db.create_conversation(title="Resume", workspace="/tmp")
+    cid = conv["id"]
+
+    # Empty by default
+    assert db.agent_note_get(cid) is None
+
+    # Set / update
+    saved = db.agent_note_set(cid, "STEP 1: done. STEP 2: pending tests.")
+    assert "STEP 1" in saved["note"]
+    db.agent_note_set(cid, "STEP 1+2: done. STEP 3: pending.")
+    note = db.agent_note_get(cid)
+    assert note is not None and "STEP 3" in note["note"]
+
+    # Scoped: other conversations are unaffected
+    other = db.create_conversation(title="Other", workspace="/tmp")
+    assert db.agent_note_get(other["id"]) is None
+
+    # API roundtrip
+    client = TestClient(web_main.app)
+    client.post("/api/auth/login", json={"username": "testadmin", "password": "TestPassword123!"})
+    r_get = client.get(f"/api/conversations/{cid}/resume-note")
+    assert r_get.status_code == 200 and "STEP 3" in r_get.json()["note"]["note"]
+    r_put = client.put(f"/api/conversations/{cid}/resume-note", json={"note": "all done"})
+    assert r_put.status_code == 200 and r_put.json()["ok"] is True
+    # 404 on missing conversation
+    assert client.put("/api/conversations/nope/resume-note", json={"note": "x"}).status_code == 404
+
+    # Surfaced in the conversation payload (so reconnects/resumes see it)
+    payload = client.get(f"/api/conversations/{cid}").json()
+    assert payload["resume_note"]["note"] == "all done"
+
+    # Delete
+    r_del = client.delete(f"/api/conversations/{cid}/resume-note")
+    assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+    assert client.get(f"/api/conversations/{cid}/resume-note").json()["note"] is None
+
+    # Conversation deletion cleans the note up too
+    db.agent_note_set(other["id"], "cleanup me")
+    db.delete_conversation(other["id"])
+    assert db.agent_note_get(other["id"]) is None

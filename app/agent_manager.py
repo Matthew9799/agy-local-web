@@ -980,6 +980,20 @@ class AgentManager:
 
         cfg = load_config_cached()
         backend = conv.get("backend", "strata")
+        # Durable resume notes: if state was persisted before a restart/crash,
+        # re-inject it so the agent picks up exactly where it left off.
+        rnote = db.agent_note_get(cid)
+        if rnote and rnote.get("note"):
+            turn.emit("status", {
+                "stage": "resume",
+                "detail": "Restoring persisted resume note…",
+                "progress": 5,
+                "eta_secs": 0,
+            })
+            prompt = (
+                f"[PERSISTED RESUME NOTE — saved before a restart; continue from here]\n"
+                f"{rnote['note']}\n[END RESUME NOTE]\n\n{prompt}"
+            )
         user_msg = db.add_message(cid, role="user", content=prompt, status="done")
         if conv["title"] == "New conversation":
             short_title = " ".join(prompt.strip().split())[:64]

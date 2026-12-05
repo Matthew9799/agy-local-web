@@ -218,6 +218,11 @@ def init_db() -> None:
                 next_run_at REAL,
                 created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS agent_resume_notes (
+                conversation_id TEXT PRIMARY KEY,
+                note TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """
         )
         conv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
@@ -568,6 +573,7 @@ def delete_conversation(cid: str) -> bool:
     with _LOCK:
         conn = _connect()
         cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+        conn.execute("DELETE FROM agent_resume_notes WHERE conversation_id = ?", (cid,))
         conn.commit()
         return cur.rowcount > 0
 
@@ -634,6 +640,42 @@ def update_message(
         conn = _connect()
         conn.execute(f"UPDATE messages SET {set_clause} WHERE id = ?", vals)
         conn.commit()
+
+
+# ---------------------------------------------------------- Agent resume notes
+# Conversation-scoped scratchpad for the agent: durable state that must survive
+# container restarts mid-task (work in progress, next steps, pending tests).
+def agent_note_get(conversation_id: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT note, updated_at FROM agent_resume_notes WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        return {"note": row["note"], "updated_at": row["updated_at"]} if row else None
+
+
+def agent_note_set(conversation_id: str, note: str) -> dict[str, Any]:
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO agent_resume_notes (conversation_id, note, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at
+            """,
+            (conversation_id, note, now),
+        )
+        conn.commit()
+    return {"note": note, "updated_at": now}
+
+
+def agent_note_delete(conversation_id: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        cur = conn.execute("DELETE FROM agent_resume_notes WHERE conversation_id = ?", (conversation_id,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def get_messages(conversation_id: str) -> list[dict[str, Any]]:

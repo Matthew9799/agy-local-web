@@ -1216,6 +1216,7 @@ async def get_conversation(
         "queue": manager.get_queue(cid),
         "artifacts": db.list_artifacts(cid),
         "pending_approvals": manager.list_pending_approvals(cid),
+        "resume_note": db.agent_note_get(cid),
     }
 
 
@@ -1337,6 +1338,29 @@ async def clear_queue(cid: str, _: dict[str, Any] = Depends(auth.require_session
 @app.post("/api/conversations/{cid}/cancel")
 async def cancel_chat(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
     return {"ok": True, "cancelled": await manager.cancel_turn(cid)}
+
+
+class AgentNoteRequest(BaseModel):
+    note: str = Field(..., max_length=64_000)
+
+
+@app.get("/api/conversations/{cid}/resume-note")
+async def get_resume_note(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    """Durable per-conversation scratchpad for the agent (survives restarts)."""
+    return {"note": db.agent_note_get(cid)}
+
+
+@app.put("/api/conversations/{cid}/resume-note")
+async def set_resume_note(cid: str, body: AgentNoteRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    if not db.get_conversation(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    saved = db.agent_note_set(cid, body.note)
+    return {"ok": True, "note": saved}
+
+
+@app.delete("/api/conversations/{cid}/resume-note")
+async def delete_resume_note(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    return {"ok": True, "deleted": db.agent_note_delete(cid)}
 
 
 @app.get("/api/conversations/{cid}/approvals")
