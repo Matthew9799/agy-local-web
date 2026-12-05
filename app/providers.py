@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from . import strata
+from . import cache, strata
 from .config import PROVIDER_PRESETS
 
 INTERNAL_PROXY_TOKEN = secrets.token_urlsafe(24)
@@ -199,8 +199,29 @@ async def list_provider_models(
 
 
 async def get_unified_status(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Return a unified status dict compatible with both Strata UI and generic providers."""
+    """Return a unified status dict compatible with both Strata UI and generic providers.
+
+    Results are cached for STATUS_CACHE_TTL seconds (keyed by provider+endpoint)
+    because the chat critical path calls this 2-3x per turn (turn start probe,
+    session create, /api/status poll). Each probe is a blocking HTTP round trip
+    to the LLM host; collapsing them removes hundreds of ms — and up to the
+    full 3.5s probe timeout when the engine is briefly busy — from first token.
+    """
     up = get_provider_upstream(cfg)
+    cache_key = f"prov_status:{up['type']}|{up['base_url']}|{up['model']}"
+    cached = cache.cache_get(cache_key)
+    if isinstance(cached, dict):
+        return dict(cached)
+
+    st = await _get_unified_status_uncached(cfg, up)
+    cache.cache_set(cache_key, dict(st), ttl_seconds=STATUS_CACHE_TTL)
+    return st
+
+
+STATUS_CACHE_TTL = 3.0
+
+
+async def _get_unified_status_uncached(cfg: dict[str, Any], up: dict[str, Any]) -> dict[str, Any]:
     ptype = up["type"]
 
     if ptype == "strata":

@@ -3717,9 +3717,11 @@
       showToast("Welcome! Configure your LLM endpoint to get started.", 5000);
     }
 
-    // Check LLM status non-blocking in the background
+    // Check LLM status non-blocking in the background — but never WHILE a turn
+    // is streaming: the poll can trigger a provider probe that competes with
+    // the live token stream and slows generation.
     refreshStatus();
-    setInterval(refreshStatus, 25000);
+    setInterval(() => { if (!state.streaming) refreshStatus(); }, 25000);
 
     // Cross-device live turn sync (auto-attach if another device starts a turn)
     setInterval(() => {

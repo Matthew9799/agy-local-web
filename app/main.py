@@ -42,7 +42,9 @@ from .config import (
     get_log_dir,
     get_scripts_dir,
     host_exec_available,
+    invalidate_config_cache,
     load_config,
+    load_config_cached,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -672,7 +674,7 @@ async def get_status(fresh: bool = False, _: dict[str, Any] = Depends(auth.requi
     if isinstance(cached, dict):
         st = dict(cached)
     else:
-        cfg = load_config()
+        cfg = load_config_cached()
         st = await providers.get_unified_status(cfg)
         cache.cache_set("status", dict(st), ttl_seconds=4.0)
     st["idle_unload_minutes"] = int(db.get_setting("idle_unload_minutes", 30) or 0)
@@ -776,6 +778,8 @@ async def update_connection_settings(body: ConnectionSettingsRequest, _: dict[st
 
     db.set_setting("llm_connection", payload)
     cache.cache_delete("status")
+    cache.cache_delete("prov_status:")
+    invalidate_config_cache()
     await manager.close_all()
     new_cfg = load_config()
     st = await providers.get_unified_status(new_cfg)
@@ -857,6 +861,8 @@ async def activate_connection_profile(pid: str, _: dict[str, Any] = Depends(auth
     if payload.get("type") == "gemini" and payload.get("api_key"):
         db.set_setting("gemini_api_key", str(payload["api_key"]))
     cache.cache_delete("status")
+    cache.cache_delete("prov_status:")
+    invalidate_config_cache()
     await manager.close_all()
     new_cfg = load_config()
     st = await providers.get_unified_status(new_cfg)
@@ -1019,7 +1025,7 @@ async def scan_mcp_dirs(_: dict[str, Any] = Depends(auth.require_session)):
 
 @app.get("/api/config")
 async def get_config(_: dict[str, Any] = Depends(auth.require_session)):
-    cfg = copy.deepcopy(load_config())
+    cfg = load_config()
     if cfg.get("strata", {}).get("api_key"):
         cfg["strata"]["api_key"] = "***REDACTED***"
     if cfg.get("provider", {}).get("api_key"):
@@ -1031,7 +1037,7 @@ async def get_config(_: dict[str, Any] = Depends(auth.require_session)):
     has_env_conn = bool(os.environ.get("LLM_BASE_URL") or os.environ.get("AGY_LOCAL_CONFIG") or os.environ.get("STRATA_HOST") or os.environ.get("GEMINI_API_KEY"))
     return {
         "config": cfg,
-        "connection": _build_connection_view(load_config()),
+        "connection": _build_connection_view(cfg),
         "profiles": _list_profiles_redacted(),
         "needs_setup": not (has_saved_conn or has_env_conn),
         "presets": PROVIDER_PRESETS,

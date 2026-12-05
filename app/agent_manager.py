@@ -19,7 +19,7 @@ from google.antigravity.hooks import hooks as hooks_mod
 from google.antigravity.hooks import policy
 
 from . import db, mcp_registry, providers, push, strata
-from .config import get_default_workspace, get_host_user, host_exec_available, load_config
+from .config import get_default_workspace, get_host_user, host_exec_available, load_config, load_config_cached
 
 SDK_SAVE_DIR = Path(os.environ.get("AGY_WEB_SDK_DIR", "/data/sdk_sessions"))
 USAGE_LOG_PATH = Path(os.environ.get("AGY_USAGE_LOG", "/var/log/mcp-agents/usage.jsonl"))

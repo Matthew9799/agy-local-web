@@ -13,6 +13,7 @@ from typing import Any
 
 DB_PATH = Path(os.environ.get("AGY_WEB_DB_PATH", "/data/agy_local.db"))
 _LOCK = threading.Lock()
+_POOL: sqlite3.Connection | None = None
 
 BUILTIN_PERSONAS = [
     ("default", "Default", ""),
@@ -44,197 +45,251 @@ BUILTIN_TEMPLATES = [
 
 
 def _connect() -> sqlite3.Connection:
+    """Return the process-wide pooled SQLite connection.
+
+    Historically every query opened a fresh connection and re-ran the WAL /
+    foreign-key PRAGMAs; that per-call open+pragma cost dominated small
+    queries (session verify runs on EVERY HTTP request, settings reads on
+    every turn). All access is serialized under _LOCK, so one pooled
+    connection is equivalent and ~50x cheaper per call. Callers must NOT
+    close the returned connection.
+
+    PRAGMA synchronous=NORMAL is WAL-safe and removes an fsync from every
+    commit (durability across process crash is preserved; only power-loss
+    could lose the last transactions, which is the accepted tradeoff for an
+    interactive console DB).
+    """
+    global _POOL
+    if _POOL is not None:
+        try:
+            _POOL.execute("SELECT 1")
+            return _POOL
+        except sqlite3.ProgrammingError:
+            # Closed externally (e.g. a test fixture swapped/closed the DB):
+            # drop the dead handle and reopen against the current DB_PATH.
+            _POOL = None
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA cache_size=-8192;")  # 8 MiB page cache
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    _POOL = conn
     return conn
 
 
+def _reset_pool() -> None:
+    """Close and drop the pooled connection (test/DB-swap support)."""
+    global _POOL
+    if _POOL is not None:
+        try:
+            _POOL.close()
+        except Exception:
+            pass
+        _POOL = None
+    _SESSION_TOUCH_CACHE.clear()
+
+
+# Session-read cache: verification runs on every API request; avoid a SQLite
+# round trip more than once per SESSION_TOUCH_TTL seconds per session.
+_SESSION_TOUCH_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_SESSION_TOUCH_TTL = 30.0
+
+
+def _invalidate_session_cache(session_id: str | None = None) -> None:
+    if session_id is None:
+        _SESSION_TOUCH_CACHE.clear()
+    else:
+        _SESSION_TOUCH_CACHE.pop(session_id, None)
+
+
 def init_db() -> None:
+    _reset_pool()
+    try:
+        from .config import invalidate_config_cache
+
+        invalidate_config_cache()
+    except Exception:
+        pass
     with _LOCK:
         conn = _connect()
-        try:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    workspace TEXT NOT NULL,
-                    proxy_mode TEXT NOT NULL DEFAULT 'lms2-proxy',
-                    backend TEXT NOT NULL DEFAULT 'strata',
-                    model TEXT NOT NULL DEFAULT 'auto',
-                    persona_id TEXT NOT NULL DEFAULT 'default',
-                    lightweight INTEGER NOT NULL DEFAULT 1,
-                    allow_all_tools INTEGER NOT NULL DEFAULT 1,
-                    mcp_servers_json TEXT NOT NULL DEFAULT '[]',
-                    sdk_conversation_id TEXT,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                );
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                proxy_mode TEXT NOT NULL DEFAULT 'lms2-proxy',
+                backend TEXT NOT NULL DEFAULT 'strata',
+                model TEXT NOT NULL DEFAULT 'auto',
+                persona_id TEXT NOT NULL DEFAULT 'default',
+                lightweight INTEGER NOT NULL DEFAULT 1,
+                allow_all_tools INTEGER NOT NULL DEFAULT 1,
+                mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+                sdk_conversation_id TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
 
-                CREATE TABLE IF NOT EXISTS messages (
-                    id TEXT PRIMARY KEY,
-                    conversation_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL DEFAULT '',
-                    thoughts TEXT NOT NULL DEFAULT '',
-                    tools_json TEXT NOT NULL DEFAULT '[]',
-                    usage_json TEXT NOT NULL DEFAULT '{}',
-                    status TEXT NOT NULL DEFAULT 'done',
-                    created_at REAL NOT NULL,
-                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-                );
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                thoughts TEXT NOT NULL DEFAULT '',
+                tools_json TEXT NOT NULL DEFAULT '[]',
+                usage_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'done',
+                created_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
 
-                CREATE INDEX IF NOT EXISTS idx_messages_conv_created
-                    ON messages(conversation_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+                ON messages(conversation_id, created_at);
 
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
 
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    ip TEXT NOT NULL DEFAULT '',
-                    user_agent TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    expires_at REAL NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0
-                );
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
 
-                CREATE TABLE IF NOT EXISTS personas (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    instructions TEXT NOT NULL DEFAULT '',
-                    is_builtin INTEGER NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL
-                );
+            CREATE TABLE IF NOT EXISTS personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                instructions TEXT NOT NULL DEFAULT '',
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
 
-                CREATE TABLE IF NOT EXISTS templates (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    prompt TEXT NOT NULL,
-                    is_builtin INTEGER NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL
-                );
+            CREATE TABLE IF NOT EXISTS templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
 
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    id TEXT PRIMARY KEY,
-                    conversation_id TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    kind TEXT NOT NULL DEFAULT 'markdown',
-                    content TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-                );
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'markdown',
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
 
-                CREATE TABLE IF NOT EXISTS passkeys (
-                    id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    public_key TEXT NOT NULL,
-                    sign_count INTEGER NOT NULL DEFAULT 0,
-                    transports_json TEXT NOT NULL DEFAULT '[]',
-                    created_at REAL NOT NULL,
-                    last_used_at REAL
-                );
+            CREATE TABLE IF NOT EXISTS passkeys (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                name TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                transports_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL,
+                last_used_at REAL
+            );
 
-                CREATE TABLE IF NOT EXISTS schedules (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    cron_expr TEXT NOT NULL,
-                    prompt TEXT NOT NULL,
-                    workspace TEXT NOT NULL DEFAULT '/home/matt',
-                    backend TEXT NOT NULL DEFAULT 'strata',
-                    persona_id TEXT NOT NULL DEFAULT 'homelab-ops',
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    last_run_at REAL,
-                    last_status TEXT NOT NULL DEFAULT '',
-                    last_output TEXT NOT NULL DEFAULT '',
-                    last_conversation_id TEXT,
-                    next_run_at REAL,
-                    created_at REAL NOT NULL
-                );
-                """
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                cron_expr TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                workspace TEXT NOT NULL DEFAULT '/home/matt',
+                backend TEXT NOT NULL DEFAULT 'strata',
+                persona_id TEXT NOT NULL DEFAULT 'homelab-ops',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at REAL,
+                last_status TEXT NOT NULL DEFAULT '',
+                last_output TEXT NOT NULL DEFAULT '',
+                last_conversation_id TEXT,
+                next_run_at REAL,
+                created_at REAL NOT NULL
+            );
+            """
+        )
+        conv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        if "mcp_servers_json" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN mcp_servers_json TEXT NOT NULL DEFAULT '[]'")
+        if "backend" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN backend TEXT NOT NULL DEFAULT 'strata'")
+        if "persona_id" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'default'")
+        if "pinned" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if "allow_outside_reads" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN allow_outside_reads INTEGER NOT NULL DEFAULT 1")
+        if "review_file_edits" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN review_file_edits INTEGER NOT NULL DEFAULT 1")
+
+        msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "usage_json" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
+        if "segments_json" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN segments_json TEXT NOT NULL DEFAULT '[]'")
+
+        now = time.time()
+        for pid, pname, pinstr in BUILTIN_PERSONAS:
+            conn.execute(
+                "INSERT OR IGNORE INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?, ?, ?, 1, ?)",
+                (pid, pname, pinstr, now),
             )
-            conv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
-            if "mcp_servers_json" not in conv_cols:
-                conn.execute("ALTER TABLE conversations ADD COLUMN mcp_servers_json TEXT NOT NULL DEFAULT '[]'")
-            if "backend" not in conv_cols:
-                conn.execute("ALTER TABLE conversations ADD COLUMN backend TEXT NOT NULL DEFAULT 'strata'")
-            if "persona_id" not in conv_cols:
-                conn.execute("ALTER TABLE conversations ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'default'")
-            if "pinned" not in conv_cols:
-                conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
-            if "allow_outside_reads" not in conv_cols:
-                conn.execute("ALTER TABLE conversations ADD COLUMN allow_outside_reads INTEGER NOT NULL DEFAULT 1")
-            if "review_file_edits" not in conv_cols:
-                conn.execute("ALTER TABLE conversations ADD COLUMN review_file_edits INTEGER NOT NULL DEFAULT 1")
-
-            msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
-            if "usage_json" not in msg_cols:
-                conn.execute("ALTER TABLE messages ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
-            if "segments_json" not in msg_cols:
-                conn.execute("ALTER TABLE messages ADD COLUMN segments_json TEXT NOT NULL DEFAULT '[]'")
-
-            now = time.time()
-            for pid, pname, pinstr in BUILTIN_PERSONAS:
-                conn.execute(
-                    "INSERT OR IGNORE INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?, ?, ?, 1, ?)",
-                    (pid, pname, pinstr, now),
-                )
-            for tid, tname, tprompt in BUILTIN_TEMPLATES:
-                conn.execute(
-                    "INSERT OR IGNORE INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?, ?, ?, 1, ?)",
-                    (tid, tname, tprompt, now),
-                )
-            conn.commit()
-        finally:
-            conn.close()
+        for tid, tname, tprompt in BUILTIN_TEMPLATES:
+            conn.execute(
+                "INSERT OR IGNORE INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?, ?, ?, 1, ?)",
+                (tid, tname, tprompt, now),
+            )
+        conn.commit()
 
 
 # ------------------------------------------------------------------ Settings / KV
 def get_setting(key: str, default: Any = None) -> Any:
     with _LOCK:
         conn = _connect()
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return default
         try:
-            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-            if not row:
-                return default
-            try:
-                return json.loads(row["value"])
-            except ValueError:
-                return row["value"]
-        finally:
-            conn.close()
+            return json.loads(row["value"])
+        except ValueError:
+            return row["value"]
 
 
 def set_setting(key: str, value: Any) -> None:
     raw = json.dumps(value)
     with _LOCK:
         conn = _connect()
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, raw),
+        )
+        conn.commit()
+    if key == "llm_connection":
         try:
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, raw),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            from .config import invalidate_config_cache
+
+            invalidate_config_cache()
+        except Exception:
+            pass
 
 
 def delete_setting(key: str) -> None:
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute("DELETE FROM settings WHERE key = ?", (key,))
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+        conn.commit()
 
 
 # ------------------------------------------------------------------ Sessions
@@ -242,90 +297,82 @@ def create_session(session_id: str, *, username: str, ip: str, user_agent: str, 
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                "INSERT INTO sessions (id, username, ip, user_agent, created_at, last_seen, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-                (session_id, username, ip[:120], user_agent[:240], now, now, expires_at),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            "INSERT INTO sessions (id, username, ip, user_agent, created_at, last_seen, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (session_id, username, ip[:120], user_agent[:240], now, now, expires_at),
+        )
+        conn.commit()
 
 
 def touch_session(session_id: str) -> dict[str, Any] | None:
     now = time.time()
+    cached = _SESSION_TOUCH_CACHE.get(session_id)
+    if cached and now - cached[0] < _SESSION_TOUCH_TTL:
+        return cached[1]
     with _LOCK:
         conn = _connect()
-        try:
-            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if not row or row["revoked"] or row["expires_at"] < now:
-                return None
-            if now - row["last_seen"] > 30:
-                conn.execute("UPDATE sessions SET last_seen = ? WHERE id = ?", (now, session_id))
-                conn.commit()
-            return dict(row)
-        finally:
-            conn.close()
+        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not row or row["revoked"] or row["expires_at"] < now:
+            _SESSION_TOUCH_CACHE[session_id] = (now, None)
+            return None
+        if now - row["last_seen"] > 30:
+            conn.execute("UPDATE sessions SET last_seen = ? WHERE id = ?", (now, session_id))
+            conn.commit()
+        result = dict(row)
+    _SESSION_TOUCH_CACHE[session_id] = (now, result)
+    # keep cache bounded
+    if len(_SESSION_TOUCH_CACHE) > 512:
+        cutoff = now - _SESSION_TOUCH_TTL * 4
+        for k in [k for k, (ts, _) in _SESSION_TOUCH_CACHE.items() if ts < cutoff]:
+            _SESSION_TOUCH_CACHE.pop(k, None)
+    return result
 
 
 def list_sessions(username: str) -> list[dict[str, Any]]:
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            rows = conn.execute(
-                "SELECT id, username, ip, user_agent, created_at, last_seen, expires_at FROM sessions WHERE username = ? AND revoked = 0 AND expires_at > ? ORDER BY last_seen DESC",
-                (username, now),
-            ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        rows = conn.execute(
+            "SELECT id, username, ip, user_agent, created_at, last_seen, expires_at FROM sessions WHERE username = ? AND revoked = 0 AND expires_at > ? ORDER BY last_seen DESC",
+            (username, now),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def revoke_session(session_id: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (session_id,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (session_id,))
+        conn.commit()
+    _invalidate_session_cache(session_id)
+    return cur.rowcount > 0
 
 
 def revoke_other_sessions(username: str, keep_session_id: str) -> int:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute(
-                "UPDATE sessions SET revoked = 1 WHERE username = ? AND id != ? AND revoked = 0",
-                (username, keep_session_id),
-            )
-            conn.commit()
-            return cur.rowcount
-        finally:
-            conn.close()
+        cur = conn.execute(
+            "UPDATE sessions SET revoked = 1 WHERE username = ? AND id != ? AND revoked = 0",
+            (username, keep_session_id),
+        )
+        conn.commit()
+    _invalidate_session_cache()
+    return cur.rowcount
 
 
 # ------------------------------------------------------------------ Personas & Templates
 def list_personas() -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
-        try:
-            rows = conn.execute("SELECT * FROM personas ORDER BY is_builtin DESC, name ASC").fetchall()
-            return [dict(r, is_builtin=bool(r["is_builtin"])) for r in rows]
-        finally:
-            conn.close()
+        rows = conn.execute("SELECT * FROM personas ORDER BY is_builtin DESC, name ASC").fetchall()
+        return [dict(r, is_builtin=bool(r["is_builtin"])) for r in rows]
 
 
 def get_persona(pid: str) -> dict[str, Any] | None:
     with _LOCK:
         conn = _connect()
-        try:
-            row = conn.execute("SELECT * FROM personas WHERE id = ?", (pid,)).fetchone()
-            return dict(row, is_builtin=bool(row["is_builtin"])) if row else None
-        finally:
-            conn.close()
+        row = conn.execute("SELECT * FROM personas WHERE id = ?", (pid,)).fetchone()
+        return dict(row, is_builtin=bool(row["is_builtin"])) if row else None
 
 
 def create_persona(name: str, instructions: str) -> dict[str, Any]:
@@ -333,36 +380,27 @@ def create_persona(name: str, instructions: str) -> dict[str, Any]:
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
-                (pid, name.strip(), instructions, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
+            (pid, name.strip(), instructions, now),
+        )
+        conn.commit()
     return get_persona(pid)  # type: ignore[return-value]
 
 
 def delete_persona(pid: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("DELETE FROM personas WHERE id = ? AND is_builtin = 0", (pid,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("DELETE FROM personas WHERE id = ? AND is_builtin = 0", (pid,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def list_templates() -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
-        try:
-            rows = conn.execute("SELECT * FROM templates ORDER BY is_builtin DESC, name ASC").fetchall()
-            return [dict(r, is_builtin=bool(r["is_builtin"])) for r in rows]
-        finally:
-            conn.close()
+        rows = conn.execute("SELECT * FROM templates ORDER BY is_builtin DESC, name ASC").fetchall()
+        return [dict(r, is_builtin=bool(r["is_builtin"])) for r in rows]
 
 
 def create_template(name: str, prompt: str) -> dict[str, Any]:
@@ -370,43 +408,34 @@ def create_template(name: str, prompt: str) -> dict[str, Any]:
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
-                (tid, name.strip(), prompt, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
+            (tid, name.strip(), prompt, now),
+        )
+        conn.commit()
     return {"id": tid, "name": name.strip(), "prompt": prompt, "is_builtin": False, "created_at": now}
 
 
 def delete_template(tid: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("DELETE FROM templates WHERE id = ? AND is_builtin = 0", (tid,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("DELETE FROM templates WHERE id = ? AND is_builtin = 0", (tid,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 # ------------------------------------------------------------------ Artifacts
 def list_artifacts(conversation_id: str | None = None) -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
-        try:
-            if conversation_id:
-                rows = conn.execute(
-                    "SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at DESC",
-                    (conversation_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100").fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        if conversation_id:
+            rows = conn.execute(
+                "SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at DESC",
+                (conversation_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100").fetchall()
+        return [dict(r) for r in rows]
 
 
 def create_artifact(conversation_id: str, *, title: str, content: str, kind: str = "markdown") -> dict[str, Any]:
@@ -414,26 +443,20 @@ def create_artifact(conversation_id: str, *, title: str, content: str, kind: str
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                "INSERT INTO artifacts (id, conversation_id, title, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (aid, conversation_id, title.strip() or "Untitled artifact", kind, content, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            "INSERT INTO artifacts (id, conversation_id, title, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (aid, conversation_id, title.strip() or "Untitled artifact", kind, content, now),
+        )
+        conn.commit()
     return {"id": aid, "conversation_id": conversation_id, "title": title.strip() or "Untitled artifact", "kind": kind, "content": content, "created_at": now}
 
 
 def delete_artifact(aid: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (aid,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (aid,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 # ------------------------------------------------------------------ Conversations & Messages
@@ -459,24 +482,21 @@ def create_conversation(
     mcp_json = json.dumps(mcp_servers or [])
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                """
-                INSERT INTO conversations (
-                    id, title, workspace, proxy_mode, backend, model, persona_id,
-                    lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
-                    mcp_servers_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    cid, title, workspace, proxy_mode, backend, model, persona_id,
-                    int(lightweight), int(allow_all_tools), int(allow_outside_reads), int(review_file_edits),
-                    mcp_json, now, now,
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, workspace, proxy_mode, backend, model, persona_id,
+                lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
+                mcp_servers_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid, title, workspace, proxy_mode, backend, model, persona_id,
+                int(lightweight), int(allow_all_tools), int(allow_outside_reads), int(review_file_edits),
+                mcp_json, now, now,
+            ),
+        )
+        conn.commit()
     return get_conversation(cid)  # type: ignore[return-value]
 
 
@@ -484,42 +504,36 @@ def list_conversations(query: str = "") -> list[dict[str, Any]]:
     q = query.strip().lower()
     with _LOCK:
         conn = _connect()
-        try:
-            if not q:
-                rows = conn.execute(
-                    """
-                    SELECT c.*,
-                           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
-                    FROM conversations c
-                    ORDER BY c.pinned DESC, c.updated_at DESC
-                    """
-                ).fetchall()
-            else:
-                like = f"%{q}%"
-                rows = conn.execute(
-                    """
-                    SELECT DISTINCT c.*,
-                           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
-                    FROM conversations c
-                    LEFT JOIN messages m ON m.conversation_id = c.id
-                    WHERE LOWER(c.title) LIKE ? OR LOWER(c.workspace) LIKE ? OR LOWER(m.content) LIKE ?
-                    ORDER BY c.pinned DESC, c.updated_at DESC
-                    """,
-                    (like, like, like),
-                ).fetchall()
-            return [_row_to_conv(r) for r in rows]
-        finally:
-            conn.close()
+        if not q:
+            rows = conn.execute(
+                """
+                SELECT c.*,
+                       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                ORDER BY c.pinned DESC, c.updated_at DESC
+                """
+            ).fetchall()
+        else:
+            like = f"%{q}%"
+            rows = conn.execute(
+                """
+                SELECT DISTINCT c.*,
+                       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                LEFT JOIN messages m ON m.conversation_id = c.id
+                WHERE LOWER(c.title) LIKE ? OR LOWER(c.workspace) LIKE ? OR LOWER(m.content) LIKE ?
+                ORDER BY c.pinned DESC, c.updated_at DESC
+                """,
+                (like, like, like),
+            ).fetchall()
+        return [_row_to_conv(r) for r in rows]
 
 
 def get_conversation(cid: str) -> dict[str, Any] | None:
     with _LOCK:
         conn = _connect()
-        try:
-            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
-            return _row_to_conv(row) if row else None
-        finally:
-            conn.close()
+        row = conn.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
+        return _row_to_conv(row) if row else None
 
 
 def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
@@ -545,23 +559,17 @@ def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
     vals = list(updates.values()) + [cid]
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(f"UPDATE conversations SET {set_clause} WHERE id = ?", vals)
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(f"UPDATE conversations SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
     return get_conversation(cid)
 
 
 def delete_conversation(cid: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def add_message(
@@ -582,15 +590,12 @@ def add_message(
     usage_json = json.dumps(usage or {}, ensure_ascii=False)
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (mid, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, now),
-            )
-            conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (mid, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, now),
+        )
+        conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
+        conn.commit()
     return {
         "id": mid, "conversation_id": conversation_id, "role": role,
         "content": content, "thoughts": thoughts, "tools": tools or [],
@@ -627,43 +632,37 @@ def update_message(
     vals = list(updates.values()) + [mid]
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(f"UPDATE messages SET {set_clause} WHERE id = ?", vals)
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(f"UPDATE messages SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
 
 
 def get_messages(conversation_id: str) -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
-                (conversation_id,),
-            ).fetchall()
-            out = []
-            for r in rows:
-                try:
-                    tools = json.loads(r["tools_json"] or "[]")
-                except ValueError:
-                    tools = []
-                try:
-                    usage = json.loads(r["usage_json"] or "{}")
-                except ValueError:
-                    usage = {}
-                try:
-                    segments = json.loads(r["segments_json"] or "[]")
-                except (ValueError, KeyError, IndexError):
-                    segments = []
-                out.append({
-                    "id": r["id"], "conversation_id": r["conversation_id"], "role": r["role"],
-                    "content": r["content"], "thoughts": r["thoughts"], "tools": tools,
-                    "segments": segments, "usage": usage, "status": r["status"], "created_at": r["created_at"],
-                })
-            return out
-        finally:
-            conn.close()
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+            (conversation_id,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            try:
+                tools = json.loads(r["tools_json"] or "[]")
+            except ValueError:
+                tools = []
+            try:
+                usage = json.loads(r["usage_json"] or "{}")
+            except ValueError:
+                usage = {}
+            try:
+                segments = json.loads(r["segments_json"] or "[]")
+            except (ValueError, KeyError, IndexError):
+                segments = []
+            out.append({
+                "id": r["id"], "conversation_id": r["conversation_id"], "role": r["role"],
+                "content": r["content"], "thoughts": r["thoughts"], "tools": tools,
+                "segments": segments, "usage": usage, "status": r["status"], "created_at": r["created_at"],
+            })
+        return out
 
 
 def get_messages_page(
@@ -673,17 +672,50 @@ def get_messages_page(
     before_id: str | None = None,
     max_tool_preview: int = 3000,
 ) -> dict[str, Any]:
-    """Return a paginated slice of messages (newest N or N before before_id) with large tool outputs truncated for fast transfer."""
-    all_msgs = get_messages(conversation_id)
-    total = len(all_msgs)
-    end_idx = total
-    if before_id:
-        for i, m in enumerate(all_msgs):
-            if m["id"] == before_id:
-                end_idx = i
-                break
-    start_idx = max(0, end_idx - max(1, limit)) if limit > 0 else 0
-    sliced = all_msgs[start_idx:end_idx]
+    """Return a paginated slice of messages (newest N or N before before_id).
+
+    Pagination happens in SQL (indexed on conversation_id+created_at) so a
+    500-message conversation never deserializes 500 JSON blobs to serve 25 —
+    this is the chat-load critical path and must stay instant.
+    """
+    with _LOCK:
+        conn = _connect()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()[0]
+        end_created: float | None = None
+        if before_id:
+            row = conn.execute("SELECT created_at FROM messages WHERE id = ?", (before_id,)).fetchone()
+            if row:
+                end_created = row["created_at"]
+        page_limit = max(1, limit) if limit > 0 else total or 1
+        if end_created is not None:
+            rows = conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE conversation_id = ? AND created_at < ?
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (conversation_id, end_created, page_limit),
+            ).fetchall()
+            older = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND created_at < ?",
+                (conversation_id, end_created),
+            ).fetchone()[0]
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE conversation_id = ?
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (conversation_id, page_limit),
+            ).fetchall()
+        sliced = [_row_to_msg(r) for r in reversed(rows)]
+        if end_created is not None:
+            older = max(0, older - len(sliced))
+        else:
+            older = total - len(sliced)
 
     if max_tool_preview > 0:
         for m in sliced:
@@ -697,28 +729,45 @@ def get_messages_page(
     return {
         "messages": sliced,
         "total_messages": total,
-        "has_more": start_idx > 0,
+        "has_more": max(0, older) > 0,
         "oldest_id": sliced[0]["id"] if sliced else None,
+    }
+
+
+def _row_to_msg(r: sqlite3.Row) -> dict[str, Any]:
+    try:
+        tools = json.loads(r["tools_json"] or "[]")
+    except ValueError:
+        tools = []
+    try:
+        usage = json.loads(r["usage_json"] or "{}")
+    except ValueError:
+        usage = {}
+    try:
+        segments = json.loads(r["segments_json"] or "[]")
+    except (ValueError, KeyError, IndexError):
+        segments = []
+    return {
+        "id": r["id"], "conversation_id": r["conversation_id"], "role": r["role"],
+        "content": r["content"], "thoughts": r["thoughts"], "tools": tools,
+        "segments": segments, "usage": usage, "status": r["status"], "created_at": r["created_at"],
     }
 
 
 def get_tool_output(message_id: str, tool_id: str) -> dict[str, Any] | None:
     with _LOCK:
         conn = _connect()
-        try:
-            row = conn.execute("SELECT tools_json FROM messages WHERE id = ?", (message_id,)).fetchone()
-            if not row:
-                return None
-            try:
-                tools = json.loads(row["tools_json"] or "[]")
-            except ValueError:
-                return None
-            for t in tools:
-                if str(t.get("id") or "") == tool_id:
-                    return t
+        row = conn.execute("SELECT tools_json FROM messages WHERE id = ?", (message_id,)).fetchone()
+        if not row:
             return None
-        finally:
-            conn.close()
+        try:
+            tools = json.loads(row["tools_json"] or "[]")
+        except ValueError:
+            return None
+        for t in tools:
+            if str(t.get("id") or "") == tool_id:
+                return t
+        return None
 
 
 def fork_conversation(cid: str, up_to_message_id: str | None = None) -> dict[str, Any] | None:
@@ -766,12 +815,9 @@ def delete_last_turn(cid: str) -> str | None:
     if to_delete:
         with _LOCK:
             conn = _connect()
-            try:
-                for mid in to_delete:
-                    conn.execute("DELETE FROM messages WHERE id = ?", (mid,))
-                conn.commit()
-            finally:
-                conn.close()
+            for mid in to_delete:
+                conn.execute("DELETE FROM messages WHERE id = ?", (mid,))
+            conn.commit()
     return prompt
 
 
@@ -796,86 +842,65 @@ def add_passkey(*, cred_id: str, username: str, name: str, public_key: str, sign
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                "INSERT OR REPLACE INTO passkeys (id, username, name, public_key, sign_count, transports_json, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                (cred_id, username, name.strip() or "Passkey", public_key, int(sign_count), json.dumps(transports or []), now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            "INSERT OR REPLACE INTO passkeys (id, username, name, public_key, sign_count, transports_json, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+            (cred_id, username, name.strip() or "Passkey", public_key, int(sign_count), json.dumps(transports or []), now),
+        )
+        conn.commit()
     return get_passkey(cred_id)  # type: ignore[return-value]
 
 
 def get_passkey(cred_id: str) -> dict[str, Any] | None:
     with _LOCK:
         conn = _connect()
-        try:
-            row = conn.execute("SELECT * FROM passkeys WHERE id = ?", (cred_id,)).fetchone()
-            if not row:
-                return None
-            d = dict(row)
-            d["transports"] = json.loads(d.pop("transports_json", "[]") or "[]")
-            return d
-        finally:
-            conn.close()
+        row = conn.execute("SELECT * FROM passkeys WHERE id = ?", (cred_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["transports"] = json.loads(d.pop("transports_json", "[]") or "[]")
+        return d
 
 
 def list_passkeys(username: str) -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
-        try:
-            rows = conn.execute("SELECT * FROM passkeys WHERE username = ? ORDER BY created_at DESC", (username,)).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["transports"] = json.loads(d.pop("transports_json", "[]") or "[]")
-                out.append(d)
-            return out
-        finally:
-            conn.close()
+        rows = conn.execute("SELECT * FROM passkeys WHERE username = ? ORDER BY created_at DESC", (username,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["transports"] = json.loads(d.pop("transports_json", "[]") or "[]")
+            out.append(d)
+        return out
 
 
 def update_passkey_usage(cred_id: str, sign_count: int) -> None:
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", (int(sign_count), time.time(), cred_id))
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", (int(sign_count), time.time(), cred_id))
+        conn.commit()
 
 
 def delete_passkey(cred_id: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("DELETE FROM passkeys WHERE id = ?", (cred_id,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("DELETE FROM passkeys WHERE id = ?", (cred_id,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 # ------------------------------------------------------------------ Scheduled Agent Jobs
 def list_schedules() -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
-        try:
-            rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
-            return [dict(r, enabled=bool(r["enabled"])) for r in rows]
-        finally:
-            conn.close()
+        rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
+        return [dict(r, enabled=bool(r["enabled"])) for r in rows]
 
 
 def get_schedule(sid: str) -> dict[str, Any] | None:
     with _LOCK:
         conn = _connect()
-        try:
-            row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sid,)).fetchone()
-            return dict(row, enabled=bool(row["enabled"])) if row else None
-        finally:
-            conn.close()
+        row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sid,)).fetchone()
+        return dict(row, enabled=bool(row["enabled"])) if row else None
 
 
 def create_schedule(
@@ -896,18 +921,15 @@ def create_schedule(
     now = time.time()
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(
-                """
-                INSERT INTO schedules (
-                    id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (sid, name.strip(), cron_expr.strip(), prompt, workspace, backend, persona_id, int(enabled), next_run_at, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            """
+            INSERT INTO schedules (
+                id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sid, name.strip(), cron_expr.strip(), prompt, workspace, backend, persona_id, int(enabled), next_run_at, now),
+        )
+        conn.commit()
     return get_schedule(sid)  # type: ignore[return-value]
 
 
@@ -920,23 +942,17 @@ def update_schedule(sid: str, **fields: Any) -> dict[str, Any] | None:
     vals = list(updates.values()) + [sid]
     with _LOCK:
         conn = _connect()
-        try:
-            conn.execute(f"UPDATE schedules SET {set_clause} WHERE id = ?", vals)
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(f"UPDATE schedules SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
     return get_schedule(sid)
 
 
 def delete_schedule(sid: str) -> bool:
     with _LOCK:
         conn = _connect()
-        try:
-            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sid,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+        cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sid,))
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def backup_sqlite_to_file(dest_path: Path) -> None:

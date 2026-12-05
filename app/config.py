@@ -194,6 +194,32 @@ def _rewrite_loopback_for_docker(url: str) -> str:
     return url
 
 
+_CFG_CACHE: dict[str, Any] | None = None
+_CFG_CACHE_TS: float = 0.0
+_CFG_CACHE_TTL = 2.0  # seconds — short enough that UI edits are instantly visible
+
+
+def load_config_cached() -> dict[str, Any]:
+    """TTL-cached load_config for hot paths (turn start, status, proxy).
+
+    Returns a deep copy so callers can mutate freely; the cache itself is only
+    refreshed every _CFG_CACHE_TTL seconds or after invalidate_config_cache().
+    """
+    global _CFG_CACHE, _CFG_CACHE_TS
+    import time as _time
+
+    now = _time.monotonic()
+    if _CFG_CACHE is None or (now - _CFG_CACHE_TS) > _CFG_CACHE_TTL:
+        _CFG_CACHE = load_config()
+        _CFG_CACHE_TS = now
+    return copy.deepcopy(_CFG_CACHE)
+
+
+def invalidate_config_cache() -> None:
+    global _CFG_CACHE_TS
+    _CFG_CACHE_TS = 0.0
+
+
 def load_config() -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg_path_str = os.environ.get("AGY_LOCAL_CONFIG", "").strip()
