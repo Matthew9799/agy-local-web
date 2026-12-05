@@ -540,3 +540,55 @@ async def test_turn_generation_stale_streams_and_context_usage(monkeypatch, tmp_
     monkeypatch.setattr(agent_manager.strata, "get_live_context", _dead_live)
     u = await mgr.context_usage(cid)
     assert u["source"] == "message" and u["prompt_tokens"] == 42
+
+
+def test_conv_flags_cached_and_mcp_scan_throttle(monkeypatch):
+    """Per-tool-call conv flag reads must be cached (TTL), and the MCP
+    directory scan must be throttled — not kicked off on every file edit."""
+    agent_manager._CONV_FLAGS_CACHE.clear()
+    agent_manager._MCP_SCAN_LAST_TS = 0.0
+
+    calls = {"n": 0}
+    real_get = db.get_conversation
+
+    def counting_get(cid):
+        calls["n"] += 1
+        return real_get(cid)
+
+    monkeypatch.setattr(db, "get_conversation", counting_get)
+    conv = db.create_conversation(title="flags", workspace=str(Path.cwd()))
+    f1 = agent_manager._conv_flags_cached(conv["id"])
+    f2 = agent_manager._conv_flags_cached(conv["id"])
+    f3 = agent_manager._conv_flags_cached(conv["id"])
+    assert f1 and f2 == f1
+    assert calls["n"] == 1, f"conv flags must be cached; got {calls['n']} SQLite reads"
+
+    # TTL expiry forces a refresh
+    agent_manager._CONV_FLAGS_CACHE[conv["id"]] = (0.0, f1)  # stale timestamp
+    agent_manager._conv_flags_cached(conv["id"])
+    assert calls["n"] == 2
+
+    # MCP scan throttle: first call schedules, immediate second is a no-op
+    scheduled: list = []
+    monkeypatch.setattr(agent_manager.asyncio, "create_task", lambda coro: scheduled.append(coro) or None)
+    monkeypatch.setattr(agent_manager.asyncio, "to_thread", lambda fn, *a: ("thread", fn))
+    agent_manager._maybe_trigger_mcp_scan()
+    assert len(scheduled) == 1
+    agent_manager._maybe_trigger_mcp_scan()  # within cooldown
+    assert len(scheduled) == 1, "MCP scan must be throttled within the cooldown window"
+    # After the cooldown it fires again
+    agent_manager._MCP_SCAN_LAST_TS = 0.0
+    agent_manager._maybe_trigger_mcp_scan()
+    assert len(scheduled) == 2
+    # cleanup pending coroutines
+    for c in scheduled:
+        c.close()
+
+
+def test_resume_budget_capped_for_cold_sessions():
+    """Cold-session hydration must not re-feed the full 80k+ transcript —
+    the budget is capped to 25% of the compaction limit (<= 24k tokens)."""
+    import inspect
+    src = inspect.getsource(agent_manager._get_or_create_session)
+    assert "min(24000" in src or "* 0.25" in src, "resume budget must be capped, not 0.85"
+    assert "0.85" not in src, "old 85% resume budget regressed back in"

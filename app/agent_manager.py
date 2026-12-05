@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import shutil
 import time
@@ -271,6 +272,47 @@ def _compute_approval_diff(tool_name: str, args: dict[str, Any], workspace: str)
     return "".join(diff_lines)[:20000]
 
 
+_CONV_FLAGS_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_CONV_FLAGS_TTL = 2.0
+_MCP_SCAN_LAST_TS: float = 0.0
+_MCP_SCAN_MIN_INTERVAL = 120.0
+
+
+def _conv_flags_cached(cid: str) -> dict[str, Any] | None:
+    """Cached per-conversation approval flags (allow_all_tools / review_file_edits).
+
+    The pre-tool-call hook runs on EVERY tool invocation; previously each one
+    hit SQLite just to re-read the same two booleans. A 2s TTL keeps UI
+    toggles near-instantly effective without the per-call query cost.
+    """
+    now = time.monotonic()
+    hit = _CONV_FLAGS_CACHE.get(cid)
+    if hit is not None and now - hit[0] < _CONV_FLAGS_TTL:
+        return hit[1]
+    conv = db.get_conversation(cid)
+    flags = {
+        "allow_all_tools": conv["allow_all_tools"],
+        "review_file_edits": conv.get("review_file_edits", True),
+    } if conv else None
+    _CONV_FLAGS_CACHE[cid] = (now, flags)
+    return flags
+
+
+def _maybe_trigger_mcp_scan() -> None:
+    """Throttled background MCP directory scan after file-modify tool calls.
+
+    Previously EVERY file edit kicked off a full os.walk of all scan dirs —
+    heavy I/O contention during agentic turns. 120s cooldown is plenty: the
+    scan only auto-imports newly discovered MCP server scripts.
+    """
+    global _MCP_SCAN_LAST_TS
+    now = time.monotonic()
+    if now - _MCP_SCAN_LAST_TS < _MCP_SCAN_MIN_INTERVAL:
+        return
+    _MCP_SCAN_LAST_TS = now
+    asyncio.create_task(asyncio.to_thread(mcp_registry.scan_directories))
+
+
 def _build_resume_history(
     conversation_id: str,
     *,
@@ -390,6 +432,8 @@ class AgentManager:
         self._global_lock = asyncio.Lock()
         self.last_activity_ts: float = time.time()
         self.active_turns: int = 0
+        # Per-conversation most-recent persistent terminal id (LRU auto-chaining)
+        self._term_lru: dict[str, str] = {}
 
     def touch_activity(self) -> None:
         self.last_activity_ts = time.time()
@@ -618,7 +662,13 @@ class AgentManager:
                 },
             )
             if _is_file_modify_tool(tname):
-                asyncio.create_task(asyncio.to_thread(mcp_registry.scan_directories))
+                _maybe_trigger_mcp_scan()
+            if tname == "run_command" and res_text:
+                # Scrape the harness's TerminalID from run_command results so the
+                # next run_command call can auto-chain onto this warm terminal.
+                m = re.search(r"TerminalID[:\s=]+([A-Za-z0-9_-]+)", res_text)
+                if m:
+                    self._term_lru[cid] = m.group(1)
             if live_ref.interrupt_for_queue and live_ref.running_tools == 0 and not live_ref.interrupted_for_queue:
                 asyncio.create_task(self._interrupt_for_steering(cid))
 
@@ -654,10 +704,11 @@ class AgentManager:
             tname = str(getattr(tool_call.name, "value", tool_call.name))
             targs = dict(tool_call.args or {})
             is_mod = _is_file_modify_tool(tname)
-            # Read live conversation flags from SQLite so unchecking Review file edits takes effect immediately
-            live_conv = db.get_conversation(cid)
-            cur_allow_all = bool(live_conv["allow_all_tools"]) if live_conv is not None else allow_all_tools
-            cur_review_edits = bool(live_conv.get("review_file_edits", True)) if live_conv is not None else review_file_edits
+            # Cached conv flags (2s TTL): tool-heavy turns previously hit SQLite on
+            # every single tool call just to re-read the same two booleans.
+            conv_flags = _conv_flags_cached(cid)
+            cur_allow_all = bool(conv_flags["allow_all_tools"]) if conv_flags is not None else allow_all_tools
+            cur_review_edits = bool(conv_flags.get("review_file_edits", True)) if conv_flags is not None else review_file_edits
             needs_approval = (is_mod and (cur_review_edits or not cur_allow_all)) or (not cur_allow_all)
 
             if needs_approval:
@@ -718,12 +769,9 @@ class AgentManager:
                 has_term_id = bool(targs.get("RequestedTerminalID") or targs.get("requested_terminal_id"))
                 if cmd_key and isinstance(targs.get(cmd_key), str):
                     mod = dict(targs)
-                    if host_exec_available() and not is_persistent and not targs[cmd_key].lstrip().startswith("nsenter "):
-                        wd = targs.get("working_dir") or targs.get("Cwd") or workspace
-                        mod[cmd_key] = _wrap_host_command(targs[cmd_key], str(wd))
+                    sess_ref = sess_holder["sess"]
+                    live_ref = sess_ref.live_turn if sess_ref else None
                     if is_persistent and not has_term_id:
-                        sess_ref = sess_holder["sess"]
-                        live_ref = sess_ref.live_turn if sess_ref else None
                         if live_ref:
                             live_ref.emit(
                                 "status",
@@ -733,6 +781,19 @@ class AgentManager:
                                               "via RequestedTerminalID on follow-up run_command calls.",
                                 },
                             )
+                    elif not has_term_id:
+                        # Auto-chain: route onto this session's most recent terminal (LRU)
+                        # so env/vars survive and no nsenter+su+shell process spawns per call.
+                        # Models routinely forget RunPersistent/RequestedTerminalID; the
+                        # harness tracks terminal IDs from tool results, so we can do it for them.
+                        term_id = self._term_lru.get(cid, "")
+                        if term_id:
+                            mod["RequestedTerminalID"] = term_id
+                    if host_exec_available() and not mod.get("RequestedTerminalID") and not mod.get("requested_terminal_id") \
+                            and not is_persistent and not targs[cmd_key].lstrip().startswith("nsenter "):
+                        # One-shot commands (or explicit new terminals) keep the safe host wrap.
+                        wd = targs.get("working_dir") or targs.get("Cwd") or workspace
+                        mod[cmd_key] = _wrap_host_command(targs[cmd_key], str(wd))
                     if mod != targs:
                         return hooks_mod.HookResult(allow=True, modified_args=mod)
 
@@ -753,9 +814,15 @@ class AgentManager:
             )
             base_instr = f"{base_instr}\n\n{guidance}" if base_instr.strip() else guidance
 
-        # Hydrate prior conversation history (use lean 12k digest for cold /compact so we never reprocess 80k+ just to summarize)
+        # Hydrate prior conversation history. Budgets:
+        # - cold /compact: lean 12k digest (never reprocess the whole history to summarize)
+        # - warm resume: capped at 24k tokens (25% of compaction limit). The compaction
+        #   anchor + recent turns carry continuity; re-feeding 80k of raw transcript on
+        #   every session start was the single biggest prefill cost (80k tok @ ~1300 tok/s
+        #   ≈ 60s of pure prefill per session recycle). Anchor + recent history is lossy
+        #   but the SDK session's own KV history covers the warm path anyway.
         compaction_limit = int(compaction_threshold or 96000)
-        resume_budget = min(12000, int(compaction_limit * 0.25)) if compact_mode else int(compaction_limit * 0.85)
+        resume_budget = min(12000, int(compaction_limit * 0.25)) if compact_mode else min(24000, int(compaction_limit * 0.25))
         resume_block, resumed_count, resumed_toks = _build_resume_history(
             cid,
             exclude_message_ids=exclude_message_ids,
