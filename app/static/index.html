@@ -171,6 +171,7 @@
         <div class="topbar-actions">
           <select id="profile-switcher" class="input-select profile-switcher hidden" title="Quick-switch saved LLM connection profile"></select>
           <button id="btn-cmd-palette" class="btn btn-ghost btn-sm desktop-only" title="Command Palette (Ctrl+K)">⌘K</button>
+          <button id="btn-subagents-launch" class="btn btn-ghost btn-sm hidden" title="Launch a parallel subagent for this conversation">⚡<span class="desktop-only"> Subagent</span></button>
           <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
           <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
           <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
@@ -414,6 +415,7 @@
       <div class="settings-tabs">
         <button class="settings-tab active" data-stab="conn" type="button">🔌 LLM Connection</button>
         <button class="settings-tab" data-stab="mcp" type="button">🧩 MCP Servers</button>
+        <button class="settings-tab" data-stab="subagents" type="button">⚡ Subagents</button>
         <button class="settings-tab" data-stab="security" type="button">🔒 Security</button>
         <button class="settings-tab" data-stab="general" type="button">✨ Personas &amp; Backup</button>
       </div>
@@ -635,6 +637,47 @@
           </section>
         </div>
 
+        <!-- TAB: Parallel Subagents -->
+        <div id="stab-subagents" class="settings-pane hidden">
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>⚡ Parallel Subagents</h4>
+              <span id="subagents-badge" class="badge">Disabled</span>
+            </div>
+            <p class="muted small">
+              Let the agent launch background sub-conversations that work scoped prompts in parallel while the main
+              chat keeps going — ideal when the inference engine runs with multiple slots. Each subagent gets a clean
+              context (no parent transcript), inherits workspace/model/MCP settings, and reports back here with a push
+              notification when done.
+            </p>
+            <div class="stack-sm">
+              <label class="toggle-item">
+                <input id="subagents-enabled" type="checkbox" />
+                <span>Enable parallel subagents</span>
+              </label>
+              <div class="field-group">
+                <label class="field-label" for="subagents-max-parallel">Max parallel subagents</label>
+                <input id="subagents-max-parallel" class="input-text mono" type="number" value="2" min="1" max="8" />
+                <p class="muted tiny">Match this to your engine's <code>--parallel</code> slot count (e.g. 2).</p>
+              </div>
+              <div class="inline-row">
+                <button id="btn-subagents-save" type="button" class="btn btn-primary btn-sm">Save Subagent Settings</button>
+                <span id="subagents-save-status" class="muted tiny"></span>
+              </div>
+            </div>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Active &amp; Recent Runs</h4>
+              <button id="btn-subagents-refresh" type="button" class="btn btn-ghost btn-sm">↻ Refresh</button>
+            </div>
+            <div id="subagents-runs-list" class="sessions-list">
+              <p class="muted small">No subagent runs yet.</p>
+            </div>
+          </section>
+        </div>
+
         <!-- TAB 3: Security -->
         <div id="stab-security" class="settings-pane hidden">
           <!-- Passkeys (Face ID / Touch ID) -->
@@ -744,6 +787,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=30" defer></script>
+  <script src="/static/app.js?v=31" defer></script>
 </body>
 </html>

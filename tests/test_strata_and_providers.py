@@ -81,6 +81,8 @@ async def test_strata_http_wol_status_load_unload_and_proxy(monkeypatch: pytest.
             return 200, [{"id": 0, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 45123}], ""
         return 0, None, "unreachable"
 
+    from app import cache as _strata_cache
+    _strata_cache.cache_delete("strata_live_ctx|")
     with patch("app.strata.http_json", side_effect=_fake_http):
         live = await strata.get_live_context(_sample_cfg())
         assert live == {"context_native": 262144, "context_used": 45123, "cache_n": 44000, "prompt_n": 1123, "completion_tokens": 77}
@@ -91,11 +93,13 @@ async def test_strata_http_wol_status_load_unload_and_proxy(monkeypatch: pytest.
             return 500, None, "err"
         return 200, [{"n_ctx": 65536, "n_prompt_tokens": 0}], ""
 
+    _strata_cache.cache_delete("strata_live_ctx|")
     with patch("app.strata.http_json", side_effect=_slots_only):
         live = await strata.get_live_context(_sample_cfg())
         assert live["context_native"] == 65536 and live["context_used"] is None
 
     # get_live_context: engine unreachable -> all None, no raise
+    _strata_cache.cache_delete("strata_live_ctx|")
     with patch("app.strata.http_json", new_callable=AsyncMock, return_value=(0, None, "down")):
         live = await strata.get_live_context(_sample_cfg())
         assert live["context_used"] is None and live["context_native"] is None

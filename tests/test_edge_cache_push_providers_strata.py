@@ -329,3 +329,55 @@ async def test_resolve_proxy_url_all_modes(monkeypatch):
     with pytest.raises(RuntimeError):
         await strata.resolve_proxy_url(cfg)
     assert await strata.resolve_proxy_url(cfg, "direct") == ("http://10.0.0.5:9100/v1", "direct")
+
+
+@pytest.mark.asyncio
+async def test_probe_caches_hit_and_wol_clears(monkeypatch):
+    """Cached strata probes must serve repeats from cache and WOL must clear."""
+    from app import cache as _cache
+
+    _cache.cache_delete("strata_probe:")
+    _cache.cache_delete("strata_live_ctx|")
+    cfg = _cfg()
+    calls = {"full": 0, "loaded": 0, "proxy": 0, "live": 0}
+
+    async def fake_full(c):
+        calls["full"] += 1
+        return {"desktop_reachable": True, "loaded": True, "model": "q", "context_native": 32768}
+
+    async def fake_loaded(c):
+        calls["loaded"] += 1
+        return {"loaded": True, "model": "q"}
+
+    async def fake_proxy(c, preferred_mode=None):
+        calls["proxy"] += 1
+        return ("http://10.0.0.5:9100/v1", "direct")
+
+    async def fake_http(url, **kw):
+        calls["live"] += 1
+        if url.endswith("/v1/status"):
+            return (200, {"context": {"native": 32768}, "last_timings": {"cache_n": 10}}, "")
+        return (200, [{"n_prompt_tokens": 123, "n_ctx": 32768}], "")
+
+    monkeypatch.setattr(strata, "get_full_status", fake_full)
+    monkeypatch.setattr(strata, "ensure_loaded", fake_loaded)
+    monkeypatch.setattr(strata, "resolve_proxy_url", fake_proxy)
+    monkeypatch.setattr(strata, "http_json", fake_http)
+    monkeypatch.setattr(strata.asyncio, "to_thread", lambda fn, *a, **kw: asyncio.sleep(0, result=fn(*a, **kw)))
+
+    for _ in range(3):
+        assert (await strata.get_full_status_cached(cfg))["model"] == "q"
+        assert (await strata.ensure_loaded_cached(cfg))["model"] == "q"
+        assert (await strata.resolve_proxy_url_cached(cfg))[1] == "direct"
+    assert calls == {"full": 1, "loaded": 1, "proxy": 1, "live": 0}
+
+    live1 = await strata.get_live_context(cfg)
+    live2 = await strata.get_live_context(cfg)
+    assert live1["context_used"] == 123 and live2["context_used"] == 123
+    assert calls["live"] == 2  # one probe + one cached (2 http calls first time)
+
+    # WOL clears probe caches -> next cached call re-probes
+    monkeypatch.setattr(strata, "send_wol_sync", lambda mac, bc: {"sent_to": [], "errors": []})
+    await strata.send_wol(cfg)
+    await strata.get_full_status_cached(cfg)
+    assert calls["full"] == 2

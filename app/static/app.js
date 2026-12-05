@@ -2923,6 +2923,112 @@
   function openPalette() { $("cmd-palette").classList.remove("hidden"); $("palette-input").value = ""; renderPalette(""); $("palette-input").focus(); }
   function closePalette() { $("cmd-palette").classList.add("hidden"); }
 
+  // ------------------------------------------------------------------ Parallel Subagents
+  let _subagentsPollTimer = null;
+
+  async function loadSubagentSettings() {
+    try {
+      const s = await api("/api/subagents/settings");
+      $("subagents-enabled").checked = Boolean(s.enabled);
+      $("subagents-max-parallel").value = String(s.max_parallel ?? 2);
+      const badge = $("subagents-badge");
+      badge.textContent = s.enabled ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled";
+      badge.className = `badge ${s.enabled ? "badge-indigo" : ""}`;
+      await loadSubagentRuns();
+    } catch (e) {
+      showToast(`Subagent settings failed: ${e.message}`);
+    }
+  }
+
+  async function loadSubagentRuns() {
+    const listEl = $("subagents-runs-list");
+    if (!listEl) return;
+    try {
+      const { runs } = await api("/api/subagents");
+      if (!runs.length) {
+        listEl.innerHTML = `<p class="muted small">No subagent runs yet.</p>`;
+        return;
+      }
+      listEl.innerHTML = runs.map((r) => {
+        const statusCls = r.status === "running" ? "badge-indigo" : r.status === "done" ? "badge-green" : "";
+        const statusIcon = r.status === "running" ? "⏳" : r.status === "done" ? "✅" : r.status === "cancelled" ? "🚫" : "❌";
+        const ts = new Date((r.created_at || 0) * 1000).toLocaleString();
+        const preview = (r.result || r.error || r.prompt || "").slice(0, 140);
+        const cancelBtn = r.status === "running"
+          ? `<button class="btn btn-ghost btn-sm" data-subagent-cancel="${escapeHtml(r.id)}">Cancel</button>` : "";
+        const openBtn = r.child_conversation_id
+          ? `<button class="btn btn-ghost btn-sm" data-subagent-open="${escapeHtml(r.child_conversation_id)}">Open</button>` : "";
+        return `<div class="session-item">
+          <div class="session-item-main">
+            <div class="session-item-title">${statusIcon} ${escapeHtml(r.title || "Subagent")}</div>
+            <div class="muted tiny">${escapeHtml(preview)} · ${escapeHtml(ts)}</div>
+          </div>
+          <div class="inline-row" style="gap:6px;">
+            <span class="badge ${statusCls}">${escapeHtml(r.status)}</span>${openBtn}${cancelBtn}
+          </div>
+        </div>`;
+      }).join("");
+      listEl.querySelectorAll("[data-subagent-cancel]").forEach((b) => b.addEventListener("click", async () => {
+        try { await api(`/api/subagents/${b.dataset.subagentCancel}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); await loadSubagentRuns(); }
+        catch (e) { showToast(`Cancel failed: ${e.message}`); }
+      }));
+      listEl.querySelectorAll("[data-subagent-open]").forEach((b) => b.addEventListener("click", () => {
+        $("security-modal").classList.add("hidden");
+        selectConversation(b.dataset.subagentOpen);
+      }));
+    } catch (e) {
+      listEl.innerHTML = `<p class="muted small">Failed to load runs: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function stopSubagentsPoll() { if (_subagentsPollTimer) { clearInterval(_subagentsPollTimer); _subagentsPollTimer = null; } }
+
+  async function saveSubagentSettings() {
+    const btn = $("btn-subagents-save");
+    const statusEl = $("subagents-save-status");
+    btn.disabled = true;
+    try {
+      const body = {
+        enabled: $("subagents-enabled").checked,
+        max_parallel: Math.max(1, Math.min(8, parseInt($("subagents-max-parallel").value, 10) || 2)),
+      };
+      const res = await api("/api/subagents/settings", { method: "PUT", body: JSON.stringify(body) });
+      statusEl.textContent = "Saved ✓";
+      $("subagents-badge").textContent = res.enabled ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled";
+      $("subagents-badge").className = `badge ${res.enabled ? "badge-indigo" : ""}`;
+      setTimeout(() => { statusEl.textContent = ""; }, 2500);
+    } catch (e) {
+      statusEl.textContent = `Save failed: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function launchSubagentFromChat() {
+    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
+    const prompt = window.prompt("Subagent task (scoped prompt it will work on in parallel):");
+    if (!prompt || !prompt.trim()) return;
+    try {
+      const res = await api(`/api/conversations/${state.activeConvId}/subagents`, { method: "POST", body: JSON.stringify({ prompt: prompt.trim() }) });
+      showToast(`⚡ Subagent launched: ${res.run.title}`);
+    } catch (e) {
+      showToast(`Subagent launch failed: ${e.message}`);
+    }
+  }
+
+  function updateSubagentBadge() {
+    const btn = $("btn-subagents-launch");
+    if (btn) btn.classList.toggle("hidden", !state.subagentsEnabled);
+  }
+
+  async function refreshSubagentsEnabled() {
+    try {
+      const s = await api("/api/subagents/settings");
+      state.subagentsEnabled = Boolean(s.enabled);
+      updateSubagentBadge();
+    } catch { state.subagentsEnabled = false; }
+  }
+
   // ------------------------------------------------------------------ Security & Settings Modal (Tabbed)
   function switchSettingsTab(tabName) {
     document.querySelectorAll(".settings-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tabName));
@@ -3388,10 +3494,14 @@
       btn.addEventListener("click", () => {
         switchSettingsTab(btn.dataset.stab);
         if (btn.dataset.stab === "mcp") loadMcpSettings(true);
+        if (btn.dataset.stab === "subagents") loadSubagentSettings();
       });
     });
     $("mcp-search")?.addEventListener("input", renderMcpTable);
     $("mcp-filter")?.addEventListener("change", renderMcpTable);
+    $("btn-subagents-launch")?.addEventListener("click", launchSubagentFromChat);
+    $("btn-subagents-save")?.addEventListener("click", saveSubagentSettings);
+    $("btn-subagents-refresh")?.addEventListener("click", loadSubagentRuns);
     $("btn-mcp-scan")?.addEventListener("click", () => loadMcpSettings(true));
     $("btn-mcp-add-toggle")?.addEventListener("click", () => $("mcp-add-panel")?.classList.toggle("hidden"));
     $("btn-mcp-add-close")?.addEventListener("click", () => $("mcp-add-panel")?.classList.add("hidden"));
@@ -3674,6 +3784,7 @@
       api("/api/config").catch(() => null),
       api("/api/conversations").catch(() => ({ conversations: [] })),
       lastCid ? api(`/api/conversations/${encodeURIComponent(lastCid)}?limit=25`).catch(() => null) : Promise.resolve(null),
+      refreshSubagentsEnabled(),
     ]);
 
     if (cfgData?.workspaces?.length) state.workspaces = cfgData.workspaces;

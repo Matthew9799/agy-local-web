@@ -583,11 +583,11 @@ class AgentManager:
             model = conv["model"] if conv["model"] and conv["model"] != "auto" else default_gem_model
             base_url, proxy_name = "gemini-api", "gemini-cloud"
         elif active_provider == "strata":
-            base_url, proxy_name = await strata.resolve_proxy_url(cfg, preferred_mode=proxy_mode)
+            base_url, proxy_name = await strata.resolve_proxy_url_cached(cfg, preferred_mode=proxy_mode)
             if proxy_name == "direct" and (up["api_key"] or up["extra_headers"]):
                 base_url = providers.get_internal_proxy_base_url()
                 proxy_name = "direct-auth"
-            st = await strata.ensure_loaded(cfg)
+            st = await strata.ensure_loaded_cached(cfg)
             cfg_model = up["model"] if up["model"] and up["model"] != "auto" else ""
             model = conv["model"] if conv["model"] and conv["model"] != "auto" else (
                 cfg_model or st.get("model") or cfg["strata"].get("fallback_model") or "default"
@@ -916,6 +916,90 @@ class AgentManager:
         """
         return self._turn_gen.get(conversation_id, 0)
 
+    @staticmethod
+    def subagents_enabled() -> bool:
+        return bool(db.get_setting("subagents_enabled", False))
+
+    @staticmethod
+    def subagent_max_parallel() -> int:
+        try:
+            n = int(db.get_setting("subagents_max_parallel", 2) or 2)
+        except (TypeError, ValueError):
+            n = 2
+        return max(1, min(8, n))
+
+    async def launch_subagent(self, parent_cid: str, prompt: str, *, title: str = "") -> dict[str, Any]:
+        """Spawn a background subagent turn in its own child conversation.
+
+        The child conversation inherits the parent's workspace/model/persona
+        settings but starts with clean context (subagents must not pay for
+        the parent's transcript). Runs are tracked in `subagent_runs` and
+        capped at subagents_max_parallel; the parent turn is untouched.
+        """
+        if not self.subagents_enabled():
+            raise RuntimeError("Parallel subagents are disabled (enable them in Settings → ⚡ Subagents)")
+        conv = db.get_conversation(parent_cid)
+        if not conv:
+            raise RuntimeError("Parent conversation not found")
+        active = db.subagent_active_count()
+        cap = self.subagent_max_parallel()
+        if active >= cap:
+            raise RuntimeError(f"Subagent capacity reached ({active}/{cap} running). Cancel one or wait for a slot.")
+        child = db.create_conversation(
+            title=(title.strip()[:100] or f"Subagent: {' '.join(prompt.split())[:56]}"),
+            workspace=conv["workspace"],
+            proxy_mode=conv["proxy_mode"],
+            backend=conv.get("backend", "strata"),
+            model=conv["model"],
+            persona_id=conv.get("persona_id", "default"),
+            lightweight=True,
+            allow_all_tools=bool(conv["allow_all_tools"]),
+            allow_outside_reads=bool(conv.get("allow_outside_reads", True)),
+            review_file_edits=bool(conv.get("review_file_edits", True)),
+            mcp_servers=list(conv.get("mcp_servers") or []),
+        )
+        run = db.subagent_run_create(parent_cid, title=child["title"], prompt=prompt, child_conversation_id=child["id"])
+        try:
+            turn, _ = self.start_or_queue(child["id"], prompt)
+        except Exception as e:
+            db.subagent_run_update(run["id"], status="error", error=str(e))
+            raise
+        asyncio.create_task(self._watch_subagent_run(run["id"], child["id"], turn))
+        return run
+
+    async def _watch_subagent_run(self, rid: str, child_cid: str, turn: LiveTurn) -> None:
+        """Track a subagent turn to completion, persist the result, and notify."""
+        try:
+            await turn.task
+        except asyncio.CancelledError:
+            db.subagent_run_update(rid, status="cancelled", error="Cancelled")
+            return
+        run = db.subagent_run_get(rid)
+        if not run or run["status"] != "running":
+            return
+        msgs = db.get_messages(child_cid)
+        last_text, last_err = "", ""
+        for m in reversed(msgs):
+            if m["role"] != "assistant":
+                continue
+            if m.get("status") == "error":
+                last_err = (m.get("content") or "")[:4000]
+            elif not last_text:
+                last_text = (m.get("content") or "")[:20000]
+            if last_text or last_err:
+                break
+        if last_err and not last_text:
+            db.subagent_run_update(rid, status="error", error=last_err or "Subagent failed")
+            push.fire_and_forget_push("Subagent failed — Antigravity", last_err[:160] or "Subagent run errored", url=f"/?cid={child_cid}", tag=f"subagent-{rid}")
+            return
+        db.subagent_run_update(rid, status="done", result=last_text or "(empty result)")
+        push.fire_and_forget_push(
+            "Subagent finished — Antigravity",
+            (last_text or "Subagent completed")[:160],
+            url=f"/?cid={child_cid}",
+            tag=f"subagent-{rid}",
+        )
+
     async def context_usage(self, conversation_id: str) -> dict[str, Any]:
         """Live context-window usage for the context pill.
 
@@ -1086,7 +1170,7 @@ class AgentManager:
             warm = cid in self._sessions
             if not warm:
                 turn.emit("status", {"stage": "connecting", "detail": "Checking Strata engine…", "progress": 12, "eta_secs": 2})
-                st = await strata.get_full_status(cfg)
+                st = await strata.get_full_status_cached(cfg)
                 if st.get("context_native"):
                     _last_known_ctx_native.set(int(st["context_native"]))
             else:

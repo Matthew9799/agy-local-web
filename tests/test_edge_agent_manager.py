@@ -550,13 +550,13 @@ def test_conv_flags_cached_and_mcp_scan_throttle(monkeypatch):
 
     calls = {"n": 0}
     real_get = db.get_conversation
+    conv = db.create_conversation(title="flags", workspace=str(Path.cwd()))
 
     def counting_get(cid):
         calls["n"] += 1
         return real_get(cid)
 
     monkeypatch.setattr(db, "get_conversation", counting_get)
-    conv = db.create_conversation(title="flags", workspace=str(Path.cwd()))
     f1 = agent_manager._conv_flags_cached(conv["id"])
     f2 = agent_manager._conv_flags_cached(conv["id"])
     f3 = agent_manager._conv_flags_cached(conv["id"])
@@ -582,13 +582,15 @@ def test_conv_flags_cached_and_mcp_scan_throttle(monkeypatch):
     assert len(scheduled) == 2
     # cleanup pending coroutines
     for c in scheduled:
-        c.close()
+        if hasattr(c, "close"):
+            c.close()
 
 
 def test_resume_budget_capped_for_cold_sessions():
     """Cold-session hydration must not re-feed the full 80k+ transcript —
     the budget is capped to 25% of the compaction limit (<= 24k tokens)."""
     import inspect
-    src = inspect.getsource(agent_manager._get_or_create_session)
+    from app.agent_manager import AgentManager
+    src = inspect.getsource(AgentManager._get_or_create_session)
     assert "min(24000" in src or "* 0.25" in src, "resume budget must be capped, not 0.85"
     assert "0.85" not in src, "old 85% resume budget regressed back in"

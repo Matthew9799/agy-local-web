@@ -14,8 +14,60 @@ import urllib.request
 from typing import Any
 
 
+from . import cache
+
+
 def strata_base_url(cfg: dict[str, Any]) -> str:
     return f"http://{cfg['desktop']['host']}:{cfg['desktop']['port']}"
+
+
+# Short-lived caches for the engine probes on the chat critical path.
+# A cold turn calls get_full_status + resolve_proxy_url (2 TCP probes) +
+# ensure_loaded (another /v1/status) sequentially before first token. The
+# caches collapse repeat probes within a few seconds to zero I/O while
+# staying short enough that a sleeping desktop / proxy failure is noticed
+# almost immediately (TTL expires, probe re-runs, WOL path still triggers).
+PROBE_CACHE_TTL = 3.0
+
+
+def _probe_key(cfg: dict[str, Any], kind: str) -> str:
+    return f"strata_probe:{kind}|{cfg['desktop']['host']}:{cfg['desktop']['port']}|{cfg['proxy'].get('mode', 'auto')}"
+
+
+def _probe_clear(cfg: dict[str, Any]) -> None:
+    cache.cache_delete("strata_probe:")
+
+
+async def get_full_status_cached(cfg: dict[str, Any]) -> dict[str, Any]:
+    key = _probe_key(cfg, "full")
+    hit = cache.cache_get(key)
+    if isinstance(hit, dict):
+        return dict(hit)
+    st = await get_full_status(cfg)
+    if st.get("desktop_reachable"):
+        cache.cache_set(key, dict(st), ttl_seconds=PROBE_CACHE_TTL)
+    return st
+
+
+async def ensure_loaded_cached(cfg: dict[str, Any]) -> dict[str, Any]:
+    key = _probe_key(cfg, "loaded")
+    hit = cache.cache_get(key)
+    if isinstance(hit, dict) and hit.get("loaded"):
+        return dict(hit)
+    st = await ensure_loaded(cfg)
+    if st.get("loaded"):
+        cache.cache_set(key, dict(st), ttl_seconds=PROBE_CACHE_TTL)
+    return st
+
+
+async def resolve_proxy_url_cached(cfg: dict[str, Any], preferred_mode: str | None = None) -> tuple[str, str]:
+    key = _probe_key(cfg, f"proxy|{preferred_mode or ''}")
+    hit = cache.cache_get(key)
+    if isinstance(hit, list) and len(hit) == 2:
+        return hit[0], hit[1]
+    url, name = await resolve_proxy_url(cfg, preferred_mode)
+    cache.cache_set(key, [url, name], ttl_seconds=PROBE_CACHE_TTL)
+    return url, name
 
 
 def _http_json_sync(
@@ -120,6 +172,7 @@ def send_wol_sync(mac: str, broadcasts: list[str]) -> dict[str, Any]:
 
 
 async def send_wol(cfg: dict[str, Any]) -> dict[str, Any]:
+    _probe_clear(cfg)
     return await asyncio.to_thread(
         send_wol_sync,
         cfg["desktop"]["mac"],
@@ -165,9 +218,17 @@ async def get_live_context(cfg: dict[str, Any]) -> dict[str, Any]:
     a session and therefore grow unbounded (observed 513k "used" in a 262k
     window while the engine itself reported ~45k).
 
+    Results are cached briefly (per host) because the pill is polled from
+    both the frontend and the in-turn usage watcher; each call previously
+    cost two sequential HTTP round trips to the LLM host.
+
     Returns {"context_native", "context_used", "cache_n", "prompt_n",
     "completion_tokens"} with None for anything the engine does not report.
     """
+    live_key = f"strata_live_ctx|{cfg['desktop']['host']}:{cfg['desktop']['port']}"
+    hit = cache.cache_get(live_key)
+    if isinstance(hit, dict):
+        return dict(hit)
     base = strata_base_url(cfg)
     key = cfg["strata"].get("api_key") or None
     out: dict[str, Any] = {
@@ -198,6 +259,8 @@ async def get_live_context(cfg: dict[str, Any]) -> dict[str, Any]:
 
     # Cross-check: last_timings cache+prompt should roughly equal slot occupancy;
     # prefer the slot value when present since it is the actual KV state.
+    if out.get("context_native") is not None:
+        cache.cache_set(live_key, dict(out), ttl_seconds=2.0)
     return out
 
 

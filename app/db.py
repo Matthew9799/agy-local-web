@@ -223,9 +223,29 @@ def init_db() -> None:
                 note TEXT NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS subagent_runs (
+                id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL,
+                child_conversation_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                finished_at REAL,
+                FOREIGN KEY (parent_conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent
+                ON subagent_runs(parent_conversation_id, created_at);
             """
         )
         conv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        sub_cols = {r["name"] for r in conn.execute("PRAGMA table_info(subagent_runs)").fetchall()}
+        if "child_conversation_id" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN child_conversation_id TEXT NOT NULL DEFAULT ''")
         if "mcp_servers_json" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN mcp_servers_json TEXT NOT NULL DEFAULT '[]'")
         if "backend" not in conv_cols:
@@ -676,6 +696,79 @@ def agent_note_delete(conversation_id: str) -> bool:
         cur = conn.execute("DELETE FROM agent_resume_notes WHERE conversation_id = ?", (conversation_id,))
         conn.commit()
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------- Parallel subagent runs
+# User- or model-launched background agent turns ("subagents") that work a
+# scoped prompt in their own conversation while the parent keeps going.
+def subagent_run_create(parent_conversation_id: str, *, title: str, prompt: str, child_conversation_id: str = "") -> dict[str, Any]:
+    rid = uuid.uuid4().hex[:12]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        conn.execute(
+            "INSERT INTO subagent_runs (id, parent_conversation_id, child_conversation_id, title, prompt, status, created_at) VALUES (?, ?, ?, ?, ?, 'running', ?)",
+            (rid, parent_conversation_id, child_conversation_id, title.strip()[:120], prompt, now),
+        )
+        conn.commit()
+    return subagent_run_get(rid)  # type: ignore[return-value]
+
+
+def subagent_run_get(rid: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute("SELECT * FROM subagent_runs WHERE id = ?", (rid,)).fetchone()
+        return dict(row) if row else None
+
+
+def subagent_run_update(rid: str, *, status: str | None = None, result: str | None = None, error: str | None = None) -> dict[str, Any] | None:
+    fields, vals = [], []
+    if status is not None:
+        fields.append("status = ?")
+        vals.append(status)
+    if result is not None:
+        fields.append("result = ?")
+        vals.append(result[:20000])
+    if error is not None:
+        fields.append("error = ?")
+        vals.append(error[:4000])
+    if status in ("done", "error", "cancelled"):
+        fields.append("finished_at = ?")
+        vals.append(time.time())
+    if not fields:
+        return subagent_run_get(rid)
+    vals.append(rid)
+    with _LOCK:
+        conn = _connect()
+        conn.execute(f"UPDATE subagent_runs SET {', '.join(fields)} WHERE id = ?", vals)
+        conn.commit()
+    return subagent_run_get(rid)
+
+
+def subagent_runs_list(parent_conversation_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        if parent_conversation_id:
+            rows = conn.execute(
+                "SELECT * FROM subagent_runs WHERE parent_conversation_id = ? ORDER BY created_at DESC LIMIT ?",
+                (parent_conversation_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM subagent_runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def subagent_active_count(parent_conversation_id: str | None = None) -> int:
+    with _LOCK:
+        conn = _connect()
+        if parent_conversation_id:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM subagent_runs WHERE status = 'running' AND parent_conversation_id = ?",
+                (parent_conversation_id,),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) AS n FROM subagent_runs WHERE status = 'running'").fetchone()
+        return int(row["n"]) if row else 0
 
 
 def get_messages(conversation_id: str) -> list[dict[str, Any]]:

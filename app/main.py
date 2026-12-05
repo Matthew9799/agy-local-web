@@ -130,6 +130,8 @@ async def _idle_unload_loop() -> None:
             st = await strata.get_full_status(cfg)
             if st.get("desktop_reachable") and st.get("loaded"):
                 await strata.unload_model(cfg)
+                strata._probe_clear(cfg)
+                cache.cache_delete("strata_live_ctx|")
                 manager.touch_activity()
         except asyncio.CancelledError:
             raise
@@ -240,6 +242,16 @@ class UpdateConversationRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
+
+
+class SubagentRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=64_000)
+    title: str = Field(default="", max_length=120)
+
+
+class SubagentSettingsRequest(BaseModel):
+    enabled: bool | None = None
+    max_parallel: int | None = Field(default=None, ge=1, le=8)
 
 
 class ForkRequest(BaseModel):
@@ -694,6 +706,7 @@ async def load_strata(_: dict[str, Any] = Depends(auth.require_session)):
     manager.touch_activity()
     try:
         st = await strata.ensure_loaded(load_config())
+        strata._probe_clear(load_config())
         return {"ok": True, "status": st}
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
@@ -1361,6 +1374,57 @@ async def set_resume_note(cid: str, body: AgentNoteRequest, _: dict[str, Any] = 
 @app.delete("/api/conversations/{cid}/resume-note")
 async def delete_resume_note(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
     return {"ok": True, "deleted": db.agent_note_delete(cid)}
+
+
+# ------------------------------------------------------------------ Parallel Subagents
+@app.get("/api/subagents/settings")
+async def get_subagent_settings(_: dict[str, Any] = Depends(auth.require_session)):
+    return {
+        "enabled": manager.subagents_enabled(),
+        "max_parallel": manager.subagent_max_parallel(),
+        "active": db.subagent_active_count(),
+    }
+
+
+@app.put("/api/subagents/settings")
+async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    if body.enabled is not None:
+        db.set_setting("subagents_enabled", bool(body.enabled))
+    if body.max_parallel is not None:
+        db.set_setting("subagents_max_parallel", int(body.max_parallel))
+    return {
+        "ok": True,
+        "enabled": manager.subagents_enabled(),
+        "max_parallel": manager.subagent_max_parallel(),
+        "active": db.subagent_active_count(),
+    }
+
+
+@app.get("/api/subagents")
+async def list_subagent_runs(parent: str = "", _: dict[str, Any] = Depends(auth.require_session)):
+    return {"runs": db.subagent_runs_list(parent or None)}
+
+
+@app.post("/api/conversations/{cid}/subagents")
+async def launch_subagent(cid: str, body: SubagentRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    if not db.get_conversation(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        run = await manager.launch_subagent(cid, body.prompt, title=body.title)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, "run": run}
+
+
+@app.post("/api/subagents/{rid}/cancel")
+async def cancel_subagent(rid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    run = db.subagent_run_get(rid)
+    if not run:
+        raise HTTPException(status_code=404, detail="Subagent run not found")
+    if run["status"] == "running":
+        await manager.close_session(run.get("child_conversation_id") or "")
+        db.subagent_run_update(rid, status="cancelled", error="Cancelled by user")
+    return {"ok": True, "run": db.subagent_run_get(rid)}
 
 
 @app.get("/api/conversations/{cid}/approvals")
