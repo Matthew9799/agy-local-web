@@ -33,6 +33,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY scripts ./scripts
 
 # Vendor frontend assets locally (zero runtime CDN dependency)
 RUN mkdir -p /opt/agy-local-web/app/static/vendor /data /data/uploads /workspace /var/log/agy \

@@ -283,6 +283,26 @@ def test_main_terminal_docker_files_ops_schedules_backup_git_logs(monkeypatch, t
     assert client.post("/api/ops/run-script", json={"script": "server_audit.sh"}).json()["ok"] is True
     assert client.post("/api/ops/run-script", json={"script": "evil.sh"}).status_code == 400
 
+    # Self-update endpoint: launches detached script (host wrapper when host-exec on)
+    launched: list[list[str]] = []
+
+    async def fake_exec_launch(*args, **kwargs):
+        launched.append(list(args))
+        return FakeProc(0, b"")
+
+    real_path_exists = main.Path.exists
+    monkeypatch.setattr(main.Path, "exists", lambda self: True)  # candidate script paths pass
+    monkeypatch.setattr(main, "host_exec_available", lambda: True)
+    monkeypatch.setattr(main, "get_host_user", lambda: "matt")
+    monkeypatch.setattr(main.asyncio, "create_subprocess_exec", fake_exec_launch)
+    su = client.post("/api/ops/self-update")
+    assert su.status_code == 200 and su.json()["ok"] is True
+    assert launched and launched[0][:2] == ["nsenter", "--target"]
+    assert "self_update.sh" in launched[0][-1]
+    # Restore real existence checks + original fake for the git assertions that follow
+    monkeypatch.setattr(main.Path, "exists", real_path_exists)
+    monkeypatch.setattr(main.asyncio, "create_subprocess_exec", fake_exec)
+
     gd = client.get(f"/api/git/diff?path={tmp_path}").json()
     assert gd["is_git_repo"] is True and "app/main.py" in gd["status"]
 

@@ -425,7 +425,7 @@ async def service_worker():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "service": "agy-local-web", "version": "4.0.0"}
+    return {"ok": True, "service": "agy-local-web", "version": "4.0.0", "active_turns": manager.active_turns}
 
 
 # ------------------------------------------------------------------ Auth
@@ -1684,6 +1684,56 @@ async def run_homelab_script(body: RunScriptRequest, _: dict[str, Any] = Depends
         start_new_session=True,
     )
     return {"ok": True, "started": body.script}
+
+
+_SELF_UPDATE_LOCK = asyncio.Lock()
+
+
+def _host_su_argv(command: str) -> list[str]:
+    """Build the nsenter+su argv that runs `command` on the real host."""
+    host_user = get_host_user()
+    if host_user:
+        return ["nsenter", "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--",
+                "su", "-s", "/bin/bash", host_user, "-c", command]
+    return ["nsenter", "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--",
+            "/bin/bash", "-c", command]
+
+
+@app.post("/api/ops/self-update")
+async def self_update(_: dict[str, Any] = Depends(auth.require_session)):
+    """Rebuild and restart this container from /home/matt/agy-local-web.
+
+    The helper script waits until no agent turns are running before
+    rebuilding, so the triggering turn (and any trailing work it queued)
+    finishes first. When host-exec is available the script is launched via
+    nsenter on the HOST so it survives the container restart it causes;
+    otherwise it runs detached inside the container (best-effort).
+    """
+    if _SELF_UPDATE_LOCK.locked():
+        return {"ok": False, "started": False, "detail": "Self-update already in progress"}
+    async with _SELF_UPDATE_LOCK:
+        script_candidates = [
+            "/home/matt/agy-local-web/scripts/self_update.sh",  # host path (nsenter)
+            "/opt/agy-local-web/scripts/self_update.sh",         # in-container path
+        ]
+        path = next((p for p in script_candidates if Path(p).exists()), None)
+        if not path:
+            raise HTTPException(status_code=404, detail="self_update.sh not found")
+        if host_exec_available():
+            cmd = f"bash {path} >> /var/log/mcp-agents/self-update.log 2>&1"
+            argv = _host_su_argv(cmd)
+        else:
+            argv = ["/bin/bash", path]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Failed to launch self-update: {e}") from e
+        return {"ok": True, "started": True, "pid": getattr(proc, "pid", None)}
 
 
 @app.get("/api/schedules")
