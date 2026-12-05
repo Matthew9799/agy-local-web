@@ -10,6 +10,7 @@ import shutil
 import time
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -23,6 +24,11 @@ from .config import get_default_workspace, get_host_user, host_exec_available, l
 
 SDK_SAVE_DIR = Path(os.environ.get("AGY_WEB_SDK_DIR", "/data/sdk_sessions"))
 USAGE_LOG_PATH = Path(os.environ.get("AGY_USAGE_LOG", "/var/log/mcp-agents/usage.jsonl"))
+
+# Last engine context size observed from any status probe (ContextVar: the
+# turn path sets it right after get_full_status, sessions capture it at
+# creation, and warm turns read sess.context_native instead of re-probing).
+_last_known_ctx_native: "ContextVar[int | None]" = ContextVar("agy_ctx_native", default=None)
 
 
 def get_gemini_api_key() -> str:
@@ -181,6 +187,7 @@ class ActiveSession:
     review_file_edits: bool
     mcp_servers: tuple[str, ...]
     provider_sig: str = ""
+    context_native: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_response: Any = None
     live_turn: LiveTurn | None = None
@@ -805,6 +812,7 @@ class AgentManager:
             mcp_servers=mcp_tuple,
             provider_sig=provider_sig,
         )
+        sess.context_native = _last_known_ctx_native.get()
         sess_holder["sess"] = sess
         async with self._global_lock:
             self._sessions[cid] = sess
@@ -970,7 +978,7 @@ class AgentManager:
             turn.finish()
             return
 
-        cfg = load_config()
+        cfg = load_config_cached()
         backend = conv.get("backend", "strata")
         user_msg = db.add_message(cid, role="user", content=prompt, status="done")
         if conv["title"] == "New conversation":
@@ -988,9 +996,22 @@ class AgentManager:
         if backend == "gemini" or active_provider == "gemini":
             turn.emit("status", {"stage": "connecting", "detail": "Connecting to Gemini Cloud API…", "progress": 25, "eta_secs": 2})
         elif active_provider == "strata":
-            turn.emit("status", {"stage": "connecting", "detail": "Checking Strata engine…", "progress": 12, "eta_secs": 2})
-            st = await strata.get_full_status(cfg)
-            if not st["desktop_reachable"]:
+            # Warm-turn fast path: if a live session already exists for this
+            # conversation, the engine was reachable milliseconds ago (the
+            # session-reuse check below validates it again). Skipping the
+            # get_full_status probe saves 2 sequential HTTP round trips
+            # (~5-10ms LAN, up to 3s timeout when the desktop sleeps) from the
+            # first-token critical path.
+            warm = cid in self._sessions
+            if not warm:
+                turn.emit("status", {"stage": "connecting", "detail": "Checking Strata engine…", "progress": 12, "eta_secs": 2})
+                st = await strata.get_full_status(cfg)
+                if st.get("context_native"):
+                    _last_known_ctx_native.set(int(st["context_native"]))
+            else:
+                warm_sess = self._sessions.get(cid)
+                st = {"desktop_reachable": True, "context_native": (warm_sess.context_native if warm_sess else None) or _last_known_ctx_native.get()}
+            if not st.get("desktop_reachable", True):
                 if cfg["desktop"].get("wol_enabled", False) and cfg["desktop"].get("mac"):
                     turn.emit("status", {"stage": "wol", "detail": f"Desktop asleep — sending Wake-on-LAN to {cfg['desktop']['mac']}…", "progress": 18, "eta_secs": 45})
                     await strata.send_wol(cfg)
@@ -1028,7 +1049,7 @@ class AgentManager:
                     turn.emit("error", {"message": msg})
                     turn.finish()
                     return
-            if not st["loaded"]:
+            if not st.get("loaded", True):
                 turn.emit("status", {"stage": "loading", "detail": f"Loading {st.get('model') or 'model'} into Strata VRAM…", "progress": 28, "eta_secs": 12})
         else:
             turn.emit("status", {"stage": "connecting", "detail": f"Checking {up['label']} ({up['base_url']})…", "progress": 20, "eta_secs": 2})
@@ -1169,8 +1190,13 @@ class AgentManager:
         turn.emit = _tracking_emit  # type: ignore[method-assign]
 
         async def _usage_watcher() -> None:
+            # Adaptive cadence: poll fast while tokens are actively streaming (the
+            # usage line flips right as generation starts) and back off to 2s when
+            # the model is quiet (mid tool-call). Keeps the context pill live without
+            # burning a stat+read syscall every second for the whole turn.
+            last_delta_ts = time.monotonic()
             while True:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.35 if (time.monotonic() - last_delta_ts) < 3.0 else 2.0)
                 _emit_usage_if_updated()
 
         async with sess.lock:
@@ -1185,6 +1211,7 @@ class AgentManager:
                         _finish_running_tools("done")
                         delta = getattr(chunk, "text", "") or ""
                         if delta:
+                            last_delta_ts = time.monotonic()
                             text_parts.append(delta)
                             if segments and segments[-1]["type"] == "text":
                                 segments[-1]["text"] += delta
@@ -1195,6 +1222,7 @@ class AgentManager:
                         _finish_running_tools("done")
                         delta = getattr(chunk, "text", "") or ""
                         if delta:
+                            last_delta_ts = time.monotonic()
                             thought_parts.append(delta)
                             turn.emit("thought", {"delta": delta})
                     elif isinstance(chunk, types.ToolCall) or cls_name == "ToolCall":
