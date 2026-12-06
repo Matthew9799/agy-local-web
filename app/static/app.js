@@ -1363,6 +1363,26 @@
     return "📄";
   }
 
+  function buildStepsCardHtml(steps) {
+    if (!Array.isArray(steps) || !steps.length) return "";
+    const rows = steps.map((s) => {
+      const st = String(s.status || "pending").toLowerCase();
+      const title = escapeHtml(String(s.title || ""));
+      let icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/></svg>`;
+      if (st === "in_progress") {
+        icon = `<span class="agy-step-dots" aria-label="In progress"><span></span><span></span><span></span><span></span></span>`;
+      } else if (st === "done") {
+        icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 8.2L7.1 10.1L10.9 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      } else if (st === "failed") {
+        icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M5.8 5.8L10.2 10.2M10.2 5.8L5.8 10.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+      } else if (st === "skipped") {
+        icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 8H10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+      }
+      return `<div class="agy-steps-row is-${escapeHtml(st)}"><span class="agy-steps-icon">${icon}</span><span class="agy-steps-title" title="${title}">${title}</span></div>`;
+    }).join("");
+    return `<div class="agy-steps-card" role="list" aria-label="Plan progress">${rows}</div>`;
+  }
+
   function formatActivityToolRowHtml(t, msgId = "") {
     if (isSubagentTool(t)) return buildSubagentCardHtml(t, msgId, true);
     const n = String(t.name || "").toLowerCase();
@@ -1465,6 +1485,7 @@
     const timeline = document.createElement("div");
     timeline.className = "msg-timeline";
     const toolMap = new Map((m.tools || []).map((t) => [t.id, t]));
+    let latestSteps = null;
 
     if (m.segments && m.segments.length) {
       let pendingSubs = [];
@@ -1478,8 +1499,13 @@
         pendingSubs = [];
       };
       for (const seg of m.segments) {
+        if (seg.type === "steps" && Array.isArray(seg.steps) && seg.steps.length) {
+          latestSteps = seg.steps;
+          continue;
+        }
         if (seg.type === "tool") {
           const t = toolMap.get(seg.tool_id);
+          if (t && String(t.name || "").toLowerCase() === "update_steps") continue;
           if (t && isSubagentTool(t)) {
             pendingSubs.push(t);
             continue;
@@ -1541,6 +1567,12 @@
         enhanceRenderedMarkdown(mdDiv);
         timeline.appendChild(mdDiv);
       }
+    }
+
+    if (latestSteps && latestSteps.length) {
+      const stTmp = document.createElement("div");
+      stTmp.innerHTML = buildStepsCardHtml(latestSteps).trim();
+      if (stTmp.firstElementChild) wrap.appendChild(stTmp.firstElementChild);
     }
 
     if (actList.children.length) {
@@ -2252,6 +2284,27 @@
                 if (oldK && newK) showToast(`⚡ ${lbl}`, 4500);
               }
             }
+          } else if (evName === "steps" && Array.isArray(payload.steps) && payload.steps.length) {
+            const existingIdx = asstMsg.segments.findIndex((s) => s.type === "steps");
+            if (existingIdx >= 0) asstMsg.segments[existingIdx] = { type: "steps", steps: payload.steps };
+            else asstMsg.segments.unshift({ type: "steps", steps: payload.steps });
+            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
+            if (wrapEl) {
+              const tmp = document.createElement("div");
+              tmp.innerHTML = buildStepsCardHtml(payload.steps).trim();
+              const fresh = tmp.firstElementChild;
+              if (fresh) {
+                const old = wrapEl.querySelector(":scope > .agy-steps-card");
+                if (old) old.replaceWith(fresh);
+                else wrapEl.insertBefore(fresh, wrapEl.firstChild);
+              }
+            }
+            if (isActiveConv()) {
+              stopStartupProgress();
+              const activeStep = payload.steps.find((s) => s.status === "in_progress");
+              if (activeStep && activeStep.title) setLiveActivity(activeStep.title, "");
+            }
+            scrollToBottom(false);
           } else if (evName === "thought") {
             asstMsg.thoughts += payload.delta || "";
             if (isActiveConv()) {

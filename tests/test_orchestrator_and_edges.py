@@ -555,4 +555,23 @@ async def test_max_parallel_zero_disables_all_subagents(tmp_path):
     assert mgr.native_subagents_enabled() is True
 
 
+def test_update_steps_normalization_and_tool_contract():
+    """Verify _normalize_steps handles valid/alias statuses and update_steps tool returns cleanly."""
+    norm = agent_manager._normalize_steps([
+        {"title": "Clean leaked Git PATs", "status": "running"},
+        {"title": "Harden auth & headers", "status": "pending"},
+        {"title": "Run test suite", "status": "completed"},
+        {"title": "Deploy container", "status": "error"},
+        {"title": "", "status": "pending"},
+    ])
+    assert norm == [
+        {"title": "Clean leaked Git PATs", "status": "in_progress"},
+        {"title": "Harden auth & headers", "status": "pending"},
+        {"title": "Run test suite", "status": "done"},
+        {"title": "Deploy container", "status": "failed"},
+    ]
+    assert agent_manager.update_steps(norm) == "Steps updated."
+
+
+
 

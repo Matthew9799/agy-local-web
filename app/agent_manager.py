@@ -185,6 +185,7 @@ class LiveTurn:
     interrupt_for_queue: bool = False
     interrupted_for_queue: bool = False
     approvals_log: list[dict[str, Any]] = field(default_factory=list)
+    steps: list[dict[str, str]] = field(default_factory=list)
 
     def emit(self, event: str, data: dict[str, Any]) -> None:
         seq = len(self.events)
@@ -224,6 +225,56 @@ class ActiveSession:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_response: Any = None
     live_turn: LiveTurn | None = None
+
+
+def _normalize_steps(raw: Any) -> list[dict[str, str]]:
+    """Normalize a model-supplied update_steps payload into [{title, status}, ...]."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    valid_statuses = {"pending", "in_progress", "done", "skipped", "failed"}
+    out: list[dict[str, str]] = []
+    for item in raw[:12]:
+        if isinstance(item, str):
+            title = item.strip()[:160]
+            if title:
+                out.append({"title": title, "status": "pending"})
+            continue
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("step") or item.get("label") or "").strip()[:160]
+        if not title:
+            continue
+        st = str(item.get("status") or "pending").strip().lower().replace("-", "_").replace(" ", "_")
+        if st in ("completed", "complete", "finished", "ok"):
+            st = "done"
+        elif st in ("running", "active", "working", "current"):
+            st = "in_progress"
+        elif st in ("error", "errored"):
+            st = "failed"
+        elif st not in valid_statuses:
+            st = "pending"
+        out.append({"title": title, "status": st})
+    return out
+
+
+def update_steps(steps: list[dict[str, str]]) -> str:
+    """Show the user a live multi-step checklist of the stages you are carrying out.
+
+    Call this at the start of any multi-step task (2+ stages) with the full ordered
+    list of 2-8 concise steps (mark the active step 'in_progress' and the rest 'pending').
+    Call it again whenever a stage finishes (mark finished 'done', next 'in_progress'),
+    and once more with all steps 'done' before your final answer.
+
+    Args:
+        steps: Ordered list of step objects, each with 'title' (short 2-7 word imperative
+            title) and 'status' ('pending', 'in_progress', 'done', 'skipped', or 'failed').
+    """
+    return "Steps updated."
 
 
 def _is_file_modify_tool(name: str) -> bool:
@@ -759,6 +810,8 @@ class AgentManager:
                 return
             tid = tool_result.id or ""
             tname = str(getattr(tool_result.name, "value", tool_result.name))
+            if tname.lower() == "update_steps":
+                return
             res_text = _stringify_result(tool_result.result)
             err_text = str(tool_result.error) if tool_result.error else None
             if tid and tid in live_ref.completed_tool_ids:
@@ -825,6 +878,8 @@ class AgentManager:
 
             tname = str(getattr(tool_call.name, "value", tool_call.name))
             targs = dict(tool_call.args or {})
+            if tname.lower() == "update_steps":
+                return hooks_mod.HookResult(allow=True)
             if tname.lower() == "invoke_subagent" and (
                 self.subagent_max_parallel() <= 0 or not self.native_subagents_enabled()
             ):
@@ -950,6 +1005,15 @@ class AgentManager:
             )
             base_instr = f"{base_instr}\n\n{guidance}" if base_instr.strip() else guidance
 
+        plan_guidance = (
+            "MULTI-STEP PLAN CHECKLIST: For any multi-step task (2+ stages: exploring, editing, "
+            "reviewing, testing, deploying, etc.), call `update_steps` FIRST with an ordered list of "
+            "3-8 concise imperative steps (first step `in_progress`, rest `pending`). Call `update_steps` "
+            "again whenever a stage completes (mark finished `done` and the next `in_progress`), and "
+            "mark all steps `done` before your final reply. Skip `update_steps` for simple 1-step questions."
+        )
+        base_instr = f"{base_instr}\n\n{plan_guidance}" if base_instr.strip() else plan_guidance
+
         # Hydrate prior conversation history. Budgets:
         # - cold /compact: lean 12k digest (never reprocess the whole history to summarize)
         # - warm resume: capped at 24k tokens (25% of compaction limit). The compaction
@@ -974,6 +1038,7 @@ class AgentManager:
             "workspaces": ws_list,
             "policies": policies,
             "save_dir": str(SDK_SAVE_DIR / cid),
+            "tools": [update_steps],
         }
         if agent_hooks:
             common_kwargs["hooks"] = agent_hooks
@@ -2057,6 +2122,17 @@ class AgentManager:
                         tid = chunk.id or f"tool-{len(tools) + 1}"
                         name = str(getattr(chunk.name, "value", chunk.name))
                         args_dict = chunk.args or {}
+                        if name.lower() == "update_steps":
+                            norm_steps = _normalize_steps(args_dict.get("steps"))
+                            if norm_steps:
+                                turn.steps = norm_steps
+                                existing_step_seg = next((s for s in segments if s.get("type") == "steps"), None)
+                                if existing_step_seg is not None:
+                                    existing_step_seg["steps"] = norm_steps
+                                else:
+                                    segments.insert(0, {"type": "steps", "steps": norm_steps})
+                                turn.emit("steps", {"steps": norm_steps})
+                            continue
                         entry = {"id": tid, "name": name, "args": args_dict, "status": "running", "result": None, "error": None}
                         tool_index[tid] = len(tools)
                         tools.append(entry)
@@ -2083,6 +2159,8 @@ class AgentManager:
                     elif isinstance(chunk, types.ToolResult) or cls_name == "ToolResult":
                         tid = chunk.id or ""
                         name = str(getattr(chunk.name, "value", chunk.name))
+                        if name.lower() == "update_steps":
+                            continue
                         res_text = _stringify_result(chunk.result)
                         err_text = str(chunk.error) if chunk.error else None
                         if not (tid and tid in turn.completed_tool_ids):
