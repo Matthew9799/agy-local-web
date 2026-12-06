@@ -27,6 +27,12 @@ from .config import get_default_workspace, get_host_user, host_exec_available, l
 SDK_SAVE_DIR = Path(os.environ.get("AGY_WEB_SDK_DIR", "/data/sdk_sessions"))
 USAGE_LOG_PATH = Path(os.environ.get("AGY_USAGE_LOG", "/var/log/mcp-agents/usage.jsonl"))
 
+# M2: explicit /compact signal. The frontend stamps this marker at the very
+# start of its rewritten /compact prompt; start_or_queue strips it into the
+# LiveTurn.force_compact flag. Detection is anchored at position 0, so the
+# phrase can never trigger a compact from appearing mid-conversation.
+COMPACT_MARKER = "[AGY_COMPACT]"
+
 # Last engine context size observed from any status probe (ContextVar: the
 # turn path sets it right after get_full_status, sessions capture it at
 # creation, and warm turns read sess.context_native instead of re-probing).
@@ -48,8 +54,14 @@ def _build_mcp_configs(selected_ids: list[str]) -> list[Any]:
     return mcp_registry.build_enabled_sdk_configs(selected_ids)
 
 
-def _estimate_prefill_eta(prefill_toks: int, is_cold_resume: bool) -> tuple[int, int]:
-    """Estimate prefill ETA (seconds) and learned tok/s from live usage.jsonl telemetry."""
+def _estimate_prefill_eta(prefill_toks: int, is_cold_resume: bool, conversation_id: str = "") -> tuple[int, int]:
+    """Estimate prefill ETA (seconds) and learned tok/s from live usage.jsonl telemetry.
+
+    When conversation_id is given, rows from other conversations (e.g. parallel
+    subagent turns writing to the same shared usage.jsonl) are ignored so their
+    bursty traffic doesn't skew the learned tok/s — same discipline as the M4
+    fix in _emit_usage_if_updated.
+    """
     large_rates: list[float] = []
     warm_latencies: list[float] = []
     if USAGE_LOG_PATH.exists():
@@ -62,6 +74,8 @@ def _estimate_prefill_eta(prefill_toks: int, is_cold_resume: bool) -> tuple[int,
                 try:
                     u = json.loads(ln)
                 except ValueError:
+                    continue
+                if conversation_id and u.get("conversation_id") not in (None, "", conversation_id):
                     continue
                 pn = float(u.get("prompt_n") or 0)
                 pms = float(u.get("prompt_ms") or 0)
@@ -96,8 +110,12 @@ def _estimate_prefill_eta(prefill_toks: int, is_cold_resume: bool) -> tuple[int,
     return max(1, min(300, int(round(est_s)))), int(round(tps))
 
 
-def _estimate_compaction_eta() -> int:
-    """Estimate compaction pass duration (seconds) using real generation speed from usage.jsonl."""
+def _estimate_compaction_eta(conversation_id: str = "") -> int:
+    """Estimate compaction pass duration (seconds) using real generation speed from usage.jsonl.
+
+    See _estimate_prefill_eta: foreign-conversation rows are ignored when a
+    conversation_id is provided.
+    """
     gen_rates: list[float] = []
     if USAGE_LOG_PATH.exists():
         try:
@@ -109,6 +127,8 @@ def _estimate_compaction_eta() -> int:
                 try:
                     u = json.loads(ln)
                 except ValueError:
+                    continue
+                if conversation_id and u.get("conversation_id") not in (None, "", conversation_id):
                     continue
                 pps = float(u.get("predicted_per_second") or 0)
                 if pps > 5:
@@ -186,6 +206,9 @@ class LiveTurn:
     interrupted_for_queue: bool = False
     approvals_log: list[dict[str, Any]] = field(default_factory=list)
     steps: list[dict[str, str]] = field(default_factory=list)
+    # M2: explicit /compact signal from the client (chat API force_compact or the
+    # COMPACT_MARKER stamped by the frontend). Never inferred from message text.
+    force_compact: bool = False
 
     def emit(self, event: str, data: dict[str, Any]) -> None:
         seq = len(self.events)
@@ -629,7 +652,7 @@ class AgentManager:
     def __init__(self) -> None:
         self._sessions: dict[str, ActiveSession] = {}
         self._live_turns: dict[str, LiveTurn] = {}
-        self._queues: dict[str, deque[str]] = {}
+        self._queues: dict[str, deque[Any]] = {}
         self._approvals: dict[str, PendingApproval] = {}
         self._turn_gen: dict[str, int] = {}
         self._global_lock = asyncio.Lock()
@@ -653,7 +676,11 @@ class AgentManager:
         return bool(t and not t.done)
 
     def get_queue(self, conversation_id: str) -> list[str]:
-        return list(self._queues.get(conversation_id, ()))
+        q = self._queues.get(conversation_id)
+        if not q:
+            return []
+        # Queue entries may be (prompt, force_compact) tuples; expose only text.
+        return [item[0] if isinstance(item, tuple) else item for item in q]
 
     def clear_queue(self, conversation_id: str) -> None:
         self._queues.pop(conversation_id, None)
@@ -964,7 +991,7 @@ class AgentManager:
             live_ref = sess_ref.live_turn if sess_ref else None
             if not live_ref:
                 return
-            eta = _estimate_compaction_eta()
+            eta = _estimate_compaction_eta(cid)
             live_ref.emit(
                 "compaction",
                 {
@@ -1374,14 +1401,22 @@ class AgentManager:
             self._sessions[cid] = sess
         return sess, base_url, proxy_name, (resumed_count, resumed_toks)
 
-    def start_or_queue(self, conversation_id: str, prompt: str) -> tuple[LiveTurn, bool]:
-        """Start a background LiveTurn, or enqueue prompt to steer at the next step boundary."""
+    def start_or_queue(self, conversation_id: str, prompt: str, *, force_compact: bool = False) -> tuple[LiveTurn, bool]:
+        """Start a background LiveTurn, or enqueue prompt to steer at the next step boundary.
+
+        force_compact: explicit manual-compaction signal from the chat API.
+        Alternatively, the prompt may carry the anchored COMPACT_MARKER prefix
+        (stamped by the web UI's /compact command), which is consumed here.
+        """
+        if prompt.startswith(COMPACT_MARKER):
+            force_compact = True
+            prompt = prompt[len(COMPACT_MARKER):].lstrip("\n")
         existing = self._live_turns.get(conversation_id)
         if existing and not existing.done:
             q = self._queues.setdefault(conversation_id, deque())
-            q.append(prompt)
+            q.append((prompt, force_compact))
             existing.interrupt_for_queue = True
-            existing.emit("queue_update", {"queue": list(q)})
+            existing.emit("queue_update", {"queue": [p for p, _ in q]})
             if existing.running_tools > 0:
                 existing.emit("status", {"stage": "steering", "detail": "Queued steering message — redirecting after current tool finishes…"})
             else:
@@ -1392,7 +1427,7 @@ class AgentManager:
         # A finished (or missing) turn must never be reused: start a fresh one and
         # bump the generation so in-flight reconnects can detect the handoff.
         self._turn_gen[conversation_id] = self._turn_gen.get(conversation_id, 0) + 1
-        turn = LiveTurn(conversation_id=conversation_id, prompt=prompt)
+        turn = LiveTurn(conversation_id=conversation_id, prompt=prompt, force_compact=force_compact)
         self._live_turns[conversation_id] = turn
         turn.task = asyncio.create_task(self._run_turn(turn))
         return turn, False
@@ -1961,9 +1996,13 @@ class AgentManager:
         # observe the finished turn as if it were still current.
         q = self._queues.get(cid)
         if q:
-            next_prompt = q.popleft()
+            nxt = q.popleft()
+            if isinstance(nxt, tuple):
+                next_prompt, next_compact = nxt
+            else:
+                next_prompt, next_compact = nxt, False
             self._turn_gen[cid] = self._turn_gen.get(cid, 0) + 1
-            next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt)
+            next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt, force_compact=next_compact)
             self._live_turns[cid] = next_turn
             next_turn.task = asyncio.create_task(self._run_turn(next_turn))
 
@@ -2050,14 +2089,26 @@ class AgentManager:
                 turn.finish()
                 return
 
-        is_manual_compact = "Summarize our entire conversation so far into a concise, durable State Snapshot" in prompt
+        # M2 fix: /compact is signalled EXPLICITLY — the frontend stamps its
+        # rewritten prompt with a COMPACT_MARKER and the client passes
+        # force_compact on the chat request — instead of matching the snapshot
+        # sentence anywhere in user text. The anchored prefix check remains only
+        # as a legacy/API-client fallback, so an echoed sentence mid-conversation
+        # can no longer trigger a session reset + SDK save-dir deletion.
+        is_manual_compact = (
+            getattr(turn, "force_compact", False)
+            or prompt.startswith("Summarize our entire conversation so far into a concise, durable State Snapshot")
+        )
+        if is_manual_compact and prompt.startswith(COMPACT_MARKER):
+            # The marker is an internal signal only — keep the user-visible text clean.
+            prompt = prompt[len(COMPACT_MARKER):].lstrip("\n")
         if is_manual_compact:
             turn.emit(
                 "compaction",
                 {
                     "active": True,
                     "mode": "manual",
-                    "eta_secs": _estimate_compaction_eta(),
+                    "eta_secs": _estimate_compaction_eta(cid),
                     "detail": "Manual compaction — summarizing conversation state…",
                 },
             )
@@ -2079,7 +2130,7 @@ class AgentManager:
             new_prompt_toks = max(80, int(len(prompt) / 3.3))
             is_cold = resumed_toks > 0
             prefill_toks = resumed_toks + new_prompt_toks
-            prefill_eta, learned_tps = _estimate_prefill_eta(prefill_toks, is_cold_resume=is_cold)
+            prefill_eta, learned_tps = _estimate_prefill_eta(prefill_toks, is_cold_resume=is_cold, conversation_id=cid)
             resume_note = f" · resumed {resumed_count} msgs (~{resumed_toks:,} tok @ ~{learned_tps:,} tok/s)" if is_cold else ""
             turn.emit(
                 "status",

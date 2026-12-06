@@ -10,7 +10,7 @@
 #   4. polls /api/health until healthy (or fails after ~5 min).
 #
 # Safe to run detached (nohup/setsid); logs to /var/log/mcp-agents/self-update.log.
-set -u
+set -euo pipefail
 REPO=/home/matt/agy-local-web
 LOG_DIR=/var/log/mcp-agents
 mkdir -p "$LOG_DIR" 2>/dev/null || true
@@ -49,8 +49,15 @@ log "server idle, proceeding with rebuild"
 
 # --- 2. Rebuild -----------------------------------------------------------------
 cd "$REPO" || { log "FATAL: repo missing"; exit 1; }
-# Pull latest in case another host pushed (ff-only; local commits win)
-timeout 30 git fetch origin 2>/dev/null && timeout 20 git merge --ff-only origin/main >> "$LOG" 2>&1
+# Pull latest ONLY when explicitly opted in (AGY_SELF_UPDATE_PULL=1).
+# Default: rebuild from the repo as-is, never auto-merging remote code into
+# the build — an unreviewed push on origin must not become running code here.
+if [ "${AGY_SELF_UPDATE_PULL:-0}" = "1" ]; then
+  timeout 30 git fetch origin 2>/dev/null && timeout 20 git merge --ff-only origin/main >> "$LOG" 2>&1 || \
+    log "WARN: fetch/ff-only merge skipped or failed (continuing with local tree)"
+else
+  log "auto-merge disabled (set AGY_SELF_UPDATE_PULL=1 to opt in); building local tree"
+fi
 
 BUILD_LOG="$LOG_DIR/self-update-build.log"
 if ! timeout 900 docker compose build >> "$BUILD_LOG" 2>&1; then

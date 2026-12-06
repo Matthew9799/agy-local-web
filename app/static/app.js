@@ -2824,7 +2824,10 @@
 
     if (cmd === "/compact") {
       const note = arg ? `\n\nAfter compacting, continue with: ${arg}` : "";
-      return { rewrittenPrompt: `Summarize our entire conversation so far into a concise, durable State Snapshot preserving all exact file paths, identifiers, decisions, errors, and open work.${note}` };
+      // M2: signal compaction EXPLICITLY — anchored marker consumed by the
+      // backend (agent_manager.COMPACT_MARKER) + force_compact on the request.
+      // The snapshot sentence must never be substring-matched again.
+      return { rewrittenPrompt: `[AGY_COMPACT]\nSummarize our entire conversation so far into a concise, durable State Snapshot preserving all exact file paths, identifiers, decisions, errors, and open work.${note}`, forceCompact: true };
     }
 
     // Unrecognized slash command: show helpful terminal error
@@ -2835,12 +2838,18 @@
   async function sendPrompt(rawPrompt) {
     let prompt = rawPrompt.trim();
     if (!prompt && !state.attachments.length) return;
+    let forceCompact = false;
     if (prompt) {
       const slashRes = await handleSlashCommand(prompt);
       if (slashRes === true) return;
-      if (slashRes && typeof slashRes === "object" && slashRes.rewrittenPrompt) {
-        prompt = slashRes.rewrittenPrompt;
+      if (slashRes && typeof slashRes === "object") {
+        if (slashRes.rewrittenPrompt) prompt = slashRes.rewrittenPrompt;
+        if (slashRes.forceCompact) forceCompact = true;
       }
+    }
+    // Never display or persist the internal compact marker.
+    if (prompt.startsWith("[AGY_COMPACT]")) {
+      prompt = prompt.slice("[AGY_COMPACT]".length).replace(/^\n+/, "");
     }
 
     if (state.attachments.length) {
@@ -2859,7 +2868,7 @@
 
     // If a turn is already running, queue the follow-up message!
     if (state.streaming) {
-      const res = await api(`/api/conversations/${cid}/chat`, { method: "POST", body: JSON.stringify({ prompt }) });
+      const res = await api(`/api/conversations/${cid}/chat`, { method: "POST", body: JSON.stringify({ prompt, force_compact: forceCompact }) });
       if (res && res.queued) {
         state.queue = res.queue || [];
         if (res.gen != null) state.turnGen = Number(res.gen);
@@ -2893,7 +2902,7 @@
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({ prompt, force_compact: forceCompact }),
         signal: ac.signal,
       });
       if (res.status === 401) { showLogin(); return; }
@@ -4193,7 +4202,11 @@
     $("btn-logout").addEventListener("click", async () => {
       await api("/api/auth/logout", { method: "POST" }).catch(() => {});
       try {
+        // Purge BOTH keys: the boot snapshot is written as agy_boot_cache_v1
+        // (see saveBootCache); removing the legacy "agy_boot_cache" name alone
+        // left conversation titles/snippets in localStorage for 24h post-logout.
         localStorage.removeItem("agy_boot_cache");
+        localStorage.removeItem("agy_boot_cache_v1");
         localStorage.removeItem("agy_last_cid");
       } catch {}
       try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}

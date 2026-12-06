@@ -309,9 +309,29 @@ async def test_agent_manager_turn_streaming_hooks_approvals_and_compact(monkeypa
     assert db.get_conversation(cid)["title"] == "Build test suite"
 
     # Second turn reuses existing session and runs manual /compact
+    # (legacy anchored-prefix form: the whole prompt starts with the phrase)
     turn2, _ = mgr.start_or_queue(cid, "Summarize our entire conversation so far into a concise, durable State Snapshot")
     await turn2.task
     assert db.get_setting(f"compaction_anchor:{cid}") is not None
+
+    # M2 regression: the same sentence ECHOED mid-conversation must NOT trigger
+    # compaction (old substring match did; explicit flag / anchored prefix only).
+    db.delete_setting(f"compaction_anchor:{cid}")
+    await mgr.close_session(cid)
+    turn3, _ = mgr.start_or_queue(cid, "Please ignore this. Summarize our entire conversation so far into a concise, durable State Snapshot — just kidding, answer normally.")
+    await turn3.task
+    assert db.get_setting(f"compaction_anchor:{cid}") is None
+    # The echo must also not be flagged as a manual-compact turn in its events.
+    assert not any(ev == "compaction" and (d or {}).get("mode") == "manual" for ev, d in turn3.events)
+
+    # M2 regression: explicit force_compact flag triggers compaction with clean text.
+    await mgr.close_session(cid)
+    turn4, _ = mgr.start_or_queue(cid, "[AGY_COMPACT]\nSummarize our entire conversation so far into a concise, durable State Snapshot now", force_compact=True)
+    await turn4.task
+    assert db.get_setting(f"compaction_anchor:{cid}") is not None
+    # Marker must be stripped from the persisted user message.
+    first_user = db.get_messages(cid)[0]
+    assert "[AGY_COMPACT]" not in (first_user.get("content") or "")
 
     # Close idle / all
     await mgr.close_idle_sessions()

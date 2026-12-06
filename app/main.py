@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import fcntl
+import functools
 import hmac
 import io
 import json
@@ -88,7 +89,7 @@ async def _execute_schedule(sched: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:
             db.update_schedule(sid, last_status="error", last_output=str(e)[:4000])
             return db.get_schedule(sid) or sched
-    msgs = db.get_messages(conv["id"])
+    msgs = await asyncio.to_thread(db.get_messages, conv["id"])
     last_asst = next((m for m in reversed(msgs) if m["role"] == "assistant"), None)
     out_text = (last_asst.get("content") if last_asst else "") or ""
     st = (last_asst.get("status") if last_asst else "done") or "done"
@@ -332,6 +333,9 @@ class UpdateConversationRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
+    # M2: explicit manual-compaction signal (the web UI's /compact command).
+    # Replaces substring matching on the snapshot sentence anywhere in text.
+    force_compact: bool = False
 
 
 class SubagentRequest(BaseModel):
@@ -1350,7 +1354,9 @@ async def serve_upload(fname: str, _: dict[str, Any] = Depends(auth.require_sess
 # ------------------------------------------------------------------ Conversations, LiveTurn Streaming & Queue
 @app.get("/api/conversations")
 async def list_conversations(q: str = "", _: dict[str, Any] = Depends(auth.require_session)):
-    convs = db.list_conversations(query=q)
+    # M6: the search path runs a LIKE join over the whole messages table —
+    # keep it off the event loop so streaming turns don't stall.
+    convs = await asyncio.to_thread(db.list_conversations, query=q)
     for c in convs:
         c["running"] = manager.is_running(c["id"])
     return {"conversations": convs}
@@ -1387,7 +1393,8 @@ async def get_conversation(
     conv = db.get_conversation(cid)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    page = db.get_messages_page(cid, limit=limit, before_id=before)
+    # M6: message pages deserialize full tool/usage JSON — keep off the loop.
+    page = await asyncio.to_thread(functools.partial(db.get_messages_page, cid, limit=limit, before_id=before))
     return {
         "conversation": conv,
         "messages": page["messages"],
@@ -1434,7 +1441,7 @@ async def export_conversation(cid: str, _: dict[str, Any] = Depends(auth.require
     conv = db.get_conversation(cid)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    msgs = db.get_messages(cid)
+    msgs = await asyncio.to_thread(db.get_messages, cid)
     lines = [f"# {conv['title']}", "", f"- **Workspace:** `{conv['workspace']}`", f"- **Backend:** `{conv.get('backend', 'strata')}`", "", "---", ""]
     for m in msgs:
         lines.append(f"## {'User' if m['role'] == 'user' else 'Assistant'}")
@@ -1460,7 +1467,7 @@ async def fork_conversation(cid: str, body: ForkRequest, _: dict[str, Any] = Dep
     new_conv = db.fork_conversation(cid, up_to_message_id=body.up_to_message_id)
     if not new_conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return {"conversation": new_conv, "messages": db.get_messages(new_conv["id"])}
+    return {"conversation": new_conv, "messages": await asyncio.to_thread(db.get_messages, new_conv["id"])}
 
 
 @app.post("/api/conversations/{cid}/regenerate")
@@ -1471,14 +1478,14 @@ async def regenerate_prepare(cid: str, _: dict[str, Any] = Depends(auth.require_
     prompt = db.delete_last_turn(cid)
     if not prompt:
         raise HTTPException(status_code=400, detail="No previous turn to regenerate")
-    return {"prompt": prompt, "messages": db.get_messages(cid)}
+    return {"prompt": prompt, "messages": await asyncio.to_thread(db.get_messages, cid)}
 
 
 @app.post("/api/conversations/{cid}/chat")
 async def chat_stream(cid: str, body: ChatRequest, _: dict[str, Any] = Depends(auth.require_session)):
     if not db.get_conversation(cid):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    _, queued = manager.start_or_queue(cid, body.prompt)
+    _, queued = manager.start_or_queue(cid, body.prompt, force_compact=body.force_compact)
     if queued:
         return JSONResponse({"queued": True, "queue": manager.get_queue(cid), "gen": manager.get_turn_gen(cid)})
     return StreamingResponse(

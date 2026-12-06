@@ -199,7 +199,7 @@ def test_main_personas_templates_artifacts_uploads_and_conversations(monkeypatch
     async def fake_sub(c_id: str, gen: int | None = None):
         yield "event: idle\ndata: {\"running\": false}\n\n"
 
-    monkeypatch.setattr(main.manager, "start_or_queue", lambda c_id, prompt: (None, False))
+    monkeypatch.setattr(main.manager, "start_or_queue", lambda c_id, prompt, **kw: (None, False))
     monkeypatch.setattr(main.manager, "subscribe_turn", fake_sub)
     monkeypatch.setattr(main.manager, "cancel_turn", lambda c_id: asyncio.sleep(0, result=True))
     monkeypatch.setattr(main.manager, "resolve_approval", lambda aid, allow: aid == "aid-1")
@@ -508,7 +508,7 @@ async def test_main_proxy_schedules_logs_and_error_branches(monkeypatch, tmp_pat
 
     # Queued chat response branch
     c_q = authed.post("/api/conversations", json={"title": "Q", "workspace": str(tmp_path)}).json()["conversation"]
-    monkeypatch.setattr(main.manager, "start_or_queue", lambda cid, p: (None, True))
+    monkeypatch.setattr(main.manager, "start_or_queue", lambda cid, p, **kw: (None, True))
     monkeypatch.setattr(main.manager, "get_queue", lambda cid: ["next"])
     q_res = authed.post(f"/api/conversations/{c_q['id']}/chat", json={"prompt": "steer"})
     assert q_res.status_code == 200 and q_res.json()["queued"] is True
