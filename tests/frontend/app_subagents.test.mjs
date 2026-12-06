@@ -262,3 +262,89 @@ test("pty-key buttons decode hex control escapes without SyntaxError", async () 
     ctx.cleanup();
   }
 });
+
+test("live SSE steps checklist renders in .msg-assistant, collapses activity, and stops spinning on done", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({ conversations: [BASE_CONV.conversation] }),
+      "GET /api/conversations/c1": jsonRoute({ ...BASE_CONV, messages: [], total_messages: 0 }),
+      "POST /api/conversations/c1/chat": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([
+          ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+          ["steps", { steps: [
+            { title: "Inspect backend", status: "in_progress" },
+            { title: "Run tests", status: "pending" },
+          ] }],
+          ["tool_call", { id: "t1", name: "read_file", args: { AbsolutePath: "/workspace/app/main.py", StartLine: 1, EndLine: 50 } }],
+          ["tool_result", { id: "t1", name: "read_file", status: "done", result: "ok" }],
+          ["text", { delta: "All checks passed." }],
+          ["done", { message_id: "a1" }],
+        ]),
+      }),
+    },
+  });
+
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    doc.getElementById("prompt-input").value = "audit backend";
+    doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+    await ctx.flush(25);
+
+    const card = doc.querySelector(".msg-assistant > .agy-steps-card");
+    assert.ok(card, "expected live .agy-steps-card inside .msg-assistant");
+    assert.ok(card.textContent.includes("Inspect backend"), "expected step title");
+    assert.equal(card.querySelectorAll(".agy-step-dots").length, 0, "no spinning dots left after done");
+
+    const act = doc.querySelector(".msg-assistant > details.agy-activity");
+    assert.ok(act, "expected collapsible .agy-activity stream");
+    assert.equal(act.open, false, "activity stream must stay collapsed by default");
+    assert.equal(act.classList.contains("is-live"), false, "activity stream settled after done");
+    assert.equal(act.querySelectorAll(".agy-working-line").length, 0, "working line removed after done");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("obsidian topbar title sync, sidebar compact age / blue dot, and max_parallel=0 save", async () => {
+  let savedPayload = null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const convs = [
+    { ...BASE_CONV.conversation, id: "c1", title: "Agy Review", updated_at: nowSec - 1800, running: false },
+    { ...BASE_CONV.conversation, id: "c2", title: "Live Worker", updated_at: nowSec - 10, running: true },
+  ];
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({ conversations: convs }),
+      "GET /api/conversations/c1": jsonRoute({ ...BASE_CONV, conversation: convs[0], messages: [], total_messages: 0 }),
+      "GET /api/subagents/settings": jsonRoute({ enabled: true, max_parallel: 0, active: 0, native_enabled: false, orchestrator_only: true }),
+      "PUT /api/subagents/settings": (opts) => {
+        savedPayload = JSON.parse(opts.body);
+        return jsonRoute({ ok: true, enabled: savedPayload.enabled, max_parallel: savedPayload.max_parallel, active: 0, native_enabled: false, orchestrator_only: true })();
+      },
+    },
+  });
+
+  try {
+    await ctx.flush(20);
+    const doc = ctx.document;
+    assert.equal(doc.getElementById("topbar-conv-title").textContent, "Agy Review");
+    assert.ok(doc.querySelector(".conv-item .conv-age")?.textContent.includes("m"), "expected compact age label");
+    assert.ok(doc.querySelector(".conv-item.is-running .conv-blue-dot"), "expected blue running dot on active chat");
+
+    doc.getElementById("subagents-max-parallel").value = "0";
+    doc.getElementById("btn-subagents-save").click();
+    await ctx.flush(15);
+    assert.equal(savedPayload?.max_parallel, 0, "max_parallel=0 must not be coerced to 1 or 2");
+    assert.equal(doc.getElementById("subagents-badge").textContent, "Disabled (0 slots)");
+  } finally {
+    ctx.cleanup();
+  }
+});
