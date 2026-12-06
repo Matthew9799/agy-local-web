@@ -961,30 +961,37 @@ def get_messages_page(
             "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (conversation_id,)
         ).fetchone()[0]
         end_created: float | None = None
+        end_rowid: int | None = None
         if before_id:
-            row = conn.execute("SELECT created_at FROM messages WHERE id = ?", (before_id,)).fetchone()
+            row = conn.execute("SELECT created_at, rowid FROM messages WHERE id = ?", (before_id,)).fetchone()
             if row:
                 end_created = row["created_at"]
+                end_rowid = row["rowid"]
         page_limit = max(1, limit) if limit > 0 else total or 1
-        if end_created is not None:
+        if end_created is not None and end_rowid is not None:
             rows = conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE conversation_id = ? AND created_at < ?
-                ORDER BY created_at DESC LIMIT ?
+                WHERE conversation_id = ?
+                  AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
                 """,
-                (conversation_id, end_created, page_limit),
+                (conversation_id, end_created, end_created, end_rowid, page_limit),
             ).fetchall()
             older = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND created_at < ?",
-                (conversation_id, end_created),
+                """
+                SELECT COUNT(*) FROM messages
+                WHERE conversation_id = ?
+                  AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                """,
+                (conversation_id, end_created, end_created, end_rowid),
             ).fetchone()[0]
         else:
             rows = conn.execute(
                 """
                 SELECT * FROM messages
                 WHERE conversation_id = ?
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
                 """,
                 (conversation_id, page_limit),
             ).fetchall()

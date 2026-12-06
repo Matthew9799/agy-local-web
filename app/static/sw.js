@@ -1,5 +1,5 @@
-const CACHE = "agy-local-v36";
-const SHELL = ["/", "/static/styles.css?v=36", "/static/app.js?v=36", "/static/manifest.json?v=22"];
+const CACHE = "agy-local-v37";
+const SHELL = ["/", "/static/styles.css?v=37", "/static/app.js?v=37", "/static/manifest.json?v=22"];
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -63,6 +63,12 @@ self.addEventListener("push", (ev) => {
   );
 });
 
+self.addEventListener("message", (ev) => {
+  if (ev.data && ev.data.type === "PURGE_CACHE") {
+    ev.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))));
+  }
+});
+
 self.addEventListener("notificationclick", (ev) => {
   ev.notification.close();
   const targetUrl = (ev.notification.data && ev.notification.data.url) || "/";
@@ -70,6 +76,9 @@ self.addEventListener("notificationclick", (ev) => {
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const c of clients) {
         if (c.url.includes(self.location.origin) && "focus" in c) {
+          if (typeof c.navigate === "function" && targetUrl && !c.url.endsWith(targetUrl)) {
+            return c.navigate(targetUrl).then(() => c.focus()).catch(() => c.focus());
+          }
           return c.focus();
         }
       }

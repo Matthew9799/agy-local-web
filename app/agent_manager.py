@@ -181,6 +181,7 @@ class LiveTurn:
     finished_at: float | None = None
     task: asyncio.Task[None] | None = None
     running_tools: int = 0
+    completed_tool_ids: set[str] = field(default_factory=set)
     interrupt_for_queue: bool = False
     interrupted_for_queue: bool = False
     approvals_log: list[dict[str, Any]] = field(default_factory=list)
@@ -533,9 +534,8 @@ class AgentManager:
 
     async def close_session(self, conversation_id: str) -> None:
         self._queues.pop(conversation_id, None)
+        self._term_lru.pop(conversation_id, None)
         live = self._live_turns.pop(conversation_id, None)
-        if live and live.task and not live.task.done():
-            live.task.cancel()
         async with self._global_lock:
             sess = self._sessions.pop(conversation_id, None)
         for aid, pend in list(self._approvals.items()):
@@ -543,16 +543,30 @@ class AgentManager:
                 self._approvals.pop(aid, None)
                 if not pend.future.done():
                     pend.future.set_result(False)
+        if sess is not None and sess.active_response is not None:
+            try:
+                await sess.active_response.cancel()
+            except Exception:
+                pass
+        if live and live.task and not live.task.done():
+            live.task.cancel()
+            try:
+                await asyncio.wait_for(live.task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
         if sess is not None:
-            if sess.active_response is not None:
-                try:
-                    await sess.active_response.cancel()
-                except Exception:
-                    pass
             try:
                 await sess.agent.__aexit__(None, None, None)
             except Exception:
                 pass
+        # Keep per-conversation metadata maps bounded
+        if len(self._turn_gen) > 512:
+            for k in list(self._turn_gen.keys())[:-256]:
+                if k not in self._sessions and k not in self._live_turns:
+                    self._turn_gen.pop(k, None)
+        if len(self._term_lru) > 512:
+            for k in list(self._term_lru.keys())[:-256]:
+                self._term_lru.pop(k, None)
 
     async def close_all(self) -> None:
         async with self._global_lock:
@@ -741,6 +755,10 @@ class AgentManager:
             tname = str(getattr(tool_result.name, "value", tool_result.name))
             res_text = _stringify_result(tool_result.result)
             err_text = str(tool_result.error) if tool_result.error else None
+            if tid and tid in live_ref.completed_tool_ids:
+                return
+            if tid:
+                live_ref.completed_tool_ids.add(tid)
             live_ref.running_tools = max(0, live_ref.running_tools - 1)
             live_ref.emit(
                 "tool_result",
@@ -1233,7 +1251,22 @@ class AgentManager:
             raise RuntimeError("Parent conversation not found")
 
         role_clean = (role or "").strip().lower()[:60]
-        eff_workspace = (workspace or "").strip() or conv["workspace"]
+        raw_ws = (workspace or "").strip()
+        if raw_ws:
+            from .config import get_default_workspaces
+
+            cand = Path(raw_ws).resolve()
+            allowed_roots = [Path(w).resolve() for w in get_default_workspaces() if w]
+            if conv.get("workspace"):
+                allowed_roots.append(Path(conv["workspace"]).resolve())
+            if not cand.is_dir() or not any(
+                cand == root or str(cand).startswith(str(root) + os.sep)
+                for root in allowed_roots
+            ):
+                raise RuntimeError(f"Workspace '{raw_ws}' is not an allowed workspace directory")
+            eff_workspace = str(cand)
+        else:
+            eff_workspace = conv["workspace"]
         eff_model = (model or "").strip() or conv["model"]
         eff_persona = conv.get("persona_id", "default")
         # Role-specific system prefix when a role is explicitly requested
@@ -1871,6 +1904,9 @@ class AgentManager:
             sz, last_u = _read_last_usage()
             if sz > usage_cursor["size"] and isinstance(last_u, dict):
                 usage_cursor["size"] = sz
+                row_cid = last_u.get("conversation_id")
+                if row_cid and row_cid != cid:
+                    return
                 u = {
                     "prompt_tokens": last_u.get("prompt_tokens"),
                     "completion_tokens": last_u.get("completion_tokens"),
@@ -2013,8 +2049,11 @@ class AgentManager:
                         name = str(getattr(chunk.name, "value", chunk.name))
                         res_text = _stringify_result(chunk.result)
                         err_text = str(chunk.error) if chunk.error else None
-                        turn.running_tools = max(0, turn.running_tools - 1)
-                        turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
+                        if not (tid and tid in turn.completed_tool_ids):
+                            if tid:
+                                turn.completed_tool_ids.add(tid)
+                            turn.running_tools = max(0, turn.running_tools - 1)
+                            turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
                         nrid = native_run_by_tid.pop(tid, None)
                         if nrid:
                             try:

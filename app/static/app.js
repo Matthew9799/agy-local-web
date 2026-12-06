@@ -337,7 +337,7 @@
       const runMermaid = () => {
         if (!window.mermaid) return;
         if (!window.__mermaidInit) {
-          window.mermaid.initialize({ startOnLoad: false, theme: "dark" });
+          window.mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" });
           window.__mermaidInit = true;
         }
         window.mermaid.run({ nodes: mermaidNodes }).catch(() => {});
@@ -3965,7 +3965,15 @@
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); saveEditedFile(); }
     });
 
-    $("btn-logout").addEventListener("click", async () => { await api("/api/auth/logout", { method: "POST" }).catch(() => {}); showLogin(); });
+    $("btn-logout").addEventListener("click", async () => {
+      await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+      try {
+        localStorage.removeItem("agy_boot_cache");
+        localStorage.removeItem("agy_last_cid");
+      } catch {}
+      try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}
+      showLogin();
+    });
     $("btn-open-sidebar").addEventListener("click", openSidebar);
     $("btn-close-sidebar").addEventListener("click", closeSidebar);
     $("drawer-backdrop").addEventListener("click", closeSidebar);
@@ -4288,11 +4296,19 @@
       showToast(`Added persona "${res.persona.name}"`);
     });
     $("btn-totp-setup").addEventListener("click", async () => {
-      const data = await api("/api/security/totp/setup", { method: "POST" });
-      $("totp-qr").innerHTML = data.qr_svg;
-      $("totp-secret-text").textContent = data.secret;
-      $("totp-setup-box").classList.remove("hidden");
-      $("totp-verify-input").focus();
+      try {
+        const data = await api("/api/security/totp/setup", { method: "POST" });
+        const qrBox = $("totp-qr");
+        qrBox.textContent = "";
+        const img = document.createElement("img");
+        img.alt = "2FA QR code";
+        img.style.cssText = "max-width:200px; height:auto; display:block;";
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(String(data.qr_svg || ""))}`;
+        qrBox.appendChild(img);
+        $("totp-secret-text").textContent = data.secret;
+        $("totp-setup-box").classList.remove("hidden");
+        $("totp-verify-input").focus();
+      } catch (e) { showToast(e.message, 4000); }
     });
     $("btn-totp-confirm").addEventListener("click", async () => {
       try {

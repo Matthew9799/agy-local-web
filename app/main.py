@@ -71,12 +71,14 @@ async def _execute_schedule(sched: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         next_run = None
     db.update_schedule(sid, last_run_at=now, last_status="running", next_run_at=next_run)
+    sched_allow_all = os.environ.get("AGY_SCHEDULE_ALLOW_ALL_TOOLS", "0") == "1"
     conv = db.create_conversation(
         title=f"[Scheduled] {sched['name']}",
         workspace=sched.get("workspace") or get_default_workspace(),
         backend=sched.get("backend") or "primary",
         persona_id=sched.get("persona_id") or "homelab-ops",
-        allow_all_tools=True,
+        allow_all_tools=sched_allow_all,
+        review_file_edits=True,
     )
     db.update_schedule(sid, last_conversation_id=conv["id"])
     turn, _ = manager.start_or_queue(conv["id"], sched["prompt"])
@@ -179,7 +181,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.10", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.11", lifespan=lifespan)
 
 
 class SSESafeGZipMiddleware:
@@ -243,8 +245,50 @@ class StaticCacheHeadersMiddleware:
         await self.app(scope, receive, _send_with_cc)
 
 
+class SecurityHeadersMiddleware:
+    """Pure-ASGI security header middleware (CSP, nosniff, DENY framing, Referrer-Policy)."""
+
+    _CSP = (
+        b"default-src 'self'; "
+        b"script-src 'self'; "
+        b"style-src 'self' 'unsafe-inline'; "
+        b"img-src 'self' data: blob:; "
+        b"connect-src 'self' ws: wss:; "
+        b"font-src 'self' data:; "
+        b"object-src 'none'; "
+        b"base-uri 'self'; "
+        b"frame-ancestors 'none'"
+    )
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_sec(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in headers}
+                if b"content-security-policy" not in existing:
+                    headers.append((b"content-security-policy", self._CSP))
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in existing:
+                    headers.append((b"x-frame-options", b"DENY"))
+                if b"referrer-policy" not in existing:
+                    headers.append((b"referrer-policy", b"no-referrer"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_sec)
+
+
 app.add_middleware(SSESafeGZipMiddleware, minimum_size=1024)
 app.add_middleware(StaticCacheHeadersMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -525,7 +569,7 @@ async def login(body: LoginRequest, request: Request, response: Response):
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Authenticator 2FA code required", "totp_required": True},
             )
-        if not auth.verify_totp_code(auth.get_totp_secret(), body.totp_code or ""):
+        if not auth.verify_totp_code(auth.get_totp_secret(), body.totp_code or "", consume=True):
             auth.record_login_failure(client_ip)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -663,6 +707,7 @@ async def change_password(body: ChangePasswordRequest, sess: dict[str, Any] = De
         auth.set_new_password(body.new_password)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    db.revoke_other_sessions(str(sess["u"]), str(sess.get("sid") or ""))
     return {"ok": True}
 
 
@@ -675,15 +720,16 @@ async def totp_setup(sess: dict[str, Any] = Depends(auth.require_session)):
 
 
 @app.post("/api/security/totp/enable")
-async def totp_enable(body: TotpVerifyRequest, _: dict[str, Any] = Depends(auth.require_session)):
+async def totp_enable(body: TotpVerifyRequest, sess: dict[str, Any] = Depends(auth.require_session)):
     pending = db.get_setting("totp_pending_secret", "")
     if not pending:
         raise HTTPException(status_code=400, detail="No pending 2FA setup; click Setup 2FA first.")
-    if not auth.verify_totp_code(str(pending), body.code):
+    if not auth.verify_totp_code(str(pending), body.code, consume=True):
         raise HTTPException(status_code=400, detail="Invalid 6-digit code")
     db.set_setting("totp_secret", str(pending))
     db.set_setting("totp_enabled", True)
     db.delete_setting("totp_pending_secret")
+    db.revoke_other_sessions(str(sess["u"]), str(sess.get("sid") or ""))
     return {"ok": True, "totp_enabled": True}
 
 
@@ -694,6 +740,7 @@ async def totp_disable(body: TotpDisableRequest, sess: dict[str, Any] = Depends(
     db.set_setting("totp_enabled", False)
     db.delete_setting("totp_secret")
     db.delete_setting("totp_pending_secret")
+    db.revoke_other_sessions(str(sess["u"]), str(sess.get("sid") or ""))
     return {"ok": True, "totp_enabled": False}
 
 
@@ -805,6 +852,20 @@ async def unload_strata(_: dict[str, Any] = Depends(auth.require_session)):
     return res
 
 
+_SENSITIVE_HDR_PARTS = ("auth", "key", "token", "secret", "cookie", "pass")
+
+
+def _redact_extra_headers(hdrs: dict[str, Any] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in (hdrs or {}).items():
+        ks = str(k)
+        if any(p in ks.lower() for p in _SENSITIVE_HDR_PARTS):
+            out[ks] = "***"
+        else:
+            out[ks] = str(v)
+    return out
+
+
 def _build_connection_view(cfg: dict[str, Any]) -> dict[str, Any]:
     up = providers.get_provider_upstream(cfg)
     return {
@@ -813,7 +874,7 @@ def _build_connection_view(cfg: dict[str, Any]) -> dict[str, Any]:
         "base_url": up["base_url"],
         "has_api_key": bool(up["api_key"]),
         "model": up["model"],
-        "extra_headers": up["extra_headers"],
+        "extra_headers": _redact_extra_headers(up["extra_headers"]),
         "compaction_token_threshold": int(cfg.get("agent", {}).get("compaction_token_threshold") or 96000),
         "strata_host": cfg["desktop"]["host"],
         "strata_port": int(cfg["desktop"]["port"]),
@@ -856,12 +917,23 @@ async def update_connection_settings(body: ConnectionSettingsRequest, _: dict[st
     else:
         final_key = prev_key
 
+    prev_hdrs = existing_saved.get("extra_headers") if isinstance(existing_saved, dict) else {}
+    merged_hdrs: dict[str, str] = {}
+    for k, v in (body.extra_headers or {}).items():
+        ks, vs = str(k).strip(), str(v).strip()
+        if not ks:
+            continue
+        if vs == "***" and isinstance(prev_hdrs, dict) and ks in prev_hdrs:
+            merged_hdrs[ks] = str(prev_hdrs[ks])
+        else:
+            merged_hdrs[ks] = vs
+
     payload: dict[str, Any] = {
         "type": ptype,
         "base_url": body.base_url.strip() or PROVIDER_PRESETS[ptype]["default_base_url"],
         "api_key": final_key,
         "model": body.model.strip() or "auto",
-        "extra_headers": {str(k).strip(): str(v).strip() for k, v in (body.extra_headers or {}).items() if str(k).strip()},
+        "extra_headers": merged_hdrs,
         "compaction_token_threshold": int(body.compaction_token_threshold),
     }
     if ptype == "strata":
@@ -881,7 +953,7 @@ async def update_connection_settings(body: ConnectionSettingsRequest, _: dict[st
     cache.cache_delete("status")
     cache.cache_delete("prov_status:")
     invalidate_config_cache()
-    await manager.close_all()
+    await manager.close_idle_sessions()
     new_cfg = load_config()
     st = await providers.get_unified_status(new_cfg)
     return {"ok": True, "connection": _build_connection_view(new_cfg), "status": st}
@@ -1234,7 +1306,10 @@ async def delete_artifact(aid: str, _: dict[str, Any] = Depends(auth.require_ses
 # ------------------------------------------------------------------ Uploads / Attachments
 @app.post("/api/uploads")
 async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(auth.require_session)):
-    raw = await file.read(8_000_000)  # 8 MB cap (supports screenshots & photos)
+    max_bytes = 8_000_000
+    raw = await file.read(max_bytes + 1)  # 8 MB cap (supports screenshots & photos)
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=413, detail="Upload exceeds 8 MB limit")
     safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", file.filename or "upload.txt").strip("_") or "upload.txt"
     stored_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)

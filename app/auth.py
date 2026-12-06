@@ -30,12 +30,14 @@ _LOGIN_FAILURES: dict[str, deque[float]] = defaultdict(deque)
 
 
 def _is_trusted_proxy(host: str) -> bool:
-    return (
-        host in ("127.0.0.1", "::1", "localhost")
-        or host.startswith("172.")
-        or host.startswith("10.")
-        or host.startswith("192.168.")
-    )
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    extra = os.environ.get("AGY_TRUSTED_PROXIES", "").strip()
+    if extra:
+        allowed = {x.strip() for x in extra.split(",") if x.strip()}
+        if host in allowed:
+            return True
+    return False
 
 
 def get_client_ip(request: Request) -> str:
@@ -133,13 +135,21 @@ def ensure_initial_credentials() -> None:
         return
     initial_pw = secrets.token_urlsafe(16)
     db.set_setting("password_hash", hash_password(initial_pw))
+    pw_file = db.DB_PATH.parent / "initial_password.txt"
+    try:
+        pw_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(pw_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"username={user}\npassword={initial_pw}\n")
+    except Exception:
+        pass
     print(
         "\n"
         "============================================================\n"
         "  agy-local-web: First-run credentials generated\n"
         f"  Username: {user}\n"
-        f"  Password: {initial_pw}\n"
-        "  (Change this in Settings -> Security after logging in)\n"
+        f"  Password saved to: {pw_file} (mode 0600)\n"
+        "  (Delete that file and change your password in Settings -> Security)\n"
         "============================================================\n",
         flush=True,
     )
@@ -191,13 +201,28 @@ def _totp_at(secret_b32: str, counter: int) -> str:
     return f"{code:06d}"
 
 
-def verify_totp_code(secret_b32: str, code: str, window: int = 1) -> bool:
+_USED_TOTP_STEPS: dict[str, float] = {}
+
+
+def verify_totp_code(secret_b32: str, code: str, window: int = 1, *, consume: bool = False) -> bool:
     clean = "".join(ch for ch in (code or "") if ch.isdigit())
     if len(clean) != 6:
         return False
-    step = int(time.time() // 30)
+    now = time.time()
+    step = int(now // 30)
+    secret_tag = hashlib.sha256(secret_b32.encode("utf-8")).hexdigest()[:16]
     for delta in range(-window, window + 1):
-        if hmac.compare_digest(_totp_at(secret_b32, step + delta), clean):
+        cand_step = step + delta
+        if hmac.compare_digest(_totp_at(secret_b32, cand_step), clean):
+            if consume:
+                key = f"{secret_tag}:{cand_step}"
+                with _RATE_LOCK:
+                    cutoff = now - 120.0
+                    for k in [k for k, ts in _USED_TOTP_STEPS.items() if ts < cutoff]:
+                        _USED_TOTP_STEPS.pop(k, None)
+                    if key in _USED_TOTP_STEPS:
+                        return False
+                    _USED_TOTP_STEPS[key] = now
             return True
     return False
 

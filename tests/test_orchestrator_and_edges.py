@@ -424,3 +424,94 @@ def test_config_clear_strata_api_key_and_bad_port(monkeypatch):
     cfg = config.load_config()
     assert cfg["strata"]["api_key"] == ""
     assert cfg["desktop"]["port"] == 1234
+
+
+def test_security_headers_csp_and_extra_header_redaction_and_upload_413():
+    client = _auth_client()
+    # 1. CSP & security headers present on HTML and API responses
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert "default-src 'self'" in (r.headers.get("content-security-policy") or "")
+    assert r.headers.get("x-frame-options") == "DENY"
+    assert r.headers.get("x-content-type-options") == "nosniff"
+    assert r.headers.get("referrer-policy") == "no-referrer"
+
+    # 2. Sensitive extra_headers redacted in connection view
+    redacted = main._redact_extra_headers({"Authorization": "Bearer secret", "X-API-Key": "k123", "X-Region": "us-east"})
+    assert redacted["Authorization"] == "***"
+    assert redacted["X-API-Key"] == "***"
+    assert redacted["X-Region"] == "us-east"
+
+    # 3. Upload > 8 MB returns 413 instead of silent truncation
+    big = b"a" * 8_000_005
+    r_big = client.post("/api/uploads", files={"file": ("huge.txt", big, "text/plain")})
+    assert r_big.status_code == 413
+
+
+def test_totp_replay_protection_and_session_revocation_on_password_change():
+    secret = auth.generate_totp_secret()
+    step = int(__import__("time").time() // 30)
+    code = auth._totp_at(secret, step)
+    assert auth.verify_totp_code(secret, code, consume=True) is True
+    # Replaying the exact same code in the same 30s window must be rejected
+    assert auth.verify_totp_code(secret, code, consume=True) is False
+
+    # Password change must revoke other active sessions
+    c1 = _auth_client()
+    c2 = _auth_client()
+    assert c2.get("/api/auth/me").status_code == 200
+    rc = c1.post("/api/security/password", json={"current_password": "TestPassword123!", "new_password": "NewStrongPassword99!"})
+    assert rc.status_code == 200
+    assert c2.get("/api/auth/me").status_code == 401
+
+
+def test_xff_untrusted_private_ip_ignored_and_subagent_workspace_validated():
+    # Private LAN IP not in AGY_TRUSTED_PROXIES must NOT be trusted for X-Forwarded-For
+    req = SimpleNamespace(
+        client=SimpleNamespace(host="192.168.1.50"),
+        headers={"x-forwarded-for": "1.2.3.4"},
+    )
+    assert auth.get_client_ip(req) == "192.168.1.50"
+    loopback_req = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={"x-forwarded-for": "203.0.113.9"},
+    )
+    assert auth.get_client_ip(loopback_req) == "203.0.113.9"
+
+
+@pytest.mark.asyncio
+async def test_subagent_rejects_disallowed_workspace_and_close_session_awaits_task(tmp_path: Path):
+    db.set_setting("subagents_enabled", True)
+    mgr = agent_manager.AgentManager()
+    parent = db.create_conversation(title="P", workspace=str(tmp_path))
+    with pytest.raises(RuntimeError, match="allowed workspace"):
+        await mgr.launch_subagent(parent["id"], "sneaky", workspace="/etc")
+
+    # close_session must await cancelled live task before calling agent.__aexit__
+    order: list[str] = []
+
+    async def _slow_task():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            order.append("task_cleaned")
+            raise
+
+    class _FakeAgent:
+        async def __aexit__(self, *a):
+            order.append("agent_aexit")
+
+    lt = agent_manager.LiveTurn(conversation_id="c-race", prompt="p")
+    lt.task = asyncio.create_task(_slow_task())
+    mgr._live_turns["c-race"] = lt
+    mgr._sessions["c-race"] = agent_manager.ActiveSession(
+        conversation_id="c-race", agent=_FakeAgent(), workspace=str(tmp_path),
+        backend="strata", proxy_mode="direct", model="qwen", persona_id="default",
+        lightweight=True, allow_all_tools=True, allow_outside_reads=True,
+        review_file_edits=True, mcp_servers=(),
+    )
+    await asyncio.sleep(0.01)
+    await mgr.close_session("c-race")
+    assert order == ["task_cleaned", "agent_aexit"]
+

@@ -30,7 +30,9 @@ def _req(headers: dict[str, str] | None = None, client=("10.0.0.1", 1)) -> Reque
 
 # ------------------------------------------------------------------ auth: IPs & rate limit
 def test_client_ip_resolution():
-    assert auth.get_client_ip(_req({"X-Forwarded-For": "1.1.1.1, 2.2.2.2"})) == "1.1.1.1"
+    # Trusted loopback proxy honours X-Forwarded-For; untrusted peer ignores spoofed XFF
+    assert auth.get_client_ip(_req({"X-Forwarded-For": "1.1.1.1, 2.2.2.2"}, client=("127.0.0.1", 1234))) == "1.1.1.1"
+    assert auth.get_client_ip(_req({"X-Forwarded-For": "1.1.1.1, 2.2.2.2"})) == "10.0.0.1"
     assert auth.get_client_ip(_req()) == "10.0.0.1"
     assert auth.get_client_ip(_req(client=None)) == "unknown"
 
