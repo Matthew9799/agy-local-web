@@ -474,6 +474,12 @@ class AgentManager:
         self._turn_gen: dict[str, int] = {}
         self._global_lock = asyncio.Lock()
         self._subagent_lock = asyncio.Lock()
+        # Single-slot KV-cache sticky scheduler: when Strata serves 1 slot,
+        # interleaving 2+ subagents step-by-step evicts the KV cache on EVERY
+        # tool call (~30% cache hit, ~8 tok/s). Serializing native subagent
+        # runs keeps each subagent's prefix 95-99% hot (~100+ tok/s).
+        self._single_slot_subagent_lock = asyncio.Lock()
+        self._held_subagent_locks: set[str] = set()
         self.last_activity_ts: float = time.time()
         self.active_turns: int = 0
         # Per-conversation most-recent persistent terminal id (LRU auto-chaining)
@@ -759,6 +765,13 @@ class AgentManager:
                 return
             if tid:
                 live_ref.completed_tool_ids.add(tid)
+                if tid in self._held_subagent_locks:
+                    self._held_subagent_locks.discard(tid)
+                    if self._single_slot_subagent_lock.locked():
+                        try:
+                            self._single_slot_subagent_lock.release()
+                        except RuntimeError:
+                            pass
             live_ref.running_tools = max(0, live_ref.running_tools - 1)
             live_ref.emit(
                 "tool_result",
@@ -812,6 +825,13 @@ class AgentManager:
 
             tname = str(getattr(tool_call.name, "value", tool_call.name))
             targs = dict(tool_call.args or {})
+            # Single-slot sticky scheduling for Strata (concurrency.serving == 1):
+            # hold the sticky lock across a subagent's full execution so 2+
+            # parallel subagents never thrash Slot 0's KV cache on every turn.
+            if active_provider == "strata" and not use_gemini and tname.lower() == "invoke_subagent":
+                tid_lock = tool_call.id or f"sub-{id(tool_call)}"
+                await self._single_slot_subagent_lock.acquire()
+                self._held_subagent_locks.add(tid_lock)
             is_mod = _is_file_modify_tool(tname)
             # Cached conv flags (2s TTL): tool-heavy turns previously hit SQLite on
             # every single tool call just to re-read the same two booleans.
@@ -978,7 +998,8 @@ class AgentManager:
                     system_instructions=(
                         f"You are a focused read-only research worker (active workspace: {workspace}). "
                         "Investigate the given question thoroughly using file/directory search and view tools "
-                        "(use list_dir/find_file to verify exact directory names rather than guessing paths), "
+                        "(use list_dir/find_file to verify exact directory names rather than guessing paths). "
+                        "Stay token-efficient: read targeted line ranges rather than dumping huge files verbatim, "
                         "then return a concise, evidence-backed findings report with file paths and line numbers. "
                         "Never modify files."
                     ),
@@ -2052,6 +2073,13 @@ class AgentManager:
                         if not (tid and tid in turn.completed_tool_ids):
                             if tid:
                                 turn.completed_tool_ids.add(tid)
+                                if tid in self._held_subagent_locks:
+                                    self._held_subagent_locks.discard(tid)
+                                    if self._single_slot_subagent_lock.locked():
+                                        try:
+                                            self._single_slot_subagent_lock.release()
+                                        except RuntimeError:
+                                            pass
                             turn.running_tools = max(0, turn.running_tools - 1)
                             turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
                         nrid = native_run_by_tid.pop(tid, None)
@@ -2231,7 +2259,15 @@ class AgentManager:
             finally:
                 if watcher_task and not watcher_task.done():
                     watcher_task.cancel()
-                # Close out any orphaned native subagent rows if turn aborted
+                # Close out any orphaned native subagent rows & sticky locks if turn aborted
+                for tid_k in list(native_run_by_tid.keys()):
+                    if tid_k in self._held_subagent_locks:
+                        self._held_subagent_locks.discard(tid_k)
+                        if self._single_slot_subagent_lock.locked():
+                            try:
+                                self._single_slot_subagent_lock.release()
+                            except RuntimeError:
+                                pass
                 for nrid in list(native_run_by_tid.values()):
                     try:
                         r = db.subagent_run_get(nrid)

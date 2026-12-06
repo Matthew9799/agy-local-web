@@ -207,6 +207,7 @@ async def get_full_status(cfg: dict[str, Any], *, skip_proxy_probes: bool = Fals
         "model": (st or {}).get("model") if isinstance(st, dict) else cfg["strata"].get("fallback_model"),
         "loaded": bool((st or {}).get("loaded")) if isinstance(st, dict) else False,
         "context_native": ((st or {}).get("context") or {}).get("native") if isinstance(st, dict) else None,
+        "concurrency_serving": int(((st or {}).get("concurrency") or {}).get("serving") or 1) if isinstance(st, dict) else 1,
         "gpu": gpu,
         "proxies": {
             "lms2-proxy": {"url": lms2_url, "reachable": lms2_ok},

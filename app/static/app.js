@@ -1351,27 +1351,79 @@
     `;
   }
 
-  function buildToolCardHtml(t, msgId = "") {
+  function fileIconForPath(p) {
+    const s = String(p || "").toLowerCase();
+    if (s.endsWith(".py")) return "🐍";
+    if (s.endsWith(".js") || s.endsWith(".mjs") || s.endsWith(".ts") || s.endsWith(".tsx")) return "📜";
+    if (s.endsWith(".css") || s.endsWith(".scss")) return "🎨";
+    if (s.endsWith(".html") || s.endsWith(".htm")) return "🌐";
+    if (s.endsWith(".md")) return "📝";
+    if (s.endsWith(".json") || s.endsWith(".yml") || s.endsWith(".yaml")) return "⚙️";
+    if (s.endsWith(".sh")) return "💻";
+    return "📄";
+  }
+
+  function formatActivityToolRowHtml(t, msgId = "") {
     if (isSubagentTool(t)) return buildSubagentCardHtml(t, msgId, true);
-    const statusLabel =
-      t.status === "running" ? "Running…"
-        : t.status === "error" ? "Error"
-        : t.status === "cancelled" ? "Stopped"
-        : "Done";
-    const summary = summarizeToolArgs(t.name, t.args);
-    const argsJson = JSON.stringify(t.args || {}, null, 2);
-    const truncNote = t.truncated ? ` <span class="muted tiny">(showing preview of ${Math.round((t.full_size || 0) / 1024)} KB — loading full output on expand)</span>` : "";
-    const resHtml = t.result ? `<div class="muted small">Output${truncNote}</div><pre class="tool-pre tool-result-pre">${escapeHtml(t.result)}</pre>` : "";
-    const errHtml = t.error ? `<div class="muted small">Error</div><pre class="tool-pre" style="color:var(--red)">${escapeHtml(t.error)}</pre>` : "";
+    const n = String(t.name || "").toLowerCase();
+    const a = t.args || {};
+    const status = t.status || "done";
+    const rawPath = String(a.Path || a.path || a.file_path || a.TargetFile || "");
+    const baseName = rawPath ? rawPath.split("/").pop() : "";
+    const sl = a.StartLine ?? a.start_line;
+    const el = a.EndLine ?? a.end_line;
+    const lineRange = (sl != null && el != null) ? `#L${sl}-${el}` : (sl != null ? `#L${sl}` : "");
+    let verb = t.name;
+    let icon = "";
+    let target = summarizeToolArgs(t.name, a);
+    if (n === "view_file" || n === "read_file") {
+      verb = "Analyzed";
+      icon = fileIconForPath(rawPath);
+      target = baseName || rawPath;
+    } else if (n === "edit_file" || n === "replace_file_content") {
+      verb = "Edited";
+      icon = fileIconForPath(rawPath);
+      target = baseName || rawPath;
+    } else if (n === "create_file" || n === "write_file") {
+      verb = "Created";
+      icon = fileIconForPath(rawPath);
+      target = baseName || rawPath;
+    } else if (n === "run_command") {
+      verb = "Ran";
+      target = String(a.toolSummary || a.CommandLine || a.command || "").slice(0, 68);
+    } else if (n === "search_dir" || n === "grep_search") {
+      verb = "Searched";
+      target = String(a.Query || a.query || a.pattern || baseName || "");
+    } else if (n === "list_dir" || n === "find_file") {
+      verb = "Listed";
+      target = baseName || rawPath || String(a.pattern || "");
+    }
+    const argsJson = JSON.stringify(a, null, 2);
+    const truncNote = t.truncated ? ` <span class="muted tiny">(preview of ${Math.round((t.full_size || 0) / 1024)} KB)</span>` : "";
+    const resHtml = t.result ? `<div class="muted tiny" style="margin-top:6px;">Output${truncNote}</div><pre class="tool-pre tool-result-pre">${escapeHtml(t.result)}</pre>` : "";
+    const errHtml = t.error ? `<div class="muted tiny" style="margin-top:6px;">Error</div><pre class="tool-pre" style="color:var(--red)">${escapeHtml(t.error)}</pre>` : "";
+    const spinDot = status === "running" ? `<span class="agent-state-dot running" style="width:12px;height:12px;"></span>` : "";
     return `
-      <details class="tool-card" data-tool-id="${escapeHtml(t.id)}" data-msg-id="${escapeHtml(msgId)}" ${t.truncated ? 'data-truncated="1"' : ""}>
+      <details class="tool-card agy-act-row" data-tool-id="${escapeHtml(t.id)}" data-msg-id="${escapeHtml(msgId)}" ${t.truncated ? 'data-truncated="1"' : ""}>
         <summary>
-          <span class="tool-left"><span class="tool-name">${escapeHtml(t.name)}</span><span class="tool-summary">${escapeHtml(summary)}</span></span>
-          <span class="tool-status ${escapeHtml(t.status || "done")}">${statusLabel}</span>
+          ${spinDot}
+          <span class="agy-act-verb">${escapeHtml(verb)}</span>
+          ${icon ? `<span class="agy-act-file-icon">${icon}</span>` : ""}
+          <span class="agy-act-target">${escapeHtml(target)}</span>
+          ${lineRange ? `<span class="agy-act-lines">${escapeHtml(lineRange)}</span>` : ""}
+          <span class="agy-act-chev">›</span>
         </summary>
-        <div class="tool-body"><div class="muted small">Arguments</div><pre class="tool-pre">${escapeHtml(argsJson)}</pre>${resHtml}${errHtml}</div>
+        <div class="agy-act-detail">
+          <div class="muted tiny">Arguments</div>
+          <pre class="tool-pre">${escapeHtml(argsJson)}</pre>
+          ${resHtml}${errHtml}
+        </div>
       </details>
     `;
+  }
+
+  function buildToolCardHtml(t, msgId = "") {
+    return formatActivityToolRowHtml(t, msgId);
   }
 
   function renderMessageNode(m, index) {
@@ -1396,31 +1448,18 @@
     const wrap = document.createElement("div");
     wrap.className = "msg-assistant";
 
-    const SPARK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>`;
-    const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
-
-    const wrapStep = (nodeCls, nodeHtml, innerEl) => {
-      const step = document.createElement("div");
-      step.className = "agy-step";
-      const node = document.createElement("span");
-      node.className = `agy-step-node ${nodeCls}`;
-      node.innerHTML = nodeHtml;
-      const content = document.createElement("div");
-      content.className = "agy-step-content";
-      content.appendChild(innerEl);
-      step.appendChild(node);
-      step.appendChild(content);
-      return step;
-    };
-
-    const stepsRail = document.createElement("div");
-    stepsRail.className = "agy-steps";
+    const actList = document.createElement("div");
+    actList.className = "agy-act-list";
+    let anyActive = m.status === "streaming";
+    let subCount = 0;
+    let toolCount = 0;
+    let lastActionLabel = "";
 
     if (m.thoughts) {
       const det = document.createElement("details");
-      det.className = "thought-card agy-thought-card";
-      det.innerHTML = `<summary><span class="agy-thought-label">Thought process</span><span class="agent-card-right"><span>${m.thoughts.length} chars</span><span class="agent-chevron">›</span></span></summary><div class="thought-body">${escapeHtml(m.thoughts)}</div>`;
-      stepsRail.appendChild(wrapStep("thought-done", SPARK_SVG, det));
+      det.className = "thought-card agy-act-row";
+      det.innerHTML = `<summary><span class="agy-act-verb">Thought</span><span class="agy-act-target muted">${m.thoughts.length} chars</span><span class="agy-act-chev">›</span></summary><div class="agy-act-detail"><div class="thought-body" style="white-space:pre-wrap;color:#9ca3af;">${escapeHtml(m.thoughts)}</div></div>`;
+      actList.appendChild(det);
     }
 
     const timeline = document.createElement("div");
@@ -1431,13 +1470,11 @@
       let pendingSubs = [];
       const flushSubGroup = () => {
         if (!pendingSubs.length) return;
-        const anyRun = pendingSubs.some((x) => x.status === "running");
-        const anyErr = !anyRun && pendingSubs.some((x) => x.status === "error");
+        subCount += pendingSubs.length;
+        if (pendingSubs.some((x) => x.status === "running")) anyActive = true;
         const tmp = document.createElement("div");
         tmp.innerHTML = buildSubagentGroupHtml(pendingSubs, m.id || "").trim();
-        if (tmp.firstElementChild) {
-          stepsRail.appendChild(wrapStep(anyRun ? "running" : (anyErr ? "error" : "done"), anyRun ? "" : (anyErr ? "!" : CHECK_SVG), tmp.firstElementChild));
-        }
+        if (tmp.firstElementChild) actList.appendChild(tmp.firstElementChild);
         pendingSubs = [];
       };
       for (const seg of m.segments) {
@@ -1449,12 +1486,17 @@
           }
           flushSubGroup();
           if (t) {
-            const st = t.status || "done";
+            toolCount += 1;
+            if (t.status === "running") anyActive = true;
+            const rawP = String((t.args && (t.args.Path || t.args.path || t.args.file_path)) || "");
+            if (rawP) lastActionLabel = `Reading ${rawP.split("/").pop()}`;
+            else if (String(t.name || "").toLowerCase() === "run_command") {
+              const cmdHint = String((t.args && (t.args.toolSummary || t.args.CommandLine || t.args.command)) || "command").slice(0, 36);
+              lastActionLabel = `Ran ${cmdHint}`;
+            } else if (t.name) lastActionLabel = `Ran ${t.name}`;
             const tmp = document.createElement("div");
             tmp.innerHTML = buildToolCardHtml(t, m.id || "").trim();
-            if (tmp.firstElementChild) {
-              stepsRail.appendChild(wrapStep(st === "running" ? "running" : (st === "error" ? "error" : "done"), st === "running" ? "" : (st === "error" ? "!" : CHECK_SVG), tmp.firstElementChild));
-            }
+            if (tmp.firstElementChild) actList.appendChild(tmp.firstElementChild);
           }
         } else if (seg.type === "approval") {
           flushSubGroup();
@@ -1471,7 +1513,7 @@
             <summary><span>${label}</span><span class="badge ${ok ? "badge-green" : ""}">${statusTxt}</span></summary>
             <pre class="tool-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(seg.args || {}, null, 2))}</pre>
           `;
-          stepsRail.appendChild(wrapStep(ok ? "done" : "error", ok ? CHECK_SVG : "!", det));
+          actList.appendChild(det);
         } else if (seg.type === "text" && seg.text) {
           flushSubGroup();
           const mdDiv = document.createElement("div");
@@ -1485,12 +1527,11 @@
     } else {
       if (m.tools && m.tools.length) {
         for (const t of m.tools) {
-          const st = t.status || "done";
+          toolCount += 1;
+          if (t.status === "running") anyActive = true;
           const tmp = document.createElement("div");
           tmp.innerHTML = buildToolCardHtml(t, m.id || "").trim();
-          if (tmp.firstElementChild) {
-            stepsRail.appendChild(wrapStep(st === "running" ? "running" : (st === "error" ? "error" : "done"), st === "running" ? "" : (st === "error" ? "!" : CHECK_SVG), tmp.firstElementChild));
-          }
+          if (tmp.firstElementChild) actList.appendChild(tmp.firstElementChild);
         }
       }
       if (m.content || m.status !== "streaming") {
@@ -1501,7 +1542,27 @@
         timeline.appendChild(mdDiv);
       }
     }
-    if (stepsRail.children.length) wrap.appendChild(stepsRail);
+
+    if (actList.children.length) {
+      if (anyActive) {
+        const w = document.createElement("div");
+        w.className = "agy-working-line";
+        w.innerHTML = `<span class="agy-thought-shimmer">Working</span>`;
+        actList.appendChild(w);
+      }
+      const actDet = document.createElement("details");
+      actDet.className = `agy-activity${anyActive ? " is-live" : ""}`;
+      if (anyActive) actDet.open = true;
+      const summaryLabel = anyActive
+        ? (lastActionLabel || (subCount ? `Running ${subCount} subagents` : "Working"))
+        : (subCount
+          ? `Delegated to ${subCount} subagent${subCount > 1 ? "s" : ""}${toolCount ? ` · ${toolCount} step${toolCount > 1 ? "s" : ""}` : ""}`
+          : (lastActionLabel || (toolCount ? `Completed ${toolCount} step${toolCount > 1 ? "s" : ""}` : "Thought process")));
+      const secs = (m.usage && m.usage.secs) ? `${Math.round(m.usage.secs)}s` : "";
+      actDet.innerHTML = `<summary><span class="agy-activity-title">${escapeHtml(summaryLabel)}</span>${secs ? `<span class="agy-activity-time">${escapeHtml(secs)}</span>` : ""}<span class="agy-activity-chev">›</span></summary>`;
+      actDet.appendChild(actList);
+      wrap.appendChild(actDet);
+    }
     wrap.appendChild(timeline);
 
     if (m.status !== "streaming") {

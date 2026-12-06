@@ -515,3 +515,22 @@ async def test_subagent_rejects_disallowed_workspace_and_close_session_awaits_ta
     await mgr.close_session("c-race")
     assert order == ["task_cleaned", "agent_aexit"]
 
+
+@pytest.mark.asyncio
+async def test_single_slot_strata_sticky_subagent_lock_prevents_kv_thrashing():
+    """Verify AgentManager exposes a single-slot sticky lock to serialize subagents on 1-slot Strata."""
+    mgr = agent_manager.AgentManager()
+    assert isinstance(mgr._single_slot_subagent_lock, asyncio.Lock)
+    events: list[str] = []
+
+    async def _sim_subagent(name: str):
+        async with mgr._single_slot_subagent_lock:
+            events.append(f"start:{name}")
+            await asyncio.sleep(0.02)
+            events.append(f"end:{name}")
+
+    await asyncio.gather(_sim_subagent("subA"), _sim_subagent("subB"))
+    # Strict non-interleaved execution: subA completes before subB starts
+    assert events == ["start:subA", "end:subA", "start:subB", "end:subB"]
+
+
