@@ -1393,7 +1393,7 @@
     const n = String(t.name || "").toLowerCase();
     const a = t.args || {};
     const status = t.status || "done";
-    const rawPath = String(a.Path || a.path || a.file_path || a.TargetFile || "");
+    const rawPath = String(a.Path || a.path || a.file_path || a.AbsolutePath || a.TargetFile || "");
     const baseName = rawPath ? rawPath.split("/").pop() : "";
     const sl = a.StartLine ?? a.start_line;
     const el = a.EndLine ?? a.end_line;
@@ -2075,39 +2075,73 @@
     let thoughtRenderTimer = null;
     let terminalEvent = null; // "done" | "error" | "cancelled" | "idle"
 
+    const ensureLiveActivity = () => {
+      const wrap = getLiveWrap();
+      if (!wrap) return null;
+      let det = wrap.querySelector(":scope > details.agy-activity");
+      if (!det) {
+        det = document.createElement("details");
+        det.className = "agy-activity is-live";
+        det.open = true;
+        det.innerHTML = `<summary><span class="agy-activity-title">Working</span><span class="agy-activity-chev">›</span></summary><div class="agy-act-list"><div class="agy-working-line"><span class="agy-thought-shimmer">Working</span></div></div>`;
+        const stepsCard = wrap.querySelector(":scope > .agy-steps-card");
+        if (stepsCard && stepsCard.nextSibling) wrap.insertBefore(det, stepsCard.nextSibling);
+        else if (stepsCard) wrap.appendChild(det);
+        else wrap.insertBefore(det, wrap.firstChild);
+      }
+      return det;
+    };
+
+    const updateLiveActivityTitle = (tool) => {
+      const det = ensureLiveActivity();
+      if (!det) return;
+      const titleEl = det.querySelector(":scope > summary .agy-activity-title");
+      if (!titleEl) return;
+      const rawP = String((tool.args && (tool.args.Path || tool.args.path || tool.args.file_path || tool.args.AbsolutePath)) || "");
+      const nm = String(tool.name || "").toLowerCase();
+      if (rawP) titleEl.textContent = `Reading ${rawP.split("/").pop()}`;
+      else if (nm === "run_command") {
+        const hint = String((tool.args && (tool.args.toolSummary || tool.args.CommandLine || tool.args.command)) || "command").slice(0, 36);
+        titleEl.textContent = `Ran ${hint}`;
+      } else if (tool.name) {
+        titleEl.textContent = `Ran ${tool.name}`;
+      }
+    };
+
+    const settleLiveUi = (finalStatus) => {
+      const wrapEl = getLiveWrap();
+      if (!wrapEl) return;
+      const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
+      if (stepSeg) {
+        const tmp = document.createElement("div");
+        tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus }).trim();
+        const old = wrapEl.querySelector(":scope > .agy-steps-card");
+        if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+      }
+      wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => {
+        el.classList.remove("is-live");
+        if (finalStatus === "done") el.open = false;
+      });
+      wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
+    };
+
     const flushThoughtRender = (finalize = false) => {
       thoughtRenderTimer = null;
       const wrap = getLiveWrap();
       if (!wrap || !asstMsg.thoughts) return;
+      const actDet = ensureLiveActivity();
+      const actList = actDet && actDet.querySelector(":scope > .agy-act-list");
       let det = wrap.querySelector(".thought-card");
-      if (!det) {
+      if (!det && actList) {
         det = document.createElement("details");
-        det.className = "thought-card agy-thought-card is-streaming";
-        det.innerHTML = `<summary><span class="agy-thought-label"><span class="agy-thought-shimmer">Thinking…</span></span><span class="agent-card-right"><span class="thought-chars"></span><span class="agent-chevron">›</span></span></summary><div class="thought-body"></div>`;
+        det.className = "thought-card agy-thought-row";
+        det.innerHTML = `<summary><span class="agy-thought-label">Thought</span><span class="agy-act-chev">›</span></summary><div class="thought-body"></div>`;
         det.addEventListener("toggle", () => {
           if (det.open) det.querySelector(".thought-body").textContent = asstMsg.thoughts;
         });
-        let rail = wrap.querySelector(".agy-steps");
-        if (!rail) {
-          rail = document.createElement("div");
-          rail.className = "agy-steps";
-          wrap.prepend(rail);
-        }
-        const step = document.createElement("div");
-        step.className = "agy-step";
-        step.innerHTML = `<span class="agy-step-node thinking"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg></span><div class="agy-step-content"></div>`;
-        step.querySelector(".agy-step-content").appendChild(det);
-        rail.prepend(step);
+        actList.insertBefore(det, actList.firstChild);
       }
-      const charsEl = det.querySelector(".thought-chars") || det.querySelector("summary span:last-child");
-      if (charsEl) charsEl.textContent = `${asstMsg.thoughts.length} chars`;
-      if (finalize) {
-        det.classList.remove("is-streaming");
-        const lbl = det.querySelector(".agy-thought-label");
-        if (lbl) lbl.textContent = "Thought process";
-        const node = det.closest(".agy-step")?.querySelector(".agy-step-node");
-        if (node) node.className = "agy-step-node thought-done";
-      }
+      if (!det) return;
       // Skip expensive textContent rewrite + scroll when thought card is collapsed mid-stream
       if (finalize || det.open) {
         det.querySelector(".thought-body").textContent = asstMsg.thoughts;
@@ -2197,20 +2231,29 @@
 
     const appendToolNode = (tool) => {
       flushTextRender(true);
-      const tl = getTimeline();
-      if (!tl) return;
+      const actDet = ensureLiveActivity();
+      const actList = actDet && actDet.querySelector(":scope > .agy-act-list");
+      const target = actList || getTimeline();
+      if (!target) return;
       activeTextEl = null; // next text starts a fresh block after this tool
       asstMsg.segments.push({ type: "tool", tool_id: tool.id });
       const tmp = document.createElement("div");
       tmp.innerHTML = buildToolCardHtml(tool, asstMsg.id || "").trim();
-      if (tmp.firstElementChild) tl.appendChild(tmp.firstElementChild);
+      if (tmp.firstElementChild) {
+        const workLine = target.querySelector(":scope > .agy-working-line");
+        if (workLine) target.insertBefore(tmp.firstElementChild, workLine);
+        else target.appendChild(tmp.firstElementChild);
+      }
+      updateLiveActivityTitle(tool);
       scrollToBottom(false);
     };
 
     const patchToolNode = (tool) => {
-      const tl = getTimeline();
-      if (!tl) return;
-      const existing = tl.querySelector(`details.tool-card[data-tool-id="${CSS.escape(tool.id)}"]`);
+      const wrap = getLiveWrap();
+      const existing = wrap && wrap.querySelector(`details.tool-card[data-tool-id="${CSS.escape(tool.id)}"]`);
+      const actDet = ensureLiveActivity();
+      const target = (actDet && actDet.querySelector(":scope > .agy-act-list")) || getTimeline();
+      if (!target && !existing) return;
       const wasOpen = existing ? existing.open : false;
       const tmp = document.createElement("div");
       tmp.innerHTML = buildToolCardHtml(tool, asstMsg.id || "").trim();
@@ -2218,7 +2261,11 @@
       if (!fresh) return;
       if (wasOpen) fresh.open = true;
       if (existing) existing.replaceWith(fresh);
-      else tl.appendChild(fresh);
+      else if (target) {
+        const workLine = target.querySelector(":scope > .agy-working-line");
+        if (workLine) target.insertBefore(fresh, workLine);
+        else target.appendChild(fresh);
+      }
       scrollToBottom(false);
     };
 
@@ -2296,10 +2343,10 @@
             const existingIdx = asstMsg.segments.findIndex((s) => s.type === "steps");
             if (existingIdx >= 0) asstMsg.segments[existingIdx] = { type: "steps", steps: payload.steps };
             else asstMsg.segments.unshift({ type: "steps", steps: payload.steps });
-            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
+            const wrapEl = getLiveWrap();
             if (wrapEl) {
               const tmp = document.createElement("div");
-              tmp.innerHTML = buildStepsCardHtml(payload.steps).trim();
+              tmp.innerHTML = buildStepsCardHtml(payload.steps, { isLive: true }).trim();
               const fresh = tmp.firstElementChild;
               if (fresh) {
                 const old = wrapEl.querySelector(":scope > .agy-steps-card");
@@ -2401,35 +2448,13 @@
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "done"; patchToolNode(t); }
             }
-            const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
-            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
-            if (stepSeg && wrapEl) {
-              const tmp = document.createElement("div");
-              tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "done" }).trim();
-              const old = wrapEl.querySelector(":scope > .agy-steps-card");
-              if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
-            }
-            if (wrapEl) {
-              wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => el.classList.remove("is-live"));
-              wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
-            }
+            settleLiveUi("done");
           } else if (evName === "error") {
             terminalEvent = "error";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "error"; patchToolNode(t); }
             }
-            const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
-            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
-            if (stepSeg && wrapEl) {
-              const tmp = document.createElement("div");
-              tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "error" }).trim();
-              const old = wrapEl.querySelector(":scope > .agy-steps-card");
-              if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
-            }
-            if (wrapEl) {
-              wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => el.classList.remove("is-live"));
-              wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
-            }
+            settleLiveUi("error");
             const errDelta = (asstMsg.content ? "\n\n" : "") + `**Error:** ${payload.message || "Unknown error"}`;
             asstMsg.content += errDelta;
             appendTextDelta(errDelta);
@@ -2439,18 +2464,7 @@
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "cancelled"; patchToolNode(t); }
             }
-            const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
-            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
-            if (stepSeg && wrapEl) {
-              const tmp = document.createElement("div");
-              tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "cancelled" }).trim();
-              const old = wrapEl.querySelector(":scope > .agy-steps-card");
-              if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
-            }
-            if (wrapEl) {
-              wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => el.classList.remove("is-live"));
-              wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
-            }
+            settleLiveUi("cancelled");
             showToast("Generation stopped");
           }
         }

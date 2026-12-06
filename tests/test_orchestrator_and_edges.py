@@ -590,5 +590,16 @@ def test_update_steps_normalization_and_tool_contract():
     assert agent_manager._detect_leaked_tool_call("All done, no tool XML here.") is None
 
 
+def test_read_file_alias_tool_respects_workspace_and_slices(tmp_path):
+    """Verify the native read_file alias tool reads line ranges and enforces workspace boundaries."""
+    f = tmp_path / "sample.py"
+    f.write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+    rf = agent_manager._make_read_file_tool(str(tmp_path), allow_outside_reads=False)
+    out = rf(AbsolutePath=str(f), StartLine=2, EndLine=3)
+    assert "2: line2" in out and "3: line3" in out and "line1" not in out
+    denied = rf(path="/etc/passwd")
+    assert "outside the active workspace" in denied
+
+
 
 

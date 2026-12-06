@@ -323,6 +323,69 @@ def update_steps(steps: list[dict[str, str]]) -> str:
     return "Steps updated."
 
 
+def _make_read_file_tool(workspace: str, allow_outside_reads: bool):
+    """Create a read_file alias tool so models trained on `read_file` (like Qwen4)
+    execute natively instead of leaking raw `<tool_call><function=read_file>` XML."""
+    ws_root = Path(workspace).resolve()
+
+    def read_file(
+        path: str = "",
+        file_path: str = "",
+        AbsolutePath: str = "",
+        Path_: str = "",
+        start_line: int = 1,
+        end_line: int = 400,
+        StartLine: int = 0,
+        EndLine: int = 0,
+    ) -> str:
+        """Read a slice of a text file with line numbers (alias of view_file).
+
+        Args:
+            path: File path to read (relative to workspace or absolute).
+            file_path: Alias for path.
+            AbsolutePath: Alias for path.
+            Path_: Alias for path.
+            start_line: 1-based starting line number (default 1).
+            end_line: 1-based inclusive ending line number (default 400).
+            StartLine: Alias for start_line.
+            EndLine: Alias for end_line.
+        """
+        raw = (path or file_path or AbsolutePath or Path_ or "").strip()
+        if not raw:
+            return "Error: path is required."
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = ws_root / p
+        try:
+            rp = p.resolve()
+        except Exception as e:
+            return f"Error resolving path: {e}"
+        if not allow_outside_reads:
+            try:
+                rp.relative_to(ws_root)
+            except ValueError:
+                return f"Error: path {rp} is outside the active workspace {ws_root}."
+        if not rp.is_file():
+            return f"Error: file not found: {rp}"
+        s_line = max(1, int(StartLine or start_line or 1))
+        e_line = int(EndLine or end_line or (s_line + 399))
+        if e_line < s_line:
+            e_line = s_line + 399
+        e_line = min(e_line, s_line + 799)
+        try:
+            lines = rp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as e:
+            return f"Error reading {rp}: {e}"
+        total = len(lines)
+        chunk = lines[s_line - 1 : e_line]
+        numbered = "\n".join(f"{s_line + idx}: {ln}" for idx, ln in enumerate(chunk))
+        if len(numbered) > 45_000:
+            numbered = numbered[:45_000] + "\n...[truncated]..."
+        return f"Showing lines {s_line}-{min(e_line, total)} of {total} ({rp})\n{numbered}"
+
+    return read_file
+
+
 def _is_file_modify_tool(name: str) -> bool:
     n = name.lower()
     return any(k in n for k in ("write", "edit", "replace", "delete", "patch", "create_file", "remove_file"))
@@ -1087,7 +1150,7 @@ class AgentManager:
             "workspaces": ws_list,
             "policies": policies,
             "save_dir": str(SDK_SAVE_DIR / cid),
-            "tools": [update_steps],
+            "tools": [update_steps, _make_read_file_tool(workspace, allow_outside_reads)],
         }
         if agent_hooks:
             common_kwargs["hooks"] = agent_hooks
@@ -2261,6 +2324,12 @@ class AgentManager:
                     leaked_fn = _detect_leaked_tool_call("".join(attempt_text_parts))
                     if leaked_fn and not turn.interrupted_for_queue:
                         if _attempt < 2:
+                            # Strip the leaked XML block from persisted text so recovered turns stay clean
+                            if segments and segments[-1].get("type") == "text":
+                                cleaned = _LEAKED_TOOL_CALL_RE.sub("", segments[-1]["text"]).rstrip()
+                                segments[-1]["text"] = cleaned
+                            joined_so_far = _LEAKED_TOOL_CALL_RE.sub("", "".join(text_parts)).rstrip()
+                            text_parts[:] = [joined_so_far] if joined_so_far else []
                             turn.emit("status", {"stage": "recovering", "detail": f"Retrying unparsed tool call ({leaked_fn})…"})
                             cur_prompt = (
                                 f"Your previous tool call (`{leaked_fn}`) was emitted as raw `<tool_call>` XML text "
