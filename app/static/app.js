@@ -268,7 +268,7 @@
     html = html.replace(/\u0000LTOOL(\d+)\u0000/g, (_, idxStr) => {
       const b = leakedToolBlocks[Number(idxStr)];
       if (!b) return "";
-      return `<details class="leaked-tool-card"><summary><span>⚠ Truncated / unparsed tool call: <code class="mono">${escapeHtml(b.fn)}</code></span><span class="muted tiny">hit output limit</span></summary><pre class="tool-pre">${escapeHtml(b.raw)}</pre></details>`;
+      return `<details class="leaked-tool-card"><summary><span>⚠ Truncated / unparsed tool call: <code class="mono">${escapeHtml(b.fn)}</code></span><span class="muted tiny">unparsed tool call</span></summary><pre class="tool-pre">${escapeHtml(b.raw)}</pre></details>`;
     });
     html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idxStr) => {
       const blk = codeBlocks[Number(idxStr)];
@@ -1363,10 +1363,15 @@
     return "📄";
   }
 
-  function buildStepsCardHtml(steps) {
+  function buildStepsCardHtml(steps, opts = {}) {
     if (!Array.isArray(steps) || !steps.length) return "";
+    const isLive = opts.isLive !== false;
+    const finalStatus = String(opts.finalStatus || "done").toLowerCase();
     const rows = steps.map((s) => {
-      const st = String(s.status || "pending").toLowerCase();
+      let st = String(s.status || "pending").toLowerCase();
+      if (!isLive && st === "in_progress") {
+        st = (finalStatus === "error" || finalStatus === "cancelled") ? "failed" : "done";
+      }
       const title = escapeHtml(String(s.title || ""));
       let icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/></svg>`;
       if (st === "in_progress") {
@@ -1571,7 +1576,10 @@
 
     if (latestSteps && latestSteps.length) {
       const stTmp = document.createElement("div");
-      stTmp.innerHTML = buildStepsCardHtml(latestSteps).trim();
+      stTmp.innerHTML = buildStepsCardHtml(latestSteps, {
+        isLive: m.status === "streaming",
+        finalStatus: m.status || "done",
+      }).trim();
       if (stTmp.firstElementChild) wrap.appendChild(stTmp.firstElementChild);
     }
 
@@ -2393,10 +2401,34 @@
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "done"; patchToolNode(t); }
             }
+            const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
+            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
+            if (stepSeg && wrapEl) {
+              const tmp = document.createElement("div");
+              tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "done" }).trim();
+              const old = wrapEl.querySelector(":scope > .agy-steps-card");
+              if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+            }
+            if (wrapEl) {
+              wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => el.classList.remove("is-live"));
+              wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
+            }
           } else if (evName === "error") {
             terminalEvent = "error";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "error"; patchToolNode(t); }
+            }
+            const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
+            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
+            if (stepSeg && wrapEl) {
+              const tmp = document.createElement("div");
+              tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "error" }).trim();
+              const old = wrapEl.querySelector(":scope > .agy-steps-card");
+              if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+            }
+            if (wrapEl) {
+              wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => el.classList.remove("is-live"));
+              wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
             }
             const errDelta = (asstMsg.content ? "\n\n" : "") + `**Error:** ${payload.message || "Unknown error"}`;
             asstMsg.content += errDelta;
@@ -2406,6 +2438,18 @@
             terminalEvent = "cancelled";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "cancelled"; patchToolNode(t); }
+            }
+            const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
+            const wrapEl = asstRow && asstRow.querySelector(".msg-content");
+            if (stepSeg && wrapEl) {
+              const tmp = document.createElement("div");
+              tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "cancelled" }).trim();
+              const old = wrapEl.querySelector(":scope > .agy-steps-card");
+              if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+            }
+            if (wrapEl) {
+              wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => el.classList.remove("is-live"));
+              wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
             }
             showToast("Generation stopped");
           }

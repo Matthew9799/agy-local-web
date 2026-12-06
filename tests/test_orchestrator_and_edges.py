@@ -556,14 +556,14 @@ async def test_max_parallel_zero_disables_all_subagents(tmp_path):
 
 
 def test_update_steps_normalization_and_tool_contract():
-    """Verify _normalize_steps handles valid/alias statuses and update_steps tool returns cleanly."""
+    """Verify _normalize_steps enforces max_in_progress, _finalize_steps clears spinners, and leaked tool detection works."""
     norm = agent_manager._normalize_steps([
         {"title": "Clean leaked Git PATs", "status": "running"},
-        {"title": "Harden auth & headers", "status": "pending"},
+        {"title": "Harden auth & headers", "status": "in_progress"},
         {"title": "Run test suite", "status": "completed"},
         {"title": "Deploy container", "status": "error"},
         {"title": "", "status": "pending"},
-    ])
+    ], max_in_progress=1)
     assert norm == [
         {"title": "Clean leaked Git PATs", "status": "in_progress"},
         {"title": "Harden auth & headers", "status": "pending"},
@@ -571,6 +571,23 @@ def test_update_steps_normalization_and_tool_contract():
         {"title": "Deploy container", "status": "failed"},
     ]
     assert agent_manager.update_steps(norm) == "Steps updated."
+
+    # Parallel cap=2 allows two simultaneous in_progress steps
+    norm_par = agent_manager._normalize_steps([
+        {"title": "A", "status": "in_progress"},
+        {"title": "B", "status": "in_progress"},
+        {"title": "C", "status": "in_progress"},
+    ], max_in_progress=2)
+    assert [s["status"] for s in norm_par] == ["in_progress", "in_progress", "pending"]
+
+    # Finalizing on error/done clears all in_progress spinners
+    assert agent_manager._finalize_steps(norm, "error")[0]["status"] == "failed"
+    assert agent_manager._finalize_steps(norm, "done")[0]["status"] == "done"
+
+    # Leaked <tool_call> XML detection
+    leaked = "Starting review.<tool_call>\n<function=read_file>\n<parameter=file_path>/tmp/a</parameter>\n</function>\n</tool_call>"
+    assert agent_manager._detect_leaked_tool_call(leaked) == "read_file"
+    assert agent_manager._detect_leaked_tool_call("All done, no tool XML here.") is None
 
 
 

@@ -227,8 +227,33 @@ class ActiveSession:
     live_turn: LiveTurn | None = None
 
 
-def _normalize_steps(raw: Any) -> list[dict[str, str]]:
-    """Normalize a model-supplied update_steps payload into [{title, status}, ...]."""
+_LEAKED_TOOL_CALL_RE = re.compile(
+    r"<tool_call>\s*(?:<function=([^>\s]+)>)?[\s\S]*?(?:</tool_call>|$)",
+    re.IGNORECASE,
+)
+
+
+def _detect_leaked_tool_call(text: str) -> str | None:
+    """Return the leaked function name if `text` ends with/contains raw <tool_call> XML."""
+    if not text or "<tool_call>" not in text.lower():
+        return None
+    m = None
+    for match in _LEAKED_TOOL_CALL_RE.finditer(text):
+        m = match
+    if not m:
+        return None
+    # Only treat as a stopped/leaked call if it appears near the end of the output
+    if len(text) - m.end() > 160:
+        return None
+    return (m.group(1) or "tool").strip()
+
+
+def _normalize_steps(raw: Any, *, max_in_progress: int = 1) -> list[dict[str, str]]:
+    """Normalize a model-supplied update_steps payload into [{title, status}, ...].
+
+    Enforces at most `max_in_progress` simultaneous `in_progress` steps (1 when
+    working solo) so a single agent never shows multiple loading spinners at once.
+    """
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -237,6 +262,8 @@ def _normalize_steps(raw: Any) -> list[dict[str, str]]:
     if not isinstance(raw, list):
         return []
     valid_statuses = {"pending", "in_progress", "done", "skipped", "failed"}
+    cap = max(1, int(max_in_progress or 1))
+    active_seen = 0
     out: list[dict[str, str]] = []
     for item in raw[:12]:
         if isinstance(item, str):
@@ -258,7 +285,26 @@ def _normalize_steps(raw: Any) -> list[dict[str, str]]:
             st = "failed"
         elif st not in valid_statuses:
             st = "pending"
+        if st == "in_progress":
+            if active_seen >= cap:
+                st = "pending"
+            else:
+                active_seen += 1
         out.append({"title": title, "status": st})
+    return out
+
+
+def _finalize_steps(steps: list[dict[str, str]], final_status: str) -> list[dict[str, str]]:
+    """Ensure no step remains `in_progress` once a turn ends (done/error/cancelled)."""
+    if not steps:
+        return []
+    replacement = "failed" if final_status in ("error", "cancelled") else "done"
+    out: list[dict[str, str]] = []
+    for s in steps:
+        st = s.get("status", "pending")
+        if st == "in_progress":
+            st = replacement
+        out.append({"title": s.get("title", ""), "status": st})
     return out
 
 
@@ -1008,9 +1054,12 @@ class AgentManager:
         plan_guidance = (
             "MULTI-STEP PLAN CHECKLIST: For any multi-step task (2+ stages: exploring, editing, "
             "reviewing, testing, deploying, etc.), call `update_steps` FIRST with an ordered list of "
-            "3-8 concise imperative steps (first step `in_progress`, rest `pending`). Call `update_steps` "
-            "again whenever a stage completes (mark finished `done` and the next `in_progress`), and "
-            "mark all steps `done` before your final reply. Skip `update_steps` for simple 1-step questions."
+            "3-8 concise imperative steps (mark ONLY ONE step `in_progress` at a time when working solo, "
+            "and the rest `pending`). Call `update_steps` again whenever a stage completes (mark finished "
+            "`done` and the next single step `in_progress`), and mark all steps `done` before your final "
+            "reply. Skip `update_steps` for simple 1-step questions. Always invoke native tools directly "
+            "(e.g. `view_file`, `search_directory`, `list_directory`, `find_file`, `run_command`, "
+            "`edit_file`, `create_file`) — never write raw `<tool_call>` XML in text."
         )
         base_instr = f"{base_instr}\n\n{plan_guidance}" if base_instr.strip() else plan_guidance
 
@@ -2087,111 +2136,145 @@ class AgentManager:
                 await asyncio.sleep(0.35 if (time.monotonic() - last_delta_box[0]) < 3.0 else 2.0)
                 _emit_usage_if_updated()
 
+        def _finalize_turn_steps(final_status: str) -> None:
+            if not turn.steps:
+                return
+            settled = _finalize_steps(turn.steps, final_status)
+            if settled != turn.steps:
+                turn.steps = settled
+                existing_step_seg = next((s for s in segments if s.get("type") == "steps"), None)
+                if existing_step_seg is not None:
+                    existing_step_seg["steps"] = settled
+                turn.emit("steps", {"steps": settled})
+
         async with sess.lock:
             sess.live_turn = turn
             watcher_task = asyncio.create_task(_usage_watcher()) if backend != "gemini" else None
             try:
-                response = await sess.agent.chat(prompt)
-                sess.active_response = response
-                async for chunk in response.chunks:
-                    cls_name = type(chunk).__name__
-                    if cls_name == "Text":
-                        _finish_running_tools("done")
-                        delta = getattr(chunk, "text", "") or ""
-                        if delta:
-                            if not first_delta_seen:
-                                first_delta_seen = True
-                                prefill_secs = time.monotonic() - turn_t0
-                                prefill_ms = prefill_secs * 1000.0
-                            last_delta_box[0] = time.monotonic()
-                            text_parts.append(delta)
-                            if segments and segments[-1]["type"] == "text":
-                                segments[-1]["text"] += delta
-                            else:
-                                segments.append({"type": "text", "text": delta})
-                            turn.emit("text", {"delta": delta})
-                    elif cls_name == "Thought":
-                        _finish_running_tools("done")
-                        delta = getattr(chunk, "text", "") or ""
-                        if delta:
-                            last_delta_box[0] = time.monotonic()
-                            thought_parts.append(delta)
-                            turn.emit("thought", {"delta": delta})
-                    elif isinstance(chunk, types.ToolCall) or cls_name == "ToolCall":
-                        _emit_usage_if_updated()
-                        tid = chunk.id or f"tool-{len(tools) + 1}"
-                        name = str(getattr(chunk.name, "value", chunk.name))
-                        args_dict = chunk.args or {}
-                        if name.lower() == "update_steps":
-                            norm_steps = _normalize_steps(args_dict.get("steps"))
-                            if norm_steps:
-                                turn.steps = norm_steps
-                                existing_step_seg = next((s for s in segments if s.get("type") == "steps"), None)
-                                if existing_step_seg is not None:
-                                    existing_step_seg["steps"] = norm_steps
+                cur_prompt = prompt
+                response: Any = None
+                leaked_unresolved = False
+                for _attempt in range(3):
+                    attempt_text_parts: list[str] = []
+                    response = await sess.agent.chat(cur_prompt)
+                    sess.active_response = response
+                    async for chunk in response.chunks:
+                        cls_name = type(chunk).__name__
+                        if cls_name == "Text":
+                            _finish_running_tools("done")
+                            delta = getattr(chunk, "text", "") or ""
+                            if delta:
+                                if not first_delta_seen:
+                                    first_delta_seen = True
+                                    prefill_secs = time.monotonic() - turn_t0
+                                    prefill_ms = prefill_secs * 1000.0
+                                last_delta_box[0] = time.monotonic()
+                                text_parts.append(delta)
+                                attempt_text_parts.append(delta)
+                                if segments and segments[-1]["type"] == "text":
+                                    segments[-1]["text"] += delta
                                 else:
-                                    segments.insert(0, {"type": "steps", "steps": norm_steps})
-                                turn.emit("steps", {"steps": norm_steps})
+                                    segments.append({"type": "text", "text": delta})
+                                turn.emit("text", {"delta": delta})
+                        elif cls_name == "Thought":
+                            _finish_running_tools("done")
+                            delta = getattr(chunk, "text", "") or ""
+                            if delta:
+                                last_delta_box[0] = time.monotonic()
+                                thought_parts.append(delta)
+                                turn.emit("thought", {"delta": delta})
+                        elif isinstance(chunk, types.ToolCall) or cls_name == "ToolCall":
+                            _emit_usage_if_updated()
+                            tid = chunk.id or f"tool-{len(tools) + 1}"
+                            name = str(getattr(chunk.name, "value", chunk.name))
+                            args_dict = chunk.args or {}
+                            if name.lower() == "update_steps":
+                                max_active_steps = self.subagent_max_parallel() if self.native_subagents_enabled() else 1
+                                norm_steps = _normalize_steps(args_dict.get("steps"), max_in_progress=max_active_steps)
+                                if norm_steps:
+                                    turn.steps = norm_steps
+                                    existing_step_seg = next((s for s in segments if s.get("type") == "steps"), None)
+                                    if existing_step_seg is not None:
+                                        existing_step_seg["steps"] = norm_steps
+                                    else:
+                                        segments.insert(0, {"type": "steps", "steps": norm_steps})
+                                    turn.emit("steps", {"steps": norm_steps})
+                                continue
+                            entry = {"id": tid, "name": name, "args": args_dict, "status": "running", "result": None, "error": None}
+                            tool_index[tid] = len(tools)
+                            tools.append(entry)
+                            segments.append({"type": "tool", "tool_id": tid})
+                            turn.running_tools += 1
+                            turn.emit("tool_call", entry)
+                            if name.lower() == "invoke_subagent":
+                                try:
+                                    sub_role = str(args_dict.get("Role") or args_dict.get("TypeName") or "subagent")
+                                    sub_prompt = str(args_dict.get("Prompt") or "")
+                                    sub_run = db.subagent_run_create(
+                                        cid,
+                                        title=sub_role[:100],
+                                        prompt=sub_prompt[:4000],
+                                        role=str(args_dict.get("TypeName") or sub_role)[:60],
+                                        model=str(args_dict.get("Model") or sess.model)[:120],
+                                        workspace=sess.workspace,
+                                        source="native",
+                                    )
+                                    native_run_by_tid[tid] = sub_run["id"]
+                                    turn.emit("subagent_update", {"run": sub_run})
+                                except Exception:
+                                    pass
+                        elif isinstance(chunk, types.ToolResult) or cls_name == "ToolResult":
+                            tid = chunk.id or ""
+                            name = str(getattr(chunk.name, "value", chunk.name))
+                            if name.lower() == "update_steps":
+                                continue
+                            res_text = _stringify_result(chunk.result)
+                            err_text = str(chunk.error) if chunk.error else None
+                            if not (tid and tid in turn.completed_tool_ids):
+                                if tid:
+                                    turn.completed_tool_ids.add(tid)
+                                    if tid in self._held_subagent_locks:
+                                        self._held_subagent_locks.discard(tid)
+                                        if self._single_slot_subagent_lock.locked():
+                                            try:
+                                                self._single_slot_subagent_lock.release()
+                                            except RuntimeError:
+                                                pass
+                                turn.running_tools = max(0, turn.running_tools - 1)
+                                turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
+                            nrid = native_run_by_tid.pop(tid, None)
+                            if nrid:
+                                try:
+                                    updated_sub = db.subagent_run_update(
+                                        nrid,
+                                        status="error" if err_text else "done",
+                                        result="" if err_text else res_text,
+                                        error=err_text or "",
+                                    )
+                                    if updated_sub:
+                                        turn.emit("subagent_update", {"run": updated_sub})
+                                except Exception:
+                                    pass
+                            if turn.interrupt_for_queue and turn.running_tools == 0 and not turn.interrupted_for_queue:
+                                asyncio.create_task(self._interrupt_for_steering(cid))
+
+                    leaked_fn = _detect_leaked_tool_call("".join(attempt_text_parts))
+                    if leaked_fn and not turn.interrupted_for_queue:
+                        if _attempt < 2:
+                            turn.emit("status", {"stage": "recovering", "detail": f"Retrying unparsed tool call ({leaked_fn})…"})
+                            cur_prompt = (
+                                f"Your previous tool call (`{leaked_fn}`) was emitted as raw `<tool_call>` XML text "
+                                "and was NOT executed. Call the native function tool directly instead "
+                                "(use `view_file` to read files, `search_directory` to search, `list_directory` to list, "
+                                "`find_file` to find files, `run_command` to run commands, `edit_file`/`create_file` to edit). "
+                                "Do NOT write `<tool_call>` XML tags in text. Continue the task."
+                            )
                             continue
-                        entry = {"id": tid, "name": name, "args": args_dict, "status": "running", "result": None, "error": None}
-                        tool_index[tid] = len(tools)
-                        tools.append(entry)
-                        segments.append({"type": "tool", "tool_id": tid})
-                        turn.running_tools += 1
-                        turn.emit("tool_call", entry)
-                        if name.lower() == "invoke_subagent":
-                            try:
-                                sub_role = str(args_dict.get("Role") or args_dict.get("TypeName") or "subagent")
-                                sub_prompt = str(args_dict.get("Prompt") or "")
-                                sub_run = db.subagent_run_create(
-                                    cid,
-                                    title=sub_role[:100],
-                                    prompt=sub_prompt[:4000],
-                                    role=str(args_dict.get("TypeName") or sub_role)[:60],
-                                    model=str(args_dict.get("Model") or sess.model)[:120],
-                                    workspace=sess.workspace,
-                                    source="native",
-                                )
-                                native_run_by_tid[tid] = sub_run["id"]
-                                turn.emit("subagent_update", {"run": sub_run})
-                            except Exception:
-                                pass
-                    elif isinstance(chunk, types.ToolResult) or cls_name == "ToolResult":
-                        tid = chunk.id or ""
-                        name = str(getattr(chunk.name, "value", chunk.name))
-                        if name.lower() == "update_steps":
-                            continue
-                        res_text = _stringify_result(chunk.result)
-                        err_text = str(chunk.error) if chunk.error else None
-                        if not (tid and tid in turn.completed_tool_ids):
-                            if tid:
-                                turn.completed_tool_ids.add(tid)
-                                if tid in self._held_subagent_locks:
-                                    self._held_subagent_locks.discard(tid)
-                                    if self._single_slot_subagent_lock.locked():
-                                        try:
-                                            self._single_slot_subagent_lock.release()
-                                        except RuntimeError:
-                                            pass
-                            turn.running_tools = max(0, turn.running_tools - 1)
-                            turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
-                        nrid = native_run_by_tid.pop(tid, None)
-                        if nrid:
-                            try:
-                                updated_sub = db.subagent_run_update(
-                                    nrid,
-                                    status="error" if err_text else "done",
-                                    result="" if err_text else res_text,
-                                    error=err_text or "",
-                                )
-                                if updated_sub:
-                                    turn.emit("subagent_update", {"run": updated_sub})
-                            except Exception:
-                                pass
-                        if turn.interrupt_for_queue and turn.running_tools == 0 and not turn.interrupted_for_queue:
-                            asyncio.create_task(self._interrupt_for_steering(cid))
+                        leaked_unresolved = True
+                    break
 
                 _finish_running_tools("done")
+                _finalize_turn_steps("error" if leaked_unresolved else "done")
                 _emit_usage_if_updated()
                 usage_data = dict(usage_cursor["latest"]) if usage_cursor["latest"] else {}
 
@@ -2301,9 +2384,10 @@ class AgentManager:
                         tag=f"done-{cid}",
                     )
             except asyncio.CancelledError:
-                final_segments = list(segments) + list(turn.approvals_log)
                 if turn.interrupted_for_queue:
                     _finish_running_tools("done")
+                    _finalize_turn_steps("done")
+                    final_segments = list(segments) + list(turn.approvals_log)
                     _emit_usage_if_updated()
                     db.update_message(
                         assistant_msg["id"],
@@ -2317,6 +2401,8 @@ class AgentManager:
                     turn.emit("done", {"message_id": assistant_msg["id"], "stop_reason": "steered"})
                 else:
                     _finish_running_tools("cancelled")
+                    _finalize_turn_steps("cancelled")
+                    final_segments = list(segments) + list(turn.approvals_log)
                     db.update_message(
                         assistant_msg["id"],
                         content="".join(text_parts),
@@ -2329,6 +2415,7 @@ class AgentManager:
                     turn.emit("cancelled", {"message_id": assistant_msg["id"]})
             except Exception as e:
                 _finish_running_tools("error")
+                _finalize_turn_steps("error")
                 err_msg = str(e)
                 final_segments = list(segments) + list(turn.approvals_log)
                 db.update_message(

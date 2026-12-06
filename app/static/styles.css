@@ -1474,9 +1474,10 @@ html, body {
 .leaked-tool-card summary {
   cursor: pointer;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   color: #fde68a;
 }
 .leaked-tool-card .tool-pre { margin-top: 6px; max-height: 200px; overflow: auto; }
