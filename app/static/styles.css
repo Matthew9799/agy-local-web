@@ -1521,192 +1521,493 @@ html, body {
 .compaction-progress-fill {
   background: linear-gradient(90deg, #f59e0b, #fbbf24);
 }
-/* ---------------------------------------------------------------- Orchestrator task board */
-.orch-board {
-  max-width: 860px;
-  width: calc(100% - 32px);
-  margin: 0 auto 6px;
-  border-radius: 10px;
-  background: rgba(17, 24, 39, 0.72);
-  border: 1px solid rgba(129, 140, 248, 0.3);
-  font-size: 12.5px;
-  overflow: hidden;
+/* ---------------------------------------------------------------- Antigravity / Claude-Grade Subagent UI */
+
+/* Fix drawer tab wrapping so all tabs stay crisp single-line */
+.drawer-tabs {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.orch-head {
+.drawer-tabs::-webkit-scrollbar { display: none; }
+.drawer-tabs .tab-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+.drawer-tabs #btn-close-tools {
+  position: sticky;
+  right: 0;
+  margin-left: auto;
+  flex-shrink: 0;
+  background: var(--bg-elev);
+  box-shadow: -8px 0 12px var(--bg-elev);
+}
+
+/* Whisper-quiet topbar live agents pill (ONLY visible while subagents are running) */
+.live-agents-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(129, 140, 248, 0.38);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.16), rgba(59, 130, 246, 0.1));
+  color: #e0e7ff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.18s ease, border-color 0.18s ease, transform 0.15s ease;
+}
+.live-agents-chip:hover {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.26), rgba(59, 130, 246, 0.18));
+  border-color: rgba(165, 180, 252, 0.55);
+}
+.live-agents-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #818cf8;
+  box-shadow: 0 0 0 0 rgba(129, 140, 248, 0.7);
+  animation: agent-pulse 1.8s ease-in-out infinite;
+}
+@keyframes agent-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(129, 140, 248, 0.65); }
+  70% { box-shadow: 0 0 0 6px rgba(129, 140, 248, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(129, 140, 248, 0); }
+}
+
+/* Unified Inline Subagent Group (Claude Code / Antigravity timeline style) */
+.agent-group {
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  background: linear-gradient(180deg, rgba(22, 28, 43, 0.78), rgba(15, 20, 32, 0.82));
+  margin: 6px 0;
+  overflow: hidden;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
+  transition: border-color 0.2s ease;
+}
+.agent-group.is-running {
+  border-color: rgba(129, 140, 248, 0.34);
+  box-shadow: 0 4px 20px rgba(99, 102, 241, 0.09);
+}
+.agent-group-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  cursor: pointer;
-  user-select: none;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: rgba(15, 23, 42, 0.45);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  font-size: 12px;
+  position: relative;
 }
-.orch-title { font-weight: 600; color: #c7d2fe; }
-.orch-head .badge { margin-left: auto; }
-.orch-body { border-top: 1px solid rgba(129, 140, 248, 0.18); max-height: 320px; overflow-y: auto; }
-.orch-board.collapsed .orch-body { display: none; }
-.orch-board.collapsed #btn-orch-toggle { transform: rotate(-90deg); }
-
-.orch-run {
-  display: flex;
-  align-items: flex-start;
+.agent-group-title {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
-  padding: 7px 12px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
-}
-.orch-run:last-child { border-bottom: none; }
-.orch-run-main { flex: 1; min-width: 0; }
-.orch-run-title {
   font-weight: 600;
-  white-space: nowrap;
+  color: #e2e8f0;
+  letter-spacing: -0.01em;
+}
+.agent-group-icon {
+  color: #818cf8;
+  display: inline-flex;
+  align-items: center;
+}
+.agent-group-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.agent-group-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(148, 163, 184, 0.1);
   overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: pointer;
 }
-.orch-run-title:hover { color: #a5b4fc; text-decoration: underline; }
-.orch-run-stage { color: var(--muted); font-size: 11.5px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.orch-run-stage.err { color: #fca5a5; }
-.orch-run-meta { color: var(--muted); font-size: 11px; margin-top: 1px; }
-.orch-run-actions { display: flex; gap: 4px; align-items: center; flex-shrink: 0; }
-
-.orch-check {
-  width: 16px; height: 16px; flex-shrink: 0; margin-top: 1px;
-  display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 50%; font-size: 10px;
-}
-.orch-check.running { border: 2px solid rgba(129, 140, 248, 0.6); border-top-color: #818cf8; animation: orch-spin 0.9s linear infinite; }
-.orch-check.done { background: rgba(52, 211, 153, 0.2); color: #34d399; }
-.orch-check.error { background: rgba(248, 113, 113, 0.18); color: #f87171; }
-.orch-check.cancelled { background: rgba(148, 163, 184, 0.18); color: #94a3b8; }
-.orch-check.superseded { background: rgba(148, 163, 184, 0.12); color: #64748b; }
-@keyframes orch-spin { to { transform: rotate(360deg); } }
-
-.orch-progress {
-  height: 3px; border-radius: 2px; background: rgba(148, 163, 184, 0.15);
-  margin: 0 12px 8px; overflow: hidden;
-}
-.orch-progress-fill {
-  height: 100%; border-radius: 2px;
-  background: linear-gradient(90deg, #6366f1, #818cf8);
+.agent-group-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #6366f1, #60a5fa);
   transition: width 0.4s ease;
 }
 
-/* Fan-out batch composer */
-.orch-batch-pop {
-  position: fixed; z-index: 60; right: 18px; bottom: 96px;
-  width: min(480px, calc(100vw - 36px));
-  background: var(--bg-elev); border: 1px solid var(--border);
-  border-radius: 12px; padding: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+/* Individual Subagent Row inside timeline */
+.agent-card {
+  border-bottom: 1px solid rgba(148, 163, 184, 0.09);
 }
-.orch-batch-rows { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; max-height: 300px; overflow-y: auto; }
-.orch-batch-row { display: flex; gap: 6px; align-items: flex-start; }
-.orch-batch-row input { flex: 1; }
-.orch-batch-row .orch-row-del { flex-shrink: 0; }
-.orch-msg-thread { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-top: 1px solid var(--border); background: rgba(15, 23, 42, 0.55); max-height: 150px; overflow-y: auto; }
-.orch-msg { font-size: 11.5px; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
-.orch-msg b { color: #a5b4fc; font-weight: 600; }
+.agent-card:last-child { border-bottom: none; }
+.agent-card.standalone {
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  background: linear-gradient(180deg, rgba(22, 28, 43, 0.78), rgba(15, 20, 32, 0.82));
+  margin: 6px 0;
+  overflow: hidden;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
+}
+.agent-card.standalone.is-running {
+  border-color: rgba(129, 140, 248, 0.34);
+}
+.agent-card > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease;
+}
+.agent-card > summary::-webkit-details-marker { display: none; }
+.agent-card > summary:hover {
+  background: rgba(148, 163, 184, 0.05);
+}
 
-/* AGY Online Subagent UI: Back-to-Parent Banner, Batch Groups, Inline Cards & Live Inspector */
+/* Status indicators */
+.agent-state-dot {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+}
+.agent-state-dot.running {
+  border: 2px solid rgba(129, 140, 248, 0.25);
+  border-top-color: #818cf8;
+  animation: orch-spin 0.85s linear infinite;
+}
+.agent-state-dot.done {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.agent-state-dot.error {
+  background: rgba(248, 113, 113, 0.16);
+  color: #f87171;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+.agent-state-dot.cancelled {
+  background: rgba(148, 163, 184, 0.15);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+@keyframes orch-spin { to { transform: rotate(360deg); } }
+
+/* Color-coded Role Pills */
+.agent-role-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: capitalize;
+  padding: 2px 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.agent-role-pill.role-researcher {
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.28);
+}
+.agent-role-pill.role-implementer {
+  background: rgba(167, 139, 250, 0.13);
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.3);
+}
+.agent-role-pill.role-reviewer {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.28);
+}
+.agent-role-pill.role-planner {
+  background: rgba(52, 211, 153, 0.12);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+.agent-card-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.agent-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.agent-card-sub {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.agent-card-sub.live { color: #a5b4fc; }
+.agent-card-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.agent-inspect-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.5);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.agent-inspect-btn:hover {
+  background: rgba(99, 102, 241, 0.2);
+  border-color: rgba(129, 140, 248, 0.45);
+  color: #fff;
+}
+.agent-chevron {
+  color: var(--muted);
+  font-size: 13px;
+  transition: transform 0.18s ease;
+  display: inline-block;
+}
+.agent-card[open] > summary .agent-chevron {
+  transform: rotate(90deg);
+}
+
+/* Expanded inline subagent body */
+.agent-card-body {
+  padding: 12px 16px 14px 41px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  background: rgba(11, 14, 20, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.agent-task-callout {
+  padding: 8px 12px;
+  border-left: 2px solid rgba(129, 140, 248, 0.55);
+  background: rgba(99, 102, 241, 0.06);
+  border-radius: 0 8px 8px 0;
+  font-size: 12.5px;
+  color: #cbd5e1;
+  line-height: 1.48;
+}
+.agent-task-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #94a3b8;
+  margin-bottom: 3px;
+}
+.agent-card-report {
+  font-size: 13px;
+  line-height: 1.58;
+}
+.agent-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.08);
+}
+
+/* Status pills (Inspector & Settings) */
+.agent-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  text-transform: capitalize;
+  flex-shrink: 0;
+}
+.agent-status-pill.running {
+  background: rgba(99, 102, 241, 0.2);
+  color: #a5b4fc;
+  border: 1px solid rgba(129, 140, 248, 0.4);
+}
+.agent-status-pill.done {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.agent-status-pill.error {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+.agent-status-pill.idle,
+.agent-status-pill.cancelled {
+  background: rgba(148, 163, 184, 0.14);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+/* Back-to-Parent Banner */
 .child-parent-banner {
   max-width: 860px;
   width: calc(100% - 32px);
-  margin: 8px auto 0;
-  padding: 6px 12px;
-  border-radius: 9px;
-  background: rgba(99, 102, 241, 0.14);
-  border: 1px solid rgba(129, 140, 248, 0.35);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.orch-batch-group {
-  border-bottom: 1px solid rgba(129, 140, 248, 0.16);
-}
-.orch-batch-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  background: rgba(99, 102, 241, 0.08);
-  font-size: 11.5px;
-  color: #c7d2fe;
-}
-.orch-batch-head .orch-batch-actions { margin-left: auto; display: flex; gap: 4px; }
-.orch-role-badge {
-  display: inline-block;
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(96, 165, 250, 0.14);
-  border: 1px solid rgba(96, 165, 250, 0.3);
-  color: #93c5fd;
-  margin-right: 4px;
-  vertical-align: middle;
-}
-.orch-role-badge.native {
-  background: rgba(129, 140, 248, 0.16);
-  border-color: rgba(129, 140, 248, 0.35);
-  color: #c7d2fe;
-}
-.subagent-inline-card {
-  border: 1px solid rgba(129, 140, 248, 0.35);
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.09), rgba(15, 23, 42, 0.65));
+  margin: 10px auto 0;
+  padding: 7px 14px;
   border-radius: 10px;
-  margin: 4px 0;
-  overflow: hidden;
-}
-.subagent-inline-card > summary {
-  padding: 8px 12px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  list-style: none;
-  font-size: 12.5px;
-}
-.subagent-inline-card .sub-inline-body {
-  padding: 8px 12px 10px;
-  border-top: 1px solid rgba(129, 140, 248, 0.18);
-  font-size: 12.5px;
-}
-.subagent-insp-bar {
+  background: rgba(99, 102, 241, 0.12);
+  border: 1px solid rgba(129, 140, 248, 0.32);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 10px;
 }
-.subagent-insp-title-wrap {
+
+/* Subagent Live Inspector Drawer */
+#tab-subagents { display: flex; flex-direction: column; height: 100%; }
+#tab-subagents.hidden { display: none; }
+.sub-insp-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.45);
+}
+.sub-insp-title-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
-  flex: 1;
 }
-.subagent-insp-actions {
+.sub-insp-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  flex: 1;
+  min-width: 0;
+}
+.sub-insp-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .sub-insp-meta {
-  padding: 6px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--border);
-  background: rgba(15, 23, 42, 0.35);
+  background: rgba(11, 14, 20, 0.35);
+}
+.sub-insp-pill {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  background: rgba(148, 163, 184, 0.09);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.sub-insp-prompt {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(99, 102, 241, 0.05);
 }
 .sub-insp-body {
   flex: 1;
   overflow-y: auto;
-  padding: 10px 12px;
+  padding: 14px 16px;
   font-size: 13px;
+  line-height: 1.58;
   min-height: 160px;
 }
+.sub-insp-waiting {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 10px 0;
+}
+.orch-msg-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.55);
+  max-height: 140px;
+  overflow-y: auto;
+}
+.orch-msg {
+  font-size: 12px;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.4;
+}
+.orch-msg b { color: #a5b4fc; font-weight: 600; }
 .sub-insp-steer-form {
   display: flex;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 10px 14px;
   border-top: 1px solid var(--border);
   background: var(--bg-elev);
 }
-.sub-insp-steer-form input { flex: 1; }
-#tab-subagents { display: flex; flex-direction: column; height: 100%; }
-#tab-subagents.hidden { display: none; }
+.sub-insp-steer-form input { flex: 1; min-width: 0; }
+
+/* Settings -> Built-in Roles Grid */
+.role-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+.role-tile {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .agent-card > summary { padding: 9px 11px; gap: 7px; }
+  .agent-card-name { flex-shrink: 1; }
+  .agent-card-sub { display: none; }
+  .agent-card-meta { display: none; }
+  .agent-card-body { padding: 10px 12px 12px 14px; }
+  .live-agents-chip { padding: 4px 7px; font-size: 11px; gap: 5px; }
+  .live-agents-chip .live-agents-word { display: none; }
+  .role-grid { grid-template-columns: 1fr; }
+}

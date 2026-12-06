@@ -58,8 +58,7 @@
     { cmd: "/diff", args: "", desc: "Show git status and diff for the active workspace" },
     { cmd: "/config", args: "", desc: "Show active session configuration" },
     { cmd: "/model", args: "[strata|gemini]", desc: "Inspect or switch active backend/model" },
-    { cmd: "/subagent", args: "[prompt]", desc: "Open Subagent Spawn modal or launch a parallel worker" },
-    { cmd: "/batch", args: "", desc: "Open parallel fan-out batch composer" },
+    { cmd: "/agents", args: "", desc: "Open the Subagent Live Inspector drawer" },
     { cmd: "/clear", args: "", desc: "Start a fresh conversation (alias: /new)" },
     { cmd: "/new", args: "", desc: "Start a fresh conversation" },
     { cmd: "/wake", args: "", desc: "Send Wake-on-LAN magic packet to desktop" },
@@ -158,8 +157,18 @@
     t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     t = t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
     t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    t = t.replace(/(^|[^a-zA-Z0-9_])_([^_\n]+)_(?=[^a-zA-Z0-9_]|$)/g, "$1<em>$2</em>");
     t = t.replace(/\u0000ICODE(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)]);
     return t;
+  }
+
+  function stripMarkdownPreview(s, maxLen = 140) {
+    return String(s || "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/\*\*|__|[`#>~*]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maxLen);
   }
 
   function splitTableRow(line) {
@@ -1241,38 +1250,114 @@
     return (args.CommandLine || args.command || args.Path || args.path || args.query || args.url || Object.values(args).find((v) => typeof v === "string") || "").toString().slice(0, 90);
   }
 
+  function isSubagentTool(t) {
+    const n = String(t?.name || "").toLowerCase();
+    return n === "invoke_subagent" || n === "run_workflow";
+  }
+
+  function roleClass(role) {
+    const r = String(role || "").toLowerCase();
+    if (r.includes("research")) return "role-researcher";
+    if (r.includes("implement") || r.includes("code") || r.includes("edit")) return "role-implementer";
+    if (r.includes("review") || r.includes("audit") || r.includes("verify")) return "role-reviewer";
+    if (r.includes("plan") || r.includes("architect")) return "role-planner";
+    return "role-worker";
+  }
+
+  function formatCompactToks(n) {
+    const num = Number(n || 0);
+    if (!num) return "";
+    return num >= 1000 ? `${(num / 1000).toFixed(1)}k tok` : `${num} tok`;
+  }
+
+  function buildSubagentCardHtml(t, msgId = "", standalone = true) {
+    const a = t.args || {};
+    const typeName = String(a.TypeName || a.role || "agent").toLowerCase();
+    const roleTitle = a.Role || a.title || (typeName.charAt(0).toUpperCase() + typeName.slice(1));
+    const status = t.status || "done";
+    const statusIcon = status === "done" ? "✓" : status === "error" ? "!" : status === "cancelled" ? "–" : "";
+    const liveSub = status === "running"
+      ? (t.stage || stripMarkdownPreview(a.Prompt || "Working…", 90))
+      : stripMarkdownPreview(a.Prompt || t.result || "", 90);
+    const metaItems = [];
+    if (t.duration_s) metaItems.push(`${Math.max(1, Math.round(t.duration_s))}s`);
+    if (t.tokens) metaItems.push(formatCompactToks(t.tokens));
+    const metaHtml = metaItems.length ? `<span class="agent-card-meta">${escapeHtml(metaItems.join(" · "))}</span>` : "";
+    const promptHtml = a.Prompt
+      ? `<div class="agent-task-callout"><div class="agent-task-label">Delegated Task</div>${escapeHtml(a.Prompt)}</div>`
+      : "";
+    const reportHtml = t.result
+      ? `<div class="agent-card-report md-body">${renderMarkdown(t.result, false)}</div>`
+      : (t.error
+        ? `<pre class="tool-pre" style="color:var(--red)">${escapeHtml(t.error)}</pre>`
+        : (status === "running"
+          ? `<div class="sub-insp-waiting"><span class="agent-state-dot running"></span><span>${escapeHtml(t.stage || "Subagent is working…")}</span></div>`
+          : ""));
+    const copyBtn = t.result
+      ? `<button type="button" class="btn btn-ghost btn-xs" data-sub-copy="${escapeHtml(t.id)}">Copy report</button>`
+      : "";
+    const cls = `tool-card agent-card${standalone ? " standalone" : ""}${status === "running" ? " is-running" : ""}`;
+    return `
+      <details class="${cls}" data-tool-id="${escapeHtml(t.id)}" data-msg-id="${escapeHtml(msgId)}" ${t.truncated ? 'data-truncated="1"' : ""}>
+        <summary>
+          <span class="agent-state-dot ${escapeHtml(status)}">${statusIcon}</span>
+          <span class="agent-role-pill ${roleClass(typeName)}">${escapeHtml(typeName)}</span>
+          <span class="agent-card-main">
+            <span class="agent-card-name">${escapeHtml(roleTitle)}</span>
+            <span class="agent-card-sub${status === "running" ? " live" : ""}">${escapeHtml(liveSub)}</span>
+          </span>
+          <span class="agent-card-right">
+            ${metaHtml}
+            <button type="button" class="agent-inspect-btn" data-sub-inspect="${escapeHtml(t.id)}" title="Open in Agent Inspector">Inspect</button>
+            <span class="agent-chevron">›</span>
+          </span>
+        </summary>
+        <div class="agent-card-body">
+          ${promptHtml}
+          ${reportHtml}
+          <div class="agent-card-footer">
+            ${copyBtn}
+            <button type="button" class="btn btn-ghost btn-xs" data-sub-inspect="${escapeHtml(t.id)}">Open in Inspector ↗</button>
+          </div>
+        </div>
+      </details>
+    `;
+  }
+
+  function buildSubagentGroupHtml(subTools, msgId = "") {
+    if (subTools.length === 1) return buildSubagentCardHtml(subTools[0], msgId, true);
+    const total = subTools.length;
+    const running = subTools.filter((t) => t.status === "running").length;
+    const done = subTools.filter((t) => t.status === "done").length;
+    const totalToks = subTools.reduce((acc, t) => acc + Number(t.tokens || 0), 0);
+    const maxDur = subTools.reduce((acc, t) => Math.max(acc, Number(t.duration_s || 0)), 0);
+    const pct = total ? Math.round(((total - running) / total) * 100) : 100;
+    const headTitle = running
+      ? `Running ${running} of ${total} subagents`
+      : `${total} parallel subagents`;
+    const metaParts = [`${done}/${total} done`];
+    if (totalToks) metaParts.push(formatCompactToks(totalToks));
+    if (maxDur) metaParts.push(`${Math.max(1, Math.round(maxDur))}s`);
+    const branchSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></svg>`;
+    return `
+      <div class="agent-group${running ? " is-running" : ""}">
+        <div class="agent-group-head">
+          <span class="agent-group-title"><span class="agent-group-icon">${branchSvg}</span>${escapeHtml(headTitle)}</span>
+          <span class="agent-group-meta">${escapeHtml(metaParts.join(" · "))}</span>
+          ${running ? `<div class="agent-group-progress"><div class="agent-group-progress-fill" style="width:${Math.max(12, pct)}%"></div></div>` : ""}
+        </div>
+        ${subTools.map((t) => buildSubagentCardHtml(t, msgId, false)).join("")}
+      </div>
+    `;
+  }
+
   function buildToolCardHtml(t, msgId = "") {
+    if (isSubagentTool(t)) return buildSubagentCardHtml(t, msgId, true);
     const statusLabel =
       t.status === "running" ? "Running…"
         : t.status === "error" ? "Error"
         : t.status === "cancelled" ? "Stopped"
         : "Done";
-    // AGY Online-style rich inline card for SDK-native invoke_subagent calls
-    if (String(t.name || "").toLowerCase() === "invoke_subagent") {
-      const a = t.args || {};
-      const role = a.Role || a.TypeName || "Subagent";
-      const typeName = a.TypeName || "worker";
-      const promptPreview = String(a.Prompt || "").slice(0, 140);
-      const resMd = t.result ? `<div class="md-body" style="margin-top:6px;">${renderMarkdown(t.result)}</div>` : "";
-      const errHtml = t.error ? `<pre class="tool-pre" style="color:var(--red)">${escapeHtml(t.error)}</pre>` : "";
-      return `
-        <details class="tool-card subagent-inline-card" data-tool-id="${escapeHtml(t.id)}" data-msg-id="${escapeHtml(msgId)}" ${t.truncated ? 'data-truncated="1"' : ""}>
-          <summary>
-            <span class="orch-check ${escapeHtml(t.status || "done")}">${t.status === "done" ? "✓" : t.status === "running" ? "" : "!"}</span>
-            <span class="tool-left">
-              <span class="orch-role-badge native">${escapeHtml(typeName)}</span>
-              <span class="tool-name">⚡ ${escapeHtml(role)}</span>
-              <span class="tool-summary">${escapeHtml(promptPreview)}</span>
-            </span>
-            <span class="tool-status ${escapeHtml(t.status || "done")}">${statusLabel}</span>
-          </summary>
-          <div class="sub-inline-body">
-            ${a.Prompt ? `<div class="muted tiny">Task Prompt</div><pre class="tool-pre">${escapeHtml(a.Prompt)}</pre>` : ""}
-            ${resMd}${errHtml}
-          </div>
-        </details>
-      `;
-    }
     const summary = summarizeToolArgs(t.name, t.args);
     const argsJson = JSON.stringify(t.args || {}, null, 2);
     const truncNote = t.truncated ? ` <span class="muted tiny">(showing preview of ${Math.round((t.full_size || 0) / 1024)} KB — loading full output on expand)</span>` : "";
@@ -1323,15 +1408,29 @@
     const toolMap = new Map((m.tools || []).map((t) => [t.id, t]));
 
     if (m.segments && m.segments.length) {
+      let pendingSubs = [];
+      const flushSubGroup = () => {
+        if (!pendingSubs.length) return;
+        const tmp = document.createElement("div");
+        tmp.innerHTML = buildSubagentGroupHtml(pendingSubs, m.id || "").trim();
+        if (tmp.firstElementChild) timeline.appendChild(tmp.firstElementChild);
+        pendingSubs = [];
+      };
       for (const seg of m.segments) {
         if (seg.type === "tool") {
           const t = toolMap.get(seg.tool_id);
+          if (t && isSubagentTool(t)) {
+            pendingSubs.push(t);
+            continue;
+          }
+          flushSubGroup();
           if (t) {
             const tmp = document.createElement("div");
             tmp.innerHTML = buildToolCardHtml(t, m.id || "").trim();
             if (tmp.firstElementChild) timeline.appendChild(tmp.firstElementChild);
           }
         } else if (seg.type === "approval") {
+          flushSubGroup();
           const det = document.createElement("details");
           const ok = Boolean(seg.approved);
           det.className = `approval-record ${ok ? "approved" : "denied"}`;
@@ -1347,6 +1446,7 @@
           `;
           timeline.appendChild(det);
         } else if (seg.type === "text" && seg.text) {
+          flushSubGroup();
           const mdDiv = document.createElement("div");
           mdDiv.className = "md-body";
           mdDiv.innerHTML = renderMarkdown(seg.text);
@@ -1354,6 +1454,7 @@
           timeline.appendChild(mdDiv);
         }
       }
+      flushSubGroup();
     } else {
       if (m.tools && m.tools.length) {
         for (const t of m.tools) {
@@ -2391,21 +2492,10 @@
       return true;
     }
 
-    if (cmd === "/subagent") {
-      if (arg) {
-        try {
-          const res = await api(`/api/conversations/${state.activeConvId}/subagents`, { method: "POST", body: JSON.stringify({ prompt: arg }) });
-          showToast(`⚡ Subagent launched: ${res.run.title}`);
-          refreshOrchBoard();
-        } catch (e) { showToast(`Subagent launch failed: ${e.message}`); }
-      } else {
-        openSubagentSpawnModal();
-      }
-      return true;
-    }
-
-    if (cmd === "/batch") {
-      openOrchBatchPop();
+    if (cmd === "/agents") {
+      $("tools-drawer")?.classList.remove("hidden");
+      selectDrawerTab("subagents");
+      if (_orchRunsCache.length) inspectSubagentRun(_orchRunsCache[0].id);
       return true;
     }
 
@@ -3070,8 +3160,7 @@
       { label: "Open Git Diff", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("diff"); } },
       { label: "Open Live Logs", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("logs"); } },
       { label: "Open Artifacts", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("artifacts"); } },
-      { label: "Spawn Parallel Subagent", cat: "Subagents", run: () => openSubagentSpawnModal() },
-      { label: "Fan-out Subagent Batch", cat: "Subagents", run: () => openOrchBatchPop() },
+      { label: "Open Agent Inspector", cat: "Subagents", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("subagents"); if (_orchRunsCache.length) inspectSubagentRun(_orchRunsCache[0].id); } },
       { label: "Open Settings, Security & Cloud", cat: "Settings", run: () => openSecurityModal() },
     ];
     for (const w of state.workspaces) {
@@ -3150,32 +3239,34 @@
         return;
       }
       listEl.innerHTML = runs.map((r) => {
-        const statusCls = r.status === "running" ? "badge-indigo" : r.status === "done" ? "badge-green" : "";
-        const statusIcon = r.status === "running" ? "⏳" : r.status === "done" ? "✅" : r.status === "cancelled" ? "🚫" : "❌";
-        const ts = new Date((r.created_at || 0) * 1000).toLocaleString();
-        const roleTag = r.role ? `<span class="orch-role-badge ${r.source === "native" ? "native" : ""}">${escapeHtml(r.role)}</span>` : "";
-        const preview = (r.result || r.error || r.prompt || "").slice(0, 140);
-        const cancelBtn = r.status === "running"
-          ? `<button class="btn btn-ghost btn-sm" data-subagent-cancel="${escapeHtml(r.id)}">Cancel</button>` : "";
-        const openBtn = r.child_conversation_id
-          ? `<button class="btn btn-ghost btn-sm" data-subagent-open="${escapeHtml(r.child_conversation_id)}" data-parent-cid="${escapeHtml(r.parent_conversation_id || "")}">Open</button>` : "";
+        const st = r.status || "done";
+        const ts = new Date((r.created_at || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        const roleTag = r.role ? `<span class="agent-role-pill ${roleClass(r.role)}">${escapeHtml(r.role)}</span>` : "";
+        const preview = stripMarkdownPreview(r.result || r.error || r.prompt || "", 120);
+        const cancelBtn = st === "running"
+          ? `<button class="btn btn-ghost btn-xs" data-subagent-cancel="${escapeHtml(r.id)}">Stop</button>` : "";
+        const inspBtn = `<button class="btn btn-ghost btn-xs" data-subagent-inspect="${escapeHtml(r.id)}">Inspect</button>`;
         return `<div class="session-row">
           <div style="min-width:0; flex:1;">
-            <div>${statusIcon} ${roleTag}<strong>${escapeHtml(r.title || "Subagent")}</strong></div>
-            <div class="muted tiny">${escapeHtml(preview)} · ${escapeHtml(ts)}</div>
+            <div style="display:flex; align-items:center; gap:7px;">
+              <span class="agent-state-dot ${escapeHtml(st)}">${st === "done" ? "✓" : st === "error" ? "!" : ""}</span>
+              ${roleTag}
+              <strong class="truncate">${escapeHtml(r.title || "Subagent")}</strong>
+            </div>
+            <div class="muted tiny" style="margin-top:3px;">${escapeHtml(preview)} · ${escapeHtml(ts)}</div>
           </div>
           <div class="inline-row" style="gap:6px;">
-            <span class="badge ${statusCls}">${escapeHtml(r.status)}</span>${openBtn}${cancelBtn}
+            <span class="agent-status-pill ${escapeHtml(st)}">${escapeHtml(st)}</span>${inspBtn}${cancelBtn}
           </div>
         </div>`;
       }).join("");
       listEl.querySelectorAll("[data-subagent-cancel]").forEach((b) => b.addEventListener("click", async () => {
-        try { await api(`/api/subagents/${b.dataset.subagentCancel}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); await loadSubagentRuns(); }
+        try { await api(`/api/subagents/${b.dataset.subagentCancel}/cancel`, { method: "POST" }); showToast("Subagent stopped"); await loadSubagentRuns(); }
         catch (e) { showToast(`Cancel failed: ${e.message}`); }
       }));
-      listEl.querySelectorAll("[data-subagent-open]").forEach((b) => b.addEventListener("click", () => {
+      listEl.querySelectorAll("[data-subagent-inspect]").forEach((b) => b.addEventListener("click", () => {
         $("security-modal").classList.add("hidden");
-        selectConversation(b.dataset.subagentOpen, null, b.dataset.parentCid || null);
+        inspectSubagentRun(b.dataset.subagentInspect);
       }));
     } catch (e) {
       listEl.innerHTML = `<p class="muted small">Failed to load runs: ${escapeHtml(e.message)}</p>`;
@@ -3223,20 +3314,12 @@
   }
 
   async function refreshOrchBoard() {
-    const board = $("orch-board");
-    if (!board) return;
     const cid = state.activeConvId;
-    if (!cid) { board.classList.add("hidden"); stopOrchPoll(); stopOrchTick(); return; }
+    if (!cid) { renderOrchBoard(); stopOrchPoll(); stopOrchTick(); return; }
     try {
       const { runs } = await api(`/api/subagents?parent=${encodeURIComponent(cid)}`);
       if (state.activeConvId !== cid) return; // stale response guard
       _orchRunsCache = runs || [];
-      if (!_orchRunsCache.length && !state.subagentsEnabled) {
-        board.classList.add("hidden");
-        stopOrchPoll();
-        stopOrchTick();
-        return;
-      }
       renderOrchBoard();
       const anyRunning = _orchRunsCache.some((r) => r.status === "running");
       if (anyRunning) { startOrchPoll(); startOrchTick(); } else { stopOrchPoll(); stopOrchTick(); }
@@ -3244,93 +3327,19 @@
         const cur = _orchRunsCache.find((r) => r.id === _inspectedRunId);
         if (cur) updateInspectorHeader(cur);
       }
-    } catch { /* board stays as-is on transient errors */ }
+    } catch { /* ignore transient errors */ }
   }
 
-  function buildOrchRunHtml(r) {
-    const icon = ORCH_STATUS_ICON[r.status] || "•";
-    const ts = r.created_at ? new Date(r.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-    const durStr = formatElapsed(r.created_at, r.finished_at);
-    const durAttr = r.status === "running" && r.created_at ? ` data-elapsed-start="${r.created_at}"` : "";
-    const roleTag = r.role ? `<span class="orch-role-badge ${r.source === "native" ? "native" : ""}">${escapeHtml(r.role)}</span>` : "";
-    const stage = r.status === "running" ? (r.stage || "working…") : (r.status === "error" ? (r.error || "failed").slice(0, 160) : (r.result || "").slice(0, 160));
-    const stageCls = r.status === "error" ? "orch-run-stage err" : "orch-run-stage";
-    const actions = [];
-    actions.push(`<button class="btn btn-ghost btn-xs" data-orch-inspect="${escapeHtml(r.id)}" title="Inspect live in drawer">🔍</button>`);
-    if (r.child_conversation_id) actions.push(`<button class="btn btn-ghost btn-xs" data-orch-open="${escapeHtml(r.child_conversation_id)}" title="Open full transcript">↗</button>`);
-    if (r.status === "done" && r.result) actions.push(`<button class="btn btn-ghost btn-xs" data-orch-synth="${escapeHtml(r.id)}" title="Insert result into parent chat">↙</button>`);
-    if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-steer="${escapeHtml(r.id)}" title="Steer worker">💬</button>`);
-    if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-cancel="${escapeHtml(r.id)}" title="Cancel run">✕</button>`);
-    if (r.status === "error" || r.status === "cancelled") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-retry="${escapeHtml(r.id)}" title="Retry with same prompt">↻</button>`);
-    return `<div class="orch-run" data-orch-run="${escapeHtml(r.id)}">
-      <span class="orch-check ${escapeHtml(r.status)}">${r.status === "done" ? "✓" : r.status === "running" ? "" : icon}</span>
-      <div class="orch-run-main">
-        <div class="orch-run-title" data-orch-inspect="${escapeHtml(r.id)}" title="${escapeHtml(r.prompt || "")}">${roleTag}${escapeHtml(r.title || "Subagent")}</div>
-        <div class="${stageCls}" title="${escapeHtml(stage)}">${escapeHtml(stage)}</div>
-        <div class="orch-run-meta">${escapeHtml(ts)}${durStr ? ` · <span class="orch-elapsed"${durAttr}>${escapeHtml(durStr)}</span>` : ""}${r.tokens ? ` · ${Number(r.tokens).toLocaleString()} tok` : ""}${r.model ? ` · ${escapeHtml(r.model)}` : ""}</div>
-      </div>
-      <div class="orch-run-actions">${actions.join("")}</div>
-    </div>`;
-  }
-
+  // Whisper-quiet topbar chip ONLY when subagents are actively running (zero persistent bubble above composer)
   function renderOrchBoard() {
-    const board = $("orch-board");
-    const body = $("orch-body");
-    if (!board || !body) return;
-    const runs = orchVisibleRuns(_orchRunsCache);
-    if (!runs.length) { board.classList.add("hidden"); return; }
-    board.classList.remove("hidden");
-    board.classList.toggle("collapsed", _orchCollapsed);
-
-    const total = _orchRunsCache.length;
-    const done = _orchRunsCache.filter((r) => r.status === "done").length;
+    const chip = $("btn-live-agents");
+    const lbl = $("live-agents-label");
+    if (!chip || !lbl) return;
     const running = _orchRunsCache.filter((r) => r.status === "running").length;
-    const failed = _orchRunsCache.filter((r) => r.status === "error").length;
-    const parts = [`${done}/${total} done`];
-    if (running) parts.push(`${running} running`);
-    if (failed) parts.push(`${failed} failed`);
-    $("orch-stats").textContent = parts.join(" · ");
-    const slotsEl = $("orch-slots");
-    if (slotsEl) {
-      slotsEl.textContent = `${running}/${_orchMaxParallel} slots`;
-      slotsEl.classList.toggle("hidden", !state.subagentsEnabled);
+    chip.classList.toggle("hidden", running === 0);
+    if (running > 0) {
+      lbl.innerHTML = `${running}<span class="live-agents-word"> ${running === 1 ? "agent running" : "agents running"}</span>`;
     }
-    $("orch-pulse").className = `pulse-dot ${running ? "" : "subtle"}`;
-    $("orch-title").textContent = running ? "⚡ Subagents working…" : "⚡ Subagents";
-
-    const settledCount = done + _orchRunsCache.filter((r) => r.status === "cancelled" || r.status === "superseded").length;
-    const pct = total ? Math.round((100 * settledCount) / total) : 0;
-    const progressHtml = total > 1 ? `<div class="orch-progress"><div class="orch-progress-fill" style="width:${pct}%"></div></div>` : "";
-
-    // Group runs by batch_id so parallel fan-out batches show a group header + bulk actions
-    const batches = new Map();
-    const singles = [];
-    for (const r of runs) {
-      if (r.batch_id) {
-        if (!batches.has(r.batch_id)) batches.set(r.batch_id, []);
-        batches.get(r.batch_id).push(r);
-      } else {
-        singles.push(r);
-      }
-    }
-    let html = progressHtml;
-    for (const [bid, bruns] of batches.entries()) {
-      const bRun = bruns.filter((x) => x.status === "running").length;
-      const bFail = bruns.filter((x) => x.status === "error" || x.status === "cancelled").length;
-      const bDone = bruns.filter((x) => x.status === "done").length;
-      const bActs = [];
-      if (bRun) bActs.push(`<button class="btn btn-ghost btn-xs" data-batch-cancel="${escapeHtml(bid)}">Cancel batch</button>`);
-      if (bFail) bActs.push(`<button class="btn btn-ghost btn-xs" data-batch-retry="${escapeHtml(bid)}">↻ Retry failed</button>`);
-      html += `<div class="orch-batch-group">
-        <div class="orch-batch-head">
-          <span>📦 Batch <code>${escapeHtml(bid)}</code> · ${bDone}/${bruns.length} done</span>
-          <span class="orch-batch-actions">${bActs.join("")}</span>
-        </div>
-        ${bruns.map(buildOrchRunHtml).join("")}
-      </div>`;
-    }
-    html += singles.map(buildOrchRunHtml).join("");
-    body.innerHTML = html;
   }
 
   function startOrchPoll() {
@@ -3361,22 +3370,40 @@
   function updateInspectorHeader(run) {
     if (!run) return;
     $("sub-insp-title").textContent = run.title || "Subagent";
+    const roleEl = $("sub-insp-role-pill");
+    if (roleEl) {
+      if (run.role) {
+        roleEl.textContent = run.role;
+        roleEl.className = `agent-role-pill ${roleClass(run.role)}`;
+      } else {
+        roleEl.className = "agent-role-pill hidden";
+      }
+    }
     const stEl = $("sub-insp-status");
-    stEl.textContent = run.status || "idle";
-    stEl.className = `badge ${run.status === "running" ? "badge-indigo" : run.status === "done" ? "badge-green" : ""}`;
-    const metaParts = [];
-    if (run.role) metaParts.push(`role: ${run.role}`);
-    if (run.model) metaParts.push(`model: ${run.model}`);
-    if (run.workspace) metaParts.push(`ws: ${run.workspace}`);
-    if (run.tokens) metaParts.push(`${Number(run.tokens).toLocaleString()} tok`);
+    const st = run.status || "idle";
+    stEl.textContent = st;
+    stEl.className = `agent-status-pill ${escapeHtml(st)}`;
+    const pills = [];
+    if (run.model) pills.push(`<span class="sub-insp-pill">${escapeHtml(run.model)}</span>`);
     const elap = formatElapsed(run.created_at, run.finished_at);
-    if (elap) metaParts.push(elap);
-    $("sub-insp-meta").textContent = metaParts.join(" · ") || (run.stage || "");
+    if (elap) pills.push(`<span class="sub-insp-pill">${escapeHtml(elap)}</span>`);
+    if (run.tokens) pills.push(`<span class="sub-insp-pill">${escapeHtml(formatCompactToks(run.tokens))}</span>`);
+    if (run.workspace) pills.push(`<span class="sub-insp-pill">${escapeHtml(run.workspace)}</span>`);
+    $("sub-insp-meta").innerHTML = pills.join("") || `<span class="muted tiny">${escapeHtml(run.stage || "Ready")}</span>`;
+    const prEl = $("sub-insp-prompt");
+    if (prEl) {
+      if (run.prompt) {
+        prEl.classList.remove("hidden");
+        prEl.innerHTML = `<div class="agent-task-callout"><div class="agent-task-label">Delegated Task</div>${escapeHtml(run.prompt)}</div>`;
+      } else {
+        prEl.classList.add("hidden");
+      }
+    }
     $("btn-sub-insp-open")?.classList.toggle("hidden", !run.child_conversation_id);
-    $("btn-sub-insp-synth")?.classList.toggle("hidden", !(run.status === "done" && run.result));
-    $("btn-sub-insp-retry")?.classList.toggle("hidden", !(run.status === "error" || run.status === "cancelled"));
-    $("btn-sub-insp-cancel")?.classList.toggle("hidden", run.status !== "running");
-    $("sub-insp-steer-form")?.classList.toggle("hidden", run.status !== "running");
+    $("btn-sub-insp-synth")?.classList.toggle("hidden", !(st === "done" && run.result));
+    $("btn-sub-insp-retry")?.classList.toggle("hidden", !(st === "error" || st === "cancelled"));
+    $("btn-sub-insp-cancel")?.classList.toggle("hidden", st !== "running");
+    $("sub-insp-steer-form")?.classList.toggle("hidden", st !== "running");
   }
 
   function renderInspectorThread(messages) {
@@ -3421,9 +3448,11 @@
     const renderLive = () => {
       if (_inspAbort !== ac) return;
       const toolHtml = accTools.length
-        ? `<div class="muted tiny" style="margin-bottom:6px;">Tools: ${accTools.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ")}</div>`
+        ? `<div class="muted tiny" style="margin-bottom:8px;">Tools used: ${accTools.map((t) => `<code>${escapeHtml(t)}</code>`).join(" · ")}</div>`
         : "";
-      bodyEl.innerHTML = toolHtml + renderMarkdown(accText || "_Waiting for subagent output…_", true);
+      bodyEl.innerHTML = accText
+        ? (toolHtml + renderMarkdown(accText, true))
+        : (toolHtml + `<div class="sub-insp-waiting"><span class="agent-state-dot running"></span><span>${escapeHtml(run.stage || "Subagent is analyzing and executing tools…")}</span></div>`);
       bodyEl.scrollTop = bodyEl.scrollHeight;
     };
     renderLive();
@@ -4037,87 +4066,47 @@
       try { localStorage.setItem("agy_orch_collapsed", _orchCollapsed ? "1" : "0"); } catch {}
       $("orch-board")?.classList.toggle("collapsed", _orchCollapsed);
     });
-    $("btn-orch-spawn")?.addEventListener("click", openSubagentSpawnModal);
-    $("btn-orch-new")?.addEventListener("click", openOrchBatchPop);
-    $("btn-orch-batch-close")?.addEventListener("click", () => $("orch-batch-pop")?.classList.add("hidden"));
-    $("btn-orch-batch-add")?.addEventListener("click", () => orchBatchRow());
-    $("btn-orch-batch-launch")?.addEventListener("click", launchOrchBatch);
+    $("btn-live-agents")?.addEventListener("click", () => {
+      const runningRun = _orchRunsCache.find((r) => r.status === "running") || _orchRunsCache[0];
+      if (runningRun) inspectSubagentRun(runningRun.id);
+      else { $("tools-drawer")?.classList.remove("hidden"); selectDrawerTab("subagents"); }
+    });
+    // Delegated click handler on #messages for inline subagent Inspect & Copy buttons
+    $("messages")?.addEventListener("click", async (ev) => {
+      const inspBtn = ev.target.closest("[data-sub-inspect]");
+      if (inspBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const tid = inspBtn.dataset.subInspect;
+        const match = _orchRunsCache.find((r) => r.id === tid);
+        if (match) { inspectSubagentRun(match.id); return; }
+        // Fallback: inspect inline tool payload directly if no DB run row matches
+        for (const m of state.messages) {
+          const t = (m.tools || []).find((x) => x.id === tid);
+          if (t) {
+            inspectSubagentRun(t.id);
+            return;
+          }
+        }
+        return;
+      }
+      const copyBtn = ev.target.closest("[data-sub-copy]");
+      if (copyBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const tid = copyBtn.dataset.subCopy;
+        for (const m of state.messages) {
+          const t = (m.tools || []).find((x) => x.id === tid);
+          if (t?.result) {
+            await navigator.clipboard?.writeText(t.result).catch(() => {});
+            showToast("Subagent report copied");
+            return;
+          }
+        }
+      }
+    });
     $("btn-back-to-parent")?.addEventListener("click", () => {
       if (_activeParentConvId) selectConversation(_activeParentConvId);
-    });
-    // Delegated click handler on #orch-body (avoids re-binding listeners on every 2.5s poll)
-    $("orch-body")?.addEventListener("click", async (ev) => {
-      const btn = ev.target.closest("[data-orch-inspect],[data-orch-open],[data-orch-cancel],[data-orch-retry],[data-orch-steer],[data-orch-synth],[data-batch-cancel],[data-batch-retry]");
-      if (!btn) return;
-      if (btn.dataset.orchInspect) { inspectSubagentRun(btn.dataset.orchInspect); return; }
-      if (btn.dataset.orchOpen) { selectConversation(btn.dataset.orchOpen, null, state.activeConvId); return; }
-      if (btn.dataset.orchSteer) { openOrchSteer(btn.dataset.orchSteer); return; }
-      if (btn.dataset.orchCancel) {
-        try { await api(`/api/subagents/${btn.dataset.orchCancel}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
-        catch (e) { showToast(`Cancel failed: ${e.message}`); }
-        refreshOrchBoard();
-        return;
-      }
-      if (btn.dataset.orchRetry) {
-        try { await api(`/api/subagents/${btn.dataset.orchRetry}/retry`, { method: "POST" }); showToast("↻ Retrying subagent…"); }
-        catch (e) { showToast(`Retry failed: ${e.message}`); }
-        refreshOrchBoard();
-        return;
-      }
-      if (btn.dataset.orchSynth) {
-        try { await api(`/api/subagents/${btn.dataset.orchSynth}/synthesize`, { method: "POST" }); showToast("↙ Sent subagent result to parent chat"); }
-        catch (e) { showToast(`Insert failed: ${e.message}`); }
-        return;
-      }
-      if (btn.dataset.batchCancel) {
-        try { await api(`/api/subagents/batches/${btn.dataset.batchCancel}/cancel`, { method: "POST" }); showToast("Batch cancelled"); }
-        catch (e) { showToast(`Batch cancel failed: ${e.message}`); }
-        refreshOrchBoard();
-        return;
-      }
-      if (btn.dataset.batchRetry) {
-        try { await api(`/api/subagents/batches/${btn.dataset.batchRetry}/retry-failed`, { method: "POST" }); showToast("↻ Retrying failed tasks…"); }
-        catch (e) { showToast(`Batch retry failed: ${e.message}`); }
-        refreshOrchBoard();
-      }
-    });
-    // Subagent Spawn Modal wiring
-    $("btn-sub-spawn-close")?.addEventListener("click", () => $("subagent-spawn-modal")?.classList.add("hidden"));
-    $("btn-sub-spawn-cancel")?.addEventListener("click", () => $("subagent-spawn-modal")?.classList.add("hidden"));
-    $("sub-spawn-role")?.addEventListener("change", (ev) => {
-      const ro = $("sub-spawn-readonly");
-      if (ro) ro.checked = ev.target.value === "researcher" || ev.target.value === "planner";
-    });
-    $("subagent-spawn-form")?.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      if (!state.activeConvId) return;
-      const prompt = ($("sub-spawn-prompt")?.value || "").trim();
-      if (!prompt) return;
-      const errEl = $("sub-spawn-error");
-      if (errEl) errEl.textContent = "";
-      try {
-        const res = await api(`/api/conversations/${state.activeConvId}/subagents`, {
-          method: "POST",
-          body: JSON.stringify({
-            title: ($("sub-spawn-title")?.value || "").trim(),
-            prompt,
-            role: $("sub-spawn-role")?.value || "worker",
-            model: ($("sub-spawn-model")?.value || "").trim(),
-            workspace: ($("sub-spawn-workspace")?.value || "").trim(),
-            read_only: Boolean($("sub-spawn-readonly")?.checked),
-            notify_parent: Boolean($("sub-spawn-notify")?.checked),
-          }),
-        });
-        $("subagent-spawn-modal")?.classList.add("hidden");
-        $("sub-spawn-title").value = "";
-        $("sub-spawn-prompt").value = "";
-        showToast(`⚡ Subagent launched: ${res.run.title}`);
-        refreshOrchBoard();
-        inspectSubagentRun(res.run.id);
-      } catch (e) {
-        if (errEl) errEl.textContent = e.message;
-        else showToast(`Subagent launch failed: ${e.message}`);
-      }
     });
     // Subagent Inspector drawer actions
     $("btn-sub-insp-open")?.addEventListener("click", () => {

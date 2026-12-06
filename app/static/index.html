@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=34" />
+  <link rel="stylesheet" href="/static/styles.css?v=35" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -171,7 +171,10 @@
         <div class="topbar-actions">
           <select id="profile-switcher" class="input-select profile-switcher hidden" title="Quick-switch saved LLM connection profile"></select>
           <button id="btn-cmd-palette" class="btn btn-ghost btn-sm desktop-only" title="Command Palette (Ctrl+K)">⌘K</button>
-          <button id="btn-subagents-launch" class="btn btn-ghost btn-sm hidden" title="Launch a parallel subagent for this conversation">⚡<span class="desktop-only"> Subagent</span></button>
+          <button id="btn-live-agents" class="live-agents-chip hidden" title="Inspect active subagents">
+            <span class="live-agents-dot"></span>
+            <span id="live-agents-label">1 agent</span>
+          </button>
           <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
           <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
           <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
@@ -203,35 +206,6 @@
           </div>
 
           <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
-
-          <!-- Orchestrator task board: live checklist of subagent runs for the active conversation -->
-          <div id="orch-board" class="orch-board hidden">
-            <div class="orch-head" id="orch-head">
-              <span class="pulse-dot subtle" id="orch-pulse"></span>
-              <span id="orch-title" class="orch-title">⚡ Subagents</span>
-              <span id="orch-stats" class="badge">0/0</span>
-              <span id="orch-slots" class="badge subtle hidden">0/2 slots</span>
-              <button id="btn-orch-toggle" type="button" class="btn btn-ghost btn-xs" title="Collapse/expand">▾</button>
-              <button id="btn-orch-spawn" type="button" class="btn btn-ghost btn-xs" title="Spawn a configured subagent">+ Spawn</button>
-              <button id="btn-orch-new" type="button" class="btn btn-ghost btn-xs" title="Launch a parallel batch of tasks">+ Batch</button>
-            </div>
-            <div id="orch-body" class="orch-body"></div>
-          </div>
-
-          <!-- Fan-out composer popover (checklist builder) -->
-          <div id="orch-batch-pop" class="orch-batch-pop hidden">
-            <div class="pop-header">
-              <strong>⚡ Fan-out batch</strong>
-              <button id="btn-orch-batch-close" type="button" class="btn btn-ghost btn-xs">✕</button>
-            </div>
-            <p class="muted tiny">Each row becomes a parallel subagent worker with a clean context. Runs are capped by your max-parallel setting.</p>
-            <div id="orch-batch-rows" class="orch-batch-rows"></div>
-            <div class="inline-row" style="gap:6px; margin-top:6px;">
-              <button id="btn-orch-batch-add" type="button" class="btn btn-ghost btn-xs">+ Add task</button>
-              <span style="flex:1"></span>
-              <button id="btn-orch-batch-launch" type="button" class="btn btn-primary btn-sm">🚀 Launch batch</button>
-            </div>
-          </div>
 
           <div id="queue-banner" class="queue-banner hidden">
             <span id="queue-banner-text">1 follow-up queued</span>
@@ -324,7 +298,7 @@
             <button class="tab-btn" data-tab="diff">Diff</button>
             <button class="tab-btn" data-tab="logs">Logs</button>
             <button class="tab-btn" data-tab="artifacts">Art</button>
-            <button class="tab-btn" data-tab="subagents">⚡ Sub</button>
+            <button class="tab-btn" data-tab="subagents">Agents</button>
             <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
           </div>
 
@@ -429,23 +403,27 @@
 
           <!-- Subagent Live Inspector Tab -->
           <div id="tab-subagents" class="tab-panel hidden">
-            <div class="files-bar subagent-insp-bar">
-              <div class="subagent-insp-title-wrap">
-                <strong id="sub-insp-title" class="small truncate">Subagent Inspector</strong>
-                <span id="sub-insp-status" class="badge">idle</span>
+            <div class="sub-insp-header">
+              <div class="sub-insp-title-row">
+                <span id="sub-insp-role-pill" class="agent-role-pill hidden">researcher</span>
+                <strong id="sub-insp-title" class="sub-insp-title truncate">Agent Inspector</strong>
+                <span id="sub-insp-status" class="agent-status-pill idle">Idle</span>
               </div>
-              <div class="subagent-insp-actions">
-                <button id="btn-sub-insp-open" type="button" class="btn btn-ghost btn-xs hidden" title="Open full conversation">↗</button>
-                <button id="btn-sub-insp-synth" type="button" class="btn btn-ghost btn-xs hidden" title="Insert result into parent chat">↙ Insert</button>
-                <button id="btn-sub-insp-retry" type="button" class="btn btn-ghost btn-xs hidden" title="Retry subagent">↻</button>
-                <button id="btn-sub-insp-cancel" type="button" class="btn btn-ghost btn-xs hidden" title="Cancel subagent">✕</button>
+              <div class="sub-insp-actions">
+                <button id="btn-sub-insp-open" type="button" class="btn btn-ghost btn-xs hidden" title="Open full conversation">↗ Open</button>
+                <button id="btn-sub-insp-synth" type="button" class="btn btn-ghost btn-xs hidden" title="Send result to parent chat">↙ Use</button>
+                <button id="btn-sub-insp-retry" type="button" class="btn btn-ghost btn-xs hidden" title="Retry subagent">↻ Retry</button>
+                <button id="btn-sub-insp-cancel" type="button" class="btn btn-ghost btn-xs hidden" title="Stop subagent">✕ Stop</button>
               </div>
             </div>
-            <div id="sub-insp-meta" class="sub-insp-meta muted tiny">Select a subagent from the board or chat to inspect live output without leaving your parent chat.</div>
+            <div id="sub-insp-meta" class="sub-insp-meta">
+              <span class="muted tiny">Click any subagent card in chat to inspect its live progress and report.</span>
+            </div>
+            <div id="sub-insp-prompt" class="sub-insp-prompt hidden"></div>
             <div id="sub-insp-body" class="sub-insp-body md-body"></div>
             <div id="sub-insp-thread" class="orch-msg-thread hidden"></div>
             <form id="sub-insp-steer-form" class="sub-insp-steer-form hidden">
-              <input id="sub-insp-steer-input" type="text" class="input-text" placeholder="Steer running subagent…" autocomplete="off" />
+              <input id="sub-insp-steer-input" type="text" class="input-text" placeholder="Send guidance to running agent…" autocomplete="off" />
               <button type="submit" class="btn btn-primary btn-xs">Send</button>
             </form>
           </div>
@@ -694,34 +672,31 @@
           </section>
         </div>
 
-        <!-- TAB: Parallel Subagents -->
+        <!-- TAB: Autonomous Subagents -->
         <div id="stab-subagents" class="settings-pane hidden">
           <section class="sec-block">
             <div class="sec-head">
-              <h4>⚡ Parallel Subagents</h4>
+              <h4>Autonomous Subagents</h4>
               <span id="subagents-badge" class="badge">Disabled</span>
             </div>
             <p class="muted small">
-              Let the agent launch background sub-conversations that work scoped prompts in parallel while the main
-              chat keeps going — ideal when the inference engine runs with multiple slots. Each subagent gets a clean
-              context (no parent transcript), inherits workspace/model/MCP settings, and reports back here with a push
-              notification when done.
+              Allow the main model to automatically delegate parallel research, implementation, review, and planning
+              tasks to isolated subagents right inside the conversation timeline.
             </p>
             <div class="stack-sm">
               <label class="toggle-item">
+                <input id="subagents-native" type="checkbox" />
+                <span><strong>Automatic model-spawned subagents</strong> <span class="muted tiny">(enables <code>invoke_subagent</code> &amp; parallel fan-out)</span></span>
+              </label>
+              <label class="toggle-item">
                 <input id="subagents-enabled" type="checkbox" />
-                <span>Enable parallel subagents</span>
+                <span>Enable background orchestrator API &amp; run telemetry</span>
               </label>
               <div class="field-group">
-                <label class="field-label" for="subagents-max-parallel">Max parallel subagents</label>
-                <input id="subagents-max-parallel" class="input-text mono" type="number" value="2" min="1" max="8" />
-                <p class="muted tiny">Match this to your engine's <code>--parallel</code> slot count (e.g. 2).</p>
+                <label class="field-label" for="subagents-max-parallel">Max parallel slots</label>
+                <input id="subagents-max-parallel" class="input-text mono" type="number" value="4" min="1" max="8" />
+                <p class="muted tiny">Match this to your inference engine's concurrency slot count (e.g. 3–4 for Qwen4-35B-A3B on 9070 XT).</p>
               </div>
-              <label class="toggle-item">
-                <input id="subagents-native" type="checkbox" />
-                <span>SDK-native subagents <span class="muted tiny">(model can spawn its own workers via <code>invoke_subagent</code>)</span></span>
-              </label>
-              <p class="muted tiny">Requires a new session to take effect. Only enable when the engine runs multiple KV slots — native workers share the parent's turn and engine slot.</p>
               <div class="inline-row">
                 <button id="btn-subagents-save" type="button" class="btn btn-primary btn-sm">Save Subagent Settings</button>
                 <span id="subagents-save-status" class="muted tiny"></span>
@@ -731,7 +706,32 @@
 
           <section class="sec-block">
             <div class="sec-head">
-              <h4>Active &amp; Recent Runs</h4>
+              <h4>Built-in Agent Roles</h4>
+              <span class="muted tiny">Auto-selected by the main model</span>
+            </div>
+            <div class="role-grid">
+              <div class="role-tile">
+                <span class="agent-role-pill role-researcher">researcher</span>
+                <div class="muted tiny">Read-only codebase exploration, search &amp; file inspection.</div>
+              </div>
+              <div class="role-tile">
+                <span class="agent-role-pill role-implementer">implementer</span>
+                <div class="muted tiny">Scoped code edits, refactors &amp; command verification.</div>
+              </div>
+              <div class="role-tile">
+                <span class="agent-role-pill role-reviewer">reviewer</span>
+                <div class="muted tiny">Read-only code review, git diff &amp; test execution.</div>
+              </div>
+              <div class="role-tile">
+                <span class="agent-role-pill role-planner">planner</span>
+                <div class="muted tiny">Read-only architecture &amp; step-by-step planning.</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Recent Agent Runs</h4>
               <button id="btn-subagents-refresh" type="button" class="btn btn-ghost btn-sm">↻ Refresh</button>
             </div>
             <div id="subagents-runs-list" class="sessions-list">
@@ -848,64 +848,7 @@
     </div>
   </div>
 
-  <!-- Subagent Spawn Modal (replaces window.prompt) -->
-  <div id="subagent-spawn-modal" class="modal hidden">
-    <div class="modal-card" style="max-width: 560px;">
-      <div class="modal-header">
-        <h3>⚡ Spawn Subagent</h3>
-        <span id="sub-spawn-slots" class="badge">0/2 slots</span>
-        <button id="btn-sub-spawn-close" type="button" class="icon-btn">✕</button>
-      </div>
-      <form id="subagent-spawn-form" class="modal-body stack-sm">
-        <div class="field-group">
-          <label class="field-label" for="sub-spawn-title">Title (optional)</label>
-          <input id="sub-spawn-title" type="text" class="input-text" placeholder="e.g. Audit auth edge cases" maxlength="120" />
-        </div>
-        <div class="inline-row" style="gap: 8px;">
-          <div class="field-group" style="flex: 1;">
-            <label class="field-label" for="sub-spawn-role">Role</label>
-            <select id="sub-spawn-role" class="input-select">
-              <option value="researcher">🔍 Researcher (read-only)</option>
-              <option value="implementer">🛠️ Implementer (edit + run)</option>
-              <option value="reviewer">🧪 Reviewer (verify + test)</option>
-              <option value="planner">📐 Planner (read-only plan)</option>
-              <option value="worker">⚡ General Worker</option>
-            </select>
-          </div>
-          <div class="field-group" style="flex: 1;">
-            <label class="field-label" for="sub-spawn-model">Model override (optional)</label>
-            <input id="sub-spawn-model" type="text" class="input-text mono" placeholder="inherit parent" maxlength="120" />
-          </div>
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="sub-spawn-workspace">Workspace (optional)</label>
-          <input id="sub-spawn-workspace" type="text" class="input-text mono" placeholder="inherit parent workspace" maxlength="300" />
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="sub-spawn-prompt">Task prompt</label>
-          <textarea id="sub-spawn-prompt" class="input-text" rows="4" placeholder="Describe the scoped task and what the subagent should return…" required></textarea>
-        </div>
-        <div class="inline-row" style="gap: 14px; flex-wrap: wrap;">
-          <label class="toggle-item">
-            <input id="sub-spawn-readonly" type="checkbox" checked />
-            <span class="small">Read-only mode</span>
-          </label>
-          <label class="toggle-item">
-            <input id="sub-spawn-notify" type="checkbox" />
-            <span class="small">Auto-send result to parent chat</span>
-          </label>
-        </div>
-        <div class="inline-row" style="gap: 8px; margin-top: 6px;">
-          <span id="sub-spawn-error" class="muted tiny" style="color: var(--danger);"></span>
-          <span style="flex: 1;"></span>
-          <button id="btn-sub-spawn-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
-          <button id="btn-sub-spawn-submit" type="submit" class="btn btn-primary btn-sm">🚀 Launch Subagent</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=34" defer></script>
+  <script src="/static/app.js?v=35" defer></script>
 </body>
 </html>
