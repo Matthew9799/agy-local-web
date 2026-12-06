@@ -1,4 +1,4 @@
-const CACHE = "agy-local-v42";
+const CACHE = "agy-local-v43";
 const SHELL = ["/", "/static/styles.css?v=38", "/static/app.js?v=38", "/static/manifest.json?v=22"];
 
 self.addEventListener("install", (ev) => {

@@ -1592,7 +1592,6 @@
       }
       const actDet = document.createElement("details");
       actDet.className = `agy-activity${anyActive ? " is-live" : ""}`;
-      if (anyActive) actDet.open = true;
       const summaryLabel = anyActive
         ? (lastActionLabel || (subCount ? `Running ${subCount} subagents` : "Working"))
         : (subCount
@@ -2073,7 +2072,17 @@
     let activeTextEl = null;
     let textRenderTimer = null;
     let thoughtRenderTimer = null;
+    let activityTimer = null;
+    const activityStartMs = Date.now();
     let terminalEvent = null; // "done" | "error" | "cancelled" | "idle"
+
+    const formatElapsed = (ms) => {
+      const secs = Math.max(0, Math.floor(ms / 1000));
+      if (secs < 60) return `${secs}s`;
+      const m = Math.floor(secs / 60);
+      const s = secs % 60;
+      return `${m}m ${s}s`;
+    };
 
     const ensureLiveActivity = () => {
       const wrap = getLiveWrap();
@@ -2082,12 +2091,19 @@
       if (!det) {
         det = document.createElement("details");
         det.className = "agy-activity is-live";
-        det.open = true;
-        det.innerHTML = `<summary><span class="agy-activity-title">Working</span><span class="agy-activity-chev">›</span></summary><div class="agy-act-list"><div class="agy-working-line"><span class="agy-thought-shimmer">Working</span></div></div>`;
+        det.open = false;
+        det.innerHTML = `<summary><span class="agy-activity-title">Working</span><span class="agy-activity-time">0s</span><span class="agy-activity-chev">›</span></summary><div class="agy-act-list"><div class="agy-working-line"><span class="agy-thought-shimmer">Working</span></div></div>`;
         const stepsCard = wrap.querySelector(":scope > .agy-steps-card");
         if (stepsCard && stepsCard.nextSibling) wrap.insertBefore(det, stepsCard.nextSibling);
         else if (stepsCard) wrap.appendChild(det);
         else wrap.insertBefore(det, wrap.firstChild);
+        if (!activityTimer) {
+          activityTimer = setInterval(() => {
+            const w = getLiveWrap();
+            const tEl = w && w.querySelector(":scope > details.agy-activity.is-live > summary .agy-activity-time");
+            if (tEl) tEl.textContent = formatElapsed(Date.now() - activityStartMs);
+          }, 1000);
+        }
       }
       return det;
     };
@@ -2109,6 +2125,7 @@
     };
 
     const settleLiveUi = (finalStatus) => {
+      if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
       const wrapEl = getLiveWrap();
       if (!wrapEl) return;
       const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
@@ -2470,6 +2487,7 @@
         }
       }
     } finally {
+      if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
       if (thoughtRenderTimer) { clearTimeout(thoughtRenderTimer); }
       if (asstMsg.thoughts) flushThoughtRender(true);
       flushTextRender(true);

@@ -2298,6 +2298,12 @@ html, body {
   transform: rotate(90deg);
 }
 
+/* Minimalist Antigravity composer: hide prompt-processing & compaction popups above chat bar */
+#stream-banner,
+#compaction-banner {
+  display: none !important;
+}
+
 /* =====================================================================
    Antigravity Multi-Step Plan Checklist Card (matches antigravity.google.com)
    ===================================================================== */
