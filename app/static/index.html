@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=31" />
+  <link rel="stylesheet" href="/static/styles.css?v=32" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -687,6 +687,11 @@
                 <input id="subagents-max-parallel" class="input-text mono" type="number" value="2" min="1" max="8" />
                 <p class="muted tiny">Match this to your engine's <code>--parallel</code> slot count (e.g. 2).</p>
               </div>
+              <label class="toggle-item">
+                <input id="subagents-native" type="checkbox" />
+                <span>SDK-native subagents <span class="muted tiny">(model can spawn its own workers via <code>invoke_subagent</code>)</span></span>
+              </label>
+              <p class="muted tiny">Requires a new session to take effect. Only enable when the engine runs multiple KV slots — native workers share the parent's turn and engine slot.</p>
               <div class="inline-row">
                 <button id="btn-subagents-save" type="button" class="btn btn-primary btn-sm">Save Subagent Settings</button>
                 <span id="subagents-save-status" class="muted tiny"></span>
@@ -814,6 +819,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=32" defer></script>
+  <script src="/static/app.js?v=33" defer></script>
 </body>
 </html>

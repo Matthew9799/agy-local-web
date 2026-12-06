@@ -2935,6 +2935,8 @@
       const s = await api("/api/subagents/settings");
       $("subagents-enabled").checked = Boolean(s.enabled);
       $("subagents-max-parallel").value = String(s.max_parallel ?? 2);
+      const nativeEl = $("subagents-native");
+      if (nativeEl) nativeEl.checked = Boolean(s.native_enabled);
       const badge = $("subagents-badge");
       badge.textContent = s.enabled ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled";
       badge.className = `badge ${s.enabled ? "badge-indigo" : ""}`;
@@ -2994,6 +2996,8 @@
         enabled: $("subagents-enabled").checked,
         max_parallel: Math.max(1, Math.min(8, parseInt($("subagents-max-parallel").value, 10) || 2)),
       };
+      const nativeEl = $("subagents-native");
+      if (nativeEl) body.native_enabled = nativeEl.checked;
       const res = await api("/api/subagents/settings", { method: "PUT", body: JSON.stringify(body) });
       statusEl.textContent = "Saved ✓";
       $("subagents-badge").textContent = res.enabled ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled";

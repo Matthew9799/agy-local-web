@@ -252,6 +252,7 @@ class SubagentRequest(BaseModel):
 class SubagentSettingsRequest(BaseModel):
     enabled: bool | None = None
     max_parallel: int | None = Field(default=None, ge=1, le=8)
+    native_enabled: bool | None = None
 
 
 class SubagentTask(BaseModel):
@@ -1396,6 +1397,7 @@ async def get_subagent_settings(_: dict[str, Any] = Depends(auth.require_session
         "enabled": manager.subagents_enabled(),
         "max_parallel": manager.subagent_max_parallel(),
         "active": db.subagent_active_count(),
+        "native_enabled": manager.native_subagents_enabled(),
     }
 
 
@@ -1405,11 +1407,14 @@ async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any]
         db.set_setting("subagents_enabled", bool(body.enabled))
     if body.max_parallel is not None:
         db.set_setting("subagents_max_parallel", int(body.max_parallel))
+    if body.native_enabled is not None:
+        db.set_setting("native_subagents_enabled", bool(body.native_enabled))
     return {
         "ok": True,
         "enabled": manager.subagents_enabled(),
         "max_parallel": manager.subagent_max_parallel(),
         "active": db.subagent_active_count(),
+        "native_enabled": manager.native_subagents_enabled(),
     }
 
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
-from app import db
+from app import agent_manager, db
 from app.agent_manager import AgentManager, manager
 
 
@@ -106,6 +107,12 @@ def test_subagent_api_endpoints():
 
         r = client.put("/api/subagents/settings", json={"enabled": True, "max_parallel": 3})
         assert r.status_code == 200 and r.json()["enabled"] is True and r.json()["max_parallel"] == 3
+
+        # Native subagents flag round-trips through the settings API
+        r = client.put("/api/subagents/settings", json={"native_enabled": True})
+        assert r.status_code == 200 and r.json()["native_enabled"] is True
+        assert client.get("/api/subagents/settings").json()["native_enabled"] is True
+        client.put("/api/subagents/settings", json={"native_enabled": False})
 
         r = client.get("/api/subagents")
         assert r.status_code == 200 and "runs" in r.json()
@@ -262,3 +269,44 @@ def test_subagent_orchestrator_api_endpoints():
         assert client.post(f"/api/conversations/{conv['id']}/subagents/batch", json={"tasks": []}).status_code == 422
 
         client.put("/api/subagents/settings", json={"enabled": False})
+
+
+# ------------------------------------------------------------------ Native SDK subagents + app-side usage writer
+def test_native_subagents_setting_and_usage_writer(monkeypatch, tmp_path):
+    # Native subagent flag defaults off and round-trips through settings
+    assert manager.native_subagents_enabled() is False
+    db.set_setting("native_subagents_enabled", True)
+    assert manager.native_subagents_enabled() is True
+    db.set_setting("native_subagents_enabled", False)
+
+    # _append_usage_row writes valid jsonl rows (and survives bad paths)
+    usage_file = tmp_path / "usage.jsonl"
+    monkeypatch.setattr(agent_manager, "USAGE_LOG_PATH", usage_file)
+    agent_manager._append_usage_row({"ts": "x", "prompt_tokens": 10, "predicted_per_second": 5.0})
+    agent_manager._append_usage_row({"ts": "y", "prompt_tokens": 20})
+    lines = usage_file.read_text().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[1])["prompt_tokens"] == 20
+    sz, last = agent_manager._read_last_usage()
+    assert sz > 0 and last and last["prompt_tokens"] == 20
+
+    # Unwritable path must not raise (best-effort writer)
+    bad = tmp_path / "dirblock"
+    bad.mkdir()
+    monkeypatch.setattr(agent_manager, "USAGE_LOG_PATH", bad / "sub" / "usage.jsonl")
+    agent_manager._append_usage_row({"prompt_tokens": 1})  # parent missing -> mkdir creates it
+    assert (bad / "sub" / "usage.jsonl").exists()
+
+
+def test_native_subagent_configs_build():
+    # The static worker configs must be valid SDK types
+    researcher = agent_manager.types.SubagentConfig(
+        name="researcher",
+        description="read-only worker",
+        capabilities=agent_manager.types.SubagentCapabilities(
+            enabled_tools=[agent_manager.types.BuiltinTools.VIEW_FILE, agent_manager.types.BuiltinTools.RUN_COMMAND]
+        ),
+    )
+    assert researcher.name == "researcher"
+    caps = agent_manager.types.CapabilitiesConfig(enable_subagents=True, max_subagent_depth=1)
+    assert caps.enable_subagents is True and caps.max_subagent_depth == 1

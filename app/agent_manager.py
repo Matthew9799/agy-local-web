@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import threading
 import time
 import uuid
 from collections import deque
@@ -134,6 +135,28 @@ def _read_last_usage() -> tuple[int, dict[str, Any] | None]:
         return size, json.loads(lines[-1])
     except Exception:
         return 0, None
+
+
+_USAGE_WRITE_LOCK = threading.Lock()
+
+
+def _append_usage_row(row: dict[str, Any]) -> None:
+    """Append one telemetry row to usage.jsonl (app-side writer).
+
+    The external proxy used to write usage.jsonl but stopped; without rows the
+    prefill/compaction ETA estimators fall back to generic defaults and the
+    context pill loses its usage_log source. The turn path reconstructs the
+    same schema from ChatResponse.usage_metadata and appends here, so the
+    learned tok/s and warm-latency stats stay alive. Best-effort: never raise.
+    """
+    try:
+        USAGE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(row, ensure_ascii=False)
+        with _USAGE_WRITE_LOCK:
+            with USAGE_LOG_PATH.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        pass
 
 
 @dataclass
@@ -849,6 +872,60 @@ class AgentManager:
         if sys_instr:
             common_kwargs["system_instructions"] = sys_instr
 
+        # SDK-native subagents: when enabled, register static worker types and
+        # flip capabilities so the MODEL can invoke_subagent / run_workflow to
+        # fan out parallel workers inside a single turn. Distinct from the
+        # user-initiated orchestrator (launch_subagent), which stays available
+        # regardless. Workers are read-only-ish by default; depth capped at 1.
+        native_subs: list[Any] = []
+        if not use_gemini and self.native_subagents_enabled() and not lightweight:
+            native_subs = [
+                types.SubagentConfig(
+                    name="researcher",
+                    description=(
+                        "Read-only investigation worker. Use for exploring the codebase, "
+                        "reading files, searching, running diagnostics, and reporting findings. "
+                        "Cannot modify files."
+                    ),
+                    system_instructions=(
+                        "You are a focused research worker. Investigate the given question "
+                        "thoroughly using read-only tools, then return a concise findings report. "
+                        "Do not modify any files."
+                    ),
+                    capabilities=types.SubagentCapabilities(
+                        enabled_tools=[
+                            types.BuiltinTools.VIEW_FILE,
+                            types.BuiltinTools.RUN_COMMAND,
+                        ]
+                    ),
+                ),
+                types.SubagentConfig(
+                    name="implementer",
+                    description=(
+                        "Implementation worker. Use for scoped code changes, refactors, and "
+                        "test writing. Works in the same workspace."
+                    ),
+                    system_instructions=(
+                        "You are an implementation worker. Make the requested scoped changes, "
+                        "keep diffs minimal, and verify with tests or commands where possible. "
+                        "Report what you changed when done."
+                    ),
+                    capabilities=types.SubagentCapabilities(
+                        enabled_tools=[
+                            types.BuiltinTools.VIEW_FILE,
+                            types.BuiltinTools.CREATE_FILE,
+                            types.BuiltinTools.EDIT_FILE,
+                            types.BuiltinTools.RUN_COMMAND,
+                        ]
+                    ),
+                ),
+            ]
+            common_kwargs["subagents"] = native_subs
+            common_kwargs["capabilities"] = types.CapabilitiesConfig(
+                enable_subagents=True,
+                max_subagent_depth=1,
+            )
+
         if use_gemini:
             agent_cfg: Any = LocalAgentConfig(api_key=get_gemini_api_key(), **common_kwargs)
         else:
@@ -927,6 +1004,16 @@ class AgentManager:
         except (TypeError, ValueError):
             n = 2
         return max(1, min(8, n))
+
+    @staticmethod
+    def native_subagents_enabled() -> bool:
+        """SDK-native model-launched subagents (invoke_subagent tool).
+
+        Separate flag from the user-initiated orchestrator: this lets the
+        MODEL itself fan out parallel workers inside one turn. Off by default
+        until the engine runs multiple KV slots.
+        """
+        return bool(db.get_setting("native_subagents_enabled", False))
 
     async def launch_subagent(self, parent_cid: str, prompt: str, *, title: str = "", batch_id: str = "") -> dict[str, Any]:
         """Spawn a background subagent turn in its own child conversation.
@@ -1399,6 +1486,12 @@ class AgentManager:
         usage_cursor = {"size": _read_last_usage()[0], "latest": {}}
         ctx_native = st.get("context_native") or 262144
         self.active_turns += 1
+        # Turn timing for the app-side usage row: t0 at turn start, first text
+        # delta marks end of prefill (prompt_ms), last delta marks gen end.
+        turn_t0 = time.monotonic()
+        prefill_secs = 0.0
+        prefill_ms = 0.0
+        first_delta_seen = False
 
         def _emit_usage_if_updated() -> None:
             if backend == "gemini":
@@ -1498,6 +1591,10 @@ class AgentManager:
                         _finish_running_tools("done")
                         delta = getattr(chunk, "text", "") or ""
                         if delta:
+                            if not first_delta_seen:
+                                first_delta_seen = True
+                                prefill_secs = time.monotonic() - turn_t0
+                                prefill_ms = prefill_secs * 1000.0
                             last_delta_ts = time.monotonic()
                             text_parts.append(delta)
                             if segments and segments[-1]["type"] == "text":
@@ -1535,6 +1632,57 @@ class AgentManager:
                 _finish_running_tools("done")
                 _emit_usage_if_updated()
                 usage_data = dict(usage_cursor["latest"]) if usage_cursor["latest"] else {}
+
+                # App-side usage.jsonl writer: the proxy stopped emitting rows,
+                # so reconstruct one from the SDK's turn-level usage metadata and
+                # append it. This keeps _estimate_prefill_eta/_estimate_compaction_eta
+                # learning real tok/s + warm latencies and keeps the context pill's
+                # usage_log source alive. Skip when the proxy already wrote a newer
+                # row during this turn (cursor moved past our start size).
+                if backend != "gemini":
+                    try:
+                        meta = getattr(response, "usage_metadata", None)
+                        if meta is not None:
+                            pn = int(getattr(meta, "prompt_token_count", 0) or 0)
+                            cn = int(getattr(meta, "cached_content_token_count", 0) or 0)
+                            outn = int(getattr(meta, "candidates_token_count", 0) or 0)
+                            thn = int(getattr(meta, "thoughts_token_count", 0) or 0)
+                            if pn > 0 or outn > 0:
+                                turn_secs = max(0.05, time.monotonic() - turn_t0)
+                                gen_secs = max(0.05, turn_secs - prefill_secs)
+                                row = {
+                                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                    "source": "app",
+                                    "conversation_id": cid,
+                                    "est_prompt": pn,
+                                    "prompt_tokens": pn,
+                                    "completion_tokens": outn + thn,
+                                    "cache_n": cn,
+                                    "prompt_n": max(1, pn - cn),
+                                    "prompt_ms": round(prefill_ms, 1),
+                                    "predicted_n": outn,
+                                    "predicted_per_second": round((outn / gen_secs), 1) if outn else None,
+                                    "compacted": False,
+                                    "secs": round(turn_secs, 1),
+                                }
+                                _append_usage_row(row)
+                                sz_after, _ = _read_last_usage()
+                                if sz_after > usage_cursor["size"]:
+                                    usage_cursor["size"] = sz_after
+                                    usage_cursor["latest"] = {
+                                        "prompt_tokens": pn,
+                                        "completion_tokens": outn + thn,
+                                        "cache_n": cn,
+                                        "predicted_per_second": row["predicted_per_second"],
+                                        "secs": row["secs"],
+                                        "context_native": ctx_native,
+                                        "estimated": False,
+                                    }
+                                    usage_data = dict(usage_cursor["latest"])
+                                    turn.emit("usage", usage_data)
+                    except Exception:
+                        pass
+
                 final_segments = list(segments) + list(turn.approvals_log)
                 final_text = "".join(text_parts)
 
