@@ -44,6 +44,12 @@ def test_ui_js_prevents_banner_collision_on_compaction():
 
 
 def test_ui_javascript_files_pass_node_syntax_check():
+    import shutil
+
+    import pytest
+
+    if shutil.which("node") is None:
+        pytest.skip("node not installed; skipping JS syntax check")
     for fname in ("app.js", "sw.js"):
         res = subprocess.run(
             ["node", "--check", str(STATIC_DIR / fname)],

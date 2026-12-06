@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 
-def test_autonomous_subagent_settings_and_inspector_ux(authed_page):
+def test_autonomous_subagent_settings_and_inspector_ux(page):
     """Enable autonomous subagents in Settings and verify live agent chip + Inspector Drawer."""
-    page = authed_page
+    authed_page = page  # conftest `page` fixture = fresh logged-in app shell
 
     # 1. Open Settings -> Subagents tab and enable automatic model-spawned subagents
     page.click("#btn-security")

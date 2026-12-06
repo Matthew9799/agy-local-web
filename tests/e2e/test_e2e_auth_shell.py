@@ -65,7 +65,10 @@ def test_login_error_clears_on_retry(logged_out):
 
 def test_sidebar_opens_and_closes_on_mobile_viewport(e2e_env):
     """Open/close sidebar buttons work at a mobile viewport."""
-    import httpx
+    import httpx  # noqa: F401
+    import pytest
+
+    pytest.importorskip("playwright.sync_api", reason="playwright not installed")
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
