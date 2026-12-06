@@ -179,7 +179,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.9", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.10", lifespan=lifespan)
 
 
 class SSESafeGZipMiddleware:
@@ -304,6 +304,7 @@ class SubagentSettingsRequest(BaseModel):
     enabled: bool | None = None
     max_parallel: int | None = Field(default=None, ge=1, le=8)
     native_enabled: bool | None = None
+    orchestrator_only: bool | None = None
 
 
 class SubagentTask(BaseModel):
@@ -1478,11 +1479,13 @@ async def get_subagent_settings(_: dict[str, Any] = Depends(auth.require_session
         "max_parallel": manager.subagent_max_parallel(),
         "active": db.subagent_active_count(),
         "native_enabled": manager.native_subagents_enabled(),
+        "orchestrator_only": manager.orchestrator_only_enabled(),
     }
 
 
 @app.put("/api/subagents/settings")
 async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    invalidate_sessions = False
     if body.enabled is not None:
         db.set_setting("subagents_enabled", bool(body.enabled))
     if body.max_parallel is not None:
@@ -1491,13 +1494,21 @@ async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any]
         prev_native = manager.native_subagents_enabled()
         db.set_setting("native_subagents_enabled", bool(body.native_enabled))
         if bool(body.native_enabled) != prev_native:
-            await manager.close_idle_sessions()
+            invalidate_sessions = True
+    if body.orchestrator_only is not None:
+        prev_orch = manager.orchestrator_only_enabled()
+        db.set_setting("subagents_orchestrator_only", bool(body.orchestrator_only))
+        if bool(body.orchestrator_only) != prev_orch:
+            invalidate_sessions = True
+    if invalidate_sessions:
+        await manager.close_idle_sessions()
     return {
         "ok": True,
         "enabled": manager.subagents_enabled(),
         "max_parallel": manager.subagent_max_parallel(),
         "active": db.subagent_active_count(),
         "native_enabled": manager.native_subagents_enabled(),
+        "orchestrator_only": manager.orchestrator_only_enabled(),
     }
 
 

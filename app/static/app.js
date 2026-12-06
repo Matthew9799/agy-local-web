@@ -1396,11 +1396,31 @@
     const wrap = document.createElement("div");
     wrap.className = "msg-assistant";
 
+    const SPARK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>`;
+    const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+    const wrapStep = (nodeCls, nodeHtml, innerEl) => {
+      const step = document.createElement("div");
+      step.className = "agy-step";
+      const node = document.createElement("span");
+      node.className = `agy-step-node ${nodeCls}`;
+      node.innerHTML = nodeHtml;
+      const content = document.createElement("div");
+      content.className = "agy-step-content";
+      content.appendChild(innerEl);
+      step.appendChild(node);
+      step.appendChild(content);
+      return step;
+    };
+
+    const stepsRail = document.createElement("div");
+    stepsRail.className = "agy-steps";
+
     if (m.thoughts) {
       const det = document.createElement("details");
-      det.className = "thought-card";
-      det.innerHTML = `<summary><span>Thinking</span><span class="small muted">${m.thoughts.length} chars</span></summary><div class="thought-body">${escapeHtml(m.thoughts)}</div>`;
-      wrap.appendChild(det);
+      det.className = "thought-card agy-thought-card";
+      det.innerHTML = `<summary><span class="agy-thought-label">Thought process</span><span class="agent-card-right"><span>${m.thoughts.length} chars</span><span class="agent-chevron">›</span></span></summary><div class="thought-body">${escapeHtml(m.thoughts)}</div>`;
+      stepsRail.appendChild(wrapStep("thought-done", SPARK_SVG, det));
     }
 
     const timeline = document.createElement("div");
@@ -1411,9 +1431,13 @@
       let pendingSubs = [];
       const flushSubGroup = () => {
         if (!pendingSubs.length) return;
+        const anyRun = pendingSubs.some((x) => x.status === "running");
+        const anyErr = !anyRun && pendingSubs.some((x) => x.status === "error");
         const tmp = document.createElement("div");
         tmp.innerHTML = buildSubagentGroupHtml(pendingSubs, m.id || "").trim();
-        if (tmp.firstElementChild) timeline.appendChild(tmp.firstElementChild);
+        if (tmp.firstElementChild) {
+          stepsRail.appendChild(wrapStep(anyRun ? "running" : (anyErr ? "error" : "done"), anyRun ? "" : (anyErr ? "!" : CHECK_SVG), tmp.firstElementChild));
+        }
         pendingSubs = [];
       };
       for (const seg of m.segments) {
@@ -1425,9 +1449,12 @@
           }
           flushSubGroup();
           if (t) {
+            const st = t.status || "done";
             const tmp = document.createElement("div");
             tmp.innerHTML = buildToolCardHtml(t, m.id || "").trim();
-            if (tmp.firstElementChild) timeline.appendChild(tmp.firstElementChild);
+            if (tmp.firstElementChild) {
+              stepsRail.appendChild(wrapStep(st === "running" ? "running" : (st === "error" ? "error" : "done"), st === "running" ? "" : (st === "error" ? "!" : CHECK_SVG), tmp.firstElementChild));
+            }
           }
         } else if (seg.type === "approval") {
           flushSubGroup();
@@ -1444,7 +1471,7 @@
             <summary><span>${label}</span><span class="badge ${ok ? "badge-green" : ""}">${statusTxt}</span></summary>
             <pre class="tool-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(seg.args || {}, null, 2))}</pre>
           `;
-          timeline.appendChild(det);
+          stepsRail.appendChild(wrapStep(ok ? "done" : "error", ok ? CHECK_SVG : "!", det));
         } else if (seg.type === "text" && seg.text) {
           flushSubGroup();
           const mdDiv = document.createElement("div");
@@ -1458,9 +1485,12 @@
     } else {
       if (m.tools && m.tools.length) {
         for (const t of m.tools) {
+          const st = t.status || "done";
           const tmp = document.createElement("div");
           tmp.innerHTML = buildToolCardHtml(t, m.id || "").trim();
-          if (tmp.firstElementChild) timeline.appendChild(tmp.firstElementChild);
+          if (tmp.firstElementChild) {
+            stepsRail.appendChild(wrapStep(st === "running" ? "running" : (st === "error" ? "error" : "done"), st === "running" ? "" : (st === "error" ? "!" : CHECK_SVG), tmp.firstElementChild));
+          }
         }
       }
       if (m.content || m.status !== "streaming") {
@@ -1471,6 +1501,7 @@
         timeline.appendChild(mdDiv);
       }
     }
+    if (stepsRail.children.length) wrap.appendChild(stepsRail);
     wrap.appendChild(timeline);
 
     if (m.status !== "streaming") {
@@ -1950,14 +1981,32 @@
       let det = wrap.querySelector(".thought-card");
       if (!det) {
         det = document.createElement("details");
-        det.className = "thought-card";
-        det.innerHTML = `<summary><span>Thinking…</span><span class="small muted"></span></summary><div class="thought-body"></div>`;
+        det.className = "thought-card agy-thought-card is-streaming";
+        det.innerHTML = `<summary><span class="agy-thought-label"><span class="agy-thought-shimmer">Thinking…</span></span><span class="agent-card-right"><span class="thought-chars"></span><span class="agent-chevron">›</span></span></summary><div class="thought-body"></div>`;
         det.addEventListener("toggle", () => {
           if (det.open) det.querySelector(".thought-body").textContent = asstMsg.thoughts;
         });
-        wrap.prepend(det);
+        let rail = wrap.querySelector(".agy-steps");
+        if (!rail) {
+          rail = document.createElement("div");
+          rail.className = "agy-steps";
+          wrap.prepend(rail);
+        }
+        const step = document.createElement("div");
+        step.className = "agy-step";
+        step.innerHTML = `<span class="agy-step-node thinking"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg></span><div class="agy-step-content"></div>`;
+        step.querySelector(".agy-step-content").appendChild(det);
+        rail.prepend(step);
       }
-      det.querySelector("summary span:last-child").textContent = `${asstMsg.thoughts.length} chars`;
+      const charsEl = det.querySelector(".thought-chars") || det.querySelector("summary span:last-child");
+      if (charsEl) charsEl.textContent = `${asstMsg.thoughts.length} chars`;
+      if (finalize) {
+        det.classList.remove("is-streaming");
+        const lbl = det.querySelector(".agy-thought-label");
+        if (lbl) lbl.textContent = "Thought process";
+        const node = det.closest(".agy-step")?.querySelector(".agy-step-node");
+        if (node) node.className = "agy-step-node thought-done";
+      }
       // Skip expensive textContent rewrite + scroll when thought card is collapsed mid-stream
       if (finalize || det.open) {
         det.querySelector(".thought-body").textContent = asstMsg.thoughts;
@@ -3218,6 +3267,8 @@
       $("subagents-max-parallel").value = String(s.max_parallel ?? 2);
       const nativeEl = $("subagents-native");
       if (nativeEl) nativeEl.checked = Boolean(s.native_enabled);
+      const orchOnlyEl = $("subagents-orchestrator-only");
+      if (orchOnlyEl) orchOnlyEl.checked = s.orchestrator_only == null ? true : Boolean(s.orchestrator_only);
       _orchMaxParallel = Number(s.max_parallel ?? 2);
       _orchActiveCount = Number(s.active ?? 0);
       const badge = $("subagents-badge");
@@ -3284,6 +3335,8 @@
       };
       const nativeEl = $("subagents-native");
       if (nativeEl) body.native_enabled = nativeEl.checked;
+      const orchOnlyEl = $("subagents-orchestrator-only");
+      if (orchOnlyEl) body.orchestrator_only = orchOnlyEl.checked;
       const res = await api("/api/subagents/settings", { method: "PUT", body: JSON.stringify(body) });
       statusEl.textContent = "Saved ✓";
       _orchMaxParallel = Number(res.max_parallel ?? 2);

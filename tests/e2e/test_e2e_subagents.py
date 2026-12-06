@@ -14,6 +14,7 @@ def test_autonomous_subagent_settings_and_inspector_ux(authed_page):
     page.wait_for_selector("#stab-subagents:not(.hidden)", timeout=5000)
 
     page.check("#subagents-native")
+    page.check("#subagents-orchestrator-only")
     page.check("#subagents-enabled")
     page.fill("#subagents-max-parallel", "4")
     page.click("#btn-subagents-save")

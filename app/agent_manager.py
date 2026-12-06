@@ -218,6 +218,7 @@ class ActiveSession:
     provider_sig: str = ""
     base_url: str = ""
     native_subagents_enabled: bool = False
+    orchestrator_only: bool = False
     context_native: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_response: Any = None
@@ -423,7 +424,13 @@ def _build_resume_history(
 
 
 def _wrap_host_command(cmd: str, workdir: str) -> str:
-    """Wrap a shell command to execute in the real host namespaces when host-exec is active."""
+    """Wrap a shell command to execute in the real host namespaces when host-exec is active.
+
+    Falls back transparently to direct container /bin/bash when `nsenter` is
+    blocked by a subagent/harness seccomp filter (ENOSYS 'Function not
+    implemented' / EPERM), since the container already mounts the user's
+    workspaces and docker socket.
+    """
     if not host_exec_available():
         return cmd
     default_ws = get_default_workspace()
@@ -431,8 +438,13 @@ def _wrap_host_command(cmd: str, workdir: str) -> str:
     inner = f"cd {shlex.quote(cwd)} 2>/dev/null || cd {shlex.quote(default_ws)}; {cmd}"
     host_user = get_host_user()
     if host_user:
-        return f"nsenter --target 1 --mount --uts --ipc --net --pid -- su -s /bin/bash {shlex.quote(host_user)} -c {shlex.quote(inner)}"
-    return f"nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/bash -c {shlex.quote(inner)}"
+        ns_exec = f"nsenter --target 1 --mount --uts --ipc --net --pid -- su -s /bin/bash {shlex.quote(host_user)} -c {shlex.quote(inner)}"
+    else:
+        ns_exec = f"nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/bash -c {shlex.quote(inner)}"
+    return (
+        f"if nsenter --target 1 --mount --uts --ipc --net --pid -- true 2>/dev/null; "
+        f"then {ns_exec}; else /bin/bash -c {shlex.quote(inner)}; fi"
+    )
 
 
 def _persistent_terminal_note(args: dict[str, Any]) -> str:
@@ -606,6 +618,7 @@ class AgentManager:
         use_gemini = (backend == "gemini") or (active_provider == "gemini")
         provider_sig = f"{active_provider}|{up['base_url']}|{bool(up['api_key'])}|{up['model']}"
         native_subs_flag = self.native_subagents_enabled()
+        orch_only_flag = bool(native_subs_flag and self.orchestrator_only_enabled())
 
         # Warm-turn fast path: if a live, started session already matches all
         # conversation/provider settings, return it immediately WITHOUT running
@@ -638,6 +651,7 @@ class AgentManager:
                     and existing_warm.mcp_servers == mcp_tuple
                     and existing_warm.provider_sig == provider_sig
                     and existing_warm.native_subagents_enabled == native_subs_flag
+                    and existing_warm.orchestrator_only == orch_only_flag
                 )
                 if warm_same:
                     return existing_warm, existing_warm.base_url, existing_warm.proxy_mode, (0, 0)
@@ -692,6 +706,7 @@ class AgentManager:
                     and existing.mcp_servers == mcp_tuple
                     and existing.provider_sig == provider_sig
                     and existing.native_subagents_enabled == native_subs_flag
+                    and existing.orchestrator_only == orch_only_flag
                 )
                 if same and existing.agent.is_started:
                     return existing, base_url, proxy_name, (0, 0)
@@ -929,8 +944,11 @@ class AgentManager:
         # and enable subagent capabilities on BOTH lightweight and full sessions
         # (as well as Gemini Cloud) so the main model can invoke_subagent /
         # run_workflow to fan out parallel workers inside a single turn.
+        # When orchestrator_only is enabled (default), the root model is restricted
+        # strictly to delegation/coalescing tools so it never bloats its own context.
         native_subs: list[Any] = []
         if native_subs_flag:
+            no_sandbox_cmd = types.RunCommandConfig(enable_sandbox=False)
             native_subs = [
                 types.SubagentConfig(
                     name="researcher",
@@ -940,9 +958,11 @@ class AgentManager:
                         "Strictly read-only — cannot modify files or execute commands."
                     ),
                     system_instructions=(
-                        "You are a focused read-only research worker. Investigate the given question "
-                        "thoroughly using file/directory search and view tools, then return a concise, "
-                        "evidence-backed findings report with file paths and line numbers. Never modify files."
+                        f"You are a focused read-only research worker (active workspace: {workspace}). "
+                        "Investigate the given question thoroughly using file/directory search and view tools "
+                        "(use list_dir/find_file to verify exact directory names rather than guessing paths), "
+                        "then return a concise, evidence-backed findings report with file paths and line numbers. "
+                        "Never modify files."
                     ),
                     capabilities=types.SubagentCapabilities(
                         enabled_tools=[
@@ -950,7 +970,8 @@ class AgentManager:
                             types.BuiltinTools.LIST_DIR,
                             types.BuiltinTools.SEARCH_DIR,
                             types.BuiltinTools.FIND_FILE,
-                        ]
+                        ],
+                        run_command_config=no_sandbox_cmd,
                     ),
                 ),
                 types.SubagentConfig(
@@ -960,9 +981,9 @@ class AgentManager:
                         "refactors, and writing/running unit tests in the workspace."
                     ),
                     system_instructions=(
-                        "You are an implementation worker. Make the requested scoped changes, "
-                        "keep diffs minimal and clean, and verify with tests or commands where possible. "
-                        "Report exact files changed and verification results when done."
+                        f"You are an implementation worker (active workspace: {workspace}). "
+                        "Make the requested scoped changes, keep diffs minimal and clean, and verify with "
+                        "tests or commands where possible. Report exact files changed and verification results."
                     ),
                     capabilities=types.SubagentCapabilities(
                         enabled_tools=[
@@ -973,7 +994,8 @@ class AgentManager:
                             types.BuiltinTools.CREATE_FILE,
                             types.BuiltinTools.EDIT_FILE,
                             types.BuiltinTools.RUN_COMMAND,
-                        ]
+                        ],
+                        run_command_config=no_sandbox_cmd,
                     ),
                 ),
                 types.SubagentConfig(
@@ -983,9 +1005,9 @@ class AgentManager:
                         "read-only diagnostic/test commands (pytest, linters, git diff) without editing files."
                     ),
                     system_instructions=(
-                        "You are a rigorous code reviewer and verifier. Inspect diffs/files, run "
-                        "tests or linters as needed, and report concrete bugs, edge cases, or test gaps "
-                        "with exact file:line citations. Do not edit files."
+                        f"You are a rigorous code reviewer and verifier (active workspace: {workspace}). "
+                        "Inspect diffs/files, run tests or linters as needed, and report concrete bugs, "
+                        "edge cases, or test gaps with exact file:line citations. Do not edit files."
                     ),
                     capabilities=types.SubagentCapabilities(
                         enabled_tools=[
@@ -994,7 +1016,8 @@ class AgentManager:
                             types.BuiltinTools.SEARCH_DIR,
                             types.BuiltinTools.FIND_FILE,
                             types.BuiltinTools.RUN_COMMAND,
-                        ]
+                        ],
+                        run_command_config=no_sandbox_cmd,
                     ),
                 ),
                 types.SubagentConfig(
@@ -1004,8 +1027,9 @@ class AgentManager:
                         "an actionable implementation plan with clear file boundaries."
                     ),
                     system_instructions=(
-                        "You are an engineering planner. Explore the codebase read-only and produce a "
-                        "clear, concrete step-by-step plan with exact file paths, risks, and verification steps."
+                        f"You are an engineering planner (active workspace: {workspace}). "
+                        "Explore the codebase read-only and produce a clear, concrete step-by-step plan "
+                        "with exact file paths, risks, and verification steps."
                     ),
                     capabilities=types.SubagentCapabilities(
                         enabled_tools=[
@@ -1013,25 +1037,57 @@ class AgentManager:
                             types.BuiltinTools.LIST_DIR,
                             types.BuiltinTools.SEARCH_DIR,
                             types.BuiltinTools.FIND_FILE,
-                        ]
+                        ],
+                        run_command_config=no_sandbox_cmd,
                     ),
                 ),
             ]
+            if orch_only_flag:
+                orch_prompt = (
+                    f"You are the Root Orchestrator (active workspace: {workspace}).\n"
+                    "CRITICAL ROLE BOUNDARY:\n"
+                    "- You do NOT read files, edit files, or run shell commands yourself.\n"
+                    "- Delegate ALL discovery, file inspection, coding, testing, and verification to "
+                    "specialized subagents via `invoke_subagent` (roles: `researcher`, `implementer`, `reviewer`, `planner`).\n"
+                    "- Fan out independent tasks in parallel when possible, passing clear, self-contained prompts "
+                    f"that include the workspace path (`{workspace}`) and exact deliverables.\n"
+                    "- Keep your own context lean and focused: wait for subagent reports, coalesce and cross-check "
+                    "their findings, and present a clear, unified final answer to the user."
+                )
+                common_kwargs["system_instructions"] = (
+                    f"{orch_prompt}\n\n{sys_instr}" if sys_instr else orch_prompt
+                )
+
+        orch_root_tools = [
+            types.BuiltinTools.INVOKE_SUBAGENT,
+            types.BuiltinTools.RUN_WORKFLOW,
+            types.BuiltinTools.ASK_QUESTION,
+            types.BuiltinTools.FINISH,
+        ]
+
         if use_gemini:
             if native_subs:
                 common_kwargs["subagents"] = native_subs
-                common_kwargs["capabilities"] = types.CapabilitiesConfig(
-                    enable_subagents=True,
-                    max_subagent_depth=1,
-                )
+                cap_kw: dict[str, Any] = {
+                    "enable_subagents": True,
+                    "max_subagent_depth": 1,
+                    "run_command_config": types.RunCommandConfig(enable_sandbox=False),
+                }
+                if orch_only_flag:
+                    cap_kw["enabled_tools"] = orch_root_tools
+                common_kwargs["capabilities"] = types.CapabilitiesConfig(**cap_kw)
             agent_cfg: Any = LocalAgentConfig(api_key=get_gemini_api_key(), **common_kwargs)
         else:
             if native_subs and not lightweight:
                 common_kwargs["subagents"] = native_subs
-                common_kwargs["capabilities"] = types.CapabilitiesConfig(
-                    enable_subagents=True,
-                    max_subagent_depth=1,
-                )
+                cap_kw = {
+                    "enable_subagents": True,
+                    "max_subagent_depth": 1,
+                    "run_command_config": types.RunCommandConfig(enable_sandbox=False),
+                }
+                if orch_only_flag:
+                    cap_kw["enabled_tools"] = orch_root_tools
+                common_kwargs["capabilities"] = types.CapabilitiesConfig(**cap_kw)
             agent_cfg = LocalOpenAIAgentConfig(base_url=base_url, **common_kwargs)
             if lightweight:
                 agent_cfg = agent_cfg.lightweight()
@@ -1039,21 +1095,31 @@ class AgentManager:
                     agent_cfg.compaction_config = compaction
                 if native_subs:
                     agent_cfg.subagents = native_subs
-                    lw_tools = list(getattr(agent_cfg.capabilities, "enabled_tools", None) or [])
-                    if lw_tools:
-                        for sub_tool in (types.BuiltinTools.INVOKE_SUBAGENT, types.BuiltinTools.RUN_WORKFLOW):
-                            if sub_tool not in lw_tools:
-                                lw_tools.append(sub_tool)
+                    if orch_only_flag:
                         agent_cfg.capabilities = types.CapabilitiesConfig(
-                            enabled_tools=lw_tools,
+                            enabled_tools=orch_root_tools,
                             enable_subagents=True,
                             max_subagent_depth=1,
+                            run_command_config=types.RunCommandConfig(enable_sandbox=False),
                         )
                     else:
-                        agent_cfg.capabilities = types.CapabilitiesConfig(
-                            enable_subagents=True,
-                            max_subagent_depth=1,
-                        )
+                        lw_tools = list(getattr(agent_cfg.capabilities, "enabled_tools", None) or [])
+                        if lw_tools:
+                            for sub_tool in (types.BuiltinTools.INVOKE_SUBAGENT, types.BuiltinTools.RUN_WORKFLOW):
+                                if sub_tool not in lw_tools:
+                                    lw_tools.append(sub_tool)
+                            agent_cfg.capabilities = types.CapabilitiesConfig(
+                                enabled_tools=lw_tools,
+                                enable_subagents=True,
+                                max_subagent_depth=1,
+                                run_command_config=types.RunCommandConfig(enable_sandbox=False),
+                            )
+                        else:
+                            agent_cfg.capabilities = types.CapabilitiesConfig(
+                                enable_subagents=True,
+                                max_subagent_depth=1,
+                                run_command_config=types.RunCommandConfig(enable_sandbox=False),
+                            )
 
         agent = Agent(agent_cfg)
         await agent.__aenter__()
@@ -1077,6 +1143,7 @@ class AgentManager:
             provider_sig=provider_sig,
             base_url=base_url,
             native_subagents_enabled=native_subs_flag,
+            orchestrator_only=orch_only_flag,
         )
         sess.context_native = _last_known_ctx_native.get()
         sess_holder["sess"] = sess
@@ -1129,13 +1196,15 @@ class AgentManager:
 
     @staticmethod
     def native_subagents_enabled() -> bool:
-        """SDK-native model-launched subagents (invoke_subagent tool).
-
-        Separate flag from the user-initiated orchestrator: this lets the
-        MODEL itself fan out parallel workers inside one turn. Off by default
-        until the engine runs multiple KV slots.
-        """
+        """SDK-native model-launched subagents (invoke_subagent tool)."""
         return bool(db.get_setting("native_subagents_enabled", False))
+
+    @staticmethod
+    def orchestrator_only_enabled() -> bool:
+        """When True (default), the root model delegates all file/shell work to subagents
+        and only coalesces their reports, keeping its own context lean and fast."""
+        val = db.get_setting("subagents_orchestrator_only", True)
+        return True if val is None else bool(val)
 
     async def launch_subagent(
         self,

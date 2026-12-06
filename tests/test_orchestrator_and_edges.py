@@ -265,16 +265,31 @@ async def test_native_subagents_enabled_on_lightweight_and_readonly_researcher(m
 
     sess, _, _, _ = await mgr._get_or_create_session(conv, agent_manager.load_config())
     assert sess.native_subagents_enabled is True
+    assert sess.orchestrator_only is True
     cfg = captured_cfg["cfg"]
     assert cfg.capabilities is not None and cfg.capabilities.enable_subagents is True
+    # Orchestrator-only root model MUST NOT have file/shell tools (delegates all work to subagents)
+    root_tools = {t.name for t in (cfg.capabilities.enabled_tools or [])}
+    assert "INVOKE_SUBAGENT" in root_tools
+    assert "VIEW_FILE" not in root_tools
+    assert "RUN_COMMAND" not in root_tools
+    assert "EDIT_FILE" not in root_tools
+    assert "Root Orchestrator" in (cfg.system_instructions or "")
     subs = {s.name: s for s in (cfg.subagents or [])}
     assert {"researcher", "implementer", "reviewer", "planner"}.issubset(subs.keys())
+    # Subagents have enable_sandbox=False to avoid Docker namespace errors
+    assert subs["implementer"].capabilities.run_command_config.enable_sandbox is False
     # Researcher MUST be strictly read-only (no RUN_COMMAND, CREATE_FILE, or EDIT_FILE)
     res_tools = {t.name for t in subs["researcher"].capabilities.enabled_tools}
     assert "RUN_COMMAND" not in res_tools
     assert "CREATE_FILE" not in res_tools
     assert "EDIT_FILE" not in res_tools
     assert {"VIEW_FILE", "LIST_DIR", "SEARCH_DIR", "FIND_FILE"}.issubset(res_tools)
+
+    # Host-command wrapper must fall back to /bin/bash if nsenter fails (ENOSYS/EPERM)
+    monkeypatch.setattr(agent_manager, "host_exec_available", lambda: True)
+    wrapped = agent_manager._wrap_host_command("ls -la", str(tmp_path))
+    assert "if nsenter" in wrapped and "else /bin/bash -c" in wrapped
 
     # Warm-turn fast path: second call MUST NOT re-probe Strata!
     probe_calls = {"n": 0}

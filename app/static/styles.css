@@ -2011,3 +2011,146 @@ html, body {
   .live-agents-chip .live-agents-word { display: none; }
   .role-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------------------------------------------------------------- Antigravity Step-by-Step Progression Rail */
+.agy-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 10px;
+  position: relative;
+}
+.agy-step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding-bottom: 8px;
+}
+.agy-step:last-child {
+  padding-bottom: 0;
+}
+/* Vertical connector line linking consecutive steps */
+.agy-step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 10px;
+  top: 24px;
+  bottom: 0;
+  width: 1.5px;
+  background: linear-gradient(180deg, rgba(129, 140, 248, 0.3), rgba(148, 163, 184, 0.14));
+}
+.agy-step-node {
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1.5px solid rgba(148, 163, 184, 0.25);
+  color: #94a3b8;
+  z-index: 1;
+}
+.agy-step-node.thinking {
+  border-color: rgba(129, 140, 248, 0.55);
+  color: #a5b4fc;
+  background: rgba(99, 102, 241, 0.14);
+  box-shadow: 0 0 10px rgba(99, 102, 241, 0.28);
+  animation: agy-glow 1.8s ease-in-out infinite;
+}
+.agy-step-node.thought-done {
+  border-color: rgba(129, 140, 248, 0.32);
+  color: #a5b4fc;
+  background: rgba(99, 102, 241, 0.1);
+}
+.agy-step-node.running {
+  border: 2px solid rgba(129, 140, 248, 0.25);
+  border-top-color: #818cf8;
+  background: rgba(15, 23, 42, 0.92);
+  animation: orch-spin 0.85s linear infinite;
+}
+.agy-step-node.done {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+}
+.agy-step-node.error {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
+}
+@keyframes agy-glow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(129, 140, 248, 0.35); }
+  50% { box-shadow: 0 0 12px 2px rgba(129, 140, 248, 0.45); }
+}
+
+.agy-step-content {
+  flex: 1;
+  min-width: 0;
+}
+.agy-step-content .agent-group,
+.agy-step-content .agent-card.standalone,
+.agy-step-content .tool-card,
+.agy-step-content .thought-card {
+  margin: 0;
+}
+
+/* Upgraded Antigravity Thought Step Card */
+.agy-thought-card {
+  border-radius: 11px;
+  border: 1px solid rgba(148, 163, 184, 0.13);
+  background: rgba(17, 24, 39, 0.5);
+  overflow: hidden;
+  transition: border-color 0.2s ease;
+}
+.agy-thought-card.is-streaming {
+  border-color: rgba(129, 140, 248, 0.35);
+}
+.agy-thought-card > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 13px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  color: #cbd5e1;
+}
+.agy-thought-card > summary::-webkit-details-marker { display: none; }
+.agy-thought-card > summary:hover { background: rgba(148, 163, 184, 0.04); }
+.agy-thought-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+.agy-thought-shimmer {
+  background: linear-gradient(90deg, #94a3b8 0%, #e0e7ff 50%, #94a3b8 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: agy-shimmer 2s linear infinite;
+}
+@keyframes agy-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.agy-thought-card .thought-body {
+  padding: 10px 14px 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #94a3b8;
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.agy-thought-card[open] > summary .agent-chevron {
+  transform: rotate(90deg);
+}
