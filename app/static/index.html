@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=38" />
+  <link rel="stylesheet" href="/static/styles.css?v=39" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -698,8 +698,8 @@
               </label>
               <div class="field-group">
                 <label class="field-label" for="subagents-max-parallel">Max parallel slots</label>
-                <input id="subagents-max-parallel" class="input-text mono" type="number" value="4" min="1" max="8" />
-                <p class="muted tiny">Match this to your inference engine's concurrency slot count (e.g. 3–4 for Qwen4-35B-A3B on 9070 XT).</p>
+                <input id="subagents-max-parallel" class="input-text mono" type="number" value="4" min="0" max="8" />
+                <p class="muted tiny">Set to <code>0</code> to disable all subagent launches. Otherwise match your inference engine's concurrency slot count (e.g. 1 for single-slot Strata).</p>
               </div>
               <div class="inline-row">
                 <button id="btn-subagents-save" type="button" class="btn btn-primary btn-sm">Save Subagent Settings</button>
@@ -853,6 +853,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=38" defer></script>
+  <script src="/static/app.js?v=39" defer></script>
 </body>
 </html>

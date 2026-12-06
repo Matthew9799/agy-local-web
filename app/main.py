@@ -181,7 +181,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.12", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.13", lifespan=lifespan)
 
 
 class SSESafeGZipMiddleware:
@@ -346,7 +346,7 @@ class SubagentRequest(BaseModel):
 
 class SubagentSettingsRequest(BaseModel):
     enabled: bool | None = None
-    max_parallel: int | None = Field(default=None, ge=1, le=8)
+    max_parallel: int | None = Field(default=None, ge=0, le=8)
     native_enabled: bool | None = None
     orchestrator_only: bool | None = None
 
@@ -1560,21 +1560,20 @@ async def get_subagent_settings(_: dict[str, Any] = Depends(auth.require_session
 
 @app.put("/api/subagents/settings")
 async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any] = Depends(auth.require_session)):
-    invalidate_sessions = False
+    prev_native = manager.native_subagents_enabled()
+    prev_orch = manager.orchestrator_only_enabled()
     if body.enabled is not None:
         db.set_setting("subagents_enabled", bool(body.enabled))
     if body.max_parallel is not None:
-        db.set_setting("subagents_max_parallel", int(body.max_parallel))
+        db.set_setting("subagents_max_parallel", max(0, min(8, int(body.max_parallel))))
     if body.native_enabled is not None:
-        prev_native = manager.native_subagents_enabled()
         db.set_setting("native_subagents_enabled", bool(body.native_enabled))
-        if bool(body.native_enabled) != prev_native:
-            invalidate_sessions = True
     if body.orchestrator_only is not None:
-        prev_orch = manager.orchestrator_only_enabled()
         db.set_setting("subagents_orchestrator_only", bool(body.orchestrator_only))
-        if bool(body.orchestrator_only) != prev_orch:
-            invalidate_sessions = True
+    invalidate_sessions = (
+        manager.native_subagents_enabled() != prev_native
+        or manager.orchestrator_only_enabled() != prev_orch
+    )
     if invalidate_sessions:
         await manager.close_idle_sessions()
     return {

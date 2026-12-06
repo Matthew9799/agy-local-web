@@ -3333,8 +3333,11 @@
       _orchMaxParallel = Number(s.max_parallel ?? 2);
       _orchActiveCount = Number(s.active ?? 0);
       const badge = $("subagents-badge");
-      badge.textContent = s.enabled ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled";
-      badge.className = `badge ${s.enabled ? "badge-indigo" : ""}`;
+      const activeEffective = s.max_parallel > 0 && (s.enabled || s.native_enabled);
+      badge.textContent = s.max_parallel === 0
+        ? "Disabled (0 slots)"
+        : (activeEffective ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled");
+      badge.className = `badge ${activeEffective ? "badge-indigo" : ""}`;
       await loadSubagentRuns();
     } catch (e) {
       showToast(`Subagent settings failed: ${e.message}`);
@@ -3390,9 +3393,11 @@
     const statusEl = $("subagents-save-status");
     btn.disabled = true;
     try {
+      const rawMax = parseInt($("subagents-max-parallel").value, 10);
+      const maxParallel = Number.isNaN(rawMax) ? 2 : Math.max(0, Math.min(8, rawMax));
       const body = {
         enabled: $("subagents-enabled").checked,
-        max_parallel: Math.max(1, Math.min(8, parseInt($("subagents-max-parallel").value, 10) || 2)),
+        max_parallel: maxParallel,
       };
       const nativeEl = $("subagents-native");
       if (nativeEl) body.native_enabled = nativeEl.checked;
@@ -3402,9 +3407,12 @@
       statusEl.textContent = "Saved ✓";
       _orchMaxParallel = Number(res.max_parallel ?? 2);
       _orchActiveCount = Number(res.active ?? 0);
-      $("subagents-badge").textContent = res.enabled ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled";
-      $("subagents-badge").className = `badge ${res.enabled ? "badge-indigo" : ""}`;
-      state.subagentsEnabled = Boolean(res.enabled);
+      const activeEffective = res.max_parallel > 0 && (res.enabled || res.native_enabled);
+      $("subagents-badge").textContent = res.max_parallel === 0
+        ? "Disabled (0 slots)"
+        : (activeEffective ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled");
+      $("subagents-badge").className = `badge ${activeEffective ? "badge-indigo" : ""}`;
+      state.subagentsEnabled = Boolean(res.enabled && res.max_parallel > 0);
       updateSubagentBadge();
       if (res.enabled) refreshOrchBoard();
       setTimeout(() => { statusEl.textContent = ""; }, 2500);

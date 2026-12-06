@@ -825,6 +825,13 @@ class AgentManager:
 
             tname = str(getattr(tool_call.name, "value", tool_call.name))
             targs = dict(tool_call.args or {})
+            if tname.lower() == "invoke_subagent" and (
+                self.subagent_max_parallel() <= 0 or not self.native_subagents_enabled()
+            ):
+                return hooks_mod.HookResult(
+                    allow=False,
+                    message="Subagent launches are disabled (max_parallel=0). Handle the task directly.",
+                )
             # Single-slot sticky scheduling for Strata (concurrency.serving == 1):
             # hold the sticky lock across a subagent's full execution so 2+
             # parallel subagents never thrash Slot 0's KV cache on every turn.
@@ -1227,15 +1234,21 @@ class AgentManager:
 
     @staticmethod
     def subagent_max_parallel() -> int:
+        raw = db.get_setting("subagents_max_parallel", 2)
+        if raw is None or raw == "":
+            return 2
         try:
-            n = int(db.get_setting("subagents_max_parallel", 2) or 2)
+            n = int(raw)
         except (TypeError, ValueError):
             n = 2
-        return max(1, min(8, n))
+        return max(0, min(8, n))
 
     @staticmethod
     def native_subagents_enabled() -> bool:
-        """SDK-native model-launched subagents (invoke_subagent tool)."""
+        """SDK-native model-launched subagents (invoke_subagent tool).
+        Automatically disabled when max_parallel is set to 0."""
+        if AgentManager.subagent_max_parallel() <= 0:
+            return False
         return bool(db.get_setting("native_subagents_enabled", False))
 
     @staticmethod
@@ -1300,6 +1313,8 @@ class AgentManager:
         async with self._subagent_lock:
             active = db.subagent_active_count()
             cap = self.subagent_max_parallel()
+            if cap <= 0:
+                raise RuntimeError("Subagent launches are disabled (max_parallel=0).")
             if active >= cap:
                 raise RuntimeError(f"Subagent capacity reached ({active}/{cap} running). Cancel one or wait for a slot.")
             child = db.create_conversation(

@@ -534,3 +534,25 @@ async def test_single_slot_strata_sticky_subagent_lock_prevents_kv_thrashing():
     assert events == ["start:subA", "end:subA", "start:subB", "end:subB"]
 
 
+@pytest.mark.asyncio
+async def test_max_parallel_zero_disables_all_subagents(tmp_path):
+    """Setting max_parallel=0 must persist as 0, disable native subagents, and block launches."""
+    db.set_setting("subagents_enabled", True)
+    db.set_setting("native_subagents_enabled", True)
+    db.set_setting("subagents_max_parallel", 0)
+
+    mgr = agent_manager.AgentManager()
+    assert mgr.subagent_max_parallel() == 0
+    assert mgr.native_subagents_enabled() is False
+
+    parent = db.create_conversation(title="Root", workspace=str(tmp_path))
+    with pytest.raises(RuntimeError, match="max_parallel=0"):
+        await mgr.launch_subagent(parent["id"], "do something")
+
+    # Raising max_parallel back to 2 re-enables native subagents
+    db.set_setting("subagents_max_parallel", 2)
+    assert mgr.subagent_max_parallel() == 2
+    assert mgr.native_subagents_enabled() is True
+
+
+
