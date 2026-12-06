@@ -647,7 +647,10 @@
       applyProviderChrome(ptype, plabel);
 
       const dot = $("status-dot");
-      dot.className = "status-dot " + (st.desktop_reachable ? (st.loaded ? "online" : "standby") : "offline");
+      const dotCls = "status-dot " + (st.desktop_reachable ? (st.loaded ? "online" : "standby") : "offline");
+      dot.className = dotCls;
+      const sideDot = $("sidebar-status-dot");
+      if (sideDot) sideDot.className = dotCls;
       if (st.desktop_reachable) {
         if (ptype === "strata") {
           $("status-primary").textContent = `${st.model || "Strata"} · ${st.loaded ? "Loaded" : "Standby"}`;
@@ -667,6 +670,8 @@
       return st;
     } catch (e) {
       $("status-dot").className = "status-dot offline";
+      const sideDotErr = $("sidebar-status-dot");
+      if (sideDotErr) sideDotErr.className = "status-dot offline";
       $("status-primary").textContent = "Status unavailable";
       $("status-secondary").textContent = e.message;
       return null;
@@ -842,14 +847,35 @@
     state.filesPath = ws;
   }
 
+  function formatCompactAge(ts) {
+    if (!ts) return "";
+    const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
+    if (diffSec < 60) return "now";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+    return `${Math.floor(diffSec / 86400)}d`;
+  }
+
+  function syncTopbarTitle() {
+    const el = $("topbar-conv-title");
+    if (!el) return;
+    const active = state.conversations.find((c) => c.id === state.activeConvId);
+    el.textContent = (active && active.title) ? active.title : "New conversation";
+  }
+
   function renderConvRow(c) {
     const item = document.createElement("div");
-    item.className = "conv-item" + (c.id === state.activeConvId ? " active" : "");
+    const isActive = c.id === state.activeConvId;
+    item.className = "conv-item" + (isActive ? " active" : "") + (c.running ? " is-running" : "");
+    const age = formatCompactAge(c.updated_at || c.created_at);
+    const rightMeta = c.running
+      ? `<span class="conv-blue-dot" title="Running"></span>`
+      : `<span class="conv-age">${escapeHtml(age)}</span>`;
     item.innerHTML = `
       <div class="conv-info">
-        <div class="conv-title">${c.pinned ? "📌 " : ""}${c.running ? "● " : ""}${escapeHtml(c.title)}</div>
-        <div class="conv-meta">${escapeHtml(c.workspace)}</div>
+        <div class="conv-title">${c.pinned ? `<span class="conv-pin-ico">📌</span>` : ""}${escapeHtml(c.title)}</div>
       </div>
+      <div class="conv-right">${rightMeta}</div>
       <div class="conv-actions">
         <button class="conv-act-btn pin" title="${c.pinned ? "Unpin" : "Pin"}">📌</button>
         <button class="conv-act-btn ren" title="Rename">✎</button>
@@ -894,6 +920,7 @@
   }
 
   function renderConversations() {
+    syncTopbarTitle();
     const list = $("conv-list");
     list.innerHTML = "";
     if (!state.groupByWorkspace) {

@@ -181,7 +181,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.17", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.18", lifespan=lifespan)
 
 
 class SSESafeGZipMiddleware:

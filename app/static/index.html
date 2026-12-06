@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=43" />
+  <link rel="stylesheet" href="/static/styles.css?v=44" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -52,21 +52,45 @@
     <!-- Sidebar -->
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
-        <div class="brand-row compact">
-          <div class="brand-orb sm"></div>
-          <div class="brand-title">
-            <strong>Antigravity</strong>
-            <span id="provider-badge" class="badge badge-indigo">LLM</span>
+        <div class="sidebar-header-left">
+          <span class="agy-logo-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="agy-a-grad" x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#3b82f6"/>
+                  <stop offset="45%" stop-color="#22c55e"/>
+                  <stop offset="72%" stop-color="#eab308"/>
+                  <stop offset="100%" stop-color="#ef4444"/>
+                </linearGradient>
+              </defs>
+              <path d="M5.2 19.5C7.6 13.4 9.9 5.5 12 5.5C14.1 5.5 16.4 13.4 18.8 19.5" stroke="url(#agy-a-grad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M7.8 15.2C10.2 13.8 13.8 13.8 16.2 15.2" stroke="url(#agy-a-grad)" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <div class="sidebar-host-pill" title="Active LLM / Workspace">
+            <span id="sidebar-status-dot" class="status-dot offline"></span>
+            <span id="provider-badge" class="sidebar-host-name">LLM</span>
           </div>
         </div>
-        <button id="btn-close-sidebar" class="icon-btn mobile-only" title="Close menu" aria-label="Close menu">✕</button>
+        <div class="sidebar-header-icons">
+          <button id="btn-security" class="icon-btn agy-icon-btn" title="Settings, LLM Connection &amp; Security" aria-label="Settings">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button id="btn-close-sidebar" class="icon-btn agy-icon-btn mobile-only" title="Close menu" aria-label="Close menu">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
       </div>
 
-      <div class="sidebar-actions">
-        <button id="btn-new-chat" class="btn btn-primary btn-full">+ New conversation</button>
-      </div>
-
-      <div class="sidebar-scroll-config">
+      <details class="sidebar-config-fold">
+        <summary class="sidebar-fold-summary">
+          <span class="sidebar-fold-label">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>Workspace &amp; Options</span>
+          </span>
+          <span class="sidebar-fold-chev">⌄</span>
+        </summary>
+        <div class="sidebar-scroll-config">
         <div class="sidebar-section">
           <label class="field-label" for="workspace-select">Workspace</label>
           <select id="workspace-select" class="input-select"></select>
@@ -131,35 +155,45 @@
             </button>
           </div>
         </div>
-      </div>
+      </details>
 
       <div class="sidebar-list-header">
         <div class="sec-head">
-          <span class="field-label">Conversations</span>
-          <label class="toggle-item small" title="Group conversations by workspace folder">
-            <input id="toggle-group-ws" type="checkbox" />
-            <span>Group</span>
-          </label>
+          <span class="sidebar-sec-title">Conversations <span class="sidebar-sec-chev">⌄</span></span>
+          <div class="sidebar-sec-actions">
+            <label class="sidebar-group-toggle" title="Group conversations by workspace folder">
+              <input id="toggle-group-ws" type="checkbox" />
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M6 12h12M10 18h4"/></svg>
+            </label>
+            <button id="btn-new-chat" class="icon-btn agy-icon-btn sm" title="New conversation" aria-label="New conversation">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
         </div>
-        <input id="conv-search" class="input-text input-sm" type="search" placeholder="Search chats…" />
+        <div class="sidebar-search-wrap">
+          <svg class="sidebar-search-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input id="conv-search" class="input-text input-sm sidebar-search-input" type="search" placeholder="Search conversations…" />
+        </div>
       </div>
       <div id="conv-list" class="conv-list"></div>
 
       <div class="sidebar-footer">
-        <span id="user-label" class="muted small">user</span>
+        <span id="user-label" class="muted small truncate">user</span>
         <div class="footer-btns">
-          <button id="btn-security" class="btn btn-ghost btn-sm" title="Settings, LLM Connection &amp; Security">⚙️</button>
-          <button id="btn-logout" class="btn btn-ghost btn-sm">Sign out</button>
+          <button id="btn-logout" class="btn btn-ghost btn-xs">Sign out</button>
         </div>
       </div>
     </aside>
 
     <!-- Main Workspace -->
     <main class="main-col">
-      <!-- Top Telemetry Bar -->
+      <!-- Top Bar (Antigravity minimal obsidian header) -->
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btn-open-sidebar" class="icon-btn mobile-only" title="Open menu" aria-label="Open menu">☰</button>
+          <button id="btn-open-sidebar" class="icon-btn agy-icon-btn mobile-only" title="Open conversations" aria-label="Open menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+          </button>
+          <div id="topbar-conv-title" class="topbar-conv-title truncate">New conversation</div>
           <div class="status-cluster">
             <span id="status-dot" class="status-dot offline"></span>
             <div class="status-text">
@@ -170,7 +204,6 @@
         </div>
         <div class="topbar-actions">
           <select id="profile-switcher" class="input-select profile-switcher hidden" title="Quick-switch saved LLM connection profile"></select>
-          <button id="btn-cmd-palette" class="btn btn-ghost btn-sm desktop-only" title="Command Palette (Ctrl+K)">⌘K</button>
           <button id="btn-live-agents" class="live-agents-chip hidden" title="Inspect active subagents">
             <span class="live-agents-dot"></span>
             <span id="live-agents-label">1 agent</span>
@@ -178,9 +211,16 @@
           <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
           <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
           <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
-          <button id="btn-notify" class="icon-btn" title="Toggle turn completion alerts">🔕</button>
-          <button id="btn-terminal" class="btn btn-ghost btn-sm" title="Toggle Tools Drawer">⌘<span class="desktop-only"> Tools</span></button>
-          <button id="btn-refresh-status" class="icon-btn" title="Refresh status" aria-label="Refresh status">↻</button>
+          <button id="btn-cmd-palette" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          </button>
+          <button id="btn-terminal" class="icon-btn agy-icon-btn" title="Toggle Tools Drawer" aria-label="Toggle Tools Drawer">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18"/></svg>
+          </button>
+          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts">🔕</button>
+          <button id="btn-refresh-status" class="icon-btn agy-icon-btn" title="Refresh status" aria-label="Refresh status">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
         </div>
       </header>
 
@@ -853,6 +893,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=43" defer></script>
+  <script src="/static/app.js?v=44" defer></script>
 </body>
 </html>

@@ -2399,3 +2399,341 @@ html, body {
   0%, 100% { opacity: 0.28; transform: scale(0.82); }
   45% { opacity: 1; transform: scale(1.08); }
 }
+
+/* =====================================================================
+   Antigravity Minimalist Obsidian Sidebar & Top Bar
+   ===================================================================== */
+.sidebar {
+  background: #000000 !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 10px !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
+}
+
+.sidebar-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.agy-logo-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sidebar-host-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 10px;
+  background: #111114;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  min-width: 0;
+  max-width: 148px;
+}
+
+.sidebar-host-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #e4e4e7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-header-icons {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.agy-icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  color: #a1a1aa !important;
+  border-radius: 8px !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.agy-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #f4f4f5 !important;
+}
+.agy-icon-btn.sm {
+  width: 28px;
+  height: 28px;
+}
+
+/* Collapsible workspace/options drawer inside sidebar so conversations dominate */
+.sidebar-config-fold {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.sidebar-fold-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #8b8d98;
+  cursor: pointer;
+  user-select: none;
+}
+.sidebar-fold-summary::-webkit-details-marker { display: none; }
+.sidebar-fold-summary:hover { color: #d4d4d8; }
+.sidebar-fold-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sidebar-fold-chev {
+  font-size: 13px;
+  opacity: 0.7;
+  transition: transform 0.16s ease;
+}
+.sidebar-config-fold[open] .sidebar-fold-chev {
+  transform: rotate(180deg);
+}
+.sidebar-config-fold .sidebar-scroll-config {
+  max-height: 280px;
+  padding-top: 2px;
+}
+
+/* Conversations section header */
+.sidebar-list-header {
+  padding: 10px 14px 6px !important;
+  border-bottom: none !important;
+}
+.sidebar-sec-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: #8b8d98;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sidebar-sec-chev { font-size: 12px; opacity: 0.7; }
+.sidebar-sec-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sidebar-group-toggle {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #71717a;
+  cursor: pointer;
+  position: relative;
+}
+.sidebar-group-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.sidebar-group-toggle:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #d4d4d8;
+}
+.sidebar-group-toggle:has(input:checked) {
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.sidebar-search-wrap {
+  position: relative;
+  margin-top: 8px;
+}
+.sidebar-search-ico {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #52525b;
+  pointer-events: none;
+}
+.sidebar-search-input {
+  width: 100%;
+  padding-left: 30px !important;
+  background: #0c0c0f !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 9px !important;
+  color: #e4e4e7 !important;
+  font-size: 13px !important;
+}
+.sidebar-search-input::placeholder { color: #52525b; }
+
+/* Borderless Antigravity conversation rows */
+.conv-list {
+  padding: 4px 8px 12px !important;
+  gap: 2px !important;
+}
+.conv-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 10px !important;
+  border-radius: 9px !important;
+  border: none !important;
+  background: transparent !important;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+.conv-item:hover {
+  background: rgba(255, 255, 255, 0.05) !important;
+}
+.conv-item.active {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+.conv-info {
+  flex: 1;
+  min-width: 0;
+}
+.conv-title {
+  font-size: 14px !important;
+  font-weight: 430 !important;
+  color: #d4d4d8 !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conv-item.active .conv-title {
+  color: #f4f4f5 !important;
+  font-weight: 500 !important;
+}
+.conv-pin-ico {
+  font-size: 11px;
+  margin-right: 4px;
+  opacity: 0.75;
+}
+.conv-right {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 24px;
+}
+.conv-age {
+  font-size: 12.5px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+}
+.conv-blue-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);
+}
+.conv-item .conv-actions {
+  display: none;
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: #111115;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.conv-item:hover .conv-actions {
+  display: inline-flex;
+}
+.conv-item:hover .conv-right {
+  opacity: 0;
+}
+
+.ws-group-header {
+  padding: 10px 10px 4px !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  color: #71717a !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+}
+
+.sidebar-footer {
+  background: #000000 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.07) !important;
+  padding: 10px 14px !important;
+}
+
+/* Minimal Obsidian Chat Top Bar (matches Screenshot 2) */
+.topbar {
+  height: 52px !important;
+  min-height: 52px !important;
+  padding: 0 12px !important;
+  background: #000000 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
+  box-shadow: none !important;
+}
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.topbar-conv-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: #e4e4e7;
+  min-width: 0;
+  flex: 1;
+}
+.topbar .status-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+.topbar .status-primary {
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  color: #a1a1aa !important;
+  line-height: 1.2 !important;
+}
+.topbar .status-secondary {
+  display: none !important;
+}
+@media (max-width: 720px) {
+  .topbar .status-cluster {
+    display: none !important;
+  }
+}
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px !important;
+  flex-shrink: 0;
+}
