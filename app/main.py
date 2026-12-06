@@ -254,6 +254,19 @@ class SubagentSettingsRequest(BaseModel):
     max_parallel: int | None = Field(default=None, ge=1, le=8)
 
 
+class SubagentTask(BaseModel):
+    title: str = Field(default="", max_length=120)
+    prompt: str = Field(..., min_length=1, max_length=16_000)
+
+
+class SubagentBatchRequest(BaseModel):
+    tasks: list[SubagentTask] = Field(..., min_length=1, max_length=16)
+
+
+class SubagentSteerRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8_000)
+
+
 class ForkRequest(BaseModel):
     up_to_message_id: str | None = None
 
@@ -1401,7 +1414,9 @@ async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any]
 
 
 @app.get("/api/subagents")
-async def list_subagent_runs(parent: str = "", _: dict[str, Any] = Depends(auth.require_session)):
+async def list_subagent_runs(parent: str = "", batch: str = "", _: dict[str, Any] = Depends(auth.require_session)):
+    if batch:
+        return {"runs": db.subagent_runs_list(batch_id=batch, limit=200)}
     return {"runs": db.subagent_runs_list(parent or None)}
 
 
@@ -1411,6 +1426,60 @@ async def launch_subagent(cid: str, body: SubagentRequest, _: dict[str, Any] = D
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
         run = await manager.launch_subagent(cid, body.prompt, title=body.title)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, "run": run}
+
+
+@app.post("/api/conversations/{cid}/subagents/batch")
+async def launch_subagent_batch(cid: str, body: SubagentBatchRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    """Fan out a checklist of scoped tasks as one parallel batch (orchestrator)."""
+    if not db.get_conversation(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        runs = await manager.launch_subagent_batch(cid, [t.model_dump() for t in body.tasks])
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    batch_id = runs[0].get("batch_id", "") if runs else ""
+    return {"ok": True, "batch_id": batch_id, "runs": runs, "stats": db.subagent_batch_stats(batch_id) if batch_id else {}}
+
+
+@app.get("/api/subagents/batches")
+async def list_subagent_batches(parent: str = "", _: dict[str, Any] = Depends(auth.require_session)):
+    return {"batches": db.subagent_batches_list(parent or None)}
+
+
+@app.get("/api/subagents/batches/{batch_id}")
+async def get_subagent_batch(batch_id: str, _: dict[str, Any] = Depends(auth.require_session)):
+    stats = db.subagent_batch_stats(batch_id)
+    if not stats["total"]:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return {"stats": stats, "runs": db.subagent_runs_list(batch_id=batch_id, limit=200)}
+
+
+@app.get("/api/subagents/{rid}")
+async def get_subagent_run(rid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    run = db.subagent_run_get(rid)
+    if not run:
+        raise HTTPException(status_code=404, detail="Subagent run not found")
+    return {"run": run, "messages": db.subagent_run_messages(rid)}
+
+
+@app.post("/api/subagents/{rid}/steer")
+async def steer_subagent(rid: str, body: SubagentSteerRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    """Send a follow-up instruction to a running subagent (coordinator->worker)."""
+    try:
+        run = await manager.steer_subagent(rid, body.text)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, "run": run, "messages": db.subagent_run_messages(rid)}
+
+
+@app.post("/api/subagents/{rid}/retry")
+async def retry_subagent(rid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    """Re-run a failed/cancelled subagent with its original prompt."""
+    try:
+        run = await manager.retry_subagent(rid)
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"ok": True, "run": run}

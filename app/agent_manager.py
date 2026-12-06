@@ -928,13 +928,14 @@ class AgentManager:
             n = 2
         return max(1, min(8, n))
 
-    async def launch_subagent(self, parent_cid: str, prompt: str, *, title: str = "") -> dict[str, Any]:
+    async def launch_subagent(self, parent_cid: str, prompt: str, *, title: str = "", batch_id: str = "") -> dict[str, Any]:
         """Spawn a background subagent turn in its own child conversation.
 
         The child conversation inherits the parent's workspace/model/persona
         settings but starts with clean context (subagents must not pay for
         the parent's transcript). Runs are tracked in `subagent_runs` and
         capped at subagents_max_parallel; the parent turn is untouched.
+        Pass batch_id to group runs into one fan-out checklist (orchestrator).
         """
         if not self.subagents_enabled():
             raise RuntimeError("Parallel subagents are disabled (enable them in Settings → ⚡ Subagents)")
@@ -958,7 +959,7 @@ class AgentManager:
             review_file_edits=bool(conv.get("review_file_edits", True)),
             mcp_servers=list(conv.get("mcp_servers") or []),
         )
-        run = db.subagent_run_create(parent_cid, title=child["title"], prompt=prompt, child_conversation_id=child["id"])
+        run = db.subagent_run_create(parent_cid, title=child["title"], prompt=prompt, child_conversation_id=child["id"], batch_id=batch_id)
         try:
             turn, _ = self.start_or_queue(child["id"], prompt)
         except Exception as e:
@@ -967,8 +968,56 @@ class AgentManager:
         asyncio.create_task(self._watch_subagent_run(run["id"], child["id"], turn))
         return run
 
+    async def launch_subagent_batch(self, parent_cid: str, tasks: list[dict[str, str]]) -> list[dict[str, Any]]:
+        """Fan out a checklist of scoped tasks as parallel subagent runs (one batch).
+
+        Each task is {"title": str, "prompt": str}. Runs share a batch_id so
+        the UI can render them as one progress checklist with aggregate stats.
+        Capacity errors abort the whole fan-out (nothing is launched partially).
+        """
+        if not self.subagents_enabled():
+            raise RuntimeError("Parallel subagents are disabled (enable them in Settings → ⚡ Subagents)")
+        conv = db.get_conversation(parent_cid)
+        if not conv:
+            raise RuntimeError("Parent conversation not found")
+        tasks = [t for t in (tasks or []) if str(t.get("prompt") or "").strip()][:16]
+        if not tasks:
+            raise RuntimeError("No tasks provided")
+        cap = self.subagent_max_parallel()
+        active = db.subagent_active_count()
+        if active + len(tasks) > cap:
+            raise RuntimeError(f"Fan-out needs {len(tasks)} slots but only {max(0, cap - active)} free (max_parallel={cap}).")
+        batch_id = uuid.uuid4().hex[:10]
+        runs: list[dict[str, Any]] = []
+        for i, t in enumerate(tasks):
+            title = str(t.get("title") or "").strip() or f"Task {i + 1}"
+            runs.append(await self.launch_subagent(parent_cid, str(t["prompt"]).strip(), title=title[:100], batch_id=batch_id))
+        return runs
+
     async def _watch_subagent_run(self, rid: str, child_cid: str, turn: LiveTurn) -> None:
-        """Track a subagent turn to completion, persist the result, and notify."""
+        """Track a subagent turn to completion: live stage + token telemetry,
+        persist the result, notify on completion (and once per finished batch)."""
+        # Mirror the child turn's live status/stage into the run row so the
+        # in-chat checklist can show "what is each worker doing right now".
+        last_stage = ""
+
+        def _on_event(ev: str, data: dict[str, Any]) -> None:
+            nonlocal last_stage
+            if ev == "status":
+                stage = str(data.get("stage") or "")
+                detail = str(data.get("detail") or "")
+                text = f"{stage}: {detail}".strip(": ").strip()
+                if text and text != last_stage:
+                    last_stage = text
+                    try:
+                        db.subagent_run_update(rid, stage=text[:200])
+                    except Exception:
+                        pass
+            orig_emit(ev, data)
+
+        orig_emit = getattr(turn, "emit", None)
+        if orig_emit is not None:
+            turn.emit = _on_event  # type: ignore[method-assign]
         try:
             await turn.task
         except asyncio.CancelledError:
@@ -977,6 +1026,17 @@ class AgentManager:
         run = db.subagent_run_get(rid)
         if not run or run["status"] != "running":
             return
+        # Token accounting from the assistant message usage (best effort).
+        tokens = 0
+        try:
+            for m in db.get_messages(child_cid):
+                if m["role"] == "assistant" and isinstance(m.get("usage"), dict):
+                    u = m["usage"]
+                    tokens = int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)
+                    if tokens:
+                        break
+        except Exception:
+            pass
         msgs = db.get_messages(child_cid)
         last_text, last_err = "", ""
         for m in reversed(msgs):
@@ -989,16 +1049,78 @@ class AgentManager:
             if last_text or last_err:
                 break
         if last_err and not last_text:
-            db.subagent_run_update(rid, status="error", error=last_err or "Subagent failed")
+            db.subagent_run_update(rid, status="error", error=last_err or "Subagent failed", tokens=tokens)
             push.fire_and_forget_push("Subagent failed — Antigravity", last_err[:160] or "Subagent run errored", url=f"/?cid={child_cid}", tag=f"subagent-{rid}")
+            self._maybe_notify_batch_finish(rid)
             return
-        db.subagent_run_update(rid, status="done", result=last_text or "(empty result)")
+        db.subagent_run_update(rid, status="done", result=last_text or "(empty result)", tokens=tokens)
         push.fire_and_forget_push(
             "Subagent finished — Antigravity",
             (last_text or "Subagent completed")[:160],
             url=f"/?cid={child_cid}",
             tag=f"subagent-{rid}",
         )
+        self._maybe_notify_batch_finish(rid)
+
+    @staticmethod
+    def _maybe_notify_batch_finish(rid: str) -> None:
+        """When every run in a fan-out batch has settled, send one summary push."""
+        try:
+            run = db.subagent_run_get(rid)
+            batch_id = (run or {}).get("batch_id") or ""
+            if not batch_id:
+                return
+            stats = db.subagent_batch_stats(batch_id)
+            if not stats["finished"]:
+                return
+            parent_cid = run.get("parent_conversation_id") or ""
+            summary = f"{stats['done']}/{stats['total']} tasks done"
+            if stats["failed"]:
+                summary += f", {stats['failed']} failed"
+            push.fire_and_forget_push(
+                "Orchestrator: batch complete — Antigravity",
+                summary,
+                url=f"/?cid={parent_cid}",
+                tag=f"subagent-batch-{batch_id}",
+            )
+        except Exception:
+            pass
+
+    async def steer_subagent(self, rid: str, text: str) -> dict[str, Any]:
+        """Deliver a follow-up instruction to a running subagent (coordinator->worker).
+
+        The message is recorded on the run and injected into the child
+        conversation via the steering queue, so it lands at the worker's next
+        step boundary without interrupting the tool it is mid-way through.
+        """
+        text = (text or "").strip()
+        if not text:
+            raise RuntimeError("Message is required")
+        run = db.subagent_run_get(rid)
+        if not run:
+            raise RuntimeError("Subagent run not found")
+        if run["status"] != "running":
+            raise RuntimeError(f"Run is {run['status']}; can only steer running subagents")
+        db.subagent_run_add_message(rid, role="coordinator", text=text)
+        child_cid = run.get("child_conversation_id") or ""
+        if child_cid and self.is_running(child_cid):
+            self.start_or_queue(child_cid, f"[Coordinator instruction] {text}")
+        return db.subagent_run_get(rid) or run
+
+    async def retry_subagent(self, rid: str) -> dict[str, Any]:
+        """Re-run a failed/cancelled subagent with its original prompt."""
+        run = db.subagent_run_get(rid)
+        if not run:
+            raise RuntimeError("Subagent run not found")
+        if run["status"] == "running":
+            raise RuntimeError("Run is still active; cancel it first")
+        parent_cid = run["parent_conversation_id"]
+        prompt = run["prompt"]
+        title = run["title"]
+        batch_id = run.get("batch_id") or ""
+        # Retire the old row so the checklist shows the fresh attempt.
+        db.subagent_run_update(rid, status="superseded", error="Retried")
+        return await self.launch_subagent(parent_cid, prompt, title=title, batch_id=batch_id)
 
     async def context_usage(self, conversation_id: str) -> dict[str, Any]:
         """Live context-window usage for the context pill.

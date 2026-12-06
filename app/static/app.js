@@ -1050,6 +1050,7 @@
     renderQueueBanner();
     updateContextPillFromMessages();
     startContextPolling();
+    refreshOrchBoard();
     restoreDraft(conv.id);
     saveBootCache();
 
@@ -2923,8 +2924,11 @@
   function openPalette() { $("cmd-palette").classList.remove("hidden"); $("palette-input").value = ""; renderPalette(""); $("palette-input").focus(); }
   function closePalette() { $("cmd-palette").classList.add("hidden"); }
 
-  // ------------------------------------------------------------------ Parallel Subagents
+  // ------------------------------------------------------------------ Parallel Subagents & Orchestrator
   let _subagentsPollTimer = null;
+  let _orchPollTimer = null;
+  let _orchRunsCache = [];
+  let _orchCollapsed = (() => { try { return localStorage.getItem("agy_orch_collapsed") === "1"; } catch { return false; } })();
 
   async function loadSubagentSettings() {
     try {
@@ -2981,8 +2985,6 @@
     }
   }
 
-  function stopSubagentsPoll() { if (_subagentsPollTimer) { clearInterval(_subagentsPollTimer); _subagentsPollTimer = null; } }
-
   async function saveSubagentSettings() {
     const btn = $("btn-subagents-save");
     const statusEl = $("subagents-save-status");
@@ -2996,12 +2998,168 @@
       statusEl.textContent = "Saved ✓";
       $("subagents-badge").textContent = res.enabled ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled";
       $("subagents-badge").className = `badge ${res.enabled ? "badge-indigo" : ""}`;
+      state.subagentsEnabled = Boolean(res.enabled);
+      updateSubagentBadge();
+      if (res.enabled) refreshOrchBoard();
       setTimeout(() => { statusEl.textContent = ""; }, 2500);
     } catch (e) {
       statusEl.textContent = `Save failed: ${e.message}`;
     } finally {
       btn.disabled = false;
     }
+  }
+
+  function stopSubagentsPoll() { if (_subagentsPollTimer) { clearInterval(_subagentsPollTimer); _subagentsPollTimer = null; } }
+
+  // ------------------------------------------------------- Orchestrator task board (in-chat)
+  const ORCH_STATUS_ICON = { running: "⏳", done: "✅", error: "❌", cancelled: "🚫", superseded: "↩️" };
+
+  function orchVisibleRuns(runs) {
+    // Checklist semantics: active runs always shown; settled runs capped so the
+    // board stays a live checklist rather than a history log.
+    const active = runs.filter((r) => r.status === "running");
+    const settled = runs.filter((r) => r.status !== "running").slice(0, 8);
+    const seen = new Set();
+    const out = [];
+    for (const r of [...active, ...settled]) { if (!seen.has(r.id)) { seen.add(r.id); out.push(r); } }
+    return out.slice(0, 24);
+  }
+
+  async function refreshOrchBoard() {
+    const board = $("orch-board");
+    if (!board) return;
+    if (!state.subagentsEnabled || !state.activeConvId) { board.classList.add("hidden"); stopOrchPoll(); return; }
+    try {
+      const { runs } = await api(`/api/subagents?parent=${encodeURIComponent(state.activeConvId)}`);
+      _orchRunsCache = runs || [];
+      renderOrchBoard();
+      const anyRunning = _orchRunsCache.some((r) => r.status === "running");
+      if (anyRunning) startOrchPoll(); else stopOrchPoll();
+    } catch { /* board stays as-is on transient errors */ }
+  }
+
+  function renderOrchBoard() {
+    const board = $("orch-board");
+    const body = $("orch-body");
+    if (!board || !body) return;
+    const runs = orchVisibleRuns(_orchRunsCache);
+    if (!runs.length) { board.classList.add("hidden"); return; }
+    board.classList.remove("hidden");
+    board.classList.toggle("collapsed", _orchCollapsed);
+
+    const total = _orchRunsCache.length;
+    const done = _orchRunsCache.filter((r) => r.status === "done").length;
+    const running = _orchRunsCache.filter((r) => r.status === "running").length;
+    const failed = _orchRunsCache.filter((r) => r.status === "error").length;
+    const parts = [`${done}/${total} done`];
+    if (running) parts.push(`${running} running`);
+    if (failed) parts.push(`${failed} failed`);
+    $("orch-stats").textContent = parts.join(" · ");
+    $("orch-pulse").className = `pulse-dot ${running ? "" : "subtle"}`;
+    $("orch-title").textContent = running ? "⚡ Subagents working…" : "⚡ Subagents";
+
+    const settledCount = done + _orchRunsCache.filter((r) => r.status === "cancelled" || r.status === "superseded").length;
+    const pct = total ? Math.round((100 * settledCount) / total) : 0;
+    const progressHtml = total > 1 ? `<div class="orch-progress"><div class="orch-progress-fill" style="width:${pct}%"></div></div>` : "";
+
+    body.innerHTML = progressHtml + runs.map((r) => {
+      const icon = ORCH_STATUS_ICON[r.status] || "•";
+      const ts = r.created_at ? new Date(r.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      const dur = r.finished_at && r.created_at ? ` · ${Math.max(1, Math.round(r.finished_at - r.created_at))}s` : "";
+      const stage = r.status === "running" ? (r.stage || "starting…") : (r.status === "error" ? (r.error || "failed").slice(0, 160) : (r.result || "").slice(0, 160));
+      const stageCls = r.status === "error" ? "orch-run-stage err" : "orch-run-stage";
+      const actions = [];
+      if (r.child_conversation_id) actions.push(`<button class="btn btn-ghost btn-xs" data-orch-open="${escapeHtml(r.child_conversation_id)}" title="Open worker transcript">↗</button>`);
+      if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-steer="${escapeHtml(r.id)}" title="Send a follow-up instruction">💬</button>`);
+      if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-cancel="${escapeHtml(r.id)}" title="Cancel run">✕</button>`);
+      if (r.status === "error" || r.status === "cancelled") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-retry="${escapeHtml(r.id)}" title="Retry with same prompt">↻</button>`);
+      return `<div class="orch-run" data-orch-run="${escapeHtml(r.id)}">
+        <span class="orch-check ${escapeHtml(r.status)}">${r.status === "done" ? "✓" : icon}</span>
+        <div class="orch-run-main">
+          <div class="orch-run-title" data-orch-open="${escapeHtml(r.child_conversation_id || "")}" title="${escapeHtml(r.prompt || "")}">${escapeHtml(r.title || "Subagent")}</div>
+          <div class="${stageCls}" title="${escapeHtml(stage)}">${escapeHtml(stage)}</div>
+          <div class="orch-run-meta">${escapeHtml(ts)}${escapeHtml(dur)}${r.tokens ? ` · ${Number(r.tokens).toLocaleString()} tok` : ""}</div>
+        </div>
+        <div class="orch-run-actions">${actions.join("")}</div>
+      </div>`;
+    }).join("");
+
+    body.querySelectorAll("[data-orch-open]").forEach((b) => b.addEventListener("click", () => {
+      const cid = b.dataset.orchOpen;
+      if (cid) selectConversation(cid);
+    }));
+    body.querySelectorAll("[data-orch-cancel]").forEach((b) => b.addEventListener("click", async () => {
+      try { await api(`/api/subagents/${b.dataset.orchCancel}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
+      catch (e) { showToast(`Cancel failed: ${e.message}`); }
+      refreshOrchBoard();
+    }));
+    body.querySelectorAll("[data-orch-retry]").forEach((b) => b.addEventListener("click", async () => {
+      try { await api(`/api/subagents/${b.dataset.orchRetry}/retry`, { method: "POST" }); showToast("↻ Retrying subagent…"); }
+      catch (e) { showToast(`Retry failed: ${e.message}`); }
+      refreshOrchBoard();
+    }));
+    body.querySelectorAll("[data-orch-steer]").forEach((b) => b.addEventListener("click", () => openOrchSteer(b.dataset.orchSteer)));
+  }
+
+  function startOrchPoll() {
+    if (_orchPollTimer) return;
+    _orchPollTimer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      refreshOrchBoard();
+    }, 2500);
+  }
+  function stopOrchPoll() { if (_orchPollTimer) { clearInterval(_orchPollTimer); _orchPollTimer = null; } }
+
+  // Coordinator -> worker steering thread (Devin-style "message child session")
+  async function openOrchSteer(rid) {
+    const run = _orchRunsCache.find((r) => r.id === rid);
+    const title = run ? run.title : "Subagent";
+    const text = window.prompt(`Message to "${title}" (delivered at its next step):`);
+    if (!text || !text.trim()) return;
+    try {
+      await api(`/api/subagents/${rid}/steer`, { method: "POST", body: JSON.stringify({ text: text.trim() }) });
+      showToast("💬 Instruction sent to worker");
+    } catch (e) { showToast(`Steer failed: ${e.message}`); }
+    refreshOrchBoard();
+  }
+
+  // Fan-out batch composer (checklist builder)
+  function orchBatchRow(title = "", prompt = "") {
+    const row = document.createElement("div");
+    row.className = "orch-batch-row";
+    row.innerHTML = `
+      <input class="input-text orch-row-title" placeholder="Task title" value="${escapeHtml(title)}" style="max-width:130px;" />
+      <input class="input-text orch-row-prompt" placeholder="Scoped prompt for this worker…" value="${escapeHtml(prompt)}" />
+      <button type="button" class="btn btn-ghost btn-xs orch-row-del" title="Remove task">✕</button>`;
+    row.querySelector(".orch-row-del").addEventListener("click", () => row.remove());
+    $("orch-batch-rows").appendChild(row);
+    row.querySelector(".orch-row-prompt").focus();
+  }
+
+  function openOrchBatchPop() {
+    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
+    const pop = $("orch-batch-pop");
+    if (!pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
+    $("orch-batch-rows").innerHTML = "";
+    orchBatchRow(); orchBatchRow();
+    pop.classList.remove("hidden");
+  }
+
+  async function launchOrchBatch() {
+    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
+    const tasks = [];
+    document.querySelectorAll("#orch-batch-rows .orch-batch-row").forEach((row) => {
+      const t = row.querySelector(".orch-row-title").value.trim();
+      const p = row.querySelector(".orch-row-prompt").value.trim();
+      if (p) tasks.push({ title: t, prompt: p });
+    });
+    if (!tasks.length) { showToast("Add at least one task prompt"); return; }
+    try {
+      const res = await api(`/api/conversations/${state.activeConvId}/subagents/batch`, { method: "POST", body: JSON.stringify({ tasks }) });
+      $("orch-batch-pop").classList.add("hidden");
+      showToast(`⚡ Batch launched: ${res.runs.length} workers`);
+      refreshOrchBoard();
+    } catch (e) { showToast(`Batch launch failed: ${e.message}`); }
   }
 
   async function launchSubagentFromChat() {
@@ -3011,6 +3169,7 @@
     try {
       const res = await api(`/api/conversations/${state.activeConvId}/subagents`, { method: "POST", body: JSON.stringify({ prompt: prompt.trim() }) });
       showToast(`⚡ Subagent launched: ${res.run.title}`);
+      refreshOrchBoard();
     } catch (e) {
       showToast(`Subagent launch failed: ${e.message}`);
     }
@@ -3019,6 +3178,7 @@
   function updateSubagentBadge() {
     const btn = $("btn-subagents-launch");
     if (btn) btn.classList.toggle("hidden", !state.subagentsEnabled);
+    if (!state.subagentsEnabled) { $("orch-board")?.classList.add("hidden"); stopOrchPoll(); }
   }
 
   async function refreshSubagentsEnabled() {
@@ -3026,6 +3186,7 @@
       const s = await api("/api/subagents/settings");
       state.subagentsEnabled = Boolean(s.enabled);
       updateSubagentBadge();
+      if (state.subagentsEnabled) refreshOrchBoard();
     } catch { state.subagentsEnabled = false; }
   }
 
@@ -3502,6 +3663,21 @@
     $("btn-subagents-launch")?.addEventListener("click", launchSubagentFromChat);
     $("btn-subagents-save")?.addEventListener("click", saveSubagentSettings);
     $("btn-subagents-refresh")?.addEventListener("click", loadSubagentRuns);
+    $("orch-head")?.addEventListener("click", (ev) => {
+      if (ev.target.closest("button")) return;
+      _orchCollapsed = !_orchCollapsed;
+      try { localStorage.setItem("agy_orch_collapsed", _orchCollapsed ? "1" : "0"); } catch {}
+      $("orch-board")?.classList.toggle("collapsed", _orchCollapsed);
+    });
+    $("btn-orch-toggle")?.addEventListener("click", () => {
+      _orchCollapsed = !_orchCollapsed;
+      try { localStorage.setItem("agy_orch_collapsed", _orchCollapsed ? "1" : "0"); } catch {}
+      $("orch-board")?.classList.toggle("collapsed", _orchCollapsed);
+    });
+    $("btn-orch-new")?.addEventListener("click", openOrchBatchPop);
+    $("btn-orch-batch-close")?.addEventListener("click", () => $("orch-batch-pop")?.classList.add("hidden"));
+    $("btn-orch-batch-add")?.addEventListener("click", () => orchBatchRow());
+    $("btn-orch-batch-launch")?.addEventListener("click", launchOrchBatch);
     $("btn-mcp-scan")?.addEventListener("click", () => loadMcpSettings(true));
     $("btn-mcp-add-toggle")?.addEventListener("click", () => $("mcp-add-panel")?.classList.toggle("hidden"));
     $("btn-mcp-add-close")?.addEventListener("click", () => $("mcp-add-panel")?.classList.add("hidden"));

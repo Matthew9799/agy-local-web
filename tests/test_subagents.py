@@ -126,3 +126,139 @@ def test_subagent_api_endpoints():
 
         # restore disabled default so other suites are unaffected
         client.put("/api/subagents/settings", json={"enabled": False})
+
+
+# ------------------------------------------------------------------ Orchestrator (batch / steer / retry)
+def test_subagent_batch_db_helpers(tmp_path: Path):
+    conv = db.create_conversation(title="Batch Parent", workspace=str(tmp_path))
+    r1 = db.subagent_run_create(conv["id"], title="T1", prompt="p1", batch_id="batchX")
+    r2 = db.subagent_run_create(conv["id"], title="T2", prompt="p2", batch_id="batchX")
+    db.subagent_run_create(conv["id"], title="T3", prompt="p3", batch_id="")  # solo run, no batch
+
+    stats = db.subagent_batch_stats("batchX")
+    assert stats["total"] == 2 and stats["running"] == 2 and not stats["finished"]
+
+    db.subagent_run_update(r1["id"], status="done", result="ok1", tokens=123)
+    db.subagent_run_update(r2["id"], status="error", error="boom", tokens=45)
+    stats = db.subagent_batch_stats("batchX")
+    assert stats["done"] == 1 and stats["failed"] == 1 and stats["finished"]
+    assert stats["tokens"] == 168
+
+    # Batch listing groups only batched runs
+    batches = db.subagent_batches_list(conv["id"])
+    assert len(batches) == 1 and batches[0]["batch_id"] == "batchX" and batches[0]["n"] == 2
+
+    # Stage + message thread
+    db.subagent_run_update(r1["id"], stage="generating: writing tests…")
+    db.subagent_run_add_message(r1["id"], role="coordinator", text="also run the linter")
+    msgs = db.subagent_run_messages(r1["id"])
+    assert len(msgs) == 1 and msgs[0]["role"] == "coordinator" and "linter" in msgs[0]["text"]
+    assert db.subagent_run_get(r1["id"])["stage"].startswith("generating")
+
+
+@pytest.mark.asyncio
+async def test_launch_batch_and_steer_and_retry(monkeypatch, tmp_path: Path):
+    from app import agent_manager as am
+    monkeypatch.setattr(am.push, "fire_and_forget_push", lambda *a, **kw: None)
+    conv = db.create_conversation(title="Batch Launch Parent", workspace=str(tmp_path))
+    db.set_setting("subagents_enabled", True)
+    db.set_setting("subagents_max_parallel", 4)
+
+    started: list[str] = []
+
+    class FakeTurn:
+        def __init__(self, cid):
+            self.cid = cid
+            self.task = asyncio.sleep(0)
+
+    def fake_start(cid, prompt):
+        started.append(cid)
+        return FakeTurn(cid), False
+
+    monkeypatch.setattr(manager, "start_or_queue", fake_start)
+
+    # Fan-out of 3 tasks in one batch
+    runs = await manager.launch_subagent_batch(conv["id"], [
+        {"title": "A", "prompt": "task a"},
+        {"title": "B", "prompt": "task b"},
+        {"title": "", "prompt": "task c"},  # title defaults to "Task 3"
+    ])
+    assert len(runs) == 3
+    batch_ids = {r["batch_id"] for r in runs}
+    assert len(batch_ids) == 1 and "" not in batch_ids
+    assert [r["title"] for r in runs] == ["A", "B", "Task 3"]
+    assert len(started) == 3
+    # FakeTurn never completes, so the watcher leaves runs "running" — that is
+    # exactly the state needed for the capacity/steer assertions below.
+
+    # Capacity guard: fan-out larger than free slots aborts without launching
+    db.set_setting("subagents_max_parallel", 3)  # 3 already running -> 0 free
+    with pytest.raises(RuntimeError, match="slots"):
+        await manager.launch_subagent_batch(conv["id"], [{"title": "X", "prompt": "x"}])
+
+    # Steer a running run: message recorded + queued to child
+    running = [r for r in db.subagent_runs_list(conv["id"]) if r["status"] == "running"]
+    assert running
+    rid = running[0]["id"]
+    await manager.steer_subagent(rid, "focus on module B first")
+    assert any(m["text"] == "focus on module B first" for m in db.subagent_run_messages(rid))
+    # steer on a settled run -> error (create a settled run explicitly; FakeTurn runs stay "running")
+    settled = db.subagent_run_create(conv["id"], title="Settled", prompt="s")
+    db.subagent_run_update(settled["id"], status="done", result="ok")
+    done_rid = settled["id"]
+    with pytest.raises(RuntimeError, match="can only steer"):
+        await manager.steer_subagent(done_rid, "too late")
+
+    # Retry a failed run: old row superseded, fresh running row in same batch
+    # (free a slot first — the 3 FakeTurn runs are still "running")
+    db.subagent_run_update(rid, status="cancelled", error="test cleanup")
+    err_run = db.subagent_run_create(conv["id"], title="Flaky", prompt="retry me", batch_id=runs[0]["batch_id"])
+    db.subagent_run_update(err_run["id"], status="error", error="transient")
+    retry = await manager.retry_subagent(err_run["id"])
+    assert retry["status"] == "running" and retry["batch_id"] == runs[0]["batch_id"]
+    assert db.subagent_run_get(err_run["id"])["status"] == "superseded"
+
+
+def test_subagent_orchestrator_api_endpoints():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app) as client:
+        r = client.post("/api/auth/login", json={"username": "testadmin", "password": "TestPassword123!"})
+        assert r.status_code == 200, r.text
+        client.put("/api/subagents/settings", json={"enabled": True, "max_parallel": 4})
+
+        conv = db.create_conversation(title="Orch API Parent")
+        # Batch launch via API (may 409 if capacity occupied by earlier tests; both valid)
+        r = client.post(f"/api/conversations/{conv['id']}/subagents/batch", json={"tasks": [
+            {"title": "one", "prompt": "do one"},
+            {"title": "two", "prompt": "do two"},
+        ]})
+        assert r.status_code in (200, 409), r.text
+        if r.status_code == 200:
+            body = r.json()
+            batch_id = body["batch_id"]
+            assert body["stats"]["total"] == 2
+            # batch detail
+            r2 = client.get(f"/api/subagents/batches/{batch_id}")
+            assert r2.status_code == 200 and r2.json()["stats"]["total"] == 2
+            # run detail + cancel each run
+            for run in body["runs"]:
+                r3 = client.get(f"/api/subagents/{run['id']}")
+                assert r3.status_code == 200 and "messages" in r3.json()
+                client.post(f"/api/subagents/{run['id']}/cancel")
+            # batches list includes ours
+            r4 = client.get("/api/subagents/batches")
+            assert any(b["batch_id"] == batch_id for b in r4.json()["batches"])
+            # list by batch query param
+            r5 = client.get(f"/api/subagents?batch={batch_id}")
+            assert len(r5.json()["runs"]) == 2
+
+        # steer/retry on unknown run -> 409
+        assert client.post("/api/subagents/nope/steer", json={"text": "hi"}).status_code == 409
+        assert client.post("/api/subagents/nope/retry").status_code == 409
+        # batch with empty task list -> 422 validation
+        assert client.post(f"/api/conversations/{conv['id']}/subagents/batch", json={"tasks": []}).status_code == 422
+
+        client.put("/api/subagents/settings", json={"enabled": False})

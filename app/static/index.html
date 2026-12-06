@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=30" />
+  <link rel="stylesheet" href="/static/styles.css?v=31" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -199,6 +199,33 @@
           </div>
 
           <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
+
+          <!-- Orchestrator task board: live checklist of subagent runs for the active conversation -->
+          <div id="orch-board" class="orch-board hidden">
+            <div class="orch-head" id="orch-head">
+              <span class="pulse-dot subtle" id="orch-pulse"></span>
+              <span id="orch-title" class="orch-title">⚡ Subagents</span>
+              <span id="orch-stats" class="badge">0/0</span>
+              <button id="btn-orch-toggle" type="button" class="btn btn-ghost btn-xs" title="Collapse/expand">▾</button>
+              <button id="btn-orch-new" type="button" class="btn btn-ghost btn-xs" title="Launch a parallel batch of tasks">+ Batch</button>
+            </div>
+            <div id="orch-body" class="orch-body"></div>
+          </div>
+
+          <!-- Fan-out composer popover (checklist builder) -->
+          <div id="orch-batch-pop" class="orch-batch-pop hidden">
+            <div class="pop-header">
+              <strong>⚡ Fan-out batch</strong>
+              <button id="btn-orch-batch-close" type="button" class="btn btn-ghost btn-xs">✕</button>
+            </div>
+            <p class="muted tiny">Each row becomes a parallel subagent worker with a clean context. Runs are capped by your max-parallel setting.</p>
+            <div id="orch-batch-rows" class="orch-batch-rows"></div>
+            <div class="inline-row" style="gap:6px; margin-top:6px;">
+              <button id="btn-orch-batch-add" type="button" class="btn btn-ghost btn-xs">+ Add task</button>
+              <span style="flex:1"></span>
+              <button id="btn-orch-batch-launch" type="button" class="btn btn-primary btn-sm">🚀 Launch batch</button>
+            </div>
+          </div>
 
           <div id="queue-banner" class="queue-banner hidden">
             <span id="queue-banner-text">1 follow-up queued</span>
@@ -787,6 +814,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=31" defer></script>
+  <script src="/static/app.js?v=32" defer></script>
 </body>
 </html>

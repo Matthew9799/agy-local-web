@@ -246,6 +246,14 @@ def init_db() -> None:
         sub_cols = {r["name"] for r in conn.execute("PRAGMA table_info(subagent_runs)").fetchall()}
         if "child_conversation_id" not in sub_cols:
             conn.execute("ALTER TABLE subagent_runs ADD COLUMN child_conversation_id TEXT NOT NULL DEFAULT ''")
+        if "batch_id" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''")
+        if "stage" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
+        if "messages_json" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN messages_json TEXT NOT NULL DEFAULT '[]'")
+        if "tokens" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0")
         if "mcp_servers_json" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN mcp_servers_json TEXT NOT NULL DEFAULT '[]'")
         if "backend" not in conv_cols:
@@ -701,14 +709,24 @@ def agent_note_delete(conversation_id: str) -> bool:
 # ---------------------------------------------------------- Parallel subagent runs
 # User- or model-launched background agent turns ("subagents") that work a
 # scoped prompt in their own conversation while the parent keeps going.
-def subagent_run_create(parent_conversation_id: str, *, title: str, prompt: str, child_conversation_id: str = "") -> dict[str, Any]:
+# Orchestrator extras: batch_id groups fan-out runs, stage carries live
+# progress text, messages_json carries coordinator->worker follow-ups,
+# tokens accumulates per-run usage for the session-insights view.
+def subagent_run_create(
+    parent_conversation_id: str,
+    *,
+    title: str,
+    prompt: str,
+    child_conversation_id: str = "",
+    batch_id: str = "",
+) -> dict[str, Any]:
     rid = uuid.uuid4().hex[:12]
     now = time.time()
     with _LOCK:
         conn = _connect()
         conn.execute(
-            "INSERT INTO subagent_runs (id, parent_conversation_id, child_conversation_id, title, prompt, status, created_at) VALUES (?, ?, ?, ?, ?, 'running', ?)",
-            (rid, parent_conversation_id, child_conversation_id, title.strip()[:120], prompt, now),
+            "INSERT INTO subagent_runs (id, parent_conversation_id, child_conversation_id, title, prompt, status, created_at, batch_id) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
+            (rid, parent_conversation_id, child_conversation_id, title.strip()[:120], prompt, now, batch_id),
         )
         conn.commit()
     return subagent_run_get(rid)  # type: ignore[return-value]
@@ -721,7 +739,15 @@ def subagent_run_get(rid: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
-def subagent_run_update(rid: str, *, status: str | None = None, result: str | None = None, error: str | None = None) -> dict[str, Any] | None:
+def subagent_run_update(
+    rid: str,
+    *,
+    status: str | None = None,
+    result: str | None = None,
+    error: str | None = None,
+    stage: str | None = None,
+    tokens: int | None = None,
+) -> dict[str, Any] | None:
     fields, vals = [], []
     if status is not None:
         fields.append("status = ?")
@@ -732,6 +758,12 @@ def subagent_run_update(rid: str, *, status: str | None = None, result: str | No
     if error is not None:
         fields.append("error = ?")
         vals.append(error[:4000])
+    if stage is not None:
+        fields.append("stage = ?")
+        vals.append(stage[:200])
+    if tokens is not None:
+        fields.append("tokens = ?")
+        vals.append(max(0, int(tokens)))
     if status in ("done", "error", "cancelled"):
         fields.append("finished_at = ?")
         vals.append(time.time())
@@ -745,13 +777,18 @@ def subagent_run_update(rid: str, *, status: str | None = None, result: str | No
     return subagent_run_get(rid)
 
 
-def subagent_runs_list(parent_conversation_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+def subagent_runs_list(parent_conversation_id: str | None = None, limit: int = 50, batch_id: str = "") -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
         if parent_conversation_id:
             rows = conn.execute(
                 "SELECT * FROM subagent_runs WHERE parent_conversation_id = ? ORDER BY created_at DESC LIMIT ?",
                 (parent_conversation_id, limit),
+            ).fetchall()
+        elif batch_id:
+            rows = conn.execute(
+                "SELECT * FROM subagent_runs WHERE batch_id = ? ORDER BY created_at ASC LIMIT ?",
+                (batch_id, limit),
             ).fetchall()
         else:
             rows = conn.execute("SELECT * FROM subagent_runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
@@ -769,6 +806,76 @@ def subagent_active_count(parent_conversation_id: str | None = None) -> int:
         else:
             row = conn.execute("SELECT COUNT(*) AS n FROM subagent_runs WHERE status = 'running'").fetchone()
         return int(row["n"]) if row else 0
+
+
+def subagent_batches_list(parent_conversation_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    """Group runs by batch for the orchestrator's fan-out view."""
+    with _LOCK:
+        conn = _connect()
+        if parent_conversation_id:
+            rows = conn.execute(
+                "SELECT batch_id, COUNT(*) AS n, SUM(tokens) AS tokens, MIN(created_at) AS started, MAX(COALESCE(finished_at, created_at)) AS ended FROM subagent_runs WHERE batch_id != '' AND parent_conversation_id = ? GROUP BY batch_id ORDER BY started DESC LIMIT ?",
+                (parent_conversation_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT batch_id, COUNT(*) AS n, SUM(tokens) AS tokens, MIN(created_at) AS started, MAX(COALESCE(finished_at, created_at)) AS ended FROM subagent_runs WHERE batch_id != '' GROUP BY batch_id ORDER BY started DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def subagent_run_add_message(rid: str, *, role: str, text: str) -> dict[str, Any] | None:
+    """Append a coordinator/worker message to a run's steering thread."""
+    import json as _json
+
+    run = subagent_run_get(rid)
+    if not run:
+        return None
+    try:
+        msgs = _json.loads(run.get("messages_json") or "[]")
+    except (TypeError, ValueError):
+        msgs = []
+    if not isinstance(msgs, list):
+        msgs = []
+    msgs.append({"role": role[:20], "text": text[:8000], "ts": time.time()})
+    with _LOCK:
+        conn = _connect()
+        conn.execute("UPDATE subagent_runs SET messages_json = ? WHERE id = ?", (_json.dumps(msgs, ensure_ascii=False), rid))
+        conn.commit()
+    return subagent_run_get(rid)
+
+
+def subagent_run_messages(rid: str) -> list[dict[str, Any]]:
+    import json as _json
+
+    run = subagent_run_get(rid)
+    if not run:
+        return []
+    try:
+        msgs = _json.loads(run.get("messages_json") or "[]")
+    except (TypeError, ValueError):
+        return []
+    return msgs if isinstance(msgs, list) else []
+
+
+def subagent_batch_stats(batch_id: str) -> dict[str, Any]:
+    """Aggregate checklist stats for one fan-out batch."""
+    runs = subagent_runs_list(batch_id=batch_id, limit=500)
+    total = len(runs)
+    done = sum(1 for r in runs if r["status"] == "done")
+    failed = sum(1 for r in runs if r["status"] in ("error", "cancelled"))
+    running = sum(1 for r in runs if r["status"] == "running")
+    tokens = sum(int(r.get("tokens") or 0) for r in runs)
+    return {
+        "batch_id": batch_id,
+        "total": total,
+        "done": done,
+        "failed": failed,
+        "running": running,
+        "tokens": tokens,
+        "finished": done + failed >= total and total > 0,
+    }
 
 
 def get_messages(conversation_id: str) -> list[dict[str, Any]]:
