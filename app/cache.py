@@ -12,24 +12,34 @@ _LOCK = threading.Lock()
 _MEM: dict[str, tuple[float, Any]] = {}
 _REDIS_CLIENT: Any = None
 _REDIS_INIT = False
+_REDIS_LAST_FAIL = 0.0
+_REDIS_RETRY_COOLDOWN = 60.0
 
 
 def _get_redis() -> Any:
-    global _REDIS_CLIENT, _REDIS_INIT
-    if _REDIS_INIT:
+    global _REDIS_CLIENT, _REDIS_INIT, _REDIS_LAST_FAIL
+    if _REDIS_INIT and _REDIS_CLIENT is not None:
         return _REDIS_CLIENT
-    _REDIS_INIT = True
     url = os.environ.get("REDIS_URL", "").strip()
     if not url:
+        _REDIS_INIT = True
         return None
-    try:
-        import redis  # type: ignore
+    now = time.monotonic()
+    if _REDIS_INIT and (now - _REDIS_LAST_FAIL) < _REDIS_RETRY_COOLDOWN:
+        return None
+    with _LOCK:
+        if _REDIS_INIT and _REDIS_CLIENT is not None:
+            return _REDIS_CLIENT
+        _REDIS_INIT = True
+        try:
+            import redis  # type: ignore
 
-        client = redis.Redis.from_url(url, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
-        client.ping()
-        _REDIS_CLIENT = client
-    except Exception:
-        _REDIS_CLIENT = None
+            client = redis.Redis.from_url(url, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
+            client.ping()
+            _REDIS_CLIENT = client
+        except Exception:
+            _REDIS_CLIENT = None
+            _REDIS_LAST_FAIL = time.monotonic()
     return _REDIS_CLIENT
 
 

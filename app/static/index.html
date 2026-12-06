@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=32" />
+  <link rel="stylesheet" href="/static/styles.css?v=34" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -184,6 +184,10 @@
       <!-- Workspace Content + Optional Drawer -->
       <div class="content-split">
         <section class="chat-pane" id="chat-drop-zone">
+          <div id="child-parent-banner" class="child-parent-banner hidden">
+            <span id="child-parent-label" class="small truncate">⚡ Viewing subagent conversation</span>
+            <button id="btn-back-to-parent" type="button" class="btn btn-ghost btn-xs">← Back to parent</button>
+          </div>
           <div id="messages" class="messages">
             <div id="empty-state" class="empty-state">
               <div class="brand-orb lg"></div>
@@ -206,7 +210,9 @@
               <span class="pulse-dot subtle" id="orch-pulse"></span>
               <span id="orch-title" class="orch-title">⚡ Subagents</span>
               <span id="orch-stats" class="badge">0/0</span>
+              <span id="orch-slots" class="badge subtle hidden">0/2 slots</span>
               <button id="btn-orch-toggle" type="button" class="btn btn-ghost btn-xs" title="Collapse/expand">▾</button>
+              <button id="btn-orch-spawn" type="button" class="btn btn-ghost btn-xs" title="Spawn a configured subagent">+ Spawn</button>
               <button id="btn-orch-new" type="button" class="btn btn-ghost btn-xs" title="Launch a parallel batch of tasks">+ Batch</button>
             </div>
             <div id="orch-body" class="orch-body"></div>
@@ -318,6 +324,7 @@
             <button class="tab-btn" data-tab="diff">Diff</button>
             <button class="tab-btn" data-tab="logs">Logs</button>
             <button class="tab-btn" data-tab="artifacts">Art</button>
+            <button class="tab-btn" data-tab="subagents">⚡ Sub</button>
             <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
           </div>
 
@@ -418,6 +425,29 @@
               </div>
               <div id="artifact-body" class="preview-content md-body"></div>
             </div>
+          </div>
+
+          <!-- Subagent Live Inspector Tab -->
+          <div id="tab-subagents" class="tab-panel hidden">
+            <div class="files-bar subagent-insp-bar">
+              <div class="subagent-insp-title-wrap">
+                <strong id="sub-insp-title" class="small truncate">Subagent Inspector</strong>
+                <span id="sub-insp-status" class="badge">idle</span>
+              </div>
+              <div class="subagent-insp-actions">
+                <button id="btn-sub-insp-open" type="button" class="btn btn-ghost btn-xs hidden" title="Open full conversation">↗</button>
+                <button id="btn-sub-insp-synth" type="button" class="btn btn-ghost btn-xs hidden" title="Insert result into parent chat">↙ Insert</button>
+                <button id="btn-sub-insp-retry" type="button" class="btn btn-ghost btn-xs hidden" title="Retry subagent">↻</button>
+                <button id="btn-sub-insp-cancel" type="button" class="btn btn-ghost btn-xs hidden" title="Cancel subagent">✕</button>
+              </div>
+            </div>
+            <div id="sub-insp-meta" class="sub-insp-meta muted tiny">Select a subagent from the board or chat to inspect live output without leaving your parent chat.</div>
+            <div id="sub-insp-body" class="sub-insp-body md-body"></div>
+            <div id="sub-insp-thread" class="orch-msg-thread hidden"></div>
+            <form id="sub-insp-steer-form" class="sub-insp-steer-form hidden">
+              <input id="sub-insp-steer-input" type="text" class="input-text" placeholder="Steer running subagent…" autocomplete="off" />
+              <button type="submit" class="btn btn-primary btn-xs">Send</button>
+            </form>
           </div>
         </aside>
       </div>
@@ -818,7 +848,64 @@
     </div>
   </div>
 
+  <!-- Subagent Spawn Modal (replaces window.prompt) -->
+  <div id="subagent-spawn-modal" class="modal hidden">
+    <div class="modal-card" style="max-width: 560px;">
+      <div class="modal-header">
+        <h3>⚡ Spawn Subagent</h3>
+        <span id="sub-spawn-slots" class="badge">0/2 slots</span>
+        <button id="btn-sub-spawn-close" type="button" class="icon-btn">✕</button>
+      </div>
+      <form id="subagent-spawn-form" class="modal-body stack-sm">
+        <div class="field-group">
+          <label class="field-label" for="sub-spawn-title">Title (optional)</label>
+          <input id="sub-spawn-title" type="text" class="input-text" placeholder="e.g. Audit auth edge cases" maxlength="120" />
+        </div>
+        <div class="inline-row" style="gap: 8px;">
+          <div class="field-group" style="flex: 1;">
+            <label class="field-label" for="sub-spawn-role">Role</label>
+            <select id="sub-spawn-role" class="input-select">
+              <option value="researcher">🔍 Researcher (read-only)</option>
+              <option value="implementer">🛠️ Implementer (edit + run)</option>
+              <option value="reviewer">🧪 Reviewer (verify + test)</option>
+              <option value="planner">📐 Planner (read-only plan)</option>
+              <option value="worker">⚡ General Worker</option>
+            </select>
+          </div>
+          <div class="field-group" style="flex: 1;">
+            <label class="field-label" for="sub-spawn-model">Model override (optional)</label>
+            <input id="sub-spawn-model" type="text" class="input-text mono" placeholder="inherit parent" maxlength="120" />
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="sub-spawn-workspace">Workspace (optional)</label>
+          <input id="sub-spawn-workspace" type="text" class="input-text mono" placeholder="inherit parent workspace" maxlength="300" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="sub-spawn-prompt">Task prompt</label>
+          <textarea id="sub-spawn-prompt" class="input-text" rows="4" placeholder="Describe the scoped task and what the subagent should return…" required></textarea>
+        </div>
+        <div class="inline-row" style="gap: 14px; flex-wrap: wrap;">
+          <label class="toggle-item">
+            <input id="sub-spawn-readonly" type="checkbox" checked />
+            <span class="small">Read-only mode</span>
+          </label>
+          <label class="toggle-item">
+            <input id="sub-spawn-notify" type="checkbox" />
+            <span class="small">Auto-send result to parent chat</span>
+          </label>
+        </div>
+        <div class="inline-row" style="gap: 8px; margin-top: 6px;">
+          <span id="sub-spawn-error" class="muted tiny" style="color: var(--danger);"></span>
+          <span style="flex: 1;"></span>
+          <button id="btn-sub-spawn-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+          <button id="btn-sub-spawn-submit" type="submit" class="btn btn-primary btn-sm">🚀 Launch Subagent</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=33" defer></script>
+  <script src="/static/app.js?v=34" defer></script>
 </body>
 </html>

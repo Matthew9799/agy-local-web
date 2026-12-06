@@ -15,7 +15,7 @@ export async function flush(ticks = 6) {
 
 export function sseBody(events) {
   const chunks = events.map(
-    ([ev, data]) => new TextEncoder().encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+    ([ev, data]) => new TextEncoder().encode(`event: ${ev}\ndata: ${JSON.stringify(data ?? {})}\n\n`)
   );
   let idx = 0;
   return {
@@ -201,11 +201,13 @@ export function mountApp({ authed = true, routes = {}, initialCid = "" } = {}) {
   const origSetTimeout = globalThis.setTimeout;
   const trackedSetInterval = (fn, ms, ...args) => {
     const id = origSetInterval(fn, Math.max(ms, 60_000), ...args);
+    id.unref?.();
     intervals.push(id);
     return id;
   };
   const trackedSetTimeout = (fn, ms = 0, ...args) => {
     const id = origSetTimeout(fn, ms, ...args);
+    if (ms >= 1000) id.unref?.();
     timeouts.push(id);
     return id;
   };

@@ -76,6 +76,7 @@ def _connect() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA cache_size=-8192;")  # 8 MiB page cache
     conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     _POOL = conn
     return conn
 
@@ -254,6 +255,14 @@ def init_db() -> None:
             conn.execute("ALTER TABLE subagent_runs ADD COLUMN messages_json TEXT NOT NULL DEFAULT '[]'")
         if "tokens" not in sub_cols:
             conn.execute("ALTER TABLE subagent_runs ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0")
+        if "role" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN role TEXT NOT NULL DEFAULT ''")
+        if "model" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+        if "workspace" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN workspace TEXT NOT NULL DEFAULT ''")
+        if "source" not in sub_cols:
+            conn.execute("ALTER TABLE subagent_runs ADD COLUMN source TEXT NOT NULL DEFAULT 'orchestrator'")
         if "mcp_servers_json" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN mcp_servers_json TEXT NOT NULL DEFAULT '[]'")
         if "backend" not in conv_cols:
@@ -285,6 +294,25 @@ def init_db() -> None:
                 (tid, tname, tprompt, now),
             )
         conn.commit()
+
+
+def recover_orphaned_state() -> dict[str, int]:
+    """Mark leftover running/streaming rows after an unclean process restart."""
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        c_sub = conn.execute(
+            "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ? WHERE status = 'running'",
+            (now,),
+        ).rowcount
+        c_sched = conn.execute(
+            "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'"
+        ).rowcount
+        c_msg = conn.execute(
+            "UPDATE messages SET status = 'error' WHERE status = 'streaming'"
+        ).rowcount
+        conn.commit()
+    return {"subagent_runs": c_sub, "schedules": c_sched, "messages": c_msg}
 
 
 # ------------------------------------------------------------------ Settings / KV
@@ -339,10 +367,10 @@ def create_session(session_id: str, *, username: str, ip: str, user_agent: str, 
 
 def touch_session(session_id: str) -> dict[str, Any] | None:
     now = time.time()
-    cached = _SESSION_TOUCH_CACHE.get(session_id)
-    if cached and now - cached[0] < _SESSION_TOUCH_TTL:
-        return cached[1]
     with _LOCK:
+        cached = _SESSION_TOUCH_CACHE.get(session_id)
+        if cached and now - cached[0] < _SESSION_TOUCH_TTL:
+            return cached[1]
         conn = _connect()
         row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if not row or row["revoked"] or row["expires_at"] < now:
@@ -352,12 +380,12 @@ def touch_session(session_id: str) -> dict[str, Any] | None:
             conn.execute("UPDATE sessions SET last_seen = ? WHERE id = ?", (now, session_id))
             conn.commit()
         result = dict(row)
-    _SESSION_TOUCH_CACHE[session_id] = (now, result)
-    # keep cache bounded
-    if len(_SESSION_TOUCH_CACHE) > 512:
-        cutoff = now - _SESSION_TOUCH_TTL * 4
-        for k in [k for k, (ts, _) in _SESSION_TOUCH_CACHE.items() if ts < cutoff]:
-            _SESSION_TOUCH_CACHE.pop(k, None)
+        _SESSION_TOUCH_CACHE[session_id] = (now, result)
+        # keep cache bounded
+        if len(_SESSION_TOUCH_CACHE) > 512:
+            cutoff = now - _SESSION_TOUCH_TTL * 4
+            for k in [k for k, (ts, _) in _SESSION_TOUCH_CACHE.items() if ts < cutoff]:
+                _SESSION_TOUCH_CACHE.pop(k, None)
     return result
 
 
@@ -719,14 +747,18 @@ def subagent_run_create(
     prompt: str,
     child_conversation_id: str = "",
     batch_id: str = "",
+    role: str = "",
+    model: str = "",
+    workspace: str = "",
+    source: str = "orchestrator",
 ) -> dict[str, Any]:
     rid = uuid.uuid4().hex[:12]
     now = time.time()
     with _LOCK:
         conn = _connect()
         conn.execute(
-            "INSERT INTO subagent_runs (id, parent_conversation_id, child_conversation_id, title, prompt, status, created_at, batch_id) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
-            (rid, parent_conversation_id, child_conversation_id, title.strip()[:120], prompt, now, batch_id),
+            "INSERT INTO subagent_runs (id, parent_conversation_id, child_conversation_id, title, prompt, status, created_at, batch_id, role, model, workspace, source) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
+            (rid, parent_conversation_id, child_conversation_id, title.strip()[:120], prompt, now, batch_id, role[:60], model[:120], workspace[:300], source[:30]),
         )
         conn.commit()
     return subagent_run_get(rid)  # type: ignore[return-value]
@@ -780,18 +812,21 @@ def subagent_run_update(
 def subagent_runs_list(parent_conversation_id: str | None = None, limit: int = 50, batch_id: str = "") -> list[dict[str, Any]]:
     with _LOCK:
         conn = _connect()
+        clauses: list[str] = []
+        params: list[Any] = []
         if parent_conversation_id:
-            rows = conn.execute(
-                "SELECT * FROM subagent_runs WHERE parent_conversation_id = ? ORDER BY created_at DESC LIMIT ?",
-                (parent_conversation_id, limit),
-            ).fetchall()
-        elif batch_id:
-            rows = conn.execute(
-                "SELECT * FROM subagent_runs WHERE batch_id = ? ORDER BY created_at ASC LIMIT ?",
-                (batch_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM subagent_runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            clauses.append("parent_conversation_id = ?")
+            params.append(parent_conversation_id)
+        if batch_id:
+            clauses.append("batch_id = ?")
+            params.append(batch_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        order = "ASC" if (batch_id and not parent_conversation_id) else "DESC"
+        params.append(limit)
+        rows = conn.execute(
+            f"SELECT * FROM subagent_runs {where}ORDER BY created_at {order} LIMIT ?",
+            params,
+        ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -826,21 +861,21 @@ def subagent_batches_list(parent_conversation_id: str | None = None, limit: int 
 
 
 def subagent_run_add_message(rid: str, *, role: str, text: str) -> dict[str, Any] | None:
-    """Append a coordinator/worker message to a run's steering thread."""
+    """Append a coordinator/worker message to a run's steering thread atomically."""
     import json as _json
 
-    run = subagent_run_get(rid)
-    if not run:
-        return None
-    try:
-        msgs = _json.loads(run.get("messages_json") or "[]")
-    except (TypeError, ValueError):
-        msgs = []
-    if not isinstance(msgs, list):
-        msgs = []
-    msgs.append({"role": role[:20], "text": text[:8000], "ts": time.time()})
     with _LOCK:
         conn = _connect()
+        row = conn.execute("SELECT messages_json FROM subagent_runs WHERE id = ?", (rid,)).fetchone()
+        if not row:
+            return None
+        try:
+            msgs = _json.loads(row["messages_json"] or "[]")
+        except (TypeError, ValueError):
+            msgs = []
+        if not isinstance(msgs, list):
+            msgs = []
+        msgs.append({"role": role[:20], "text": text[:8000], "ts": time.time()})
         conn.execute("UPDATE subagent_runs SET messages_json = ? WHERE id = ?", (_json.dumps(msgs, ensure_ascii=False), rid))
         conn.commit()
     return subagent_run_get(rid)
@@ -1031,13 +1066,15 @@ def fork_conversation(cid: str, up_to_message_id: str | None = None) -> dict[str
         persona_id=orig.get("persona_id", "default"),
         lightweight=orig["lightweight"],
         allow_all_tools=orig["allow_all_tools"],
+        allow_outside_reads=orig.get("allow_outside_reads", True),
+        review_file_edits=orig.get("review_file_edits", True),
         mcp_servers=orig.get("mcp_servers", []),
     )
     for m in kept:
         add_message(
             new_conv["id"],
             role=m["role"], content=m["content"], thoughts=m["thoughts"],
-            tools=m["tools"], usage=m.get("usage"), status=m["status"],
+            tools=m["tools"], usage=m.get("usage"), segments=m.get("segments"), status=m["status"],
         )
     return new_conv
 
@@ -1198,11 +1235,12 @@ def delete_schedule(sid: str) -> bool:
 
 
 def backup_sqlite_to_file(dest_path: Path) -> None:
-    with _LOCK:
-        src = _connect()
-        dst = sqlite3.connect(str(dest_path))
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-            src.close()
+    """Safely back up the SQLite DB using a dedicated read connection (never closing _POOL)."""
+    src = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    dst = sqlite3.connect(str(dest_path))
+    try:
+        src.execute("PRAGMA busy_timeout=5000;")
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()

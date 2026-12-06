@@ -58,6 +58,8 @@
     { cmd: "/diff", args: "", desc: "Show git status and diff for the active workspace" },
     { cmd: "/config", args: "", desc: "Show active session configuration" },
     { cmd: "/model", args: "[strata|gemini]", desc: "Inspect or switch active backend/model" },
+    { cmd: "/subagent", args: "[prompt]", desc: "Open Subagent Spawn modal or launch a parallel worker" },
+    { cmd: "/batch", args: "", desc: "Open parallel fan-out batch composer" },
     { cmd: "/clear", args: "", desc: "Start a fresh conversation (alias: /new)" },
     { cmd: "/new", args: "", desc: "Start a fresh conversation" },
     { cmd: "/wake", args: "", desc: "Send Wake-on-LAN magic packet to desktop" },
@@ -83,9 +85,16 @@
     showToast._t = setTimeout(() => el.classList.add("hidden"), ms);
   }
 
+  let _sharedAudioCtx = null;
   function playChime() {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtor) return;
+      if (!_sharedAudioCtx || _sharedAudioCtx.state === "closed") {
+        _sharedAudioCtx = new AudioCtor();
+      }
+      const ctx = _sharedAudioCtx;
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") ctx.resume().catch(() => {});
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
@@ -133,7 +142,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function formatInline(s) {
@@ -144,7 +154,7 @@
       inlineCodes.push(`<code>${code}</code>`);
       return `\u0000ICODE${idx}\u0000`;
     });
-    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     t = t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
     t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
@@ -176,11 +186,17 @@
     });
   }
 
-  function renderMarkdown(md) {
+  function renderMarkdown(md, streaming = false) {
     if (!md) return "";
     const codeBlocks = [];
     const leakedToolBlocks = [];
-    let text = String(md).replace(/\r\n/g, "\n").replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    let raw = String(md).replace(/\r\n/g, "\n");
+    if (streaming) {
+      // Auto-close trailing unclosed fenced code block so streaming code doesn't flicker as headings/lists
+      const fenceCount = (raw.match(/^```/gm) || []).length;
+      if (fenceCount % 2 === 1) raw += "\n```";
+    }
+    let text = raw.replace(/```([a-zA-Z0-9_+-]*)[^\n]*\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: (lang || "text").toLowerCase(), code });
       return `\n\u0000CODE${idx}\u0000\n`;
@@ -450,8 +466,29 @@
     }
   }
 
-  // ------------------------------------------------------------------ Views
+  // ------------------------------------------------------------------ Views & Lifecycle
+  let _statusPollTimer = null;
+  let _syncPollTimer = null;
+  let _sessionEpoch = 0;
+
+  function teardownApp() {
+    _sessionEpoch += 1;
+    if (_statusPollTimer) { clearInterval(_statusPollTimer); _statusPollTimer = null; }
+    if (_syncPollTimer) { clearInterval(_syncPollTimer); _syncPollTimer = null; }
+    if (typeof stopContextPolling === "function") stopContextPolling();
+    if (typeof stopOrchPoll === "function") stopOrchPoll();
+    if (typeof stopOrchTick === "function") stopOrchTick();
+    if (typeof stopSubagentInspectorStream === "function") stopSubagentInspectorStream();
+    if (typeof stopApprovalHeartbeat === "function") stopApprovalHeartbeat();
+    if (typeof stopStartupProgress === "function") stopStartupProgress();
+    if (typeof stopCompactionProgress === "function") stopCompactionProgress(false);
+    if (typeof stopLogStream === "function") stopLogStream();
+    if (state.abortController) { try { state.abortController.abort(); } catch {} state.abortController = null; }
+    if (state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
+  }
+
   function showLogin() {
+    teardownApp();
     $("login-view").classList.remove("hidden");
     $("app-view").classList.add("hidden");
     if (window.PublicKeyCredential) $("btn-passkey-login").classList.remove("hidden");
@@ -1021,11 +1058,28 @@
     } catch {}
   }
 
-  async function selectConversation(cid, prefetchedData = null) {
+  let _selectConvSeq = 0;
+  let _activeParentConvId = null;
+
+  async function selectConversation(cid, prefetchedData = null, parentHint = null) {
+    const mySeq = ++_selectConvSeq;
     if (state.abortController) { state.abortController.abort(); state.abortController = null; }
+    setStreamingUi(false);
+    const dock = $("approval-dock");
+    if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
+    $("orch-batch-pop")?.classList.add("hidden");
     const data = prefetchedData || await api(`/api/conversations/${cid}?limit=25`);
+    if (mySeq !== _selectConvSeq) return; // stale response from superseded click
     const conv = data.conversation;
     state.activeConvId = conv.id;
+    _activeParentConvId = parentHint || null;
+    const cpBanner = $("child-parent-banner");
+    if (cpBanner) {
+      cpBanner.classList.toggle("hidden", !_activeParentConvId);
+      if (_activeParentConvId) {
+        $("child-parent-label").textContent = `⚡ Viewing subagent: ${conv.title || conv.id}`;
+      }
+    }
     try { localStorage.setItem("agy_last_cid", conv.id); } catch {}
     state.messages = data.messages || [];
     state.hasMoreMessages = Boolean(data.has_more);
@@ -1193,6 +1247,32 @@
         : t.status === "error" ? "Error"
         : t.status === "cancelled" ? "Stopped"
         : "Done";
+    // AGY Online-style rich inline card for SDK-native invoke_subagent calls
+    if (String(t.name || "").toLowerCase() === "invoke_subagent") {
+      const a = t.args || {};
+      const role = a.Role || a.TypeName || "Subagent";
+      const typeName = a.TypeName || "worker";
+      const promptPreview = String(a.Prompt || "").slice(0, 140);
+      const resMd = t.result ? `<div class="md-body" style="margin-top:6px;">${renderMarkdown(t.result)}</div>` : "";
+      const errHtml = t.error ? `<pre class="tool-pre" style="color:var(--red)">${escapeHtml(t.error)}</pre>` : "";
+      return `
+        <details class="tool-card subagent-inline-card" data-tool-id="${escapeHtml(t.id)}" data-msg-id="${escapeHtml(msgId)}" ${t.truncated ? 'data-truncated="1"' : ""}>
+          <summary>
+            <span class="orch-check ${escapeHtml(t.status || "done")}">${t.status === "done" ? "✓" : t.status === "running" ? "" : "!"}</span>
+            <span class="tool-left">
+              <span class="orch-role-badge native">${escapeHtml(typeName)}</span>
+              <span class="tool-name">⚡ ${escapeHtml(role)}</span>
+              <span class="tool-summary">${escapeHtml(promptPreview)}</span>
+            </span>
+            <span class="tool-status ${escapeHtml(t.status || "done")}">${statusLabel}</span>
+          </summary>
+          <div class="sub-inline-body">
+            ${a.Prompt ? `<div class="muted tiny">Task Prompt</div><pre class="tool-pre">${escapeHtml(a.Prompt)}</pre>` : ""}
+            ${resMd}${errHtml}
+          </div>
+        </details>
+      `;
+    }
     const summary = summarizeToolArgs(t.name, t.args);
     const argsJson = JSON.stringify(t.args || {}, null, 2);
     const truncNote = t.truncated ? ` <span class="muted tiny">(showing preview of ${Math.round((t.full_size || 0) / 1024)} KB — loading full output on expand)</span>` : "";
@@ -1395,15 +1475,22 @@
       btn.className = "btn btn-ghost btn-sm load-earlier-btn";
       btn.style.cssText = "align-self:center; margin:4px auto 8px;";
       btn.textContent = `▲ Load earlier messages (${hiddenCount} older)`;
+      let localStartIdx = startIdx;
       btn.addEventListener("click", async () => {
         const prevHeight = box.scrollHeight;
         const prevTop = box.scrollTop;
-        if (startIdx > 0) {
-          btn.remove();
+        if (localStartIdx > 0) {
           const olderFrag = document.createDocumentFragment();
-          for (let i = 0; i < startIdx; i++) olderFrag.appendChild(renderMessageNode(state.messages[i], i));
-          box.insertBefore(olderFrag, box.firstElementChild?.nextSibling || box.firstChild);
+          for (let i = 0; i < localStartIdx; i++) olderFrag.appendChild(renderMessageNode(state.messages[i], i));
+          btn.after(olderFrag);
+          localStartIdx = 0;
           box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+          const serverRem = Math.max(0, state.totalMessages - state.messages.length);
+          if (state.hasMoreMessages && serverRem > 0) {
+            btn.textContent = `▲ Load earlier messages (${serverRem} older)`;
+          } else {
+            btn.remove();
+          }
           return;
         }
         if (state.hasMoreMessages && state.activeConvId && state.oldestMsgId) {
@@ -1755,7 +1842,7 @@
     let thoughtRenderTimer = null;
     let terminalEvent = null; // "done" | "error" | "cancelled" | "idle"
 
-    const flushThoughtRender = () => {
+    const flushThoughtRender = (finalize = false) => {
       thoughtRenderTimer = null;
       const wrap = getLiveWrap();
       if (!wrap || !asstMsg.thoughts) return;
@@ -1764,11 +1851,17 @@
         det = document.createElement("details");
         det.className = "thought-card";
         det.innerHTML = `<summary><span>Thinking…</span><span class="small muted"></span></summary><div class="thought-body"></div>`;
+        det.addEventListener("toggle", () => {
+          if (det.open) det.querySelector(".thought-body").textContent = asstMsg.thoughts;
+        });
         wrap.prepend(det);
       }
       det.querySelector("summary span:last-child").textContent = `${asstMsg.thoughts.length} chars`;
-      det.querySelector(".thought-body").textContent = asstMsg.thoughts;
-      scrollToBottom(false);
+      // Skip expensive textContent rewrite + scroll when thought card is collapsed mid-stream
+      if (finalize || det.open) {
+        det.querySelector(".thought-body").textContent = asstMsg.thoughts;
+        if (!finalize) scrollToBottom(false);
+      }
     };
 
     const scheduleThoughtRender = () => {
@@ -1776,16 +1869,58 @@
       thoughtRenderTimer = setTimeout(flushThoughtRender, 50);
     };
 
+    // Incremental streaming markdown: freeze completed top-level paragraphs/blocks
+    // (outside fenced code blocks) into immutable DOM children and only re-parse
+    // the live tail block, reducing O(n^2) re-rendering to O(1) per delta.
+    const splitCompletedMarkdownBlocks = (text) => {
+      const blocks = [];
+      let cur = [];
+      let inFence = false;
+      const lines = text.replace(/\r\n/g, "\n").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        if (/^```/.test(ln.trim())) inFence = !inFence;
+        if (!inFence && ln.trim() === "" && cur.length > 0 && i < lines.length - 1) {
+          blocks.push(cur.join("\n"));
+          cur = [];
+        } else {
+          cur.push(ln);
+        }
+      }
+      return { frozen: blocks, tail: cur.join("\n") };
+    };
+
     const flushTextRender = (finalize = false) => {
       if (textRenderTimer) { clearTimeout(textRenderTimer); textRenderTimer = null; }
       if (!activeTextEl || !activeTextEl.isConnected) return;
       const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
       if (!lastSeg || lastSeg.type !== "text") return;
-      activeTextEl.innerHTML = renderMarkdown(lastSeg.text);
       if (finalize) {
+        activeTextEl.dataset.frozenCount = "0";
+        activeTextEl.innerHTML = renderMarkdown(lastSeg.text, false);
         enhanceRenderedMarkdown(activeTextEl);
         activeTextEl.dataset.enhanced = "1";
       } else {
+        const { frozen, tail } = splitCompletedMarkdownBlocks(lastSeg.text);
+        let frozenCount = Number(activeTextEl.dataset.frozenCount || 0);
+        if (frozenCount > frozen.length) {
+          activeTextEl.innerHTML = "";
+          frozenCount = 0;
+        }
+        let tailEl = activeTextEl.querySelector(":scope > .md-stream-tail");
+        if (!tailEl) {
+          tailEl = document.createElement("div");
+          tailEl.className = "md-stream-tail";
+          activeTextEl.appendChild(tailEl);
+        }
+        for (let i = frozenCount; i < frozen.length; i++) {
+          const blk = document.createElement("div");
+          blk.className = "md-stream-block";
+          blk.innerHTML = renderMarkdown(frozen[i], false);
+          activeTextEl.insertBefore(blk, tailEl);
+        }
+        activeTextEl.dataset.frozenCount = String(frozen.length);
+        tailEl.innerHTML = renderMarkdown(tail, true);
         delete activeTextEl.dataset.enhanced;
       }
       scrollToBottom(false);
@@ -1801,6 +1936,7 @@
         asstMsg.segments.push({ type: "text", text: delta });
         activeTextEl = document.createElement("div");
         activeTextEl.className = "md-body";
+        activeTextEl.dataset.frozenCount = "0";
         tl.appendChild(activeTextEl);
       }
       if (!textRenderTimer) {
@@ -1815,7 +1951,7 @@
       activeTextEl = null; // next text starts a fresh block after this tool
       asstMsg.segments.push({ type: "tool", tool_id: tool.id });
       const tmp = document.createElement("div");
-      tmp.innerHTML = buildToolCardHtml(tool).trim();
+      tmp.innerHTML = buildToolCardHtml(tool, asstMsg.id || "").trim();
       if (tmp.firstElementChild) tl.appendChild(tmp.firstElementChild);
       scrollToBottom(false);
     };
@@ -1826,7 +1962,7 @@
       const existing = tl.querySelector(`details.tool-card[data-tool-id="${CSS.escape(tool.id)}"]`);
       const wasOpen = existing ? existing.open : false;
       const tmp = document.createElement("div");
-      tmp.innerHTML = buildToolCardHtml(tool).trim();
+      tmp.innerHTML = buildToolCardHtml(tool, asstMsg.id || "").trim();
       const fresh = tmp.firstElementChild;
       if (!fresh) return;
       if (wasOpen) fresh.open = true;
@@ -1873,6 +2009,14 @@
             if (isActiveConv()) {
               $("stream-banner-text").textContent = payload.detail || payload.stage || "Working…";
               if (payload.progress != null) setStartupProgress(payload.progress, payload.eta_secs || 5);
+            }
+          } else if (evName === "subagent_update") {
+            if (isActiveConv() && payload.run) {
+              const r = payload.run;
+              const idx = _orchRunsCache.findIndex((x) => x.id === r.id);
+              if (idx >= 0) _orchRunsCache[idx] = r;
+              else _orchRunsCache.unshift(r);
+              renderOrchBoard();
             }
           } else if (evName === "compaction") {
             if (isActiveConv()) {
@@ -2004,7 +2148,8 @@
         }
       }
     } finally {
-      if (thoughtRenderTimer) { clearTimeout(thoughtRenderTimer); flushThoughtRender(); }
+      if (thoughtRenderTimer) { clearTimeout(thoughtRenderTimer); }
+      if (asstMsg.thoughts) flushThoughtRender(true);
       flushTextRender(true);
     }
     return terminalEvent;
@@ -2037,9 +2182,19 @@
     setStreamingUi(true, "Reconnected to live turn…");
     let term = null;
     try {
-      const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
-      if (res.ok && res.body) {
-        term = await consumeSseResponse(res, cid, asstMsg, null, asstRow);
+      for (let attempt = 0; attempt < 3 && !term && !ac.signal.aborted; attempt++) {
+        if (attempt > 0) {
+          $("stream-banner-text").textContent = `Reconnecting to live turn (${attempt}/2)…`;
+          await new Promise((r) => setTimeout(r, 900 * attempt));
+          if (state.activeConvId !== cid || ac.signal.aborted) break;
+          asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = [];
+          const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
+          if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
+        }
+        const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+        if (res.ok && res.body) {
+          term = await consumeSseResponse(res, cid, asstMsg, null, asstRow);
+        }
       }
       if ((term === "idle" || term === "stale") && state.activeConvId === cid) {
         // Turn already finished or superseded on server — sync authoritative state cleanly
@@ -2061,8 +2216,10 @@
     } catch (e) {
       if (e.name !== "AbortError") showToast(e.message);
     } finally {
-      state.abortController = null;
-      setStreamingUi(false);
+      if (state.abortController === ac) {
+        state.abortController = null;
+        setStreamingUi(false);
+      }
     }
   }
 
@@ -2224,13 +2381,31 @@
         appendTerminalOutput("/model", `Current backend: ${$("backend-select").value}\nUsage: /model strata  or  /model gemini`, "info");
         return true;
       }
-      if (arg === "strata" || arg === "gemini") {
-        $("backend-select").value = arg;
+      if (arg === "strata" || arg === "primary" || arg === "gemini") {
+        $("backend-select").value = arg === "gemini" ? "gemini" : "primary";
         await syncActiveConvSettings();
         appendTerminalOutput(`/model ${arg}`, `Switched active conversation backend to: ${arg}`, "updated");
       } else {
         appendTerminalOutput(`/model ${arg}`, `Unknown backend "${arg}". Choose: strata | gemini`, "error");
       }
+      return true;
+    }
+
+    if (cmd === "/subagent") {
+      if (arg) {
+        try {
+          const res = await api(`/api/conversations/${state.activeConvId}/subagents`, { method: "POST", body: JSON.stringify({ prompt: arg }) });
+          showToast(`⚡ Subagent launched: ${res.run.title}`);
+          refreshOrchBoard();
+        } catch (e) { showToast(`Subagent launch failed: ${e.message}`); }
+      } else {
+        openSubagentSpawnModal();
+      }
+      return true;
+    }
+
+    if (cmd === "/batch") {
+      openOrchBatchPop();
       return true;
     }
 
@@ -2347,7 +2522,7 @@
     const box = $("messages");
     $("empty-state").classList.add("hidden");
     const userRow = renderMessageNode(userMsg, state.messages.length - 2);
-    const asstRow = renderMessageNode(asstMsg, state.messages.length - 1);
+    let asstRow = renderMessageNode(asstMsg, state.messages.length - 1);
     box.appendChild(userRow);
     box.appendChild(asstRow);
     scrollToBottom(true);
@@ -2388,10 +2563,11 @@
             asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = [];
             const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
             if (asstRow.isConnected) { asstRow.replaceWith(freshRow); }
+            asstRow = freshRow;
             asstRow.dataset.replaced = "1";
             const r2 = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
             if (r2.ok && r2.body) {
-              term = await consumeSseResponse(r2, cid, asstMsg, null, freshRow);
+              term = await consumeSseResponse(r2, cid, asstMsg, null, asstRow);
               if (term === "idle" || term === "stale") {
                 const synced = await api(`/api/conversations/${cid}`).catch(() => null);
                 if (synced?.messages) {
@@ -2455,7 +2631,7 @@
         showToast(e.message, 4500);
       }
     } finally {
-      if (!handingOffToQueue) {
+      if (!handingOffToQueue && state.abortController === ac) {
         state.abortController = null;
         setStreamingUi(false);
       }
@@ -2532,8 +2708,8 @@
   // ------------------------------------------------------------------ Docker, Ops, Files, Diff, Logs, Artifacts
   function selectDrawerTab(name) {
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    for (const tab of ["terminal", "docker", "ops", "files", "diff", "logs", "artifacts"]) {
-      $(`tab-${tab}`).classList.toggle("hidden", tab !== name);
+    for (const tab of ["terminal", "docker", "ops", "files", "diff", "logs", "artifacts", "subagents"]) {
+      $(`tab-${tab}`)?.classList.toggle("hidden", tab !== name);
     }
     if (name === "terminal") setTimeout(() => initPtyTerminal(false), 30);
     if (name === "docker") loadDockerContainers();
@@ -2894,6 +3070,8 @@
       { label: "Open Git Diff", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("diff"); } },
       { label: "Open Live Logs", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("logs"); } },
       { label: "Open Artifacts", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("artifacts"); } },
+      { label: "Spawn Parallel Subagent", cat: "Subagents", run: () => openSubagentSpawnModal() },
+      { label: "Fan-out Subagent Batch", cat: "Subagents", run: () => openOrchBatchPop() },
       { label: "Open Settings, Security & Cloud", cat: "Settings", run: () => openSecurityModal() },
     ];
     for (const w of state.workspaces) {
@@ -2924,11 +3102,25 @@
   function openPalette() { $("cmd-palette").classList.remove("hidden"); $("palette-input").value = ""; renderPalette(""); $("palette-input").focus(); }
   function closePalette() { $("cmd-palette").classList.add("hidden"); }
 
-  // ------------------------------------------------------------------ Parallel Subagents & Orchestrator
-  let _subagentsPollTimer = null;
+  // ------------------------------------------------------------------ Parallel Subagents & Orchestrator (AGY Online Parity)
   let _orchPollTimer = null;
+  let _orchTickTimer = null;
   let _orchRunsCache = [];
+  let _orchMaxParallel = 2;
+  let _orchActiveCount = 0;
+  let _inspectedRunId = null;
+  let _inspAbort = null;
   let _orchCollapsed = (() => { try { return localStorage.getItem("agy_orch_collapsed") === "1"; } catch { return false; } })();
+
+  function formatElapsed(createdAt, finishedAt) {
+    if (!createdAt) return "";
+    const end = finishedAt || (Date.now() / 1000);
+    const secs = Math.max(0, Math.round(end - createdAt));
+    if (secs < 60) return `${secs}s`;
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}m ${String(s).padStart(2, "0")}s`;
+  }
 
   async function loadSubagentSettings() {
     try {
@@ -2937,6 +3129,8 @@
       $("subagents-max-parallel").value = String(s.max_parallel ?? 2);
       const nativeEl = $("subagents-native");
       if (nativeEl) nativeEl.checked = Boolean(s.native_enabled);
+      _orchMaxParallel = Number(s.max_parallel ?? 2);
+      _orchActiveCount = Number(s.active ?? 0);
       const badge = $("subagents-badge");
       badge.textContent = s.enabled ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled";
       badge.className = `badge ${s.enabled ? "badge-indigo" : ""}`;
@@ -2959,14 +3153,15 @@
         const statusCls = r.status === "running" ? "badge-indigo" : r.status === "done" ? "badge-green" : "";
         const statusIcon = r.status === "running" ? "⏳" : r.status === "done" ? "✅" : r.status === "cancelled" ? "🚫" : "❌";
         const ts = new Date((r.created_at || 0) * 1000).toLocaleString();
+        const roleTag = r.role ? `<span class="orch-role-badge ${r.source === "native" ? "native" : ""}">${escapeHtml(r.role)}</span>` : "";
         const preview = (r.result || r.error || r.prompt || "").slice(0, 140);
         const cancelBtn = r.status === "running"
           ? `<button class="btn btn-ghost btn-sm" data-subagent-cancel="${escapeHtml(r.id)}">Cancel</button>` : "";
         const openBtn = r.child_conversation_id
-          ? `<button class="btn btn-ghost btn-sm" data-subagent-open="${escapeHtml(r.child_conversation_id)}">Open</button>` : "";
-        return `<div class="session-item">
-          <div class="session-item-main">
-            <div class="session-item-title">${statusIcon} ${escapeHtml(r.title || "Subagent")}</div>
+          ? `<button class="btn btn-ghost btn-sm" data-subagent-open="${escapeHtml(r.child_conversation_id)}" data-parent-cid="${escapeHtml(r.parent_conversation_id || "")}">Open</button>` : "";
+        return `<div class="session-row">
+          <div style="min-width:0; flex:1;">
+            <div>${statusIcon} ${roleTag}<strong>${escapeHtml(r.title || "Subagent")}</strong></div>
             <div class="muted tiny">${escapeHtml(preview)} · ${escapeHtml(ts)}</div>
           </div>
           <div class="inline-row" style="gap:6px;">
@@ -2980,7 +3175,7 @@
       }));
       listEl.querySelectorAll("[data-subagent-open]").forEach((b) => b.addEventListener("click", () => {
         $("security-modal").classList.add("hidden");
-        selectConversation(b.dataset.subagentOpen);
+        selectConversation(b.dataset.subagentOpen, null, b.dataset.parentCid || null);
       }));
     } catch (e) {
       listEl.innerHTML = `<p class="muted small">Failed to load runs: ${escapeHtml(e.message)}</p>`;
@@ -3000,6 +3195,8 @@
       if (nativeEl) body.native_enabled = nativeEl.checked;
       const res = await api("/api/subagents/settings", { method: "PUT", body: JSON.stringify(body) });
       statusEl.textContent = "Saved ✓";
+      _orchMaxParallel = Number(res.max_parallel ?? 2);
+      _orchActiveCount = Number(res.active ?? 0);
       $("subagents-badge").textContent = res.enabled ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled";
       $("subagents-badge").className = `badge ${res.enabled ? "badge-indigo" : ""}`;
       state.subagentsEnabled = Boolean(res.enabled);
@@ -3013,16 +3210,12 @@
     }
   }
 
-  function stopSubagentsPoll() { if (_subagentsPollTimer) { clearInterval(_subagentsPollTimer); _subagentsPollTimer = null; } }
-
   // ------------------------------------------------------- Orchestrator task board (in-chat)
   const ORCH_STATUS_ICON = { running: "⏳", done: "✅", error: "❌", cancelled: "🚫", superseded: "↩️" };
 
   function orchVisibleRuns(runs) {
-    // Checklist semantics: active runs always shown; settled runs capped so the
-    // board stays a live checklist rather than a history log.
     const active = runs.filter((r) => r.status === "running");
-    const settled = runs.filter((r) => r.status !== "running").slice(0, 8);
+    const settled = runs.filter((r) => r.status !== "running").slice(0, 10);
     const seen = new Set();
     const out = [];
     for (const r of [...active, ...settled]) { if (!seen.has(r.id)) { seen.add(r.id); out.push(r); } }
@@ -3032,14 +3225,52 @@
   async function refreshOrchBoard() {
     const board = $("orch-board");
     if (!board) return;
-    if (!state.subagentsEnabled || !state.activeConvId) { board.classList.add("hidden"); stopOrchPoll(); return; }
+    const cid = state.activeConvId;
+    if (!cid) { board.classList.add("hidden"); stopOrchPoll(); stopOrchTick(); return; }
     try {
-      const { runs } = await api(`/api/subagents?parent=${encodeURIComponent(state.activeConvId)}`);
+      const { runs } = await api(`/api/subagents?parent=${encodeURIComponent(cid)}`);
+      if (state.activeConvId !== cid) return; // stale response guard
       _orchRunsCache = runs || [];
+      if (!_orchRunsCache.length && !state.subagentsEnabled) {
+        board.classList.add("hidden");
+        stopOrchPoll();
+        stopOrchTick();
+        return;
+      }
       renderOrchBoard();
       const anyRunning = _orchRunsCache.some((r) => r.status === "running");
-      if (anyRunning) startOrchPoll(); else stopOrchPoll();
+      if (anyRunning) { startOrchPoll(); startOrchTick(); } else { stopOrchPoll(); stopOrchTick(); }
+      if (_inspectedRunId) {
+        const cur = _orchRunsCache.find((r) => r.id === _inspectedRunId);
+        if (cur) updateInspectorHeader(cur);
+      }
     } catch { /* board stays as-is on transient errors */ }
+  }
+
+  function buildOrchRunHtml(r) {
+    const icon = ORCH_STATUS_ICON[r.status] || "•";
+    const ts = r.created_at ? new Date(r.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    const durStr = formatElapsed(r.created_at, r.finished_at);
+    const durAttr = r.status === "running" && r.created_at ? ` data-elapsed-start="${r.created_at}"` : "";
+    const roleTag = r.role ? `<span class="orch-role-badge ${r.source === "native" ? "native" : ""}">${escapeHtml(r.role)}</span>` : "";
+    const stage = r.status === "running" ? (r.stage || "working…") : (r.status === "error" ? (r.error || "failed").slice(0, 160) : (r.result || "").slice(0, 160));
+    const stageCls = r.status === "error" ? "orch-run-stage err" : "orch-run-stage";
+    const actions = [];
+    actions.push(`<button class="btn btn-ghost btn-xs" data-orch-inspect="${escapeHtml(r.id)}" title="Inspect live in drawer">🔍</button>`);
+    if (r.child_conversation_id) actions.push(`<button class="btn btn-ghost btn-xs" data-orch-open="${escapeHtml(r.child_conversation_id)}" title="Open full transcript">↗</button>`);
+    if (r.status === "done" && r.result) actions.push(`<button class="btn btn-ghost btn-xs" data-orch-synth="${escapeHtml(r.id)}" title="Insert result into parent chat">↙</button>`);
+    if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-steer="${escapeHtml(r.id)}" title="Steer worker">💬</button>`);
+    if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-cancel="${escapeHtml(r.id)}" title="Cancel run">✕</button>`);
+    if (r.status === "error" || r.status === "cancelled") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-retry="${escapeHtml(r.id)}" title="Retry with same prompt">↻</button>`);
+    return `<div class="orch-run" data-orch-run="${escapeHtml(r.id)}">
+      <span class="orch-check ${escapeHtml(r.status)}">${r.status === "done" ? "✓" : r.status === "running" ? "" : icon}</span>
+      <div class="orch-run-main">
+        <div class="orch-run-title" data-orch-inspect="${escapeHtml(r.id)}" title="${escapeHtml(r.prompt || "")}">${roleTag}${escapeHtml(r.title || "Subagent")}</div>
+        <div class="${stageCls}" title="${escapeHtml(stage)}">${escapeHtml(stage)}</div>
+        <div class="orch-run-meta">${escapeHtml(ts)}${durStr ? ` · <span class="orch-elapsed"${durAttr}>${escapeHtml(durStr)}</span>` : ""}${r.tokens ? ` · ${Number(r.tokens).toLocaleString()} tok` : ""}${r.model ? ` · ${escapeHtml(r.model)}` : ""}</div>
+      </div>
+      <div class="orch-run-actions">${actions.join("")}</div>
+    </div>`;
   }
 
   function renderOrchBoard() {
@@ -3059,6 +3290,11 @@
     if (running) parts.push(`${running} running`);
     if (failed) parts.push(`${failed} failed`);
     $("orch-stats").textContent = parts.join(" · ");
+    const slotsEl = $("orch-slots");
+    if (slotsEl) {
+      slotsEl.textContent = `${running}/${_orchMaxParallel} slots`;
+      slotsEl.classList.toggle("hidden", !state.subagentsEnabled);
+    }
     $("orch-pulse").className = `pulse-dot ${running ? "" : "subtle"}`;
     $("orch-title").textContent = running ? "⚡ Subagents working…" : "⚡ Subagents";
 
@@ -3066,43 +3302,35 @@
     const pct = total ? Math.round((100 * settledCount) / total) : 0;
     const progressHtml = total > 1 ? `<div class="orch-progress"><div class="orch-progress-fill" style="width:${pct}%"></div></div>` : "";
 
-    body.innerHTML = progressHtml + runs.map((r) => {
-      const icon = ORCH_STATUS_ICON[r.status] || "•";
-      const ts = r.created_at ? new Date(r.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-      const dur = r.finished_at && r.created_at ? ` · ${Math.max(1, Math.round(r.finished_at - r.created_at))}s` : "";
-      const stage = r.status === "running" ? (r.stage || "starting…") : (r.status === "error" ? (r.error || "failed").slice(0, 160) : (r.result || "").slice(0, 160));
-      const stageCls = r.status === "error" ? "orch-run-stage err" : "orch-run-stage";
-      const actions = [];
-      if (r.child_conversation_id) actions.push(`<button class="btn btn-ghost btn-xs" data-orch-open="${escapeHtml(r.child_conversation_id)}" title="Open worker transcript">↗</button>`);
-      if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-steer="${escapeHtml(r.id)}" title="Send a follow-up instruction">💬</button>`);
-      if (r.status === "running") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-cancel="${escapeHtml(r.id)}" title="Cancel run">✕</button>`);
-      if (r.status === "error" || r.status === "cancelled") actions.push(`<button class="btn btn-ghost btn-xs" data-orch-retry="${escapeHtml(r.id)}" title="Retry with same prompt">↻</button>`);
-      return `<div class="orch-run" data-orch-run="${escapeHtml(r.id)}">
-        <span class="orch-check ${escapeHtml(r.status)}">${r.status === "done" ? "✓" : icon}</span>
-        <div class="orch-run-main">
-          <div class="orch-run-title" data-orch-open="${escapeHtml(r.child_conversation_id || "")}" title="${escapeHtml(r.prompt || "")}">${escapeHtml(r.title || "Subagent")}</div>
-          <div class="${stageCls}" title="${escapeHtml(stage)}">${escapeHtml(stage)}</div>
-          <div class="orch-run-meta">${escapeHtml(ts)}${escapeHtml(dur)}${r.tokens ? ` · ${Number(r.tokens).toLocaleString()} tok` : ""}</div>
+    // Group runs by batch_id so parallel fan-out batches show a group header + bulk actions
+    const batches = new Map();
+    const singles = [];
+    for (const r of runs) {
+      if (r.batch_id) {
+        if (!batches.has(r.batch_id)) batches.set(r.batch_id, []);
+        batches.get(r.batch_id).push(r);
+      } else {
+        singles.push(r);
+      }
+    }
+    let html = progressHtml;
+    for (const [bid, bruns] of batches.entries()) {
+      const bRun = bruns.filter((x) => x.status === "running").length;
+      const bFail = bruns.filter((x) => x.status === "error" || x.status === "cancelled").length;
+      const bDone = bruns.filter((x) => x.status === "done").length;
+      const bActs = [];
+      if (bRun) bActs.push(`<button class="btn btn-ghost btn-xs" data-batch-cancel="${escapeHtml(bid)}">Cancel batch</button>`);
+      if (bFail) bActs.push(`<button class="btn btn-ghost btn-xs" data-batch-retry="${escapeHtml(bid)}">↻ Retry failed</button>`);
+      html += `<div class="orch-batch-group">
+        <div class="orch-batch-head">
+          <span>📦 Batch <code>${escapeHtml(bid)}</code> · ${bDone}/${bruns.length} done</span>
+          <span class="orch-batch-actions">${bActs.join("")}</span>
         </div>
-        <div class="orch-run-actions">${actions.join("")}</div>
+        ${bruns.map(buildOrchRunHtml).join("")}
       </div>`;
-    }).join("");
-
-    body.querySelectorAll("[data-orch-open]").forEach((b) => b.addEventListener("click", () => {
-      const cid = b.dataset.orchOpen;
-      if (cid) selectConversation(cid);
-    }));
-    body.querySelectorAll("[data-orch-cancel]").forEach((b) => b.addEventListener("click", async () => {
-      try { await api(`/api/subagents/${b.dataset.orchCancel}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
-      catch (e) { showToast(`Cancel failed: ${e.message}`); }
-      refreshOrchBoard();
-    }));
-    body.querySelectorAll("[data-orch-retry]").forEach((b) => b.addEventListener("click", async () => {
-      try { await api(`/api/subagents/${b.dataset.orchRetry}/retry`, { method: "POST" }); showToast("↻ Retrying subagent…"); }
-      catch (e) { showToast(`Retry failed: ${e.message}`); }
-      refreshOrchBoard();
-    }));
-    body.querySelectorAll("[data-orch-steer]").forEach((b) => b.addEventListener("click", () => openOrchSteer(b.dataset.orchSteer)));
+    }
+    html += singles.map(buildOrchRunHtml).join("");
+    body.innerHTML = html;
   }
 
   function startOrchPoll() {
@@ -3114,25 +3342,142 @@
   }
   function stopOrchPoll() { if (_orchPollTimer) { clearInterval(_orchPollTimer); _orchPollTimer = null; } }
 
-  // Coordinator -> worker steering thread (Devin-style "message child session")
-  async function openOrchSteer(rid) {
-    const run = _orchRunsCache.find((r) => r.id === rid);
-    const title = run ? run.title : "Subagent";
-    const text = window.prompt(`Message to "${title}" (delivered at its next step):`);
-    if (!text || !text.trim()) return;
+  function startOrchTick() {
+    if (_orchTickTimer) return;
+    _orchTickTimer = setInterval(() => {
+      document.querySelectorAll(".orch-elapsed[data-elapsed-start]").forEach((el) => {
+        const start = Number(el.dataset.elapsedStart || 0);
+        if (start) el.textContent = formatElapsed(start, null);
+      });
+    }, 1000);
+  }
+  function stopOrchTick() { if (_orchTickTimer) { clearInterval(_orchTickTimer); _orchTickTimer = null; } }
+
+  // Subagent Live Inspector Drawer (inspect & steer without leaving parent chat)
+  function stopSubagentInspectorStream() {
+    if (_inspAbort) { try { _inspAbort.abort(); } catch {} _inspAbort = null; }
+  }
+
+  function updateInspectorHeader(run) {
+    if (!run) return;
+    $("sub-insp-title").textContent = run.title || "Subagent";
+    const stEl = $("sub-insp-status");
+    stEl.textContent = run.status || "idle";
+    stEl.className = `badge ${run.status === "running" ? "badge-indigo" : run.status === "done" ? "badge-green" : ""}`;
+    const metaParts = [];
+    if (run.role) metaParts.push(`role: ${run.role}`);
+    if (run.model) metaParts.push(`model: ${run.model}`);
+    if (run.workspace) metaParts.push(`ws: ${run.workspace}`);
+    if (run.tokens) metaParts.push(`${Number(run.tokens).toLocaleString()} tok`);
+    const elap = formatElapsed(run.created_at, run.finished_at);
+    if (elap) metaParts.push(elap);
+    $("sub-insp-meta").textContent = metaParts.join(" · ") || (run.stage || "");
+    $("btn-sub-insp-open")?.classList.toggle("hidden", !run.child_conversation_id);
+    $("btn-sub-insp-synth")?.classList.toggle("hidden", !(run.status === "done" && run.result));
+    $("btn-sub-insp-retry")?.classList.toggle("hidden", !(run.status === "error" || run.status === "cancelled"));
+    $("btn-sub-insp-cancel")?.classList.toggle("hidden", run.status !== "running");
+    $("sub-insp-steer-form")?.classList.toggle("hidden", run.status !== "running");
+  }
+
+  function renderInspectorThread(messages) {
+    const th = $("sub-insp-thread");
+    if (!th) return;
+    if (!messages || !messages.length) { th.classList.add("hidden"); th.innerHTML = ""; return; }
+    th.classList.remove("hidden");
+    th.innerHTML = messages.map((m) => `<div class="orch-msg"><b>${escapeHtml(m.role || "coordinator")}:</b> ${escapeHtml(m.text || "")}</div>`).join("");
+  }
+
+  async function inspectSubagentRun(rid, focusSteer = false) {
+    stopSubagentInspectorStream();
+    _inspectedRunId = rid;
+    $("tools-drawer")?.classList.remove("hidden");
+    selectDrawerTab("subagents");
+    const bodyEl = $("sub-insp-body");
+    if (bodyEl) bodyEl.innerHTML = `<p class="muted small">Loading subagent…</p>`;
     try {
-      await api(`/api/subagents/${rid}/steer`, { method: "POST", body: JSON.stringify({ text: text.trim() }) });
-      showToast("💬 Instruction sent to worker");
-    } catch (e) { showToast(`Steer failed: ${e.message}`); }
-    refreshOrchBoard();
+      const data = await api(`/api/subagents/${encodeURIComponent(rid)}`);
+      const run = data.run;
+      updateInspectorHeader(run);
+      renderInspectorThread(data.messages || []);
+      if (focusSteer && run.status === "running") $("sub-insp-steer-input")?.focus();
+      if (run.status === "running" && run.child_conversation_id) {
+        await attachSubagentInspectorStream(run);
+      } else {
+        const content = run.result || run.error || run.prompt || "(no output yet)";
+        if (bodyEl) bodyEl.innerHTML = renderMarkdown(content, false);
+      }
+    } catch (e) {
+      if (bodyEl) bodyEl.innerHTML = `<p class="muted small">Failed to inspect: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function attachSubagentInspectorStream(run) {
+    const bodyEl = $("sub-insp-body");
+    if (!bodyEl || !run.child_conversation_id) return;
+    const ac = new AbortController();
+    _inspAbort = ac;
+    let accText = "";
+    let accTools = [];
+    const renderLive = () => {
+      if (_inspAbort !== ac) return;
+      const toolHtml = accTools.length
+        ? `<div class="muted tiny" style="margin-bottom:6px;">Tools: ${accTools.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ")}</div>`
+        : "";
+      bodyEl.innerHTML = toolHtml + renderMarkdown(accText || "_Waiting for subagent output…_", true);
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    };
+    renderLive();
+    try {
+      const res = await fetch(`/api/conversations/${encodeURIComponent(run.child_conversation_id)}/stream`, { credentials: "same-origin", signal: ac.signal });
+      if (!res.ok || !res.body) return;
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let ev = "message", ds = "";
+          for (const ln of frame.split("\n")) {
+            if (ln.startsWith("event:")) ev = ln.slice(6).trim();
+            else if (ln.startsWith("data:")) ds += ln.slice(5).trim();
+          }
+          if (!ds) continue;
+          let p; try { p = JSON.parse(ds); } catch { continue; }
+          if (ev === "text" && p.delta) { accText += p.delta; renderLive(); }
+          else if (ev === "tool_call" && p.name) { accTools.push(p.name); renderLive(); }
+          else if (ev === "done" || ev === "error" || ev === "cancelled") {
+            refreshOrchBoard();
+            return;
+          }
+        }
+      }
+    } catch (e) {
+      if (e.name !== "AbortError") { /* ignore transient disconnect */ }
+    }
+  }
+
+  // Coordinator -> worker steering (opens inline Inspector form instead of window.prompt)
+  async function openOrchSteer(rid) {
+    await inspectSubagentRun(rid, true);
   }
 
   // Fan-out batch composer (checklist builder)
-  function orchBatchRow(title = "", prompt = "") {
+  function orchBatchRow(title = "", prompt = "", role = "researcher") {
     const row = document.createElement("div");
     row.className = "orch-batch-row";
     row.innerHTML = `
-      <input class="input-text orch-row-title" placeholder="Task title" value="${escapeHtml(title)}" style="max-width:130px;" />
+      <select class="input-select orch-row-role" style="max-width:105px;">
+        <option value="researcher" ${role === "researcher" ? "selected" : ""}>Researcher</option>
+        <option value="implementer" ${role === "implementer" ? "selected" : ""}>Implementer</option>
+        <option value="reviewer" ${role === "reviewer" ? "selected" : ""}>Reviewer</option>
+        <option value="worker" ${role === "worker" ? "selected" : ""}>Worker</option>
+      </select>
+      <input class="input-text orch-row-title" placeholder="Task title" value="${escapeHtml(title)}" style="max-width:120px;" />
       <input class="input-text orch-row-prompt" placeholder="Scoped prompt for this worker…" value="${escapeHtml(prompt)}" />
       <button type="button" class="btn btn-ghost btn-xs orch-row-del" title="Remove task">✕</button>`;
     row.querySelector(".orch-row-del").addEventListener("click", () => row.remove());
@@ -3155,7 +3500,8 @@
     document.querySelectorAll("#orch-batch-rows .orch-batch-row").forEach((row) => {
       const t = row.querySelector(".orch-row-title").value.trim();
       const p = row.querySelector(".orch-row-prompt").value.trim();
-      if (p) tasks.push({ title: t, prompt: p });
+      const role = row.querySelector(".orch-row-role")?.value || "worker";
+      if (p) tasks.push({ title: t, prompt: p, role, read_only: role === "researcher" || role === "planner" });
     });
     if (!tasks.length) { showToast("Add at least one task prompt"); return; }
     try {
@@ -3166,29 +3512,32 @@
     } catch (e) { showToast(`Batch launch failed: ${e.message}`); }
   }
 
-  async function launchSubagentFromChat() {
+  function openSubagentSpawnModal() {
     if (!state.activeConvId) { showToast("Open a conversation first"); return; }
-    const prompt = window.prompt("Subagent task (scoped prompt it will work on in parallel):");
-    if (!prompt || !prompt.trim()) return;
-    try {
-      const res = await api(`/api/conversations/${state.activeConvId}/subagents`, { method: "POST", body: JSON.stringify({ prompt: prompt.trim() }) });
-      showToast(`⚡ Subagent launched: ${res.run.title}`);
-      refreshOrchBoard();
-    } catch (e) {
-      showToast(`Subagent launch failed: ${e.message}`);
-    }
+    const modal = $("subagent-spawn-modal");
+    if (!modal) return;
+    $("sub-spawn-error").textContent = "";
+    $("sub-spawn-slots").textContent = `${_orchActiveCount}/${_orchMaxParallel} slots`;
+    modal.classList.remove("hidden");
+    $("sub-spawn-prompt")?.focus();
+  }
+
+  function launchSubagentFromChat() {
+    openSubagentSpawnModal();
   }
 
   function updateSubagentBadge() {
     const btn = $("btn-subagents-launch");
     if (btn) btn.classList.toggle("hidden", !state.subagentsEnabled);
-    if (!state.subagentsEnabled) { $("orch-board")?.classList.add("hidden"); stopOrchPoll(); }
+    if (!state.subagentsEnabled && !_orchRunsCache.length) { $("orch-board")?.classList.add("hidden"); stopOrchPoll(); stopOrchTick(); }
   }
 
   async function refreshSubagentsEnabled() {
     try {
       const s = await api("/api/subagents/settings");
       state.subagentsEnabled = Boolean(s.enabled);
+      _orchMaxParallel = Number(s.max_parallel ?? 2);
+      _orchActiveCount = Number(s.active ?? 0);
       updateSubagentBadge();
       if (state.subagentsEnabled) refreshOrchBoard();
     } catch { state.subagentsEnabled = false; }
@@ -3509,9 +3858,11 @@
       }
     }, { passive: true });
     msgBox.addEventListener("scroll", () => {
-      if (isNearBottom(msgBox, 24)) state.autoScroll = true;
-      else if (!isNearBottom(msgBox, 80)) state.autoScroll = false;
-      updateJumpButton();
+      const gap = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight;
+      if (gap <= 24) state.autoScroll = true;
+      else if (gap > 80) state.autoScroll = false;
+      const btn = $("btn-jump-bottom");
+      if (btn) btn.classList.toggle("hidden", state.autoScroll || gap <= 120);
     }, { passive: true });
     $("btn-jump-bottom").addEventListener("click", () => scrollToBottom(true));
 
@@ -3626,8 +3977,14 @@
     });
     $("btn-close-tools").addEventListener("click", () => { $("tools-drawer").classList.add("hidden"); stopLogStream(); });
     document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => selectDrawerTab(b.dataset.tab)));
+    const decodePtySeq = (s) =>
+      String(s || "").replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\t|\\r|\\n/g, (m, hx, ux) => {
+        if (hx) return String.fromCharCode(parseInt(hx, 16));
+        if (ux) return String.fromCharCode(parseInt(ux, 16));
+        return m === "\\t" ? "\t" : m === "\\r" ? "\r" : "\n";
+      });
     document.querySelectorAll(".pty-key").forEach((b) => b.addEventListener("click", () => {
-      const seq = JSON.parse(`"${b.dataset.seq}"`);
+      const seq = decodePtySeq(b.dataset.seq);
       if (state.ptyWs && state.ptyWs.readyState === WebSocket.OPEN) state.ptyWs.send(seq);
       state.ptyTerm?.focus();
     }));
@@ -3644,10 +4001,12 @@
     $("btn-artifact-dl").addEventListener("click", () => {
       if (!state.activeArtifact) return;
       const blob = new Blob([state.activeArtifact.content], { type: "text/markdown" });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = `${state.activeArtifact.title.replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
 
     // Security & Settings Modal
@@ -3678,10 +4037,126 @@
       try { localStorage.setItem("agy_orch_collapsed", _orchCollapsed ? "1" : "0"); } catch {}
       $("orch-board")?.classList.toggle("collapsed", _orchCollapsed);
     });
+    $("btn-orch-spawn")?.addEventListener("click", openSubagentSpawnModal);
     $("btn-orch-new")?.addEventListener("click", openOrchBatchPop);
     $("btn-orch-batch-close")?.addEventListener("click", () => $("orch-batch-pop")?.classList.add("hidden"));
     $("btn-orch-batch-add")?.addEventListener("click", () => orchBatchRow());
     $("btn-orch-batch-launch")?.addEventListener("click", launchOrchBatch);
+    $("btn-back-to-parent")?.addEventListener("click", () => {
+      if (_activeParentConvId) selectConversation(_activeParentConvId);
+    });
+    // Delegated click handler on #orch-body (avoids re-binding listeners on every 2.5s poll)
+    $("orch-body")?.addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("[data-orch-inspect],[data-orch-open],[data-orch-cancel],[data-orch-retry],[data-orch-steer],[data-orch-synth],[data-batch-cancel],[data-batch-retry]");
+      if (!btn) return;
+      if (btn.dataset.orchInspect) { inspectSubagentRun(btn.dataset.orchInspect); return; }
+      if (btn.dataset.orchOpen) { selectConversation(btn.dataset.orchOpen, null, state.activeConvId); return; }
+      if (btn.dataset.orchSteer) { openOrchSteer(btn.dataset.orchSteer); return; }
+      if (btn.dataset.orchCancel) {
+        try { await api(`/api/subagents/${btn.dataset.orchCancel}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
+        catch (e) { showToast(`Cancel failed: ${e.message}`); }
+        refreshOrchBoard();
+        return;
+      }
+      if (btn.dataset.orchRetry) {
+        try { await api(`/api/subagents/${btn.dataset.orchRetry}/retry`, { method: "POST" }); showToast("↻ Retrying subagent…"); }
+        catch (e) { showToast(`Retry failed: ${e.message}`); }
+        refreshOrchBoard();
+        return;
+      }
+      if (btn.dataset.orchSynth) {
+        try { await api(`/api/subagents/${btn.dataset.orchSynth}/synthesize`, { method: "POST" }); showToast("↙ Sent subagent result to parent chat"); }
+        catch (e) { showToast(`Insert failed: ${e.message}`); }
+        return;
+      }
+      if (btn.dataset.batchCancel) {
+        try { await api(`/api/subagents/batches/${btn.dataset.batchCancel}/cancel`, { method: "POST" }); showToast("Batch cancelled"); }
+        catch (e) { showToast(`Batch cancel failed: ${e.message}`); }
+        refreshOrchBoard();
+        return;
+      }
+      if (btn.dataset.batchRetry) {
+        try { await api(`/api/subagents/batches/${btn.dataset.batchRetry}/retry-failed`, { method: "POST" }); showToast("↻ Retrying failed tasks…"); }
+        catch (e) { showToast(`Batch retry failed: ${e.message}`); }
+        refreshOrchBoard();
+      }
+    });
+    // Subagent Spawn Modal wiring
+    $("btn-sub-spawn-close")?.addEventListener("click", () => $("subagent-spawn-modal")?.classList.add("hidden"));
+    $("btn-sub-spawn-cancel")?.addEventListener("click", () => $("subagent-spawn-modal")?.classList.add("hidden"));
+    $("sub-spawn-role")?.addEventListener("change", (ev) => {
+      const ro = $("sub-spawn-readonly");
+      if (ro) ro.checked = ev.target.value === "researcher" || ev.target.value === "planner";
+    });
+    $("subagent-spawn-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (!state.activeConvId) return;
+      const prompt = ($("sub-spawn-prompt")?.value || "").trim();
+      if (!prompt) return;
+      const errEl = $("sub-spawn-error");
+      if (errEl) errEl.textContent = "";
+      try {
+        const res = await api(`/api/conversations/${state.activeConvId}/subagents`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: ($("sub-spawn-title")?.value || "").trim(),
+            prompt,
+            role: $("sub-spawn-role")?.value || "worker",
+            model: ($("sub-spawn-model")?.value || "").trim(),
+            workspace: ($("sub-spawn-workspace")?.value || "").trim(),
+            read_only: Boolean($("sub-spawn-readonly")?.checked),
+            notify_parent: Boolean($("sub-spawn-notify")?.checked),
+          }),
+        });
+        $("subagent-spawn-modal")?.classList.add("hidden");
+        $("sub-spawn-title").value = "";
+        $("sub-spawn-prompt").value = "";
+        showToast(`⚡ Subagent launched: ${res.run.title}`);
+        refreshOrchBoard();
+        inspectSubagentRun(res.run.id);
+      } catch (e) {
+        if (errEl) errEl.textContent = e.message;
+        else showToast(`Subagent launch failed: ${e.message}`);
+      }
+    });
+    // Subagent Inspector drawer actions
+    $("btn-sub-insp-open")?.addEventListener("click", () => {
+      const r = _orchRunsCache.find((x) => x.id === _inspectedRunId);
+      if (r?.child_conversation_id) selectConversation(r.child_conversation_id, null, state.activeConvId);
+    });
+    $("btn-sub-insp-synth")?.addEventListener("click", async () => {
+      if (!_inspectedRunId) return;
+      try { await api(`/api/subagents/${_inspectedRunId}/synthesize`, { method: "POST" }); showToast("↙ Inserted result into parent chat"); }
+      catch (e) { showToast(`Insert failed: ${e.message}`); }
+    });
+    $("btn-sub-insp-retry")?.addEventListener("click", async () => {
+      if (!_inspectedRunId) return;
+      try {
+        const res = await api(`/api/subagents/${_inspectedRunId}/retry`, { method: "POST" });
+        showToast("↻ Retrying subagent…");
+        refreshOrchBoard();
+        if (res?.run?.id) inspectSubagentRun(res.run.id);
+      } catch (e) { showToast(`Retry failed: ${e.message}`); }
+    });
+    $("btn-sub-insp-cancel")?.addEventListener("click", async () => {
+      if (!_inspectedRunId) return;
+      try { await api(`/api/subagents/${_inspectedRunId}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
+      catch (e) { showToast(`Cancel failed: ${e.message}`); }
+      refreshOrchBoard();
+    });
+    $("sub-insp-steer-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (!_inspectedRunId) return;
+      const inp = $("sub-insp-steer-input");
+      const text = (inp?.value || "").trim();
+      if (!text) return;
+      try {
+        const res = await api(`/api/subagents/${_inspectedRunId}/steer`, { method: "POST", body: JSON.stringify({ text }) });
+        inp.value = "";
+        renderInspectorThread(res.messages || []);
+        showToast("💬 Steering instruction sent");
+      } catch (e) { showToast(`Steer failed: ${e.message}`); }
+    });
     $("btn-mcp-scan")?.addEventListener("click", () => loadMcpSettings(true));
     $("btn-mcp-add-toggle")?.addEventListener("click", () => $("mcp-add-panel")?.classList.toggle("hidden"));
     $("btn-mcp-add-close")?.addEventListener("click", () => $("mcp-add-panel")?.classList.add("hidden"));
@@ -4011,16 +4486,24 @@
     // Check LLM status non-blocking in the background — but never WHILE a turn
     // is streaming: the poll can trigger a provider probe that competes with
     // the live token stream and slows generation.
+    const myEpoch = _sessionEpoch;
     refreshStatus();
-    setInterval(() => { if (!state.streaming) refreshStatus(); }, 25000);
+    if (_statusPollTimer) clearInterval(_statusPollTimer);
+    _statusPollTimer = setInterval(() => {
+      if (_sessionEpoch !== myEpoch) return;
+      if (!state.streaming) refreshStatus();
+    }, 25000);
 
     // Cross-device live turn sync (auto-attach if another device starts a turn)
-    setInterval(() => {
+    if (_syncPollTimer) clearInterval(_syncPollTimer);
+    _syncPollTimer = setInterval(() => {
+      if (_sessionEpoch !== myEpoch) return;
       if (document.visibilityState !== "visible" || state.streaming || !state.activeConvId) return;
       api(`/api/conversations/${state.activeConvId}/approvals`).then((d) => {
-        if (d && d.running && !state.streaming) reconnectLiveTurn(state.activeConvId);
+        if (_sessionEpoch === myEpoch && d && d.running && !state.streaming) reconnectLiveTurn(state.activeConvId);
       }).catch(() => {});
     }, 6000);
+    window.addEventListener("beforeunload", teardownApp, { once: true });
   }
 
   async function init() {

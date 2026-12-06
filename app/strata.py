@@ -180,12 +180,19 @@ async def send_wol(cfg: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-async def get_full_status(cfg: dict[str, Any]) -> dict[str, Any]:
+async def get_full_status(cfg: dict[str, Any], *, skip_proxy_probes: bool = False) -> dict[str, Any]:
     base = strata_base_url(cfg)
-    code, st, raw = await http_json(f"{base}/v1/status", api_key=cfg["strata"]["api_key"], timeout=3.0)
     lms2_url = cfg["proxy"]["lms2_proxy_url"]
     lms_url = cfg["proxy"]["lms_proxy_url"]
-    lms2_ok, lms_ok = await asyncio.gather(tcp_reachable(lms2_url), tcp_reachable(lms_url))
+    if skip_proxy_probes:
+        code, st, raw = await http_json(f"{base}/v1/status", api_key=cfg["strata"]["api_key"], timeout=3.0)
+        lms2_ok, lms_ok = False, False
+    else:
+        (code, st, raw), lms2_ok, lms_ok = await asyncio.gather(
+            http_json(f"{base}/v1/status", api_key=cfg["strata"]["api_key"], timeout=3.0),
+            tcp_reachable(lms2_url),
+            tcp_reachable(lms_url),
+        )
 
     gpu = ((st or {}).get("machine") or {}).get("gpu") if isinstance(st, dict) else None
     return {
@@ -239,8 +246,11 @@ async def get_live_context(cfg: dict[str, Any]) -> dict[str, Any]:
         "completion_tokens": None,
     }
 
-    code, status, _ = await http_json(f"{base}/v1/status", api_key=key, timeout=3.0)
-    if code == 200 and isinstance(status, dict):
+    (code_st, status, _), (code_sl, slots, _) = await asyncio.gather(
+        http_json(f"{base}/v1/status", api_key=key, timeout=3.0),
+        http_json(f"{base}/slots", api_key=key, timeout=3.0),
+    )
+    if code_st == 200 and isinstance(status, dict):
         out["context_native"] = ((status.get("context") or {}).get("native")
                                  or status.get("cache_max_tokens"))
         timings = status.get("last_timings") if isinstance(status.get("last_timings"), dict) else {}
@@ -248,8 +258,7 @@ async def get_live_context(cfg: dict[str, Any]) -> dict[str, Any]:
         out["prompt_n"] = timings.get("prompt_n")
         out["completion_tokens"] = timings.get("predicted_n")
 
-    code, slots, _ = await http_json(f"{base}/slots", api_key=key, timeout=3.0)
-    if code == 200 and isinstance(slots, list) and slots:
+    if code_sl == 200 and isinstance(slots, list) and slots:
         slot = slots[0] if isinstance(slots[0], dict) else {}
         n_prompt = slot.get("n_prompt_tokens")
         if isinstance(n_prompt, (int, float)) and n_prompt > 0:

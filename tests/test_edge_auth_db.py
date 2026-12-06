@@ -122,7 +122,7 @@ def test_totp_helpers():
     assert auth.verify_totp_code(secret, "") is False
     code = auth._totp_at(secret, int(time.time() // 30))
     assert auth.verify_totp_code(secret, f"{code[:3]} {code[3:]}") is True
-    assert auth.verify_totp_code(secret, "000000" if code != "000000" else "111111", window=0) in (False, True)
+    assert auth.verify_totp_code(secret, "000000" if code != "000000" else "111111", window=0) is False
     db.set_setting("totp_secret", secret)
     assert auth.get_totp_secret() == secret
     assert "issuer=Antigravity%20Local" in auth.build_totp_uri("me", secret)

@@ -243,7 +243,7 @@ def load_config() -> dict[str, Any]:
 
     # Inside Docker, rewrite 127.0.0.1 proxy URLs to host.docker.internal
     if os.environ.get("IN_DOCKER", "0") == "1":
-        for key in ("lms2_proxy_url", "lms_proxy_url"):
+        for key in ("lms2_proxy_url", "lms_proxy_url", "direct_url"):
             cfg["proxy"][key] = _rewrite_loopback_for_docker(cfg["proxy"].get(key, ""))
 
     # Explicit environment variable overrides (portable + legacy Strata env vars)
@@ -276,7 +276,10 @@ def load_config() -> dict[str, Any]:
     if os.environ.get("STRATA_HOST"):
         cfg["desktop"]["host"] = os.environ["STRATA_HOST"]
     if os.environ.get("STRATA_PORT"):
-        cfg["desktop"]["port"] = int(os.environ["STRATA_PORT"])
+        try:
+            cfg["desktop"]["port"] = int(os.environ["STRATA_PORT"])
+        except ValueError:
+            pass
     if os.environ.get("STRATA_MAC"):
         cfg["desktop"]["mac"] = os.environ["STRATA_MAC"]
     api_key = os.environ.get("STRATA_API_KEY") or os.environ.get("UPSTREAM_API_KEY")
@@ -336,7 +339,7 @@ def load_config() -> dict[str, Any]:
             if saved.get("lms_proxy_url"):
                 cfg["proxy"]["lms_proxy_url"] = _rewrite_loopback_for_docker(str(saved["lms_proxy_url"]).strip())
             if ptype == "strata":
-                if saved.get("api_key"):
+                if "api_key" in saved and saved["api_key"] is not None:
                     cfg["strata"]["api_key"] = str(saved["api_key"])
                 cfg["proxy"]["direct_url"] = f"http://{cfg['desktop']['host']}:{cfg['desktop']['port']}/v1"
     except Exception:

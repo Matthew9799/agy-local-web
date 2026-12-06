@@ -40,9 +40,14 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
     },
   };
 
+  const swPath = path.resolve("app/static/sw.js");
+  const swSrc = fs.readFileSync(swPath, "utf-8");
+  const cacheMatch = swSrc.match(/const\s+CACHE\s*=\s*"([^"]+)"/);
+  const activeCache = cacheMatch ? cacheMatch[1] : "agy-local-v34";
+
   globalThis.caches = {
     open: async () => fakeCache,
-    keys: async () => ["agy-local-v29", "agy-local-v30"],
+    keys: async () => ["agy-local-v29", activeCache],
     delete: async (k) => {
       deletedKeys.push(k);
       return true;
@@ -62,8 +67,7 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
     };
   };
 
-  const swPath = path.resolve("app/static/sw.js");
-  vm.runInThisContext(fs.readFileSync(swPath, "utf-8"), { filename: swPath });
+  vm.runInThisContext(swSrc, { filename: swPath });
 
   // install
   let p;

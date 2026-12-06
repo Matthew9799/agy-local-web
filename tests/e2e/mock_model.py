@@ -123,10 +123,6 @@ class MockAgent:
 
     # -- SDK surface -------------------------------------------------------
     async def __aenter__(self) -> "MockAgent":
-        try:
-            Path("/tmp/agy_mock_agent.log").open("a").write("aenter\n")
-        except Exception:
-            pass
         self.is_started = True
         return self
 
@@ -134,10 +130,6 @@ class MockAgent:
         self.is_started = False
 
     async def chat(self, prompt: str) -> MockResponse:
-        try:
-            Path("/tmp/agy_mock_agent.log").open("a").write(f"chat:{prompt[:60]}\n")
-        except Exception:
-            pass
         self.prompts.append(prompt)
         self._active_cancelled = False
         idx = self._call_idx

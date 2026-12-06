@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import fcntl
+import hmac
 import io
 import json
 import os
 import pty
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -139,14 +141,23 @@ async def _idle_unload_loop() -> None:
             pass
 
 
+_LLM_PROXY_CLIENT: httpx.AsyncClient | None = None
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global _IDLE_TASK, _SCHED_TASK
+    global _IDLE_TASK, _SCHED_TASK, _LLM_PROXY_CLIENT
     db.init_db()
+    db.recover_orphaned_state()
     auth.ensure_initial_credentials()
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     if db.get_setting("idle_unload_minutes") is None:
         db.set_setting("idle_unload_minutes", 30)
+    _LLM_PROXY_CLIENT = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0),
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+    )
     _IDLE_TASK = asyncio.create_task(_idle_unload_loop())
     _SCHED_TASK = asyncio.create_task(_schedule_loop())
     try:
@@ -160,9 +171,15 @@ async def lifespan(_: FastAPI):
                 except asyncio.CancelledError:
                     pass
         await manager.close_all()
+        if _LLM_PROXY_CLIENT is not None:
+            try:
+                await _LLM_PROXY_CLIENT.aclose()
+            except Exception:
+                pass
+            _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.7", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.8", lifespan=lifespan)
 
 
 class SSESafeGZipMiddleware:
@@ -187,18 +204,47 @@ class SSESafeGZipMiddleware:
         await self.gzip(scope, receive, send)
 
 
+class StaticCacheHeadersMiddleware:
+    """Pure-ASGI cache header injector for /static/ assets (zero SSE overhead)."""
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if not path.startswith("/static/"):
+            await self.app(scope, receive, send)
+            return
+        qs = (scope.get("query_string") or b"").decode("latin-1", errors="ignore")
+        if path.startswith("/static/vendor/"):
+            cc_val = b"public, max-age=31536000, immutable"
+        elif "v=" in qs:
+            cc_val = b"public, max-age=604800"
+        else:
+            cc_val = None
+
+        if not cc_val:
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_cc(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = [
+                    (k, v) for (k, v) in message.get("headers", [])
+                    if k.lower() != b"cache-control"
+                ]
+                headers.append((b"cache-control", cc_val))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_cc)
+
+
 app.add_middleware(SSESafeGZipMiddleware, minimum_size=1024)
-
-
-@app.middleware("http")
-async def cache_headers_middleware(request: Request, call_next):
-    response = await call_next(request)
-    path = request.url.path
-    if path.startswith("/static/vendor/"):
-        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-    elif path.startswith("/static/") and "v=" in str(request.url.query):
-        response.headers["Cache-Control"] = "public, max-age=604800"
-    return response
+app.add_middleware(StaticCacheHeadersMiddleware)
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -247,6 +293,11 @@ class ChatRequest(BaseModel):
 class SubagentRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=64_000)
     title: str = Field(default="", max_length=120)
+    role: str = Field(default="", max_length=60)
+    model: str = Field(default="", max_length=120)
+    workspace: str = Field(default="", max_length=300)
+    read_only: bool = False
+    notify_parent: bool = False
 
 
 class SubagentSettingsRequest(BaseModel):
@@ -258,6 +309,10 @@ class SubagentSettingsRequest(BaseModel):
 class SubagentTask(BaseModel):
     title: str = Field(default="", max_length=120)
     prompt: str = Field(..., min_length=1, max_length=16_000)
+    role: str = Field(default="", max_length=60)
+    model: str = Field(default="", max_length=120)
+    workspace: str = Field(default="", max_length=300)
+    read_only: bool = False
 
 
 class SubagentBatchRequest(BaseModel):
@@ -451,7 +506,7 @@ async def service_worker():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "service": "agy-local-web", "version": "4.0.0", "active_turns": manager.active_turns}
+    return {"ok": True, "service": "agy-local-web", "version": app.version, "active_turns": manager.active_turns}
 
 
 # ------------------------------------------------------------------ Auth
@@ -645,10 +700,11 @@ async def totp_disable(body: TotpDisableRequest, sess: dict[str, Any] = Depends(
 @app.api_route("/internal/llm/{token}/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def internal_llm_proxy(token: str, path: str, request: Request):
     client_host = request.client.host if request.client else ""
-    if token != providers.INTERNAL_PROXY_TOKEN or client_host not in ("127.0.0.1", "::1", "localhost"):
+    if not hmac.compare_digest(token, providers.INTERNAL_PROXY_TOKEN) or client_host not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(status_code=403, detail="Forbidden")
 
-    cfg = load_config()
+    from . import config as _cfg_mod
+    cfg = load_config_cached() if load_config is _cfg_mod.load_config else load_config()
     up = providers.get_provider_upstream(cfg)
     upstream_base = up["base_url"].rstrip("/")
     if not upstream_base:
@@ -669,12 +725,20 @@ async def internal_llm_proxy(token: str, path: str, request: Request):
             fwd_headers[str(ek)] = str(ev)
 
     body_bytes = await request.body()
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0), follow_redirects=True)
+    shared_client = _LLM_PROXY_CLIENT if (
+        _LLM_PROXY_CLIENT is not None and type(_LLM_PROXY_CLIENT) is httpx.AsyncClient
+    ) else None
+    owns_client = shared_client is None
+    client = shared_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0),
+        follow_redirects=True,
+    )
     req = client.build_request(request.method, target_url, headers=fwd_headers, content=body_bytes)
     try:
         resp = await client.send(req, stream=True)
     except Exception as e:
-        await client.aclose()
+        if owns_client:
+            await client.aclose()
         raise HTTPException(status_code=502, detail=f"Upstream LLM request failed: {e}")
 
     resp_headers = {}
@@ -688,7 +752,8 @@ async def internal_llm_proxy(token: str, path: str, request: Request):
                 yield chunk
         finally:
             await resp.aclose()
-            await client.aclose()
+            if owns_client:
+                await client.aclose()
 
     return StreamingResponse(_stream_body(), status_code=resp.status_code, headers=resp_headers)
 
@@ -700,7 +765,8 @@ async def get_status(fresh: bool = False, _: dict[str, Any] = Depends(auth.requi
     if isinstance(cached, dict):
         st = dict(cached)
     else:
-        cfg = load_config_cached()
+        from . import config as _cfg_mod
+        cfg = load_config_cached() if load_config is _cfg_mod.load_config else load_config()
         st = await providers.get_unified_status(cfg)
         cache.cache_set("status", dict(st), ttl_seconds=4.0)
     st["idle_unload_minutes"] = int(db.get_setting("idle_unload_minutes", 30) or 0)
@@ -728,7 +794,14 @@ async def load_strata(_: dict[str, Any] = Depends(auth.require_session)):
 
 @app.post("/api/strata/unload")
 async def unload_strata(_: dict[str, Any] = Depends(auth.require_session)):
-    return await strata.unload_model(load_config())
+    from . import config as _cfg_mod
+    cfg = load_config_cached() if load_config is _cfg_mod.load_config else load_config()
+    res = await strata.unload_model(cfg)
+    strata._probe_clear(cfg)
+    cache.cache_delete("status")
+    cache.cache_delete("strata_live_ctx|")
+    cache.cache_delete("prov_status:")
+    return res
 
 
 def _build_connection_view(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -1163,6 +1236,7 @@ async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(
     raw = await file.read(8_000_000)  # 8 MB cap (supports screenshots & photos)
     safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", file.filename or "upload.txt").strip("_") or "upload.txt"
     stored_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     dest = UPLOAD_DIR / stored_name
     dest.write_bytes(raw)
     ctype = (file.content_type or "").lower()
@@ -1181,14 +1255,20 @@ async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(
     }
 
 
+_ACTIVE_UPLOAD_EXTS = {".html", ".htm", ".svg", ".js", ".mjs", ".xml", ".xhtml"}
+
+
 @app.get("/api/uploads/{fname}")
 async def serve_upload(fname: str, _: dict[str, Any] = Depends(auth.require_session)):
     if "/" in fname or "\\" in fname or ".." in fname:
         raise HTTPException(status_code=400, detail="Invalid filename")
-    p = UPLOAD_DIR / fname
-    if not p.is_file():
+    p = (UPLOAD_DIR / fname).resolve()
+    if not str(p).startswith(str(UPLOAD_DIR.resolve())) or not p.is_file():
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(p)
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if p.suffix.lower() in _ACTIVE_UPLOAD_EXTS:
+        headers["Content-Disposition"] = f'attachment; filename="{p.name}"'
+    return FileResponse(p, headers=headers)
 
 
 # ------------------------------------------------------------------ Conversations, LiveTurn Streaming & Queue
@@ -1408,7 +1488,10 @@ async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any]
     if body.max_parallel is not None:
         db.set_setting("subagents_max_parallel", int(body.max_parallel))
     if body.native_enabled is not None:
+        prev_native = manager.native_subagents_enabled()
         db.set_setting("native_subagents_enabled", bool(body.native_enabled))
+        if bool(body.native_enabled) != prev_native:
+            await manager.close_idle_sessions()
     return {
         "ok": True,
         "enabled": manager.subagents_enabled(),
@@ -1420,9 +1503,7 @@ async def put_subagent_settings(body: SubagentSettingsRequest, _: dict[str, Any]
 
 @app.get("/api/subagents")
 async def list_subagent_runs(parent: str = "", batch: str = "", _: dict[str, Any] = Depends(auth.require_session)):
-    if batch:
-        return {"runs": db.subagent_runs_list(batch_id=batch, limit=200)}
-    return {"runs": db.subagent_runs_list(parent or None)}
+    return {"runs": db.subagent_runs_list(parent or None, limit=200 if batch else 50, batch_id=batch)}
 
 
 @app.post("/api/conversations/{cid}/subagents")
@@ -1430,7 +1511,16 @@ async def launch_subagent(cid: str, body: SubagentRequest, _: dict[str, Any] = D
     if not db.get_conversation(cid):
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
-        run = await manager.launch_subagent(cid, body.prompt, title=body.title)
+        run = await manager.launch_subagent(
+            cid,
+            body.prompt,
+            title=body.title,
+            role=body.role,
+            model=body.model,
+            workspace=body.workspace,
+            read_only=body.read_only,
+            notify_parent=body.notify_parent,
+        )
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"ok": True, "run": run}
@@ -1498,7 +1588,46 @@ async def cancel_subagent(rid: str, _: dict[str, Any] = Depends(auth.require_ses
     if run["status"] == "running":
         await manager.close_session(run.get("child_conversation_id") or "")
         db.subagent_run_update(rid, status="cancelled", error="Cancelled by user")
+        manager._maybe_notify_batch_finish(rid)
     return {"ok": True, "run": db.subagent_run_get(rid)}
+
+
+@app.post("/api/subagents/batches/{batch_id}/cancel")
+async def cancel_subagent_batch(batch_id: str, _: dict[str, Any] = Depends(auth.require_session)):
+    stats = db.subagent_batch_stats(batch_id)
+    if not stats["total"]:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    cancelled = await manager.cancel_subagent_batch(batch_id)
+    return {"ok": True, "cancelled": cancelled, "stats": db.subagent_batch_stats(batch_id)}
+
+
+@app.post("/api/subagents/batches/{batch_id}/retry-failed")
+async def retry_failed_subagent_batch(batch_id: str, _: dict[str, Any] = Depends(auth.require_session)):
+    stats = db.subagent_batch_stats(batch_id)
+    if not stats["total"]:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    try:
+        runs = await manager.retry_failed_batch(batch_id)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, "runs": runs, "stats": db.subagent_batch_stats(batch_id)}
+
+
+@app.post("/api/subagents/{rid}/synthesize")
+async def synthesize_subagent(rid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    """Queue a completed subagent's findings into its parent conversation."""
+    run = db.subagent_run_get(rid)
+    if not run:
+        raise HTTPException(status_code=404, detail="Subagent run not found")
+    parent_cid = run.get("parent_conversation_id") or ""
+    if not parent_cid or not db.get_conversation(parent_cid):
+        raise HTTPException(status_code=404, detail="Parent conversation not found")
+    body_text = (run.get("result") or run.get("error") or "").strip()
+    if not body_text:
+        raise HTTPException(status_code=409, detail="Subagent has no result yet")
+    prompt = f"[Subagent result — {run.get('title') or rid}]\n\n{body_text[:12000]}"
+    _, queued = manager.start_or_queue(parent_cid, prompt)
+    return {"ok": True, "parent_conversation_id": parent_cid, "queued": queued}
 
 
 @app.get("/api/conversations/{cid}/approvals")
@@ -1534,7 +1663,7 @@ async def terminal_ws(ws: WebSocket, cwd: str = ""):
 
     if host_exec_available():
         host_user = get_host_user()
-        inner = f"cd {json.dumps(workdir)} 2>/dev/null || cd {json.dumps(default_ws)}; exec /bin/bash -i"
+        inner = f"cd {shlex.quote(workdir)} 2>/dev/null || cd {shlex.quote(default_ws)}; exec /bin/bash -i"
         if host_user:
             pty_cmd = [
                 "nsenter", "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid",
@@ -1580,6 +1709,10 @@ async def terminal_ws(ws: WebSocket, cwd: str = ""):
             if chunk is None:
                 break
             await ws.send_text(chunk.decode("utf-8", errors="replace"))
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
     pump = asyncio.create_task(_pty_to_ws())
     try:

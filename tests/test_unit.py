@@ -59,15 +59,15 @@ def test_login_rate_limiting():
     auth.check_login_rate_limit(ip)
 
 
-def test_config_deep_merge_and_docker_loopback():
+def test_config_deep_merge_and_docker_loopback(monkeypatch):
     base = {"a": {"x": 1, "y": 2}, "b": 3}
     merged = config._deep_merge(base, {"a": {"y": 99}, "c": 4})
     assert merged == {"a": {"x": 1, "y": 99}, "b": 3, "c": 4}
 
-    assert config._rewrite_loopback_for_docker("http://localhost:8080/v1") in (
-        "http://localhost:8080/v1",
-        "http://host.docker.internal:8080/v1",
-    )
+    monkeypatch.setenv("IN_DOCKER", "0")
+    assert config._rewrite_loopback_for_docker("http://localhost:8080/v1") == "http://localhost:8080/v1"
+    monkeypatch.setenv("IN_DOCKER", "1")
+    assert config._rewrite_loopback_for_docker("http://localhost:8080/v1") == "http://host.docker.internal:8080/v1"
 
 
 def test_cache_set_get_ttl_and_prefix_delete():

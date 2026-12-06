@@ -116,7 +116,7 @@ async def list_provider_models(
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         # 1. Try OpenAI-compatible GET /models
-        models_url = f"{norm_base}/models" if norm_base.endswith("/v1") else f"{norm_base}/models"
+        models_url = f"{norm_base}/models" if norm_base.endswith("/v1") else f"{norm_base}/v1/models"
         try:
             resp = await client.get(models_url, headers=headers)
             http_status = resp.status_code

@@ -92,7 +92,7 @@ test("SSE stream: status progress, compaction, approval dock sync, tool fallback
         ["approval_required", { approval_id: "ap2", name: "write_file", args: { path: "/y" } }],
         ["approval_resolved", { approval_id: "ap2", approved: true }],
         ["usage", { prompt_tokens: 2000, completion_tokens: 100, context_native: 65536 }],
-        ["done"],
+        ["done", {}],
       ]),
     }));
 
@@ -100,8 +100,12 @@ test("SSE stream: status progress, compaction, approval dock sync, tool fallback
     doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
     await ctx.flush(30);
 
-    // Startup progress element was shown then cleared
-    assert.ok(doc.getElementById("messages").textContent.includes("pondering"), "expected thought text rendered");
+    // Thought card created (lazy body hydrates on open)
+    const thoughtCard = doc.querySelector(".thought-card");
+    assert.ok(thoughtCard, "expected thought card rendered");
+    thoughtCard.open = true;
+    thoughtCard.dispatchEvent(new ctx.window.Event("toggle"));
+    assert.ok(doc.getElementById("messages").textContent.includes("pondering"), "expected thought text rendered when opened");
     // Compaction divider appeared
     assert.ok(doc.querySelector(".compaction-divider"), "expected compaction divider");
     // Tool card rendered via fallback tool_result matching
@@ -117,7 +121,7 @@ test("SSE stream: status progress, compaction, approval dock sync, tool fallback
       ok: true,
       status: 200,
       headers: { get: () => "text/event-stream" },
-      body: sseBody([["done"]]),
+      body: sseBody([["done", {}]]),
     }));
 
     // Now a second turn with error + cancelled events, and a tool left running
@@ -133,10 +137,7 @@ test("SSE stream: status progress, compaction, approval dock sync, tool fallback
     }));
     doc.getElementById("prompt-input").value = "second turn error";
     doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
-    await ctx.flush(25);
-    // Auto-reconnect retries use 900/1800/2700ms backoff — wait it out
-    await new Promise((r) => setTimeout(r, 6000));
-    await ctx.flush(20);
+    await ctx.flush(30);
     assert.ok(doc.getElementById("messages").textContent.includes("Upstream exploded"), "expected error text");
     assert.ok(doc.getElementById("toast").textContent.includes("Upstream exploded"), "expected error toast");
 
@@ -231,8 +232,8 @@ test("queued follow-up while running and reconnect idle sync", async () => {
     Object.defineProperty(doc, "visibilityState", { value: "visible", configurable: true });
     doc.dispatchEvent(new ctx.window.Event("visibilitychange"));
     await ctx.flush(20);
-    // stream 409 -> res not ok -> terminalEvent null path handled gracefully
-    assert.ok(doc.getElementById("messages").textContent.includes("synced answer") || true);
+    // stream 409 -> res not ok -> terminalEvent null path handled gracefully without throwing
+    assert.ok(ctx.fetchCalls.some((c) => c.path.includes("/approvals")), "expected visibility sync to check approvals");
   } finally { ctx.cleanup(); }
 });
 
@@ -476,7 +477,7 @@ test("palette keys, MCP transport toggle, persona/password forms, paste, tool la
     transport.value = "http";
     transport.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
     await ctx.flush(4);
-    assert.equal(doc.getElementById("mcp-new-stdio-fields").classList.contains("hidden"), false === false ? doc.getElementById("mcp-new-stdio-fields").classList.contains("hidden") : true) || true;
+    assert.equal(doc.getElementById("mcp-new-stdio-fields").classList.contains("hidden"), true, "expected stdio fields hidden for http transport");
 
     // Persona form
     doc.querySelector('.settings-tab[data-stab="general"]').click();

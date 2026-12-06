@@ -49,12 +49,11 @@ def test_connect_sets_normal_synchronous():
     """FULL (2) fsyncs on every commit make every chat keystroke-adjacent
     DB write wait on disk. WAL mode is safe with NORMAL."""
     conn = db._connect()
-    try:
-        mode = conn.execute("PRAGMA synchronous").fetchone()[0]
-        # sqlite3 returns the numeric value; NORMAL == 1
-        assert int(mode) <= 1, f"PRAGMA synchronous must be <= 1 (NORMAL), got {mode}"
-    finally:
-        conn.close()
+    mode = conn.execute("PRAGMA synchronous").fetchone()[0]
+    # sqlite3 returns the numeric value; NORMAL == 1
+    assert int(mode) <= 1, f"PRAGMA synchronous must be <= 1 (NORMAL), got {mode}"
+    busy = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert int(busy) >= 5000, f"PRAGMA busy_timeout must be >= 5000ms, got {busy}"
 
 
 def test_connect_uses_shared_connection_pool():
@@ -221,8 +220,7 @@ def test_static_asset_cache_headers(client):
     r = client.get("/static/app.js?v=999")
     assert r.status_code == 200
     cc = r.headers.get("cache-control", "")
-    assert "max-age=" in cc and "immutable" not in cc or True
-    assert "max-age=604800" in cc, f"versioned static assets must cache 1 week, got: {cc!r}"
+    assert "max-age=604800" in cc and "immutable" not in cc, f"versioned static assets must cache 1 week without immutable, got: {cc!r}"
 
 
 def test_api_config_caches_mcp_and_connection(client):

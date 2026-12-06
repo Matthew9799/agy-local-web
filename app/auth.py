@@ -29,12 +29,22 @@ _RATE_LOCK = threading.Lock()
 _LOGIN_FAILURES: dict[str, deque[float]] = defaultdict(deque)
 
 
+def _is_trusted_proxy(host: str) -> bool:
+    return (
+        host in ("127.0.0.1", "::1", "localhost")
+        or host.startswith("172.")
+        or host.startswith("10.")
+        or host.startswith("192.168.")
+    )
+
+
 def get_client_ip(request: Request) -> str:
+    peer = request.client.host if (request.client and request.client.host) else ""
     xff = request.headers.get("x-forwarded-for", "")
-    if xff:
+    if xff and (not peer or _is_trusted_proxy(peer)):
         return xff.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
+    if peer:
+        return peer
     return "unknown"
 
 
@@ -42,9 +52,14 @@ def check_login_rate_limit(ip: str) -> None:
     now = time.monotonic()
     cutoff = now - LOGIN_WINDOW_SECONDS
     with _RATE_LOCK:
-        q = _LOGIN_FAILURES[ip]
+        q = _LOGIN_FAILURES.get(ip)
+        if not q:
+            return
         while q and q[0] < cutoff:
             q.popleft()
+        if not q:
+            _LOGIN_FAILURES.pop(ip, None)
+            return
         if len(q) >= LOGIN_MAX_FAILURES:
             retry_after = max(1, int(LOGIN_WINDOW_SECONDS - (now - q[0])))
             raise HTTPException(
@@ -56,8 +71,12 @@ def check_login_rate_limit(ip: str) -> None:
 
 def record_login_failure(ip: str) -> None:
     now = time.monotonic()
+    cutoff = now - LOGIN_WINDOW_SECONDS
     with _RATE_LOCK:
         _LOGIN_FAILURES[ip].append(now)
+        if len(_LOGIN_FAILURES) > 512:
+            for k in [k for k, dq in _LOGIN_FAILURES.items() if not dq or dq[-1] < cutoff]:
+                _LOGIN_FAILURES.pop(k, None)
 
 
 def clear_login_failures(ip: str) -> None:

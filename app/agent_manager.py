@@ -176,8 +176,9 @@ class LiveTurn:
     conversation_id: str
     prompt: str
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    subscribers: set[asyncio.Queue[tuple[str, dict[str, Any]] | None]] = field(default_factory=set)
+    subscribers: set[asyncio.Queue[tuple[int, str, dict[str, Any]] | None]] = field(default_factory=set)
     done: bool = False
+    finished_at: float | None = None
     task: asyncio.Task[None] | None = None
     running_tools: int = 0
     interrupt_for_queue: bool = False
@@ -185,13 +186,17 @@ class LiveTurn:
     approvals_log: list[dict[str, Any]] = field(default_factory=list)
 
     def emit(self, event: str, data: dict[str, Any]) -> None:
-        item = (event, data)
-        self.events.append(item)
+        seq = len(self.events)
+        self.events.append((event, data))
+        q_item = (seq, event, data)
         for q in list(self.subscribers):
-            q.put_nowait(item)
+            q.put_nowait(q_item)
 
     def finish(self) -> None:
+        if self.done:
+            return
         self.done = True
+        self.finished_at = time.monotonic()
         for q in list(self.subscribers):
             q.put_nowait(None)
 
@@ -211,6 +216,8 @@ class ActiveSession:
     review_file_edits: bool
     mcp_servers: tuple[str, ...]
     provider_sig: str = ""
+    base_url: str = ""
+    native_subagents_enabled: bool = False
     context_native: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_response: Any = None
@@ -453,6 +460,7 @@ class AgentManager:
         self._approvals: dict[str, PendingApproval] = {}
         self._turn_gen: dict[str, int] = {}
         self._global_lock = asyncio.Lock()
+        self._subagent_lock = asyncio.Lock()
         self.last_activity_ts: float = time.time()
         self.active_turns: int = 0
         # Per-conversation most-recent persistent terminal id (LRU auto-chaining)
@@ -597,6 +605,42 @@ class AgentManager:
         active_provider = up["type"]
         use_gemini = (backend == "gemini") or (active_provider == "gemini")
         provider_sig = f"{active_provider}|{up['base_url']}|{bool(up['api_key'])}|{up['model']}"
+        native_subs_flag = self.native_subagents_enabled()
+
+        # Warm-turn fast path: if a live, started session already matches all
+        # conversation/provider settings, return it immediately WITHOUT running
+        # pre-turn HTTP/TCP probes to Strata/proxies.
+        async with self._global_lock:
+            existing_warm = self._sessions.get(cid)
+            if existing_warm is not None and existing_warm.agent.is_started:
+                model_matches = (
+                    not conv["model"]
+                    or conv["model"] == "auto"
+                    or existing_warm.model == conv["model"]
+                )
+                proxy_matches = (
+                    use_gemini
+                    or active_provider != "strata"
+                    or not proxy_mode
+                    or existing_warm.proxy_mode == proxy_mode
+                    or (proxy_mode == "direct" and existing_warm.proxy_mode == "direct-auth")
+                )
+                warm_same = (
+                    existing_warm.workspace == workspace
+                    and existing_warm.backend == backend
+                    and proxy_matches
+                    and model_matches
+                    and existing_warm.persona_id == persona_id
+                    and existing_warm.lightweight == lightweight
+                    and existing_warm.allow_all_tools == allow_all_tools
+                    and existing_warm.allow_outside_reads == allow_outside_reads
+                    and existing_warm.review_file_edits == review_file_edits
+                    and existing_warm.mcp_servers == mcp_tuple
+                    and existing_warm.provider_sig == provider_sig
+                    and existing_warm.native_subagents_enabled == native_subs_flag
+                )
+                if warm_same:
+                    return existing_warm, existing_warm.base_url, existing_warm.proxy_mode, (0, 0)
 
         if use_gemini:
             api_key = get_gemini_api_key()
@@ -631,6 +675,7 @@ class AgentManager:
                 base_url = up["base_url"]
                 proxy_name = active_provider
 
+        evicted_sess: ActiveSession | None = None
         async with self._global_lock:
             existing = self._sessions.get(cid)
             if existing is not None:
@@ -646,18 +691,26 @@ class AgentManager:
                     and existing.review_file_edits == review_file_edits
                     and existing.mcp_servers == mcp_tuple
                     and existing.provider_sig == provider_sig
+                    and existing.native_subagents_enabled == native_subs_flag
                 )
                 if same and existing.agent.is_started:
                     return existing, base_url, proxy_name, (0, 0)
-                self._sessions.pop(cid, None)
-                try:
-                    await existing.agent.__aexit__(None, None, None)
-                except Exception:
-                    pass
+                evicted_sess = self._sessions.pop(cid, None)
+        if evicted_sess is not None:
+            try:
+                await evicted_sess.agent.__aexit__(None, None, None)
+            except Exception:
+                pass
 
         SDK_SAVE_DIR.mkdir(parents=True, exist_ok=True)
         policies = [policy.allow_all()]
-        compaction_threshold = cfg["agent"].get("compaction_token_threshold")
+        compaction_threshold = (
+            cfg["agent"].get("compaction_token_threshold")
+            or cfg.get("provider", {}).get("compaction_token_threshold")
+        )
+        known_ctx = _last_known_ctx_native.get()
+        if compaction_threshold and known_ctx and known_ctx > 4096:
+            compaction_threshold = min(int(compaction_threshold), int(known_ctx * 0.75))
         compaction = types.CompactionConfig(token_threshold=int(compaction_threshold)) if compaction_threshold else None
 
         sess_holder: dict[str, ActiveSession | None] = {"sess": None}
@@ -872,68 +925,135 @@ class AgentManager:
         if sys_instr:
             common_kwargs["system_instructions"] = sys_instr
 
-        # SDK-native subagents: when enabled, register static worker types and
-        # flip capabilities so the MODEL can invoke_subagent / run_workflow to
-        # fan out parallel workers inside a single turn. Distinct from the
-        # user-initiated orchestrator (launch_subagent), which stays available
-        # regardless. Workers are read-only-ish by default; depth capped at 1.
+        # SDK-native subagents: when enabled, register rich AGY-online worker types
+        # and enable subagent capabilities on BOTH lightweight and full sessions
+        # (as well as Gemini Cloud) so the main model can invoke_subagent /
+        # run_workflow to fan out parallel workers inside a single turn.
         native_subs: list[Any] = []
-        if not use_gemini and self.native_subagents_enabled() and not lightweight:
+        if native_subs_flag:
             native_subs = [
                 types.SubagentConfig(
                     name="researcher",
                     description=(
-                        "Read-only investigation worker. Use for exploring the codebase, "
-                        "reading files, searching, running diagnostics, and reporting findings. "
-                        "Cannot modify files."
+                        "Read-only codebase and file research worker. Use for exploring directories, "
+                        "searching symbols/patterns, reading files, and synthesizing findings. "
+                        "Strictly read-only — cannot modify files or execute commands."
                     ),
                     system_instructions=(
-                        "You are a focused research worker. Investigate the given question "
-                        "thoroughly using read-only tools, then return a concise findings report. "
-                        "Do not modify any files."
+                        "You are a focused read-only research worker. Investigate the given question "
+                        "thoroughly using file/directory search and view tools, then return a concise, "
+                        "evidence-backed findings report with file paths and line numbers. Never modify files."
                     ),
                     capabilities=types.SubagentCapabilities(
                         enabled_tools=[
                             types.BuiltinTools.VIEW_FILE,
-                            types.BuiltinTools.RUN_COMMAND,
+                            types.BuiltinTools.LIST_DIR,
+                            types.BuiltinTools.SEARCH_DIR,
+                            types.BuiltinTools.FIND_FILE,
                         ]
                     ),
                 ),
                 types.SubagentConfig(
                     name="implementer",
                     description=(
-                        "Implementation worker. Use for scoped code changes, refactors, and "
-                        "test writing. Works in the same workspace."
+                        "Scoped implementation worker. Use for targeted code edits, bug fixes, "
+                        "refactors, and writing/running unit tests in the workspace."
                     ),
                     system_instructions=(
                         "You are an implementation worker. Make the requested scoped changes, "
-                        "keep diffs minimal, and verify with tests or commands where possible. "
-                        "Report what you changed when done."
+                        "keep diffs minimal and clean, and verify with tests or commands where possible. "
+                        "Report exact files changed and verification results when done."
                     ),
                     capabilities=types.SubagentCapabilities(
                         enabled_tools=[
                             types.BuiltinTools.VIEW_FILE,
+                            types.BuiltinTools.LIST_DIR,
+                            types.BuiltinTools.SEARCH_DIR,
+                            types.BuiltinTools.FIND_FILE,
                             types.BuiltinTools.CREATE_FILE,
                             types.BuiltinTools.EDIT_FILE,
                             types.BuiltinTools.RUN_COMMAND,
                         ]
                     ),
                 ),
+                types.SubagentConfig(
+                    name="reviewer",
+                    description=(
+                        "Verification & code-review worker. Can read files, search code, and run "
+                        "read-only diagnostic/test commands (pytest, linters, git diff) without editing files."
+                    ),
+                    system_instructions=(
+                        "You are a rigorous code reviewer and verifier. Inspect diffs/files, run "
+                        "tests or linters as needed, and report concrete bugs, edge cases, or test gaps "
+                        "with exact file:line citations. Do not edit files."
+                    ),
+                    capabilities=types.SubagentCapabilities(
+                        enabled_tools=[
+                            types.BuiltinTools.VIEW_FILE,
+                            types.BuiltinTools.LIST_DIR,
+                            types.BuiltinTools.SEARCH_DIR,
+                            types.BuiltinTools.FIND_FILE,
+                            types.BuiltinTools.RUN_COMMAND,
+                        ]
+                    ),
+                ),
+                types.SubagentConfig(
+                    name="planner",
+                    description=(
+                        "Architecture & task-decomposition worker. Read-only exploration to produce "
+                        "an actionable implementation plan with clear file boundaries."
+                    ),
+                    system_instructions=(
+                        "You are an engineering planner. Explore the codebase read-only and produce a "
+                        "clear, concrete step-by-step plan with exact file paths, risks, and verification steps."
+                    ),
+                    capabilities=types.SubagentCapabilities(
+                        enabled_tools=[
+                            types.BuiltinTools.VIEW_FILE,
+                            types.BuiltinTools.LIST_DIR,
+                            types.BuiltinTools.SEARCH_DIR,
+                            types.BuiltinTools.FIND_FILE,
+                        ]
+                    ),
+                ),
             ]
-            common_kwargs["subagents"] = native_subs
-            common_kwargs["capabilities"] = types.CapabilitiesConfig(
-                enable_subagents=True,
-                max_subagent_depth=1,
-            )
-
         if use_gemini:
+            if native_subs:
+                common_kwargs["subagents"] = native_subs
+                common_kwargs["capabilities"] = types.CapabilitiesConfig(
+                    enable_subagents=True,
+                    max_subagent_depth=1,
+                )
             agent_cfg: Any = LocalAgentConfig(api_key=get_gemini_api_key(), **common_kwargs)
         else:
+            if native_subs and not lightweight:
+                common_kwargs["subagents"] = native_subs
+                common_kwargs["capabilities"] = types.CapabilitiesConfig(
+                    enable_subagents=True,
+                    max_subagent_depth=1,
+                )
             agent_cfg = LocalOpenAIAgentConfig(base_url=base_url, **common_kwargs)
             if lightweight:
                 agent_cfg = agent_cfg.lightweight()
                 if compaction is not None:
                     agent_cfg.compaction_config = compaction
+                if native_subs:
+                    agent_cfg.subagents = native_subs
+                    lw_tools = list(getattr(agent_cfg.capabilities, "enabled_tools", None) or [])
+                    if lw_tools:
+                        for sub_tool in (types.BuiltinTools.INVOKE_SUBAGENT, types.BuiltinTools.RUN_WORKFLOW):
+                            if sub_tool not in lw_tools:
+                                lw_tools.append(sub_tool)
+                        agent_cfg.capabilities = types.CapabilitiesConfig(
+                            enabled_tools=lw_tools,
+                            enable_subagents=True,
+                            max_subagent_depth=1,
+                        )
+                    else:
+                        agent_cfg.capabilities = types.CapabilitiesConfig(
+                            enable_subagents=True,
+                            max_subagent_depth=1,
+                        )
 
         agent = Agent(agent_cfg)
         await agent.__aenter__()
@@ -955,6 +1075,8 @@ class AgentManager:
             review_file_edits=review_file_edits,
             mcp_servers=mcp_tuple,
             provider_sig=provider_sig,
+            base_url=base_url,
+            native_subagents_enabled=native_subs_flag,
         )
         sess.context_native = _last_known_ctx_native.get()
         sess_holder["sess"] = sess
@@ -1015,117 +1137,200 @@ class AgentManager:
         """
         return bool(db.get_setting("native_subagents_enabled", False))
 
-    async def launch_subagent(self, parent_cid: str, prompt: str, *, title: str = "", batch_id: str = "") -> dict[str, Any]:
+    async def launch_subagent(
+        self,
+        parent_cid: str,
+        prompt: str,
+        *,
+        title: str = "",
+        batch_id: str = "",
+        role: str = "",
+        model: str = "",
+        workspace: str = "",
+        read_only: bool = False,
+        notify_parent: bool = False,
+    ) -> dict[str, Any]:
         """Spawn a background subagent turn in its own child conversation.
 
         The child conversation inherits the parent's workspace/model/persona
-        settings but starts with clean context (subagents must not pay for
-        the parent's transcript). Runs are tracked in `subagent_runs` and
-        capped at subagents_max_parallel; the parent turn is untouched.
-        Pass batch_id to group runs into one fan-out checklist (orchestrator).
+        settings (with optional per-worker overrides) and starts with clean
+        context. Runs are tracked in `subagent_runs` and serialized under
+        `_subagent_lock` so concurrent launches cannot exceed max_parallel.
         """
         if not self.subagents_enabled():
             raise RuntimeError("Parallel subagents are disabled (enable them in Settings → ⚡ Subagents)")
         conv = db.get_conversation(parent_cid)
         if not conv:
             raise RuntimeError("Parent conversation not found")
-        active = db.subagent_active_count()
-        cap = self.subagent_max_parallel()
-        if active >= cap:
-            raise RuntimeError(f"Subagent capacity reached ({active}/{cap} running). Cancel one or wait for a slot.")
-        child = db.create_conversation(
-            title=(title.strip()[:100] or f"Subagent: {' '.join(prompt.split())[:56]}"),
-            workspace=conv["workspace"],
-            proxy_mode=conv["proxy_mode"],
-            backend=conv.get("backend", "strata"),
-            model=conv["model"],
-            persona_id=conv.get("persona_id", "default"),
-            lightweight=True,
-            allow_all_tools=bool(conv["allow_all_tools"]),
-            allow_outside_reads=bool(conv.get("allow_outside_reads", True)),
-            review_file_edits=bool(conv.get("review_file_edits", True)),
-            mcp_servers=list(conv.get("mcp_servers") or []),
-        )
-        run = db.subagent_run_create(parent_cid, title=child["title"], prompt=prompt, child_conversation_id=child["id"], batch_id=batch_id)
-        try:
-            turn, _ = self.start_or_queue(child["id"], prompt)
-        except Exception as e:
-            db.subagent_run_update(run["id"], status="error", error=str(e))
-            raise
-        asyncio.create_task(self._watch_subagent_run(run["id"], child["id"], turn))
+
+        role_clean = (role or "").strip().lower()[:60]
+        eff_workspace = (workspace or "").strip() or conv["workspace"]
+        eff_model = (model or "").strip() or conv["model"]
+        eff_persona = conv.get("persona_id", "default")
+        # Role-specific system prefix when a role is explicitly requested
+        eff_prompt = prompt
+        if role_clean == "researcher" or read_only:
+            eff_prompt = f"[Worker Role: {role_clean or 'researcher'} — READ-ONLY: do not modify files]\n\n{prompt}"
+        elif role_clean in ("implementer", "reviewer", "planner"):
+            eff_prompt = f"[Worker Role: {role_clean}]\n\n{prompt}"
+
+        async with self._subagent_lock:
+            active = db.subagent_active_count()
+            cap = self.subagent_max_parallel()
+            if active >= cap:
+                raise RuntimeError(f"Subagent capacity reached ({active}/{cap} running). Cancel one or wait for a slot.")
+            child = db.create_conversation(
+                title=(title.strip()[:100] or f"Subagent: {' '.join(prompt.split())[:56]}"),
+                workspace=eff_workspace,
+                proxy_mode=conv["proxy_mode"],
+                backend=conv.get("backend", "strata"),
+                model=eff_model,
+                persona_id=eff_persona,
+                lightweight=True,
+                allow_all_tools=(False if read_only else bool(conv["allow_all_tools"])),
+                allow_outside_reads=bool(conv.get("allow_outside_reads", True)),
+                # Background workers must not deadlock 300s waiting for a hidden approval dialog
+                review_file_edits=False,
+                mcp_servers=list(conv.get("mcp_servers") or []),
+            )
+            run = db.subagent_run_create(
+                parent_cid,
+                title=child["title"],
+                prompt=prompt,
+                child_conversation_id=child["id"],
+                batch_id=batch_id,
+                role=role_clean or ("researcher" if read_only else "worker"),
+                model=eff_model,
+                workspace=eff_workspace,
+                source="orchestrator",
+            )
+            try:
+                turn, _ = self.start_or_queue(child["id"], eff_prompt)
+            except Exception as e:
+                db.subagent_run_update(run["id"], status="error", error=str(e))
+                raise
+        self._emit_parent_subagent_event(parent_cid, run)
+        asyncio.create_task(self._watch_subagent_run(run["id"], child["id"], turn, notify_parent=notify_parent))
         return run
 
-    async def launch_subagent_batch(self, parent_cid: str, tasks: list[dict[str, str]]) -> list[dict[str, Any]]:
+    async def launch_subagent_batch(self, parent_cid: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Fan out a checklist of scoped tasks as parallel subagent runs (one batch).
 
-        Each task is {"title": str, "prompt": str}. Runs share a batch_id so
-        the UI can render them as one progress checklist with aggregate stats.
-        Capacity errors abort the whole fan-out (nothing is launched partially).
+        Each task is {"title": str, "prompt": str, "role"?: str, "model"?: str,
+        "workspace"?: str, "read_only"?: bool}. Capacity errors abort the whole
+        fan-out atomically before any child is started.
         """
         if not self.subagents_enabled():
             raise RuntimeError("Parallel subagents are disabled (enable them in Settings → ⚡ Subagents)")
         conv = db.get_conversation(parent_cid)
         if not conv:
             raise RuntimeError("Parent conversation not found")
-        tasks = [t for t in (tasks or []) if str(t.get("prompt") or "").strip()][:16]
-        if not tasks:
+        clean_tasks = [t for t in (tasks or []) if str(t.get("prompt") or "").strip()][:16]
+        if not clean_tasks:
             raise RuntimeError("No tasks provided")
-        cap = self.subagent_max_parallel()
-        active = db.subagent_active_count()
-        if active + len(tasks) > cap:
-            raise RuntimeError(f"Fan-out needs {len(tasks)} slots but only {max(0, cap - active)} free (max_parallel={cap}).")
+        async with self._subagent_lock:
+            cap = self.subagent_max_parallel()
+            active = db.subagent_active_count()
+            if active + len(clean_tasks) > cap:
+                raise RuntimeError(f"Fan-out needs {len(clean_tasks)} slots but only {max(0, cap - active)} free (max_parallel={cap}).")
         batch_id = uuid.uuid4().hex[:10]
         runs: list[dict[str, Any]] = []
-        for i, t in enumerate(tasks):
+        for i, t in enumerate(clean_tasks):
             title = str(t.get("title") or "").strip() or f"Task {i + 1}"
-            runs.append(await self.launch_subagent(parent_cid, str(t["prompt"]).strip(), title=title[:100], batch_id=batch_id))
+            runs.append(
+                await self.launch_subagent(
+                    parent_cid,
+                    str(t["prompt"]).strip(),
+                    title=title[:100],
+                    batch_id=batch_id,
+                    role=str(t.get("role") or ""),
+                    model=str(t.get("model") or ""),
+                    workspace=str(t.get("workspace") or ""),
+                    read_only=bool(t.get("read_only", False)),
+                )
+            )
         return runs
 
-    async def _watch_subagent_run(self, rid: str, child_cid: str, turn: LiveTurn) -> None:
-        """Track a subagent turn to completion: live stage + token telemetry,
-        persist the result, notify on completion (and once per finished batch)."""
-        # Mirror the child turn's live status/stage into the run row so the
-        # in-chat checklist can show "what is each worker doing right now".
-        last_stage = ""
+    def _emit_parent_subagent_event(self, parent_cid: str, run: dict[str, Any] | None) -> None:
+        if not parent_cid or not run:
+            return
+        parent_live = self._live_turns.get(parent_cid)
+        if parent_live and not parent_live.done:
+            try:
+                parent_live.emit("subagent_update", {"run": run})
+            except Exception:
+                pass
 
-        def _on_event(ev: str, data: dict[str, Any]) -> None:
-            nonlocal last_stage
-            if ev == "status":
-                stage = str(data.get("stage") or "")
-                detail = str(data.get("detail") or "")
-                text = f"{stage}: {detail}".strip(": ").strip()
+    async def _watch_subagent_run(
+        self,
+        rid: str,
+        child_cid: str,
+        turn: LiveTurn,
+        *,
+        notify_parent: bool = False,
+    ) -> None:
+        """Track a subagent across initial and steered turns to completion:
+        live stage + token telemetry, persist result, notify parent/push."""
+        last_stage = ""
+        parent_cid = (db.subagent_run_get(rid) or {}).get("parent_conversation_id") or ""
+
+        def _attach_stage_hook(t: LiveTurn) -> None:
+            orig_emit = getattr(t, "emit", None)
+            if orig_emit is None:
+                return
+
+            def _on_event(ev: str, data: dict[str, Any]) -> None:
+                nonlocal last_stage
+                text = ""
+                if ev == "status":
+                    stage = str(data.get("stage") or "")
+                    detail = str(data.get("detail") or "")
+                    text = f"{stage}: {detail}".strip(": ").strip()
+                elif ev == "tool_call":
+                    tname = str(data.get("name") or "")
+                    if tname:
+                        text = f"tool: {tname}"
                 if text and text != last_stage:
                     last_stage = text
                     try:
-                        db.subagent_run_update(rid, stage=text[:200])
+                        updated = db.subagent_run_update(rid, stage=text[:200])
+                        self._emit_parent_subagent_event(parent_cid, updated)
                     except Exception:
                         pass
-            orig_emit(ev, data)
+                orig_emit(ev, data)
 
-        orig_emit = getattr(turn, "emit", None)
-        if orig_emit is not None:
-            turn.emit = _on_event  # type: ignore[method-assign]
-        try:
-            await turn.task
-        except asyncio.CancelledError:
-            db.subagent_run_update(rid, status="cancelled", error="Cancelled")
-            return
+            t.emit = _on_event  # type: ignore[method-assign]
+
+        cur_turn: LiveTurn | None = turn
+        while cur_turn is not None:
+            _attach_stage_hook(cur_turn)
+            try:
+                if cur_turn.task is not None:
+                    await cur_turn.task
+            except asyncio.CancelledError:
+                updated = db.subagent_run_update(rid, status="cancelled", error="Cancelled")
+                self._emit_parent_subagent_event(parent_cid, updated)
+                self._maybe_notify_batch_finish(rid)
+                return
+            # If steer_subagent queued a follow-up turn, keep watching the new LiveTurn
+            # instead of prematurely marking the subagent done!
+            next_turn = self._live_turns.get(child_cid)
+            if next_turn is not None and next_turn is not cur_turn and not next_turn.done:
+                cur_turn = next_turn
+                continue
+            break
+
         run = db.subagent_run_get(rid)
         if not run or run["status"] != "running":
             return
-        # Token accounting from the assistant message usage (best effort).
-        tokens = 0
-        try:
-            for m in db.get_messages(child_cid):
-                if m["role"] == "assistant" and isinstance(m.get("usage"), dict):
-                    u = m["usage"]
-                    tokens = int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)
-                    if tokens:
-                        break
-        except Exception:
-            pass
+        # Sum tokens across all assistant messages in the child conversation (single DB read)
         msgs = db.get_messages(child_cid)
+        tokens = 0
         last_text, last_err = "", ""
+        for m in msgs:
+            if m["role"] == "assistant" and isinstance(m.get("usage"), dict):
+                u = m["usage"]
+                tokens += int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)
         for m in reversed(msgs):
             if m["role"] != "assistant":
                 continue
@@ -1136,11 +1341,13 @@ class AgentManager:
             if last_text or last_err:
                 break
         if last_err and not last_text:
-            db.subagent_run_update(rid, status="error", error=last_err or "Subagent failed", tokens=tokens)
+            updated = db.subagent_run_update(rid, status="error", error=last_err or "Subagent failed", tokens=tokens)
+            self._emit_parent_subagent_event(parent_cid, updated)
             push.fire_and_forget_push("Subagent failed — Antigravity", last_err[:160] or "Subagent run errored", url=f"/?cid={child_cid}", tag=f"subagent-{rid}")
             self._maybe_notify_batch_finish(rid)
             return
-        db.subagent_run_update(rid, status="done", result=last_text or "(empty result)", tokens=tokens)
+        updated = db.subagent_run_update(rid, status="done", result=last_text or "(empty result)", tokens=tokens)
+        self._emit_parent_subagent_event(parent_cid, updated)
         push.fire_and_forget_push(
             "Subagent finished — Antigravity",
             (last_text or "Subagent completed")[:160],
@@ -1148,6 +1355,15 @@ class AgentManager:
             tag=f"subagent-{rid}",
         )
         self._maybe_notify_batch_finish(rid)
+        if notify_parent and parent_cid and last_text:
+            try:
+                title = (updated or run).get("title") or rid
+                self.start_or_queue(
+                    parent_cid,
+                    f"[Subagent completed: {title}]\n\n{last_text[:6000]}",
+                )
+            except Exception:
+                pass
 
     @staticmethod
     def _maybe_notify_batch_finish(rid: str) -> None:
@@ -1174,12 +1390,7 @@ class AgentManager:
             pass
 
     async def steer_subagent(self, rid: str, text: str) -> dict[str, Any]:
-        """Deliver a follow-up instruction to a running subagent (coordinator->worker).
-
-        The message is recorded on the run and injected into the child
-        conversation via the steering queue, so it lands at the worker's next
-        step boundary without interrupting the tool it is mid-way through.
-        """
+        """Deliver a follow-up instruction to a running subagent (coordinator->worker)."""
         text = (text or "").strip()
         if not text:
             raise RuntimeError("Message is required")
@@ -1195,19 +1406,56 @@ class AgentManager:
         return db.subagent_run_get(rid) or run
 
     async def retry_subagent(self, rid: str) -> dict[str, Any]:
-        """Re-run a failed/cancelled subagent with its original prompt."""
+        """Re-run a failed/cancelled subagent with its original prompt.
+
+        Validates capacity BEFORE retiring the old run so a capacity error never
+        corrupts the failed run into 'superseded'.
+        """
         run = db.subagent_run_get(rid)
         if not run:
             raise RuntimeError("Subagent run not found")
         if run["status"] == "running":
             raise RuntimeError("Run is still active; cancel it first")
         parent_cid = run["parent_conversation_id"]
-        prompt = run["prompt"]
-        title = run["title"]
-        batch_id = run.get("batch_id") or ""
-        # Retire the old row so the checklist shows the fresh attempt.
+        new_run = await self.launch_subagent(
+            parent_cid,
+            run["prompt"],
+            title=run["title"],
+            batch_id=run.get("batch_id") or "",
+            role=run.get("role") or "",
+            model=run.get("model") or "",
+            workspace=run.get("workspace") or "",
+        )
         db.subagent_run_update(rid, status="superseded", error="Retried")
-        return await self.launch_subagent(parent_cid, prompt, title=title, batch_id=batch_id)
+        return new_run
+
+    async def cancel_subagent_batch(self, batch_id: str) -> int:
+        """Cancel all running subagents in a batch."""
+        runs = db.subagent_runs_list(batch_id=batch_id, limit=64)
+        cancelled = 0
+        last_rid = ""
+        for r in runs:
+            if r.get("status") == "running":
+                child_cid = r.get("child_conversation_id") or ""
+                if child_cid:
+                    await self.cancel_turn(child_cid)
+                db.subagent_run_update(r["id"], status="cancelled", error="Batch cancelled by user")
+                cancelled += 1
+                last_rid = r["id"]
+        if last_rid:
+            self._maybe_notify_batch_finish(last_rid)
+        return cancelled
+
+    async def retry_failed_batch(self, batch_id: str) -> list[dict[str, Any]]:
+        """Retry all failed/cancelled runs in a batch."""
+        runs = db.subagent_runs_list(batch_id=batch_id, limit=64)
+        failed = [r for r in runs if r.get("status") in ("error", "cancelled")]
+        if not failed:
+            raise RuntimeError("No failed or cancelled runs in this batch")
+        retried: list[dict[str, Any]] = []
+        for r in failed:
+            retried.append(await self.retry_subagent(r["id"]))
+        return retried
 
     async def context_usage(self, conversation_id: str) -> dict[str, Any]:
         """Live context-window usage for the context pill.
@@ -1304,14 +1552,15 @@ class AgentManager:
             yield _sse("idle", {"running": False, "gen": current_gen})
             return
 
-        q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        q: asyncio.Queue[tuple[int, str, dict[str, Any]] | None] = asyncio.Queue()
         turn.subscribers.add(q)
-        sent = 0
+        last_seq = -1
         try:
-            # Replay events emitted so far
-            while sent < len(turn.events):
-                ev_name, payload = turn.events[sent]
-                sent += 1
+            # Replay snapshot of events emitted so far; monotonic seq prevents
+            # duplicate delivery when emit() fires concurrently with replay yields.
+            replay = list(enumerate(turn.events))
+            for seq, (ev_name, payload) in replay:
+                last_seq = seq
                 yield _sse(ev_name, payload)
             if turn.done:
                 return
@@ -1323,7 +1572,10 @@ class AgentManager:
                     continue
                 if item is None:
                     break
-                ev_name, payload = item
+                seq, ev_name, payload = item
+                if seq <= last_seq:
+                    continue
+                last_seq = seq
                 yield _sse(ev_name, payload)
         finally:
             turn.subscribers.discard(q)
@@ -1338,10 +1590,13 @@ class AgentManager:
             turn.finish()
             return
 
-        cfg = load_config_cached()
+        from . import config as _cfg_mod
+        cfg = load_config_cached() if load_config is _cfg_mod.load_config else load_config()
         backend = conv.get("backend", "strata")
         # Durable resume notes: if state was persisted before a restart/crash,
-        # re-inject it so the agent picks up exactly where it left off.
+        # re-inject it ONCE into the model prompt (keeping the user's clean text
+        # for the conversation title) and consume the note so it never duplicates.
+        raw_prompt = prompt
         rnote = db.agent_note_get(cid)
         if rnote and rnote.get("note"):
             turn.emit("status", {
@@ -1352,17 +1607,62 @@ class AgentManager:
             })
             prompt = (
                 f"[PERSISTED RESUME NOTE — saved before a restart; continue from here]\n"
-                f"{rnote['note']}\n[END RESUME NOTE]\n\n{prompt}"
+                f"{rnote['note']}\n[END RESUME NOTE]\n\n{raw_prompt}"
             )
+            try:
+                db.agent_note_delete(cid)
+            except Exception:
+                pass
         user_msg = db.add_message(cid, role="user", content=prompt, status="done")
         if conv["title"] == "New conversation":
-            short_title = " ".join(prompt.strip().split())[:64]
+            short_title = " ".join(raw_prompt.strip().split())[:64]
             if short_title:
                 db.update_conversation(cid, title=short_title)
                 turn.emit("title", {"title": short_title})
 
         assistant_msg = db.add_message(cid, role="assistant", content="", thoughts="", tools=[], usage={}, status="streaming")
         turn.emit("start", {"user_message_id": user_msg["id"], "assistant_message_id": assistant_msg["id"], "prompt": prompt})
+
+        self.active_turns += 1
+        try:
+            await self._run_turn_body(turn, cid, conv, cfg, backend, prompt, user_msg, assistant_msg)
+        except asyncio.CancelledError:
+            if not turn.done:
+                db.update_message(assistant_msg["id"], content="", status="cancelled")
+                turn.emit("cancelled", {"message_id": assistant_msg["id"]})
+        finally:
+            self.active_turns = max(0, self.active_turns - 1)
+            self.touch_activity()
+            turn.finish()
+            # Prune stale finished LiveTurns (keeping the active conversation's latest)
+            now_m = time.monotonic()
+            for k, lt in list(self._live_turns.items()):
+                if k != cid and lt.done and lt.finished_at and (now_m - lt.finished_at) > 120.0:
+                    lt.events.clear()
+                    self._live_turns.pop(k, None)
+
+        # Drain next queued follow-up prompt if any. Register the new turn and
+        # bump its generation BEFORE any await so reconnecting clients never
+        # observe the finished turn as if it were still current.
+        q = self._queues.get(cid)
+        if q:
+            next_prompt = q.popleft()
+            self._turn_gen[cid] = self._turn_gen.get(cid, 0) + 1
+            next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt)
+            self._live_turns[cid] = next_turn
+            next_turn.task = asyncio.create_task(self._run_turn(next_turn))
+
+    async def _run_turn_body(
+        self,
+        turn: LiveTurn,
+        cid: str,
+        conv: dict[str, Any],
+        cfg: dict[str, Any],
+        backend: str,
+        prompt: str,
+        user_msg: dict[str, Any],
+        assistant_msg: dict[str, Any],
+    ) -> None:
 
         st: dict[str, Any] = {}
         up = providers.get_provider_upstream(cfg)
@@ -1485,13 +1785,16 @@ class AgentManager:
         tool_index: dict[str, int] = {}
         usage_cursor = {"size": _read_last_usage()[0], "latest": {}}
         ctx_native = st.get("context_native") or 262144
-        self.active_turns += 1
         # Turn timing for the app-side usage row: t0 at turn start, first text
         # delta marks end of prefill (prompt_ms), last delta marks gen end.
         turn_t0 = time.monotonic()
         prefill_secs = 0.0
         prefill_ms = 0.0
         first_delta_seen = False
+        last_delta_box = [time.monotonic()]
+        # Mirror SDK-native invoke_subagent tool calls into subagent_runs so
+        # model-launched workers appear on the orchestrator board with live status.
+        native_run_by_tid: dict[str, str] = {}
 
         def _emit_usage_if_updated() -> None:
             if backend == "gemini":
@@ -1574,9 +1877,8 @@ class AgentManager:
             # usage line flips right as generation starts) and back off to 2s when
             # the model is quiet (mid tool-call). Keeps the context pill live without
             # burning a stat+read syscall every second for the whole turn.
-            last_delta_ts = time.monotonic()
             while True:
-                await asyncio.sleep(0.35 if (time.monotonic() - last_delta_ts) < 3.0 else 2.0)
+                await asyncio.sleep(0.35 if (time.monotonic() - last_delta_box[0]) < 3.0 else 2.0)
                 _emit_usage_if_updated()
 
         async with sess.lock:
@@ -1595,7 +1897,7 @@ class AgentManager:
                                 first_delta_seen = True
                                 prefill_secs = time.monotonic() - turn_t0
                                 prefill_ms = prefill_secs * 1000.0
-                            last_delta_ts = time.monotonic()
+                            last_delta_box[0] = time.monotonic()
                             text_parts.append(delta)
                             if segments and segments[-1]["type"] == "text":
                                 segments[-1]["text"] += delta
@@ -1606,19 +1908,37 @@ class AgentManager:
                         _finish_running_tools("done")
                         delta = getattr(chunk, "text", "") or ""
                         if delta:
-                            last_delta_ts = time.monotonic()
+                            last_delta_box[0] = time.monotonic()
                             thought_parts.append(delta)
                             turn.emit("thought", {"delta": delta})
                     elif isinstance(chunk, types.ToolCall) or cls_name == "ToolCall":
                         _emit_usage_if_updated()
                         tid = chunk.id or f"tool-{len(tools) + 1}"
                         name = str(getattr(chunk.name, "value", chunk.name))
-                        entry = {"id": tid, "name": name, "args": chunk.args or {}, "status": "running", "result": None, "error": None}
+                        args_dict = chunk.args or {}
+                        entry = {"id": tid, "name": name, "args": args_dict, "status": "running", "result": None, "error": None}
                         tool_index[tid] = len(tools)
                         tools.append(entry)
                         segments.append({"type": "tool", "tool_id": tid})
                         turn.running_tools += 1
                         turn.emit("tool_call", entry)
+                        if name.lower() == "invoke_subagent":
+                            try:
+                                sub_role = str(args_dict.get("Role") or args_dict.get("TypeName") or "subagent")
+                                sub_prompt = str(args_dict.get("Prompt") or "")
+                                sub_run = db.subagent_run_create(
+                                    cid,
+                                    title=sub_role[:100],
+                                    prompt=sub_prompt[:4000],
+                                    role=str(args_dict.get("TypeName") or sub_role)[:60],
+                                    model=str(args_dict.get("Model") or sess.model)[:120],
+                                    workspace=sess.workspace,
+                                    source="native",
+                                )
+                                native_run_by_tid[tid] = sub_run["id"]
+                                turn.emit("subagent_update", {"run": sub_run})
+                            except Exception:
+                                pass
                     elif isinstance(chunk, types.ToolResult) or cls_name == "ToolResult":
                         tid = chunk.id or ""
                         name = str(getattr(chunk.name, "value", chunk.name))
@@ -1626,6 +1946,19 @@ class AgentManager:
                         err_text = str(chunk.error) if chunk.error else None
                         turn.running_tools = max(0, turn.running_tools - 1)
                         turn.emit("tool_result", {"id": tid, "name": name, "status": "error" if err_text else "done", "result": res_text, "error": err_text})
+                        nrid = native_run_by_tid.pop(tid, None)
+                        if nrid:
+                            try:
+                                updated_sub = db.subagent_run_update(
+                                    nrid,
+                                    status="error" if err_text else "done",
+                                    result="" if err_text else res_text,
+                                    error=err_text or "",
+                                )
+                                if updated_sub:
+                                    turn.emit("subagent_update", {"run": updated_sub})
+                            except Exception:
+                                pass
                         if turn.interrupt_for_queue and turn.running_tools == 0 and not turn.interrupted_for_queue:
                             asyncio.create_task(self._interrupt_for_steering(cid))
 
@@ -1768,12 +2101,13 @@ class AgentManager:
             except Exception as e:
                 _finish_running_tools("error")
                 err_msg = str(e)
+                final_segments = list(segments) + list(turn.approvals_log)
                 db.update_message(
                     assistant_msg["id"],
                     content=("".join(text_parts) + f"\n\n[Error: {err_msg}]").strip(),
                     thoughts="".join(thought_parts),
                     tools=tools,
-                    segments=segments,
+                    segments=final_segments,
                     usage=dict(usage_cursor["latest"]) if usage_cursor["latest"] else {},
                     status="error",
                 )
@@ -1789,22 +2123,16 @@ class AgentManager:
             finally:
                 if watcher_task and not watcher_task.done():
                     watcher_task.cancel()
+                # Close out any orphaned native subagent rows if turn aborted
+                for nrid in list(native_run_by_tid.values()):
+                    try:
+                        r = db.subagent_run_get(nrid)
+                        if r and r.get("status") == "running":
+                            db.subagent_run_update(nrid, status="done")
+                    except Exception:
+                        pass
                 sess.active_response = None
                 sess.live_turn = None
-                self.active_turns = max(0, self.active_turns - 1)
-                self.touch_activity()
-                turn.finish()
-
-        # Drain next queued follow-up prompt if any. Register the new turn and
-        # bump its generation BEFORE any await so reconnecting clients never
-        # observe the finished turn as if it were still current.
-        q = self._queues.get(cid)
-        if q:
-            next_prompt = q.popleft()
-            self._turn_gen[cid] = self._turn_gen.get(cid, 0) + 1
-            next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt)
-            self._live_turns[cid] = next_turn
-            next_turn.task = asyncio.create_task(self._run_turn(next_turn))
 
 
 def _stringify_result(result: Any) -> str:
