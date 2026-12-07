@@ -225,6 +225,47 @@ def init_db() -> None:
                 updated_at REAL NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                spec_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'running',
+                created_at REAL NOT NULL,
+                finished_at REAL,
+                FOREIGN KEY (parent_conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflows_parent
+                ON workflows(parent_conversation_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS workflow_steps (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                step_no INTEGER NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                log TEXT NOT NULL DEFAULT '',
+                run_id TEXT NOT NULL DEFAULT '',
+                child_conversation_id TEXT NOT NULL DEFAULT '',
+                attempt INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                steer_text TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                use_subagent INTEGER NOT NULL DEFAULT 0,
+                exec_mode TEXT NOT NULL DEFAULT 'auto',
+                on_error TEXT NOT NULL DEFAULT 'stop',
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                started_at REAL,
+                finished_at REAL,
+                UNIQUE(workflow_id, step_no)
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_steps_wf
+                ON workflow_steps(workflow_id, step_no);
+
             CREATE TABLE IF NOT EXISTS subagent_runs (
                 id TEXT PRIMARY KEY,
                 parent_conversation_id TEXT NOT NULL,
@@ -1251,3 +1292,202 @@ def backup_sqlite_to_file(dest_path: Path) -> None:
     finally:
         dst.close()
         src.close()
+
+
+# ---------------------------------------------------------------------------
+# Deterministic workflows: a workflow is an ordered plan of steps; each step
+# runs either directly in a conversation or as a subagent (1..n agents).
+# ---------------------------------------------------------------------------
+
+def workflow_create(
+    parent_conversation_id: str,
+    *,
+    title: str = "",
+    steps: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Persist a workflow + its normalized steps in one transaction."""
+    wid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        conn.execute(
+            "INSERT INTO workflows (id, parent_conversation_id, title, spec_json, status, created_at) VALUES (?, ?, ?, ?, 'running', ?)",
+            (wid, parent_conversation_id, title.strip()[:120], json.dumps(steps, ensure_ascii=False), now),
+        )
+        for i, s in enumerate(steps):
+            conn.execute(
+                """
+                INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, status, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uuid.uuid4().hex[:12],
+                    wid,
+                    i + 1,
+                    str(s.get("title") or "")[:120],
+                    str(s.get("prompt") or ""),
+                    int(s.get("level") or 0),
+                    json.dumps(s.get("depends_on") or []),
+                    int(bool(s.get("use_subagent"))),
+                    str(s.get("exec") or "auto"),
+                    str(s.get("on_error") or "stop"),
+                    int(s.get("max_retries") or 0),
+                ),
+            )
+        conn.commit()
+    return workflow_get(wid)  # type: ignore[return-value]
+
+
+def workflow_get(wid: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute("SELECT * FROM workflows WHERE id = ?", (wid,)).fetchone()
+    return dict(row) if row else None
+
+
+def workflow_update(wid: str, **fields: Any) -> dict[str, Any] | None:
+    allowed = {"status", "title", "finished_at"}
+    updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not updates:
+        return workflow_get(wid)
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [wid]
+    with _LOCK:
+        conn = _connect()
+        conn.execute(f"UPDATE workflows SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
+    return workflow_get(wid)
+
+
+def workflows_list(parent_conversation_id: str | None = None, limit: int = 50, status: str = "") -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if parent_conversation_id:
+        clauses.append("parent_conversation_id = ?")
+        params.append(parent_conversation_id)
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    with _LOCK:
+        conn = _connect()
+        rows = conn.execute(
+            f"SELECT * FROM workflows{where} ORDER BY created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def workflow_steps_list(wid: str) -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT * FROM workflow_steps WHERE workflow_id = ? ORDER BY step_no ASC", (wid,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def workflow_step_get(wid: str, step_no: int) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT * FROM workflow_steps WHERE workflow_id = ? AND step_no = ?", (wid, step_no)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def workflow_step_update(
+    wid: str,
+    step_no: int,
+    *,
+    status: str | None = None,
+    result: str | None = None,
+    error: str | None = None,
+    run_id: str | None = None,
+    child_conversation_id: str | None = None,
+    attempt: int | None = None,
+    tokens: int | None = None,
+    steer_text: str | None = None,
+    log_append: str | None = None,
+) -> dict[str, Any] | None:
+    fields: list[str] = []
+    vals: list[Any] = []
+    if status is not None:
+        fields.append("status = ?")
+        vals.append(status)
+        if status in ("running",) :
+            fields.append("started_at = COALESCE(started_at, ?)")
+            vals.append(time.time())
+        if status in ("done", "error", "cancelled", "skipped"):
+            fields.append("finished_at = ?")
+            vals.append(time.time())
+    if result is not None:
+        fields.append("result = ?")
+        vals.append(result[:20000])
+    if error is not None:
+        fields.append("error = ?")
+        vals.append(error[:4000])
+    if run_id is not None:
+        fields.append("run_id = ?")
+        vals.append(run_id)
+    if child_conversation_id is not None:
+        fields.append("child_conversation_id = ?")
+        vals.append(child_conversation_id)
+    if attempt is not None:
+        fields.append("attempt = ?")
+        vals.append(attempt)
+    if tokens is not None:
+        fields.append("tokens = ?")
+        vals.append(tokens)
+    if steer_text is not None:
+        fields.append("steer_text = ?")
+        vals.append(steer_text[:2000])
+    if log_append is not None:
+        # Ring-buffer the step log so long runs cannot grow the row unboundedly.
+        with _LOCK:
+            conn = _connect()
+            row = conn.execute(
+                "SELECT log FROM workflow_steps WHERE workflow_id = ? AND step_no = ?", (wid, step_no)
+            ).fetchone()
+        old = (row["log"] if row else "") or ""
+        merged = (old + "\n" + log_append).strip("\n")
+        lines = merged.splitlines()[-40:]
+        fields.append("log = ?")
+        vals.append("\n".join(lines))
+    if not fields:
+        return workflow_step_get(wid, step_no)
+    vals += [wid, step_no]
+    with _LOCK:
+        conn = _connect()
+        conn.execute(f"UPDATE workflow_steps SET {', '.join(fields)} WHERE workflow_id = ? AND step_no = ?", vals)
+        conn.commit()
+    return workflow_step_get(wid, step_no)
+
+
+def workflow_delete(wid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        conn.execute("DELETE FROM workflow_steps WHERE workflow_id = ?", (wid,))
+        cur = conn.execute("DELETE FROM workflows WHERE id = ?", (wid,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def workflow_stats(wid: str) -> dict[str, Any]:
+    steps = workflow_steps_list(wid)
+    total = len(steps)
+    done = sum(1 for s in steps if s["status"] == "done")
+    failed = sum(1 for s in steps if s["status"] in ("error", "cancelled"))
+    running = sum(1 for s in steps if s["status"] == "running")
+    pending = sum(1 for s in steps if s["status"] == "pending")
+    tokens = sum(int(s.get("tokens") or 0) for s in steps)
+    return {
+        "workflow_id": wid,
+        "total": total,
+        "done": done,
+        "failed": failed,
+        "running": running,
+        "pending": pending,
+        "tokens": tokens,
+        "finished": done + failed + sum(1 for s in steps if s["status"] == "skipped") >= total and total > 0,
+    }

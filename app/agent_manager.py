@@ -666,6 +666,8 @@ class AgentManager:
         self._held_subagent_locks: set[str] = set()
         self.last_activity_ts: float = time.time()
         self.active_turns: int = 0
+        # Ids of workflow engines currently driving (used by resume + cancel).
+        self._workflows_running: set[str] = set()
         # Per-conversation most-recent persistent terminal id (LRU auto-chaining)
         self._term_lru: dict[str, str] = {}
 
@@ -1902,6 +1904,67 @@ class AgentManager:
         for r in failed:
             retried.append(await self.retry_subagent(r["id"]))
         return retried
+
+    # ------------------------------------------------------------- workflows
+
+    def _emit_workflow_event(self, parent_cid: str, data: dict[str, Any]) -> None:
+        """Push a workflow state change to the parent conversation's SSE stream."""
+        if not parent_cid:
+            return
+        parent_live = self._live_turns.get(parent_cid)
+        if parent_live and not parent_live.done:
+            try:
+                parent_live.emit("workflow_update", data)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _parent_cid_of(wf: dict[str, Any]) -> str:
+        return str(wf.get("parent_conversation_id") or "")
+
+    async def start_workflow(self, parent_cid: str, steps: list[dict[str, Any]], *, title: str = "") -> dict[str, Any]:
+        """Validate a workflow spec, persist it, and start the engine detached.
+
+        Works for 1..n agents: steps with use_subagent run as subagents when
+        the feature is enabled (else they fall back to direct turns), and
+        every step may target its own conversation.
+        """
+        from . import workflows as wf_mod
+
+        conv = db.get_conversation(parent_cid)
+        if not conv:
+            raise RuntimeError("Parent conversation not found")
+        normalized = wf_mod.normalize_spec(steps)
+        wf = db.workflow_create(parent_cid, title=title, steps=normalized)
+        eng = wf_mod.build_engine(self, wf["id"])
+        task = asyncio.create_task(eng.run())
+        eng.attach_watcher(task)
+        return {"workflow": wf, "steps": db.workflow_steps_list(wf["id"])}
+
+    async def steer_workflow_step(self, wid: str, step_no: int, text: str) -> dict[str, Any]:
+        from . import workflows as wf_mod
+
+        eng = wf_mod.build_engine(self, wid)
+        step = await eng.steer_step(step_no, text)
+        self._emit_workflow_event(self._parent_cid_of(db.workflow_get(wid) or {}), {"workflow": db.workflow_get(wid)})
+        return step
+
+    async def retry_workflow_step(self, wid: str, step_no: int) -> dict[str, Any]:
+        from . import workflows as wf_mod
+
+        eng = wf_mod.build_engine(self, wid)
+        step = await eng.retry_step(step_no)
+        self._emit_workflow_event(self._parent_cid_of(db.workflow_get(wid) or {}), {"workflow": db.workflow_get(wid)})
+        return step
+
+    async def cancel_workflow(self, wid: str) -> dict[str, Any]:
+        from . import workflows as wf_mod
+
+        eng = wf_mod.build_engine(self, wid)
+        await eng.cancel()
+        wf = db.workflow_get(wid)
+        self._emit_workflow_event(self._parent_cid_of(wf or {}), {"workflow": wf})
+        return {"workflow": wf, "stats": db.workflow_stats(wid)}
 
     async def context_usage(self, conversation_id: str) -> dict[str, Any]:
         """Live context-window usage for the context pill.

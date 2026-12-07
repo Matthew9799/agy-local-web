@@ -1182,6 +1182,8 @@
     updateContextPillFromMessages();
     startContextPolling();
     refreshOrchBoard();
+    refreshWorkflowPanel();
+    $("btn-workflow-new")?.classList.toggle("hidden", !conv.id);
     restoreDraft(conv.id);
     saveBootCache();
 
@@ -2511,6 +2513,15 @@
               if (idx >= 0) _orchRunsCache[idx] = r;
               else _orchRunsCache.unshift(r);
               renderOrchBoard();
+            }
+          } else if (evName === "workflow_update") {
+            if (payload.workflow) {
+              const idx = _wfCache.findIndex((w) => w.workflow?.id === payload.workflow.id);
+              const entry = { workflow: payload.workflow, steps: idx >= 0 ? _wfCache[idx].steps : [], stats: idx >= 0 ? _wfCache[idx].stats : {} };
+              if (idx >= 0) _wfCache[idx] = entry;
+              else _wfCache.unshift(entry);
+              renderWorkflowChip();
+              if (!$("workflow-list-pop")?.classList.contains("hidden")) renderWorkflowList();
             }
           } else if (evName === "compaction") {
             if (isActiveConv()) {
@@ -4025,6 +4036,193 @@
     } catch { state.subagentsEnabled = false; }
   }
 
+  // ------------------------------------------------------------- Workflows
+  // Deterministic 1..n agent plans: builder modal, topbar chip, list panel.
+  let _wfPollTimer = null;
+  let _wfCache = [];        // [{workflow, steps, stats}]
+  let _wfOpenWid = null;    // workflow expanded in the list panel
+
+  function wfStatusBadge(status) {
+    const map = { running: "badge-indigo", done: "badge-green", error: "badge", cancelled: "badge", pending: "badge" };
+    return `<span class="badge ${map[status] || "badge"}">${escapeHtml(status)}</span>`;
+  }
+
+  function renderWorkflowChip() {
+    const chip = $("btn-workflows");
+    const lbl = $("workflows-label");
+    if (!chip || !lbl) return;
+    const running = _wfCache.filter((w) => (w.workflow?.status || w.status) === "running").length;
+    chip.classList.toggle("hidden", running === 0 && _wfCache.length === 0);
+    if (running > 0) lbl.textContent = `${running} workflow${running === 1 ? "" : "s"} running`;
+    else if (_wfCache.length) lbl.textContent = `${_wfCache.length} workflow${_wfCache.length === 1 ? "" : "s"}`;
+  }
+
+  function renderWorkflowList() {
+    const body = $("wf-list-body");
+    if (!body) return;
+    if (!_wfCache.length) {
+      body.innerHTML = `<div class="muted small">No workflows yet. Use <b>⧉ Workflow</b> above the composer to build one.</div>`;
+      return;
+    }
+    body.innerHTML = _wfCache.map(({ workflow: wf, steps, stats }) => {
+      const expanded = _wfOpenWid === wf.id;
+      const st = stats || {};
+      const stepRows = expanded
+        ? (steps || []).map((s) => `
+            <div class="wf-step-row is-${escapeHtml(s.status)}">
+              <span>${s.step_no}. ${escapeHtml(s.title || "Step")}</span>
+              ${s.use_subagent ? `<span class="badge badge-indigo" title="Runs as subagent when enabled">⚡</span>` : ""}
+              <span class="wf-step-st">${escapeHtml(s.status)}${s.error ? ` — ${escapeHtml(String(s.error).slice(0, 60))}` : ""}</span>
+              ${s.status === "error" || s.status === "cancelled" ? `<button class="btn btn-ghost btn-xs" data-wf-retry-step="${wf.id}:${s.step_no}">↻</button>` : ""}
+            </div>`).join("")
+        : "";
+      return `
+        <div class="wf-card" data-wf-id="${escapeHtml(wf.id)}">
+          <div class="wf-card-head">
+            <span class="wf-card-title">${escapeHtml(wf.title || wf.id)}</span>
+            ${wfStatusBadge(wf.status)}
+          </div>
+          <div class="wf-card-meta">
+            <span>${st.done ?? 0}/${st.total ?? (steps || []).length} steps</span>
+            ${st.running ? `<span>${st.running} running</span>` : ""}
+            ${st.failed ? `<span>${st.failed} failed</span>` : ""}
+            ${st.tokens ? `<span>${formatCompactToks(st.tokens)} tok</span>` : ""}
+          </div>
+          ${stepRows}
+          <div class="wf-card-actions">
+            <button class="btn btn-ghost btn-xs" data-wf-toggle="${escapeHtml(wf.id)}">${expanded ? "▾ Hide steps" : "▸ Steps"}</button>
+            ${wf.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-cancel="${escapeHtml(wf.id)}">✕ Cancel</button>` : ""}
+            ${wf.status !== "running" ? `<button class="btn btn-ghost btn-xs" data-wf-delete="${escapeHtml(wf.id)}">🗑 Delete</button>` : ""}
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  async function refreshWorkflowPanel() {
+    try {
+      const { workflows } = await api("/api/workflows");
+      const list = workflows || [];
+      const detailed = await Promise.all(list.slice(0, 20).map(async (wf) => {
+        try { return await api(`/api/workflows/${wf.id}`); }
+        catch { return { workflow: wf, steps: [], stats: {} }; }
+      }));
+      _wfCache = detailed;
+      renderWorkflowChip();
+      if (!$("workflow-list-pop")?.classList.contains("hidden")) renderWorkflowList();
+      const anyRunning = _wfCache.some((w) => w.workflow?.status === "running");
+      if (anyRunning) startWorkflowPoll(); else stopWorkflowPoll();
+    } catch { /* transient */ }
+  }
+
+  function startWorkflowPoll() {
+    if (_wfPollTimer) return;
+    _wfPollTimer = setInterval(refreshWorkflowPanel, 2500);
+  }
+  function stopWorkflowPoll() {
+    if (_wfPollTimer) { clearInterval(_wfPollTimer); _wfPollTimer = null; }
+  }
+
+  function openWorkflowModal() {
+    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
+    $("wf-error")?.classList.add("hidden");
+    $("wf-title").value = "";
+    $("wf-rows").innerHTML = "";
+    wfRow(); wfRow();
+    $("workflow-modal").classList.remove("hidden");
+    $("wf-title").focus();
+  }
+
+  function wfRow(data = {}) {
+    const rows = $("wf-rows");
+    if (rows.children.length >= 16) { showToast("Max 16 steps"); return; }
+    const row = document.createElement("div");
+    row.className = "wf-row";
+    const lvl = Number(data.level || 0);
+    row.innerHTML = `
+      <div class="wf-row-level">
+        <span class="lvl-label">Level</span>
+        <input class="input-text wf-row-lvl" type="number" min="0" max="16" value="${lvl}" />
+      </div>
+      <div class="wf-row-main">
+        <input class="input-text wf-row-title" placeholder="Step title" value="${escapeHtml(data.title || "")}" />
+        <input class="input-text wf-row-prompt" placeholder="Prompt… use {{prev}} for the previous step's result" value="${escapeHtml(data.prompt || "")}" />
+        <div class="wf-row-opts">
+          <label><input type="checkbox" class="wf-row-sub" ${data.use_subagent ? "checked" : ""} /> ⚡ subagent</label>
+          <label>on error
+            <select class="input-select wf-row-err">
+              <option value="stop" ${data.on_error !== "continue" ? "selected" : ""}>stop</option>
+              <option value="continue" ${data.on_error === "continue" ? "selected" : ""}>continue</option>
+            </select>
+          </label>
+          <label>retries
+            <select class="input-select wf-row-retries">
+              ${[0, 1, 2, 3].map((n) => `<option value="${n}" ${Number(data.max_retries || 0) === n ? "selected" : ""}>${n}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-xs wf-row-del" title="Remove step">✕</button>`;
+    row.querySelector(".wf-row-del").addEventListener("click", () => row.remove());
+    rows.appendChild(row);
+  }
+
+  async function launchWorkflow() {
+    const errEl = $("wf-error");
+    errEl.classList.add("hidden");
+    const steps = [];
+    document.querySelectorAll("#wf-rows .wf-row").forEach((row) => {
+      const prompt = row.querySelector(".wf-row-prompt").value.trim();
+      if (!prompt) return;
+      steps.push({
+        title: row.querySelector(".wf-row-title").value.trim(),
+        prompt,
+        level: Math.max(0, Math.min(16, Number(row.querySelector(".wf-row-lvl").value) || 0)),
+        use_subagent: row.querySelector(".wf-row-sub").checked,
+        on_error: row.querySelector(".wf-row-err").value,
+        max_retries: Number(row.querySelector(".wf-row-retries").value) || 0,
+      });
+    });
+    if (!steps.length) { errEl.textContent = "Add at least one step prompt"; errEl.classList.remove("hidden"); return; }
+    try {
+      const res = await api(`/api/conversations/${state.activeConvId}/workflows`, {
+        method: "POST",
+        body: JSON.stringify({ title: $("wf-title").value.trim(), steps }),
+      });
+      $("workflow-modal").classList.add("hidden");
+      showToast(`⧉ Workflow launched: ${res.steps.length} step${res.steps.length === 1 ? "" : "s"}`);
+      _wfOpenWid = res.workflow.id;
+      $("workflow-list-pop")?.classList.remove("hidden");
+      refreshWorkflowPanel();
+    } catch (e) {
+      errEl.textContent = e.message || "Launch failed";
+      errEl.classList.remove("hidden");
+    }
+  }
+
+  async function workflowListAction(ev) {
+    const btn = ev.target.closest("[data-wf-toggle], [data-wf-cancel], [data-wf-delete], [data-wf-retry-step]");
+    if (!btn) return;
+    try {
+      if (btn.dataset.wfToggle) {
+        _wfOpenWid = _wfOpenWid === btn.dataset.wfToggle ? null : btn.dataset.wfToggle;
+        renderWorkflowList();
+      } else if (btn.dataset.wfCancel) {
+        await api(`/api/workflows/${btn.dataset.wfCancel}/cancel`, { method: "POST" });
+        showToast("Workflow cancelled");
+        refreshWorkflowPanel();
+      } else if (btn.dataset.wfDelete) {
+        await api(`/api/workflows/${btn.dataset.wfDelete}`, { method: "DELETE" });
+        showToast("Workflow deleted");
+        refreshWorkflowPanel();
+      } else if (btn.dataset.wfRetryStep) {
+        const [wid, stepNo] = btn.dataset.wfRetryStep.split(":");
+        await api(`/api/workflows/${wid}/steps/${stepNo}/retry`, { method: "POST" });
+        showToast("↻ Retrying step…");
+        refreshWorkflowPanel();
+      }
+    } catch (e) { showToast(`Workflow action failed: ${e.message}`); }
+  }
+
   // ------------------------------------------------------------------ Security & Settings Modal (Tabbed)
   function switchSettingsTab(tabName) {
     document.querySelectorAll(".settings-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tabName));
@@ -4636,6 +4834,20 @@
         showToast("💬 Steering instruction sent");
       } catch (e) { showToast(`Steer failed: ${e.message}`); }
     });
+    // Workflow builder + list panel
+    $("btn-workflow-new")?.addEventListener("click", openWorkflowModal);
+    $("btn-close-workflow")?.addEventListener("click", () => $("workflow-modal")?.classList.add("hidden"));
+    $("btn-wf-cancel")?.addEventListener("click", () => $("workflow-modal")?.classList.add("hidden"));
+    $("btn-wf-add")?.addEventListener("click", () => wfRow());
+    $("btn-wf-launch")?.addEventListener("click", launchWorkflow);
+    $("btn-workflows")?.addEventListener("click", () => {
+      const pop = $("workflow-list-pop");
+      if (!pop) return;
+      pop.classList.toggle("hidden");
+      if (!pop.classList.contains("hidden")) renderWorkflowList();
+    });
+    $("btn-wf-list-close")?.addEventListener("click", () => $("workflow-list-pop")?.classList.add("hidden"));
+    $("wf-list-body")?.addEventListener("click", workflowListAction);
     $("btn-mcp-scan")?.addEventListener("click", () => loadMcpSettings(true));
     $("btn-mcp-add-toggle")?.addEventListener("click", () => $("mcp-add-panel")?.classList.toggle("hidden"));
     $("btn-mcp-add-close")?.addEventListener("click", () => $("mcp-add-panel")?.classList.add("hidden"));

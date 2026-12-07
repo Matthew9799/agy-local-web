@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=49" />
+  <link rel="stylesheet" href="/static/styles.css?v=50" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -208,6 +208,11 @@
             <span class="live-agents-dot"></span>
             <span id="live-agents-label">1 agent</span>
           </button>
+          <button id="btn-workflows" class="live-agents-chip hidden" title="Active workflows">
+            <span class="live-agents-dot wf"></span>
+            <span id="workflows-label">0 workflows</span>
+          </button>
+          <button id="btn-workflow-new" class="btn btn-ghost btn-sm hidden desktop-only" title="New workflow (1–n agents)">⧉ Workflow</button>
           <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
           <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
           <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
@@ -894,7 +899,43 @@
     </div>
   </div>
 
+  <!-- Workflow builder modal: deterministic 1..n agent plans -->
+  <div id="workflow-modal" class="modal-overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>⧉ New Workflow</h3>
+        <button id="btn-close-workflow" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small">Deterministic multi-step plan. Steps in the same level run in parallel; a level waits for the previous one. Use <code>{{prev}}</code> in a prompt to inject the previous step's result. Steps marked ⚡ run as subagents when the Subagents feature is on — otherwise they run directly, so 1-agent and n-agent plans share one path.</p>
+        <div class="field-group">
+          <label class="field-label" for="wf-title">Title</label>
+          <input id="wf-title" class="input-text" type="text" placeholder="e.g. Repo audit pipeline" maxlength="120" />
+        </div>
+        <div id="wf-rows" class="orch-batch-rows"></div>
+        <div class="row-gap-sm">
+          <button id="btn-wf-add" type="button" class="btn btn-ghost btn-xs">+ Add step</button>
+          <span class="muted tiny">Max 16 steps</span>
+        </div>
+        <div id="wf-error" class="error-text hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-wf-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+        <button id="btn-wf-launch" type="button" class="btn btn-primary btn-sm">🚀 Launch workflow</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Workflow list panel (slides over the tools drawer area) -->
+  <div id="workflow-list-pop" class="orch-batch-pop hidden" style="position:fixed; top:56px; right:16px; z-index:60; width:min(420px, calc(100vw - 32px));">
+    <div class="orch-batch-head">
+      <strong>⧉ Workflows</strong>
+      <button id="btn-wf-list-close" type="button" class="btn btn-ghost btn-xs">✕</button>
+    </div>
+    <div id="wf-list-body" class="orch-batch-rows" style="max-height:60vh; overflow:auto;"></div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=49" defer></script>
+  <script src="/static/app.js?v=50" defer></script>
 </body>
 </html>

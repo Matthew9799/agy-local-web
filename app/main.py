@@ -164,6 +164,11 @@ async def lifespan(_: FastAPI):
     _IDLE_TASK = asyncio.create_task(_idle_unload_loop())
     _SCHED_TASK = asyncio.create_task(_schedule_loop())
     try:
+        from . import workflows as wf_mod
+
+        resumed = await wf_mod.resume_workflows(manager)
+        if resumed:
+            print(f"[workflows] resumed {resumed} interrupted workflow(s)", flush=True)
         yield
     finally:
         for t in (_IDLE_TASK, _SCHED_TASK):
@@ -1753,6 +1758,102 @@ async def retry_failed_subagent_batch(batch_id: str, _: dict[str, Any] = Depends
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"ok": True, "runs": runs, "stats": db.subagent_batch_stats(batch_id)}
+
+
+# ----------------------------------------------------------------- workflows
+# Deterministic multi-step plans (1..n agents): each step runs directly in a
+# conversation or as a subagent; levels run in order, {{prev}} carries data.
+
+MAX_WORKFLOW_LEVELS = 16
+
+
+class WorkflowStep(BaseModel):
+    title: str = Field(default="", max_length=120)
+    prompt: str = Field(..., min_length=1, max_length=16_000)
+    level: int = Field(default=0, ge=0, le=MAX_WORKFLOW_LEVELS)
+    depends_on: list[int] = Field(default_factory=list)
+    conversation: str = Field(default="self", max_length=64)
+    role: str = Field(default="", max_length=60)
+    model: str = Field(default="", max_length=120)
+    workspace: str = Field(default="", max_length=300)
+    read_only: bool = False
+    use_subagent: bool = False
+    exec: str = Field(default="auto", pattern="^(auto|subagent|direct)$")
+    on_error: str = Field(default="stop", pattern="^(stop|continue)$")
+    max_retries: int = Field(default=0, ge=0, le=3)
+
+
+class WorkflowRequest(BaseModel):
+    title: str = Field(default="", max_length=120)
+    steps: list[WorkflowStep] = Field(..., min_length=1, max_length=16)
+
+
+class WorkflowSteerRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8_000)
+
+
+@app.post("/api/conversations/{cid}/workflows")
+async def start_workflow(cid: str, body: WorkflowRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    """Launch a deterministic workflow (1..n agents) bound to this conversation."""
+    if not db.get_conversation(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        out = await manager.start_workflow(
+            cid,
+            [s.model_dump() for s in body.steps],
+            title=body.title,
+        )
+    except ValueError as e:  # WorkflowSpecError
+        raise HTTPException(status_code=422, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, **out, "stats": db.workflow_stats(out["workflow"]["id"])}
+
+
+@app.get("/api/workflows")
+async def list_workflows(parent: str = "", status: str = "", _: dict[str, Any] = Depends(auth.require_session)):
+    return {"workflows": db.workflows_list(parent or None, limit=100, status=status)}
+
+
+@app.get("/api/workflows/{wid}")
+async def get_workflow(wid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    wf = db.workflow_get(wid)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return {"workflow": wf, "steps": db.workflow_steps_list(wid), "stats": db.workflow_stats(wid)}
+
+
+@app.post("/api/workflows/{wid}/steps/{step_no}/steer")
+async def steer_workflow_step(wid: str, step_no: int, body: WorkflowSteerRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    try:
+        step = await manager.steer_workflow_step(wid, step_no, body.text)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, "step": step}
+
+
+@app.post("/api/workflows/{wid}/steps/{step_no}/retry")
+async def retry_workflow_step(wid: str, step_no: int, _: dict[str, Any] = Depends(auth.require_session)):
+    try:
+        step = await manager.retry_workflow_step(wid, step_no)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, "step": step}
+
+
+@app.post("/api/workflows/{wid}/cancel")
+async def cancel_workflow(wid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    if not db.workflow_get(wid):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    out = await manager.cancel_workflow(wid)
+    return {"ok": True, **out}
+
+
+@app.delete("/api/workflows/{wid}")
+async def delete_workflow(wid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    if not db.workflow_delete(wid):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return {"ok": True}
 
 
 @app.post("/api/subagents/{rid}/synthesize")
