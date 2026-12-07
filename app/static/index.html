@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=52" />
+  <link rel="stylesheet" href="/static/styles.css?v=53" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -40,7 +40,7 @@
         </label>
         <div id="login-error" class="error-banner hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Sign in</button>
-        <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden">🔐 Sign in with Face ID / Passkey</button>
+        <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Sign in with Face ID / Passkey</button>
       </form>
     </div>
   </div>
@@ -150,7 +150,7 @@
           </div>
           <div id="mcp-section" class="mcp-section">
             <button id="btn-open-mcp-settings" type="button" class="btn btn-ghost btn-sm btn-full mcp-sidebar-btn">
-              <span>🔌 MCP Servers</span>
+              <span><svg class="agy-ic agy-ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg> MCP Servers</span>
               <span id="mcp-enabled-badge" class="badge">0 enabled</span>
             </button>
           </div>
@@ -213,7 +213,7 @@
             <span id="workflows-label">0 workflows</span>
           </button>
           <button id="btn-workflow-new" class="btn btn-ghost btn-sm hidden desktop-only" title="New workflow (1–n agents)">⧉ Workflow</button>
-          <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
+          <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span class="desktop-only"> Wake</span></button>
           <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
           <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
           <button id="btn-cmd-palette" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
@@ -222,7 +222,7 @@
           <button id="btn-terminal" class="icon-btn agy-icon-btn" title="Toggle Tools Drawer" aria-label="Toggle Tools Drawer">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18"/></svg>
           </button>
-          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts">🔕</button>
+          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts" data-notify-state="off"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg></button>
           <button id="btn-refresh-status" class="icon-btn agy-icon-btn" title="Refresh status" aria-label="Refresh status">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           </button>
@@ -233,7 +233,7 @@
       <div class="content-split">
         <section class="chat-pane" id="chat-drop-zone">
           <div id="child-parent-banner" class="child-parent-banner hidden">
-            <span id="child-parent-label" class="small truncate">⚡ Viewing subagent conversation</span>
+            <span id="child-parent-label" class="small truncate"><svg class="agy-ic agy-ic-sm agy-ic-accent" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Viewing subagent conversation</span>
             <button id="btn-back-to-parent" type="button" class="btn btn-ghost btn-xs">← Back to parent</button>
           </div>
           <div class="messages-stage">
@@ -241,7 +241,7 @@
               <div id="empty-state" class="empty-state">
                 <div class="brand-orb lg"></div>
                 <h2>Antigravity Local</h2>
-                <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings (⚙️).</p>
+                <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings.</p>
                 <div class="quick-chips">
                   <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
                   <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
@@ -307,8 +307,8 @@
             <div id="attach-chips" class="attach-chips hidden"></div>
             <div class="composer-box">
               <input id="file-upload-input" type="file" multiple class="hidden" />
-              <button id="btn-attach" type="button" class="icon-btn btn-flat" title="Attach file (or drag & drop)">📎</button>
-              <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates">✦</button>
+              <button id="btn-attach" type="button" class="icon-btn btn-flat" title="Attach file (or drag & drop)" aria-label="Attach file"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+              <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates" aria-label="Prompt templates"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg></button>
               <textarea
                 id="prompt-input"
                 rows="1"
@@ -495,11 +495,11 @@
         <button id="btn-close-security" class="icon-btn">✕</button>
       </div>
       <div class="settings-tabs">
-        <button class="settings-tab active" data-stab="conn" type="button">🔌 LLM Connection</button>
-        <button class="settings-tab" data-stab="mcp" type="button">🧩 MCP Servers</button>
-        <button class="settings-tab" data-stab="subagents" type="button">⚡ Subagents</button>
-        <button class="settings-tab" data-stab="security" type="button">🔒 Security</button>
-        <button class="settings-tab" data-stab="general" type="button">✨ Personas &amp; Backup</button>
+        <button class="settings-tab active" data-stab="conn" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>LLM Connection</button>
+        <button class="settings-tab" data-stab="mcp" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>MCP Servers</button>
+        <button class="settings-tab" data-stab="subagents" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Subagents</button>
+        <button class="settings-tab" data-stab="security" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Security</button>
+        <button class="settings-tab" data-stab="general" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>Personas &amp; Backup</button>
       </div>
       <div class="modal-body">
         <!-- TAB 1: LLM Connection -->
@@ -614,7 +614,7 @@
               <div class="inline-row" style="justify-content: space-between; gap: 8px; margin-top: 4px; flex-wrap: wrap;">
                 <button id="btn-conn-save-profile" type="button" class="btn btn-ghost btn-sm">+ Save as Profile</button>
                 <div class="inline-row" style="gap: 8px;">
-                  <button id="btn-conn-test" type="button" class="btn btn-ghost btn-sm">⚡ Test Connection</button>
+                  <button id="btn-conn-test" type="button" class="btn btn-ghost btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Test Connection</button>
                   <button id="btn-conn-save" type="button" class="btn btn-primary btn-sm">Save Connection</button>
                 </div>
               </div>
@@ -636,7 +636,7 @@
             <div class="sec-head">
               <h4>MCP Server Registry</h4>
               <div class="inline-row" style="gap: 6px;">
-                <button id="btn-mcp-scan" type="button" class="btn btn-ghost btn-sm">🔍 Scan Now</button>
+                <button id="btn-mcp-scan" type="button" class="btn btn-ghost btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Scan Now</button>
                 <button id="btn-mcp-add-toggle" type="button" class="btn btn-primary btn-sm">+ Add / Import</button>
               </div>
             </div>
@@ -881,7 +881,7 @@
             </div>
             <p class="muted small">Receive background push alerts on desktop, Android, or iOS (Add to Home Screen PWA) when a turn finishes or a file approval is needed.</p>
             <div class="inline-row" style="gap: 8px;">
-              <button id="btn-push-toggle" type="button" class="btn btn-primary btn-sm">🔔 Enable Push</button>
+              <button id="btn-push-toggle" type="button" class="btn btn-primary btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>Enable Push</button>
               <button id="btn-push-test" type="button" class="btn btn-ghost btn-sm">Send Test</button>
             </div>
           </section>
@@ -907,7 +907,7 @@
         <button id="btn-close-workflow" class="icon-btn">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted small">Deterministic multi-step plan. Steps in the same level run in parallel; a level waits for the previous one. Use <code>{{prev}}</code> in a prompt to inject the previous step's result. Steps marked ⚡ run as subagents when the Subagents feature is on — otherwise they run directly, so 1-agent and n-agent plans share one path.</p>
+        <p class="muted small">Deterministic multi-step plan. Steps in the same level run in parallel; a level waits for the previous one. Use <code>{{prev}}</code> in a prompt to inject the previous step's result. Steps marked with subagent enabled run as subagents when the Subagents feature is on — otherwise they run directly, so 1-agent and n-agent plans share one path.</p>
         <div class="field-group">
           <label class="field-label" for="wf-title">Title</label>
           <input id="wf-title" class="input-text" type="text" placeholder="e.g. Repo audit pipeline" maxlength="120" />
@@ -921,7 +921,7 @@
       </div>
       <div class="modal-footer">
         <button id="btn-wf-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
-        <button id="btn-wf-launch" type="button" class="btn btn-primary btn-sm">🚀 Launch workflow</button>
+        <button id="btn-wf-launch" type="button" class="btn btn-primary btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>Launch workflow</button>
       </div>
     </div>
   </div>
@@ -941,13 +941,13 @@
       <div class="dr-grabber"></div>
       <div class="dr-topbar">
         <div class="dr-tab-pill">
-          <span class="dr-tab-icon" aria-hidden="true">📄</span>
+          <span class="dr-tab-icon" aria-hidden="true"><svg class="agy-ic" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 13h6"/><path d="M12 10v6"/><path d="M9 19h6"/></svg></span>
           <span>Review</span>
           <button id="btn-close-diff-review" type="button" class="dr-tab-close" title="Close Review" aria-label="Close Review">✕</button>
         </div>
         <div class="dr-topbar-actions">
           <span id="diff-review-totals" class="dr-totals"></span>
-          <button id="btn-diff-review-toggle-all" type="button" class="icon-btn dr-toggle-all" title="Collapse / Expand all files" aria-label="Toggle all files">☰</button>
+          <button id="btn-diff-review-toggle-all" type="button" class="icon-btn dr-toggle-all" title="Collapse / Expand all files" aria-label="Toggle all files"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
         </div>
       </div>
       <div class="dr-turn-bar">
@@ -959,6 +959,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=52" defer></script>
+  <script src="/static/app.js?v=53" defer></script>
 </body>
 </html>

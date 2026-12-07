@@ -3143,3 +3143,41 @@ html, body {
   font-size: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
+
+/* --- Antigravity Monoline SVG Icon System --- */
+.agy-ic {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  vertical-align: -0.18em;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.agy-ic-xs { width: 12px; height: 12px; }
+.agy-ic-sm { width: 13px; height: 13px; }
+.agy-ic-md { width: 15px; height: 15px; }
+.agy-ic-lg { width: 17px; height: 17px; }
+.agy-ic-accent { color: var(--accent, #8b5cf6); }
+.agy-ic-green { color: #3fb950; }
+.agy-ic-red { color: #f85149; }
+.agy-ic-amber { color: #facc15; }
+.agy-ic-blue { color: #38bdf8; }
+.agy-ic-muted { color: var(--muted, #a1a1aa); }
+.btn .agy-ic,
+.settings-tab .agy-ic,
+.fc-review-btn .agy-ic,
+.dr-tab-pill .agy-ic {
+  margin-right: 4px;
+}
+.icon-btn .agy-ic,
+.conv-act-btn .agy-ic,
+.sc-run .agy-ic,
+.badge .agy-ic,
+.fc-review-btn .agy-ic:last-child,
+.dr-tab-pill .agy-ic {
+  margin-right: 0;
+}

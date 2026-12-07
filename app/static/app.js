@@ -1,5 +1,40 @@
 /* Antigravity Local Web UI v4 */
 (() => {
+  const ICONS = {
+    bolt: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+    "bell-off": '<path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/>',
+    lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+    pencil: '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    paperclip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+    "file-text": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+    "file-diff": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 13h6"/><path d="M12 10v6"/><path d="M9 19h6"/>',
+    "file-edit": '<path d="M12 22h6a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v10"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10.4 12.6a2 2 0 1 1 3 3L8 21l-4 1 1-4Z"/>',
+    "file-code": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/>',
+    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+    palette: '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>',
+    braces: '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+    alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    "check-circle": '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/>',
+    "x-circle": '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
+    slash: '<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>',
+    undo: '<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>',
+    message: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
+    trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+  };
+
+  function iconSvg(name, cls = "") {
+    const body = ICONS[name] || ICONS["file-text"];
+    return `<svg class="agy-ic agy-ic-${name}${cls ? " " + cls : ""}" viewBox="0 0 24 24" aria-hidden="true">${body}</svg>`;
+  }
+
   const state = {
     user: null,
     totpEnabled: false,
@@ -268,7 +303,7 @@
     html = html.replace(/\u0000LTOOL(\d+)\u0000/g, (_, idxStr) => {
       const b = leakedToolBlocks[Number(idxStr)];
       if (!b) return "";
-      return `<details class="leaked-tool-card"><summary><span>⚠ Truncated / unparsed tool call: <code class="mono">${escapeHtml(b.fn)}</code></span><span class="muted tiny">unparsed tool call</span></summary><pre class="tool-pre">${escapeHtml(b.raw)}</pre></details>`;
+      return `<details class="leaked-tool-card"><summary><span>${iconSvg("alert", "agy-ic-amber")} Truncated / unparsed tool call: <code class="mono">${escapeHtml(b.fn)}</code></span><span class="muted tiny">unparsed tool call</span></summary><pre class="tool-pre">${escapeHtml(b.raw)}</pre></details>`;
     });
     html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idxStr) => {
       const blk = codeBlocks[Number(idxStr)];
@@ -461,7 +496,7 @@
       row.className = "session-row";
       row.innerHTML = `
         <div style="min-width:0">
-          <div><strong>🔐 ${escapeHtml(p.name)}</strong></div>
+          <div><strong>${iconSvg("lock", "agy-ic-sm")} ${escapeHtml(p.name)}</strong></div>
           <div class="muted small">Added ${new Date(p.created_at * 1000).toLocaleDateString()}${p.last_used_at ? ` · Last used ${new Date(p.last_used_at * 1000).toLocaleDateString()}` : ""}</div>
         </div>
         <button class="btn btn-danger btn-xs btn-del-pk">Remove</button>
@@ -530,7 +565,7 @@
       badge.className = "badge " + (subscribed ? "badge-green" : "");
     }
     if (toggleBtn) {
-      toggleBtn.textContent = subscribed ? "🔕 Disable Push" : "🔔 Enable Push";
+      toggleBtn.innerHTML = subscribed ? `${iconSvg("bell-off")}Disable Push` : `${iconSvg("bell")}Enable Push`;
     }
     if (subscribed && !state.notifyEnabled) {
       state.notifyEnabled = true;
@@ -606,7 +641,8 @@
 
   function updateNotifyButton() {
     const btn = $("btn-notify");
-    btn.textContent = state.notifyEnabled ? "🔔" : "🔕";
+    btn.dataset.notifyState = state.notifyEnabled ? "on" : "off";
+    btn.innerHTML = state.notifyEnabled ? iconSvg("bell", "agy-ic-md") : iconSvg("bell-off", "agy-ic-md");
     btn.classList.toggle("active", state.notifyEnabled);
   }
 
@@ -664,8 +700,8 @@
       } else {
         $("status-primary").textContent = st.auth_error ? `${plabel} Auth Error` : `${plabel} Offline`;
         $("status-secondary").textContent = ptype === "strata"
-          ? `${st.host}:${st.port} · Click Wake or open Settings (⚙️)`
-          : `${st.base_url || st.host || "Unconfigured"} · Open Settings (⚙️) to configure`;
+          ? `${st.host}:${st.port} · Click Wake or open Settings`
+          : `${st.base_url || st.host || "Unconfigured"} · Open Settings to configure`;
       }
       return st;
     } catch (e) {
@@ -749,7 +785,7 @@
     });
     tbody.innerHTML = "";
     if (!list.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="muted small" style="text-align:center; padding:14px;">No MCP servers match. Click <strong>🔍 Scan Now</strong> or <strong>+ Add / Import</strong>.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="muted small" style="text-align:center; padding:14px;">No MCP servers match. Click <strong>${iconSvg("search", "agy-ic-sm")} Scan Now</strong> or <strong>+ Add / Import</strong>.</td></tr>`;
       return;
     }
     for (const s of list) {
@@ -873,12 +909,12 @@
       : `<span class="conv-age">${escapeHtml(age)}</span>`;
     item.innerHTML = `
       <div class="conv-info">
-        <div class="conv-title">${c.pinned ? `<span class="conv-pin-ico">📌</span>` : ""}${escapeHtml(c.title)}</div>
+        <div class="conv-title">${c.pinned ? `<span class="conv-pin-ico">${iconSvg("pin", "agy-ic-xs")}</span>` : ""}${escapeHtml(c.title)}</div>
       </div>
       <div class="conv-right">${rightMeta}</div>
       <div class="conv-actions">
-        <button class="conv-act-btn pin" title="${c.pinned ? "Unpin" : "Pin"}">📌</button>
-        <button class="conv-act-btn ren" title="Rename">✎</button>
+        <button class="conv-act-btn pin" title="${c.pinned ? "Unpin" : "Pin"}">${iconSvg("pin", "agy-ic-xs")}</button>
+        <button class="conv-act-btn ren" title="Rename">${iconSvg("pencil", "agy-ic-xs")}</button>
         <button class="conv-act-btn exp" title="Export Markdown">⤓</button>
         <button class="conv-act-btn del" title="Delete">✕</button>
       </div>
@@ -932,7 +968,7 @@
     if (pinned.length) {
       const h = document.createElement("div");
       h.className = "ws-group-header";
-      h.textContent = "📌 Pinned";
+      h.innerHTML = `${iconSvg("pin", "agy-ic-xs")} Pinned`;
       list.appendChild(h);
       pinned.forEach((c) => list.appendChild(renderConvRow(c)));
     }
@@ -945,7 +981,7 @@
     for (const [ws, items] of groups.entries()) {
       const h = document.createElement("div");
       h.className = "ws-group-header truncate";
-      h.textContent = `📁 ${ws}`;
+      h.innerHTML = `${iconSvg("folder", "agy-ic-xs")} ${escapeHtml(ws)}`;
       list.appendChild(h);
       items.forEach((c) => list.appendChild(renderConvRow(c)));
     }
@@ -1154,7 +1190,7 @@
     if (cpBanner) {
       cpBanner.classList.toggle("hidden", !_activeParentConvId);
       if (_activeParentConvId) {
-        $("child-parent-label").textContent = `⚡ Viewing subagent: ${conv.title || conv.id}`;
+        $("child-parent-label").innerHTML = `${iconSvg("bolt", "agy-ic-sm agy-ic-accent")} Viewing subagent: ${escapeHtml(conv.title || conv.id)}`;
       }
     }
     persistActiveConvId(conv.id);
@@ -1391,7 +1427,7 @@
     state.attachments.forEach((a, idx) => {
       const chip = document.createElement("span");
       chip.className = "attach-chip";
-      const thumb = a.is_image && a.preview_url ? `<img class="attach-thumb" src="${escapeHtml(a.preview_url)}" alt="" /> ` : "📎 ";
+      const thumb = a.is_image && a.preview_url ? `<img class="attach-thumb" src="${escapeHtml(a.preview_url)}" alt="" /> ` : `${iconSvg("paperclip", "agy-ic-xs")} `;
       chip.innerHTML = `<span>${thumb}${escapeHtml(a.name)} (${Math.ceil(a.size / 1024)} KB)</span><button type="button" title="Remove">✕</button>`;
       chip.querySelector("button").addEventListener("click", () => {
         state.attachments.splice(idx, 1);
@@ -1522,14 +1558,14 @@
 
   function fileIconForPath(p) {
     const s = String(p || "").toLowerCase();
-    if (s.endsWith(".py")) return "🐍";
-    if (s.endsWith(".js") || s.endsWith(".mjs") || s.endsWith(".ts") || s.endsWith(".tsx")) return "📜";
-    if (s.endsWith(".css") || s.endsWith(".scss")) return "🎨";
-    if (s.endsWith(".html") || s.endsWith(".htm")) return "🌐";
-    if (s.endsWith(".md")) return "📝";
-    if (s.endsWith(".json") || s.endsWith(".yml") || s.endsWith(".yaml")) return "⚙️";
-    if (s.endsWith(".sh")) return "💻";
-    return "📄";
+    if (s.endsWith(".py")) return iconSvg("file-code", "agy-ic-sm agy-ic-blue");
+    if (s.endsWith(".js") || s.endsWith(".mjs") || s.endsWith(".ts") || s.endsWith(".tsx")) return iconSvg("file-code", "agy-ic-sm agy-ic-amber");
+    if (s.endsWith(".css") || s.endsWith(".scss")) return iconSvg("palette", "agy-ic-sm agy-ic-blue");
+    if (s.endsWith(".html") || s.endsWith(".htm")) return iconSvg("globe", "agy-ic-sm agy-ic-accent");
+    if (s.endsWith(".md")) return iconSvg("file-text", "agy-ic-sm agy-ic-muted");
+    if (s.endsWith(".json") || s.endsWith(".yml") || s.endsWith(".yaml")) return iconSvg("braces", "agy-ic-sm agy-ic-accent");
+    if (s.endsWith(".sh")) return iconSvg("terminal", "agy-ic-sm agy-ic-green");
+    return iconSvg("file-text", "agy-ic-sm agy-ic-muted");
   }
 
   function buildStepsCardHtml(steps, opts = {}) {
@@ -1631,7 +1667,7 @@
     if (e === "rs") return { text: "RS", cls: "fc-icon-rs" };
     if (e === "sh" || e === "bash" || e === "zsh") return { text: "$_", cls: "fc-icon-sh" };
     if (e === "md" || e === "txt") return { text: "MD", cls: "fc-icon-md" };
-    return { text: "📄", cls: "fc-icon-default" };
+    return { text: "TXT", cls: "fc-icon-default" };
   }
 
   function formatShortDir(dir) {
@@ -1821,7 +1857,7 @@
     const revBtn = document.createElement("button");
     revBtn.type = "button";
     revBtn.className = "fc-review-btn";
-    revBtn.innerHTML = `<span aria-hidden="true">📄</span><span>Review</span>`;
+    revBtn.innerHTML = `${iconSvg("file-diff")}<span>Review</span>`;
     revBtn.addEventListener("click", () => openDiffReviewModal(fcSeg));
 
     head.appendChild(toggle);
@@ -1943,8 +1979,8 @@
           const targetPath = (seg.args && (seg.args.path || seg.args.Path || seg.args.TargetFile || seg.args.file_path)) || "";
           const statusTxt = seg.timeout ? "Timed out" : (ok ? "✓ Approved" : "✕ Denied");
           const label = isEdit
-            ? `📝 File Save: <code class="mono">${escapeHtml(seg.name || "edit")}</code>${targetPath ? ` · <code class="mono">${escapeHtml(targetPath)}</code>` : ""}`
-            : `🔐 Tool Approval: <code class="mono">${escapeHtml(seg.name || "tool")}</code>`;
+            ? `${iconSvg("file-edit", "agy-ic-sm")} File Save: <code class="mono">${escapeHtml(seg.name || "edit")}</code>${targetPath ? ` · <code class="mono">${escapeHtml(targetPath)}</code>` : ""}`
+            : `${iconSvg("lock", "agy-ic-sm")} Tool Approval: <code class="mono">${escapeHtml(seg.name || "tool")}</code>`;
           det.innerHTML = `
             <summary><span>${label}</span><span class="badge ${ok ? "badge-green" : ""}">${statusTxt}</span></summary>
             <pre class="tool-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(seg.args || {}, null, 2))}</pre>
@@ -2030,7 +2066,7 @@
     footer.innerHTML = `
       <div class="msg-actions">
         <button type="button" class="btn btn-ghost btn-xs act-copy">Copy MD</button>
-        <button type="button" class="btn btn-ghost btn-xs act-artifact">★ Save Artifact</button>
+        <button type="button" class="btn btn-ghost btn-xs act-artifact">${iconSvg("star", "agy-ic-xs")}Save Artifact</button>
         ${isLast ? `<button type="button" class="btn btn-ghost btn-xs act-regen">${isErr ? "↻ Retry" : "↻ Regenerate"}</button>` : ""}
       </div>
       ${usageTxt ? `<span class="usage-pill">${escapeHtml(usageTxt)}</span>` : ""}
@@ -2309,7 +2345,7 @@
         for (const p of pendingList) {
           if (!dock.querySelector(`[data-approval-id="${CSS.escape(p.approval_id)}"]`)) {
             showPendingApprovalInDock(p);
-            showToast(`📝 Approval needed: ${p.name}`, 4500);
+            showToast(`Approval needed: ${p.name}`, 4500);
           }
         }
         dock.classList.toggle("hidden", !dock.children.length);
@@ -2768,14 +2804,14 @@
               const active = Boolean(payload.active);
               if (active) {
                 startCompactionProgress(payload.detail || "Compacting conversation context…", payload.eta_secs || 20, payload.mode || "auto");
-                showToast(payload.mode === "manual" ? "⚡ Manual compaction started" : "⚡ Auto-compaction triggered", 3500);
+                showToast(payload.mode === "manual" ? "Manual compaction started" : "Auto-compaction triggered", 3500);
                 const tl = getTimeline();
                 if (tl && !tl.querySelector(".compaction-divider")) {
                   const div = document.createElement("div");
                   div.className = "compaction-divider";
                   div.textContent = payload.mode === "manual"
-                    ? "⚡ Manual compaction — summarizing conversation state"
-                    : "⚡ Context auto-compacted to stay within token limits";
+                    ? "Manual compaction — summarizing conversation state"
+                    : "Context auto-compacted to stay within token limits";
                   tl.appendChild(div);
                 }
               } else {
@@ -2793,7 +2829,7 @@
                   if (lastMsg) lastMsg.usage = {};
                   refreshLiveContext(true);
                 }
-                if (oldK && newK) showToast(`⚡ ${lbl}`, 4500);
+                if (oldK && newK) showToast(lbl, 4500);
               }
             }
           } else if (evName === "steps" && Array.isArray(payload.steps) && payload.steps.length) {
@@ -3545,7 +3581,7 @@
       for (const s of ops.scripts || []) {
         const row = document.createElement("div");
         row.className = "ops-row";
-        row.innerHTML = `<span>${escapeHtml(s.label)} <code class="small muted">${escapeHtml(s.script)}</code></span><div class="docker-btns"><button class="btn btn-primary btn-xs btn-run-sc">▶ Run</button><button class="btn btn-ghost btn-xs btn-log-sc">Log</button></div>`;
+        row.innerHTML = `<span>${escapeHtml(s.label)} <code class="small muted">${escapeHtml(s.script)}</code></span><div class="docker-btns"><button class="btn btn-primary btn-xs btn-run-sc">${iconSvg("play", "agy-ic-xs")}Run</button><button class="btn btn-ghost btn-xs btn-log-sc">Log</button></div>`;
         row.querySelector(".btn-run-sc").addEventListener("click", async () => {
           if (!confirm(`Run ${s.script} now?`)) return;
           await api("/api/ops/run-script", { method: "POST", body: JSON.stringify({ script: s.script }) });
@@ -3616,7 +3652,7 @@
               <div class="muted small truncate">Next: ${escapeHtml(nextStr)}${sc.last_status ? ` · Last: ${escapeHtml(sc.last_status)}` : ""}</div>
             </div>
             <div class="docker-btns">
-              <button class="btn btn-ghost btn-xs sc-run" title="Run now">▶</button>
+              <button class="btn btn-ghost btn-xs sc-run" title="Run now">${iconSvg("play", "agy-ic-xs")}</button>
               ${sc.last_conversation_id ? '<button class="btn btn-ghost btn-xs sc-open" title="Open last run">↗</button>' : ""}
               <button class="btn btn-ghost btn-xs sc-tog">${sc.enabled ? "On" : "Off"}</button>
               <button class="btn btn-danger btn-xs sc-del">✕</button>
@@ -3702,7 +3738,7 @@
       for (const e of data.entries) {
         const row = document.createElement("div");
         row.className = "file-row";
-        row.innerHTML = `<span>${e.is_dir ? "📁" : "📄"} ${escapeHtml(e.name)}</span><span class="muted small">${e.size != null ? `${e.size} B` : ""}</span>`;
+        row.innerHTML = `<span>${e.is_dir ? iconSvg("folder", "agy-ic-sm agy-ic-amber") : iconSvg("file-text", "agy-ic-sm agy-ic-muted")} ${escapeHtml(e.name)}</span><span class="muted small">${e.size != null ? `${e.size} B` : ""}</span>`;
         row.addEventListener("click", () => (e.is_dir ? loadFiles(e.path) : openFilePreview(e.path)));
         list.appendChild(row);
       }
@@ -3830,7 +3866,7 @@
     const list = $("artifacts-list");
     list.innerHTML = "";
     if (!state.artifacts.length) {
-      list.innerHTML = '<div class="muted small">No artifacts saved yet. Click "★ Save Artifact" on any assistant reply.</div>';
+      list.innerHTML = '<div class="muted small">No artifacts saved yet. Click "Save Artifact" on any assistant reply.</div>';
       return;
     }
     for (const a of state.artifacts) {
@@ -4029,7 +4065,13 @@
   }
 
   // ------------------------------------------------------- Orchestrator task board (in-chat)
-  const ORCH_STATUS_ICON = { running: "⏳", done: "✅", error: "❌", cancelled: "🚫", superseded: "↩️" };
+  const ORCH_STATUS_ICON = {
+    running: iconSvg("clock", "agy-ic-sm agy-ic-amber"),
+    done: iconSvg("check-circle", "agy-ic-sm agy-ic-green"),
+    error: iconSvg("x-circle", "agy-ic-sm agy-ic-red"),
+    cancelled: iconSvg("slash", "agy-ic-sm agy-ic-muted"),
+    superseded: iconSvg("undo", "agy-ic-sm agy-ic-muted"),
+  };
 
   function orchVisibleRuns(runs) {
     const active = runs.filter((r) => r.status === "running");
@@ -4263,7 +4305,7 @@
     try {
       const res = await api(`/api/conversations/${state.activeConvId}/subagents/batch`, { method: "POST", body: JSON.stringify({ tasks }) });
       $("orch-batch-pop").classList.add("hidden");
-      showToast(`⚡ Batch launched: ${res.runs.length} workers`);
+      showToast(`Batch launched: ${res.runs.length} workers`);
       refreshOrchBoard();
     } catch (e) { showToast(`Batch launch failed: ${e.message}`); }
   }
@@ -4334,10 +4376,10 @@
         ? (steps || []).map((s) => `
             <div class="wf-step-row is-${escapeHtml(s.status)}">
               <span>${s.step_no}. ${escapeHtml(s.title || "Step")}</span>
-              ${s.use_subagent ? `<span class="badge badge-indigo" title="Runs as subagent when enabled">⚡</span>` : ""}
+              ${s.use_subagent ? `<span class="badge badge-indigo" title="Runs as subagent when enabled">${iconSvg("bolt", "agy-ic-xs")}</span>` : ""}
               <span class="wf-step-st">${escapeHtml(s.status)}${s.error ? ` — ${escapeHtml(String(s.error).slice(0, 60))}` : ""}</span>
-              ${s.steer_text ? `<span class="wf-step-steered" title="Steering sent: ${escapeHtml(String(s.steer_text).slice(0, 120))}">💬</span>` : ""}
-              ${s.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-steer-step="${escapeHtml(wf.id)}:${s.step_no}" title="Steer this running step">💬 Steer</button>` : ""}
+              ${s.steer_text ? `<span class="wf-step-steered" title="Steering sent: ${escapeHtml(String(s.steer_text).slice(0, 120))}">${iconSvg("message", "agy-ic-xs agy-ic-accent")}</span>` : ""}
+              ${s.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-steer-step="${escapeHtml(wf.id)}:${s.step_no}" title="Steer this running step">${iconSvg("message", "agy-ic-xs")}Steer</button>` : ""}
               ${s.status === "error" || s.status === "cancelled" ? `<button class="btn btn-ghost btn-xs" data-wf-retry-step="${wf.id}:${s.step_no}">↻</button>` : ""}
             </div>`).join("")
         : "";
@@ -4357,7 +4399,7 @@
           <div class="wf-card-actions">
             <button class="btn btn-ghost btn-xs" data-wf-toggle="${escapeHtml(wf.id)}">${expanded ? "▾ Hide steps" : "▸ Steps"}</button>
             ${wf.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-cancel="${escapeHtml(wf.id)}">✕ Cancel</button>` : ""}
-            ${wf.status !== "running" ? `<button class="btn btn-ghost btn-xs" data-wf-delete="${escapeHtml(wf.id)}">🗑 Delete</button>` : ""}
+            ${wf.status !== "running" ? `<button class="btn btn-ghost btn-xs" data-wf-delete="${escapeHtml(wf.id)}">${iconSvg("trash", "agy-ic-xs")}Delete</button>` : ""}
           </div>
         </div>`;
     }).join("");
@@ -4412,7 +4454,7 @@
         <input class="input-text wf-row-title" placeholder="Step title" value="${escapeHtml(data.title || "")}" />
         <input class="input-text wf-row-prompt" placeholder="Prompt… use {{prev}} for the previous step's result" value="${escapeHtml(data.prompt || "")}" />
         <div class="wf-row-opts">
-          <label><input type="checkbox" class="wf-row-sub" ${data.use_subagent ? "checked" : ""} /> ⚡ subagent</label>
+          <label><input type="checkbox" class="wf-row-sub" ${data.use_subagent ? "checked" : ""} /> ${iconSvg("bolt", "agy-ic-xs agy-ic-accent")} subagent</label>
           <label>on error
             <select class="input-select wf-row-err">
               <option value="stop" ${data.on_error !== "continue" ? "selected" : ""}>stop</option>
@@ -4484,7 +4526,7 @@
         const text = (window.prompt(`Steer step ${stepNo} — send a new instruction to the running step:`) || "").trim();
         if (!text) return;
         await api(`/api/workflows/${wid}/steps/${stepNo}/steer`, { method: "POST", body: JSON.stringify({ text }) });
-        showToast("💬 Steering instruction sent");
+        showToast("Steering instruction sent");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfRetryStep) {
         const [wid, stepNo] = btn.dataset.wfRetryStep.split(":");
@@ -5103,7 +5145,7 @@
         const res = await api(`/api/subagents/${_inspectedRunId}/steer`, { method: "POST", body: JSON.stringify({ text }) });
         inp.value = "";
         renderInspectorThread(res.messages || []);
-        showToast("💬 Steering instruction sent");
+        showToast("Steering instruction sent");
       } catch (e) { showToast(`Steer failed: ${e.message}`); }
     });
     // Workflow builder + list panel

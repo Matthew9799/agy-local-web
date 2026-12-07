@@ -116,7 +116,7 @@ test("chip shows running count and list panel renders steps + actions", async ()
     const stepRows = pop.querySelectorAll(".wf-step-row");
     assert.equal(stepRows.length, 2, "both step rows rendered");
     assert.ok(pop.textContent.includes("Scan"), "step title rendered");
-    assert.ok(pop.textContent.includes("⚡"), "subagent badge rendered");
+    assert.ok(pop.querySelector(".agy-ic-bolt"), "subagent badge SVG rendered");
 
     // Cancel button hits the cancel endpoint
     let cancelled = null;

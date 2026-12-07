@@ -48,13 +48,15 @@ test("enableWebPush permission denial, local-only fallback, and disableWebPush",
     doc.getElementById("btn-notify").click();
     await ctx.flush(10);
     assert.ok(doc.getElementById("toast").textContent.includes("Browser notifications enabled"), "expected local-only toast");
-    assert.equal(doc.getElementById("btn-notify").textContent, "🔔", "notify button shows enabled");
+    assert.equal(doc.getElementById("btn-notify").dataset.notifyState, "on", "notify button shows enabled");
+    assert.ok(doc.getElementById("btn-notify").querySelector(".agy-ic-bell"), "notify button renders bell SVG");
 
     // 3) Disable via toggle button
     doc.getElementById("btn-notify").click();
     await ctx.flush(10);
     assert.ok(doc.getElementById("toast").textContent.includes("disabled"), "expected disabled toast");
-    assert.equal(doc.getElementById("btn-notify").textContent, "🔕", "notify button shows disabled");
+    assert.equal(doc.getElementById("btn-notify").dataset.notifyState, "off", "notify button shows disabled");
+    assert.ok(doc.getElementById("btn-notify").querySelector(".agy-ic-bell-off"), "notify button renders bell-off SVG");
   } finally { ctx.cleanup(); }
 });
 
