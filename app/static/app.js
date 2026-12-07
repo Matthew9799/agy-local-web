@@ -949,7 +949,9 @@
       if (state.activeConvId === c.id) {
         state.activeConvId = state.conversations[0]?.id || null;
         if (state.activeConvId) await selectConversation(state.activeConvId);
-        else { state.messages = []; renderMessages(); }
+        else clearActiveConversationState();
+      } else {
+        saveBootCache();
       }
       renderConversations();
     });
@@ -1117,9 +1119,42 @@
     } catch {}
   }
 
+  function clearActiveConversationState() {
+    if (state.abortController) { state.abortController.abort(); state.abortController = null; }
+    setStreamingUi(false);
+    state.activeConvId = null;
+    state.messages = [];
+    state.queue = [];
+    state.artifacts = [];
+    state.hasMoreMessages = false;
+    state.oldestMsgId = null;
+    state.totalMessages = 0;
+    const dock = $("approval-dock");
+    if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
+    try { localStorage.removeItem("agy_boot_cache_v1"); } catch {}
+    try { localStorage.removeItem("agy_last_cid"); } catch {}
+    try { sessionStorage.removeItem("agy_tab_cid"); } catch {}
+    try {
+      if (window.location && /^https?:$/.test(window.location.protocol) && window.history?.replaceState) {
+        const u = new URL(window.location.href);
+        if (u.searchParams.has("cid")) {
+          u.searchParams.delete("cid");
+          window.history.replaceState(null, "", u.pathname + u.search + u.hash);
+        }
+      }
+    } catch {}
+    renderMessages();
+    renderQueueBanner();
+    syncTopbarTitle();
+    updateContextPillFromMessages();
+  }
+
   function saveBootCache() {
     try {
-      if (!state.activeConvId || !state.conversations.length) return;
+      if (!state.activeConvId || !state.conversations.length) {
+        localStorage.removeItem("agy_boot_cache_v1");
+        return;
+      }
       const snap = {
         ts: Date.now(),
         conversations: state.conversations.slice(0, 30),
@@ -5754,6 +5789,8 @@
         await selectConversation(lastCid);
       } else if (state.conversations.length > 0) {
         await selectConversation(state.conversations[0].id);
+      } else {
+        clearActiveConversationState();
       }
     }
 

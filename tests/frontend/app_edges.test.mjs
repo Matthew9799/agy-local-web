@@ -382,3 +382,38 @@ test("steered queue banner clears automatically once the agent accepts and proce
     ctx.cleanup();
   }
 });
+
+test("deleting the last conversation clears boot cache, stored cid, and chat UI even on refresh", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c-only",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [{ id: "c-only", title: "Only Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c-only": () => okJson({
+        conversation: { id: "c-only", title: "Only Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [{ id: "m1", role: "user", content: "Hello world", status: "done" }],
+        running: false,
+      }),
+      "DELETE /api/conversations/c-only": () => okJson({ ok: true }),
+    },
+  });
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    assert.ok(doc.getElementById("messages").textContent.includes("Hello world"));
+    assert.ok(ctx.window.localStorage.getItem("agy_boot_cache_v1"));
+
+    doc.querySelector(".conv-act-btn.del").click();
+    await ctx.flush(15);
+
+    assert.equal(ctx.window.localStorage.getItem("agy_boot_cache_v1"), null, "boot cache must be purged");
+    assert.equal(ctx.window.localStorage.getItem("agy_last_cid"), null, "last cid must be cleared");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_tab_cid"), null, "tab cid must be cleared");
+    assert.ok(!doc.getElementById("messages").textContent.includes("Hello world"), "deleted chat messages must be cleared");
+    assert.ok(!doc.getElementById("empty-state").classList.contains("hidden"), "empty state must be shown");
+  } finally {
+    ctx.cleanup();
+  }
+});
