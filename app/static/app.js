@@ -4234,6 +4234,13 @@
       api("/api/auth/me"),
       api("/api/settings/connection").catch(() => null),
     ]);
+    api("/api/build").then((b) => {
+      const badge = $("settings-build-badge");
+      if (badge) {
+        badge.textContent = `v${b.version}` + (b.build_id && b.build_id !== "unknown" ? ` · ${b.build_id}` : "");
+        badge.title = `Running build: ${b.version} (${b.build_id})`;
+      }
+    }).catch(() => {});
     state.totpEnabled = Boolean(me.totp_enabled);
     state.geminiConfigured = Boolean(me.gemini_configured);
     if (connData) {

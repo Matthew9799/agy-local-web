@@ -1240,7 +1240,13 @@ class AgentManager:
         )
         if extra_blocks:
             base_instr = f"{base_instr}\n\n{extra_blocks}" if base_instr.strip() else extra_blocks
-        base_instr = f"{base_instr}{subagent_fallback}" if "invoke_subagent" in base_instr else base_instr
+        # Post-deploy fix (2026-12-07): the old condition was
+        # `"invoke_subagent" in base_instr`, which never matched — the <subagents>
+        # section is injected by the SDK separately and is never part of the
+        # instructions string assembled here, so the fallback was dead code.
+        # It is now appended unconditionally: one sentence is harmless even when
+        # subagents are disabled, and it is now actually effective.
+        base_instr = f"{base_instr}\n\n{subagent_fallback}" if base_instr.strip() else subagent_fallback
         base_instr = f"{base_instr}\n\n{plan_guidance}" if base_instr.strip() else plan_guidance
 
         # Hydrate prior conversation history. Budgets:

@@ -11,3 +11,4 @@ __pycache__/
 .DS_Store
 node_modules/
 coverage/
+app/static/BUILD_ID

@@ -60,6 +60,12 @@ else
 fi
 
 BUILD_LOG="$LOG_DIR/self-update-build.log"
+# Stamp build identity into the tree so it is baked into the image (COPY app
+# includes app/static/BUILD_ID) and served by /api/build. Also log it so the
+# self-update log itself records which build was deployed.
+BUILD_ID_VALUE="$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)-$(date -u '+%Y%m%d%H%M')"
+printf '%s\n' "$BUILD_ID_VALUE" > "$REPO/app/static/BUILD_ID"
+log "build_id=$BUILD_ID_VALUE"
 if ! timeout 900 docker compose build >> "$BUILD_LOG" 2>&1; then
   log "FATAL: docker compose build failed (see $BUILD_LOG)"
   exit 1

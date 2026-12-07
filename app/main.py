@@ -182,7 +182,45 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.22", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.23", lifespan=lifespan)
+
+
+def _resolve_build_id() -> str:
+    """Best-effort build identity for deploy verification.
+
+    Precedence:
+    1. BUILD_ID env var (set at image build time by self_update.sh),
+    2. app/static/BUILD_ID file (written by self_update.sh into the repo tree;
+       baked into the image by COPY app),
+    3. short HEAD commit of the repo, if one is visible from inside the
+       container (mounts differ per deployment, so this is opportunistic),
+    4. "unknown".
+    """
+    env_id = (os.environ.get("BUILD_ID") or "").strip()
+    if env_id:
+        return env_id[:64]
+    for path in (STATIC_DIR / "BUILD_ID", Path(__file__).resolve().parent / "BUILD_ID"):
+        try:
+            val = path.read_text().strip()
+            if val:
+                return val[:64]
+        except OSError:
+            pass
+    for repo in (Path("/workspace/agy-local-web"), Path("/home/matt/agy-local-web"), Path("/opt/agy-local-web")):
+        head = repo / ".git" / "HEAD"
+        try:
+            ref = head.read_text().strip()
+            if ref.startswith("ref:"):
+                ref_file = repo / ".git" / ref.split(" ", 1)[1]
+                ref = ref_file.read_text().strip()
+            if ref and len(ref) >= 7:
+                return ref[:12]
+        except OSError:
+            continue
+    return "unknown"
+
+
+_BUILD_ID: str = _resolve_build_id()
 
 
 class SSESafeGZipMiddleware:
@@ -555,7 +593,19 @@ async def service_worker():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "service": "agy-local-web", "version": app.version, "active_turns": manager.active_turns}
+    return {
+        "ok": True,
+        "service": "agy-local-web",
+        "version": app.version,
+        "build_id": _BUILD_ID,
+        "active_turns": manager.active_turns,
+    }
+
+
+@app.get("/api/build")
+async def build_info():
+    """Lightweight build identity for deploy verification (public, no secrets)."""
+    return {"service": "agy-local-web", "version": app.version, "build_id": _BUILD_ID}
 
 
 # ------------------------------------------------------------------ Auth
