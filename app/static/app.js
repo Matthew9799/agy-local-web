@@ -2967,6 +2967,10 @@
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "done"; patchToolNode(t); }
             }
+            if (payload && payload.stop_reason === "steered" && isActiveConv() && state.queue.length) {
+              state.queue = state.queue.slice(1);
+              renderQueueBanner();
+            }
             settleLiveUi("done");
           } else if (evName === "error") {
             terminalEvent = "error";
@@ -2982,6 +2986,10 @@
             terminalEvent = "cancelled";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "cancelled"; patchToolNode(t); }
+            }
+            if (isActiveConv() && state.queue.length) {
+              state.queue = [];
+              renderQueueBanner();
             }
             settleLiveUi("cancelled");
             showToast("Generation stopped");
@@ -3024,6 +3032,7 @@
     setStreamingUi(true, "Reconnected to live turn…");
     if (!_userScrolledUp) scrollToBottom(true);
     let term = null;
+    let handingOffToQueue = false;
     try {
       for (let attempt = 0; attempt < 3 && !term && !ac.signal.aborted; attempt++) {
         if (attempt > 0) {
@@ -3045,10 +3054,12 @@
         if (synced?.messages) {
           state.messages = synced.messages;
           state.turnGen = Number(synced.gen || state.turnGen);
+          state.queue = synced.queue || [];
+          renderQueueBanner();
           renderMessages();
         }
       } else {
-        asstMsg.status = term === "error" ? "error" : "done";
+        asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
         if (state.activeConvId === cid) {
           finalizeAssistantRow(asstRow, asstMsg, state.messages.length - 1);
         }
@@ -3056,10 +3067,34 @@
       updateContextPillFromMessages();
       refreshLiveContext(true);
       refreshStatus();
+
+      // Sync queue state and auto-attach ONLY if the server advanced to a new
+      // turn generation (e.g. a steered/queued follow-up turn was launched).
+      if (state.activeConvId === cid && !ac.signal.aborted) {
+        const prevGen = Number(state.turnGen || 0);
+        let check = null;
+        for (let i = 0; i < 3; i++) {
+          check = await api(`/api/conversations/${cid}`).catch(() => null);
+          if (check && (check.running || !check.queue?.length)) break;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        if (check && state.activeConvId === cid) {
+          state.queue = check.queue || [];
+          const nextGen = check.gen != null ? Number(check.gen) : prevGen;
+          state.turnGen = nextGen;
+          renderQueueBanner();
+          if (check.running && nextGen > prevGen) {
+            handingOffToQueue = true;
+            state.messages = check.messages || [];
+            renderMessages();
+            reconnectLiveTurn(cid);
+          }
+        }
+      }
     } catch (e) {
       if (e.name !== "AbortError") showToast(e.message);
     } finally {
-      if (state.abortController === ac) {
+      if (state.abortController === ac && !handingOffToQueue) {
         state.abortController = null;
         setStreamingUi(false);
       }

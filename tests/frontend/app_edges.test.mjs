@@ -326,3 +326,59 @@ test("inline file-changes summary card and Antigravity Review diff viewer render
     ctx.cleanup();
   }
 });
+
+test("steered queue banner clears automatically once the agent accepts and processes the steered message", async () => {
+  let convFetches = 0;
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c-steer",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [{ id: "c-steer", title: "Steer Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c-steer": () => {
+        convFetches += 1;
+        if (convFetches === 1) {
+          return okJson({
+            conversation: { id: "c-steer", title: "Steer Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+            messages: [
+              { id: "u1", role: "user", content: "Original prompt", status: "done" },
+              { id: "a1", role: "assistant", content: "Working", status: "streaming" },
+            ],
+            running: true,
+            queue: ["Switch to plan B"],
+            gen: 1,
+          });
+        }
+        return okJson({
+          conversation: { id: "c-steer", title: "Steer Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+          messages: [
+            { id: "u1", role: "user", content: "Original prompt", status: "done" },
+            { id: "a1", role: "assistant", content: "Working", status: "done" },
+            { id: "u2", role: "user", content: "Switch to plan B", status: "done" },
+            { id: "a2", role: "assistant", content: "Switched to plan B!", status: "done" },
+          ],
+          running: false,
+          queue: [],
+          gen: 2,
+        });
+      },
+      "GET /api/conversations/c-steer/stream": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([
+          ["text", { delta: "Wrapping up..." }],
+          ["done", { message_id: "a1", stop_reason: "steered" }],
+        ]),
+      }),
+    },
+  });
+  try {
+    await ctx.flush(25);
+    const banner = ctx.document.getElementById("queue-banner");
+    assert.ok(banner.classList.contains("hidden"), "queue-banner must hide after steered turn is accepted");
+  } finally {
+    ctx.cleanup();
+  }
+});

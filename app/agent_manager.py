@@ -2381,6 +2381,8 @@ class AgentManager:
                 next_prompt, next_compact = nxt, False
             self._turn_gen[cid] = self._turn_gen.get(cid, 0) + 1
             next_turn = LiveTurn(conversation_id=cid, prompt=next_prompt, force_compact=next_compact)
+            remaining_q = [item[0] if isinstance(item, tuple) else item for item in q]
+            next_turn.emit("queue_update", {"queue": remaining_q})
             self._live_turns[cid] = next_turn
             next_turn.task = asyncio.create_task(self._run_turn(next_turn))
 
