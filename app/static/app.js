@@ -4073,6 +4073,8 @@
               <span>${s.step_no}. ${escapeHtml(s.title || "Step")}</span>
               ${s.use_subagent ? `<span class="badge badge-indigo" title="Runs as subagent when enabled">⚡</span>` : ""}
               <span class="wf-step-st">${escapeHtml(s.status)}${s.error ? ` — ${escapeHtml(String(s.error).slice(0, 60))}` : ""}</span>
+              ${s.steer_text ? `<span class="wf-step-steered" title="Steering sent: ${escapeHtml(String(s.steer_text).slice(0, 120))}">💬</span>` : ""}
+              ${s.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-steer-step="${escapeHtml(wf.id)}:${s.step_no}" title="Steer this running step">💬 Steer</button>` : ""}
               ${s.status === "error" || s.status === "cancelled" ? `<button class="btn btn-ghost btn-xs" data-wf-retry-step="${wf.id}:${s.step_no}">↻</button>` : ""}
             </div>`).join("")
         : "";
@@ -4200,7 +4202,7 @@
   }
 
   async function workflowListAction(ev) {
-    const btn = ev.target.closest("[data-wf-toggle], [data-wf-cancel], [data-wf-delete], [data-wf-retry-step]");
+    const btn = ev.target.closest("[data-wf-toggle], [data-wf-cancel], [data-wf-delete], [data-wf-retry-step], [data-wf-steer-step]");
     if (!btn) return;
     try {
       if (btn.dataset.wfToggle) {
@@ -4213,6 +4215,13 @@
       } else if (btn.dataset.wfDelete) {
         await api(`/api/workflows/${btn.dataset.wfDelete}`, { method: "DELETE" });
         showToast("Workflow deleted");
+        refreshWorkflowPanel();
+      } else if (btn.dataset.wfSteerStep) {
+        const [wid, stepNo] = btn.dataset.wfSteerStep.split(":");
+        const text = (window.prompt(`Steer step ${stepNo} — send a new instruction to the running step:`) || "").trim();
+        if (!text) return;
+        await api(`/api/workflows/${wid}/steps/${stepNo}/steer`, { method: "POST", body: JSON.stringify({ text }) });
+        showToast("💬 Steering instruction sent");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfRetryStep) {
         const [wid, stepNo] = btn.dataset.wfRetryStep.split(":");

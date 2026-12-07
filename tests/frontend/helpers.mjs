@@ -291,7 +291,7 @@ export function mountApp({ authed = true, routes = {}, initialCid = "" } = {}) {
   assignGlobal("PublicKeyCredential", function PublicKeyCredential() {});
   assignGlobal("PushManager", function PushManager() {});
   assignGlobal("confirm", () => true);
-  assignGlobal("prompt", () => "My Profile");
+  assignGlobal("prompt", (...a) => (globalThis.__promptOverride ? globalThis.__promptOverride(...a) : "My Profile"));
   assignGlobal("alert", () => {});
   assignGlobal("setInterval", trackedSetInterval);
   assignGlobal("setTimeout", trackedSetTimeout);

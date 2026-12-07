@@ -348,3 +348,35 @@ def test_workflow_api_validation(tmp_path: Path):
     assert r.status_code in (409, 422)
     r = client.post("/api/conversations/nonexistent/workflows", json={"steps": [{"prompt": "x"}]})
     assert r.status_code == 404
+@pytest.mark.asyncio
+async def test_engine_steer_step_queues_for_running_direct_step(tmp_path: Path):
+    """Steering a running direct step appends to the conversation's steering
+    queue (start_or_queue) and persists steer_text on the step row."""
+    conv = db.create_conversation(title="SteerDirect", workspace=str(tmp_path))
+    fm = FakeManager()
+    steps = normalize_spec([{"prompt": "long running work"}])
+    wf = db.workflow_create(conv["id"], steps=steps)
+    # simulate: step is mid-flight, child conversation turn is live
+    db.workflow_step_update(wf["id"], 1, status="running", child_conversation_id=conv["id"])
+    fm._live[conv["id"]] = _DoneTask(asyncio.create_task(asyncio.sleep(0.2)))
+    eng = build_engine(fm, wf["id"])
+    step = await eng.steer_step(1, "also cover the edge cases")
+    assert fm.direct_calls == [(conv["id"], "also cover the edge cases")]
+    assert step["steer_text"] == "also cover the edge cases"
+
+
+@pytest.mark.asyncio
+async def test_engine_steer_step_rejects_finished_step(tmp_path: Path):
+    """Steering a step whose conversation is not running raises (409 at API)."""
+    conv = db.create_conversation(title="SteerDone", workspace=str(tmp_path))
+    fm = FakeManager()
+    steps = normalize_spec([{"prompt": "quick work"}])
+    wf = db.workflow_create(conv["id"], steps=steps)
+    db.workflow_step_update(wf["id"], 1, status="done", result="finished")
+    eng = build_engine(fm, wf["id"])
+    try:
+        await eng.steer_step(1, "redirect now")
+        raise AssertionError("expected RuntimeError for a settled step")
+    except RuntimeError as e:
+        assert "not running" in str(e)
+    assert fm.direct_calls == []

@@ -199,3 +199,71 @@ test("workflow_update SSE event updates chip without reload", async () => {
     ctx.cleanup();
   }
 });
+
+test("steer action prompts for text and posts to the step steer endpoint", async () => {
+  const runningSteps = WF_STEPS.map((s) => (s.step_no === 1 ? { ...s, status: "running" } : { ...s, status: "pending" }));
+  const runningWf = { ...WF };
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/workflows": jsonRoute({ workflows: [runningWf] }),
+      "GET /api/workflows/wf1": jsonRoute({ workflow: runningWf, steps: runningSteps, stats: { ...WF_STATS, done: 0, running: 1, pending: 1 } }),
+    },
+  });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    doc.getElementById("btn-workflows").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(10);
+    const pop = doc.getElementById("workflow-list-pop");
+    pop.querySelector("[data-wf-toggle]").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(5);
+    const steerBtn = pop.querySelector("[data-wf-steer-step]");
+    assert.ok(steerBtn, "steer button shown for running step");
+    assert.equal(steerBtn.dataset.wfSteerStep, "wf1:1");
+
+    // override the helper's default prompt stub for this interaction
+    globalThis.__promptOverride = () => "wrap up and summarize";
+    let steered = null;
+    ctx.setRoute("POST /api/workflows/wf1/steps/1/steer", (opts) => {
+      steered = opts;
+      return jsonRoute({ ok: true, step: { ...runningSteps[0], steer_text: "wrap up and summarize" } })(opts);
+    });
+    steerBtn.dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(10);
+    delete globalThis.__promptOverride;
+    assert.ok(steered, "steer POST fired");
+    assert.equal(JSON.parse(steered.body).text, "wrap up and summarize");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("steered steps show the steered indicator after a steer lands", async () => {
+  const steeredSteps = WF_STEPS.map((s) => (s.step_no === 2 ? { ...s, steer_text: "focus on security" } : s));
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/workflows": jsonRoute({ workflows: [WF] }),
+      "GET /api/workflows/wf1": jsonRoute({ workflow: WF, steps: steeredSteps, stats: WF_STATS }),
+    },
+  });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    doc.getElementById("btn-workflows").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(10);
+    const pop = doc.getElementById("workflow-list-pop");
+    pop.querySelector("[data-wf-toggle]").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(5);
+    const row2 = pop.querySelector("[data-wf-steer-step]")?.closest(".wf-step-row");
+    assert.ok(row2, "running step row rendered");
+    const flag = row2.querySelector(".wf-step-steered");
+    assert.ok(flag, "steered indicator shown on the steered row");
+    assert.match(flag.getAttribute("title") || "", /focus on security/);
+  } finally {
+    ctx.cleanup();
+  }
+});
