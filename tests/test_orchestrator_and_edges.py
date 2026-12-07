@@ -705,6 +705,61 @@ def test_file_diff_entry_and_turn_file_changes_segment(tmp_path: Path):
     assert e2["added"] == 2 and e2["removed"] == 0
 
 
+@pytest.mark.asyncio
+async def test_llm_push_summary_generates_concise_resolution_and_falls_back_cleanly(monkeypatch):
+    """Verify _generate_push_summary uses the model to craft a concise resolution and strips think/markdown tags."""
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": '<think>brief</think> "Fixed the scroll bug and deployed **v4.1.31** cleanly."'}},
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["json"] = json
+            return FakeResp()
+
+    monkeypatch.setattr(agent_manager.httpx, "AsyncClient", FakeClient)
+
+    summary = await agent_manager._generate_push_summary(
+        "Fix scroll jumping",
+        "### Summary\nI removed content-visibility and deployed v4.1.31.",
+        [{"name": "styles.css"}],
+        base_url="http://127.0.0.1:1234/v1",
+        model="qwen4",
+    )
+    assert captured["url"] == "http://127.0.0.1:1234/v1/chat/completions"
+    assert captured["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert summary == "Fixed the scroll bug and deployed v4.1.31 cleanly."
+
+    # Fallback when provider URL is unavailable strips markdown cleanly
+    fb = await agent_manager._generate_push_summary(
+        "Check",
+        "### 1. Done\n`nginx` restarted and **healthy**.",
+        [],
+        base_url="",
+        model="",
+    )
+    assert "###" not in fb and "**" not in fb and "nginx restarted and healthy." in fb
+
+
+
 
 
 

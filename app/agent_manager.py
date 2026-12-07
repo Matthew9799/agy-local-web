@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import httpx
 from google.antigravity import Agent, LocalAgentConfig, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import hooks as hooks_mod
 from google.antigravity.hooks import policy
@@ -2886,11 +2887,22 @@ class AgentManager:
                     shutil.rmtree(SDK_SAVE_DIR / cid, ignore_errors=True)
                 if not turn.interrupted_for_queue:
                     done_text = "".join(text_parts).strip() or "Turn completed"
-                    push.fire_and_forget_push(
-                        conv.get("title") or "Antigravity Local",
-                        done_text[:160],
-                        url=f"/?cid={cid}",
-                        tag=f"done-{cid}",
+                    up_push = providers.get_provider_upstream(cfg)
+                    use_gem_push = (backend == "gemini") or (up_push.get("type") == "gemini")
+                    push_api_key = get_gemini_api_key() if use_gem_push else str(up_push.get("api_key") or "")
+                    asyncio.create_task(
+                        _summarize_and_send_turn_push(
+                            conv.get("title") or "Antigravity Local",
+                            turn.prompt or "",
+                            done_text,
+                            list(turn.file_changes),
+                            url=f"/?cid={cid}",
+                            tag=f"done-{cid}",
+                            base_url=sess.base_url or str(up_push.get("base_url") or ""),
+                            model=sess.model or str(up_push.get("model") or ""),
+                            api_key=push_api_key,
+                            use_gemini=use_gem_push,
+                        )
                     )
             except asyncio.CancelledError:
                 if turn.interrupted_for_queue:
@@ -2972,6 +2984,136 @@ class AgentManager:
                         pass
                 sess.active_response = None
                 sess.live_turn = None
+
+
+def _clean_push_text(raw: str, max_len: int = 140) -> str:
+    """Strip think blocks, markdown syntax, and surrounding quotes for crisp push notifications."""
+    s = re.sub(r"<think>[\s\S]*?</think>", " ", str(raw or ""), flags=re.I)
+    s = re.sub(r"```[\s\S]*?```", " ", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"(\*\*|__|~~)", "", s)
+    s = re.sub(r"[#*_~>]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip().strip("\"'")
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip(" ,;:-") + "…"
+    return s
+
+
+def _fallback_push_summary(reply_text: str) -> str:
+    """Pick the most informative plain-text summary line when LLM push summarization is unavailable."""
+    cleaned = _clean_push_text(reply_text, max_len=140)
+    return cleaned or "Turn completed"
+
+
+async def _generate_push_summary(
+    prompt: str,
+    reply_text: str,
+    file_changes: list[dict[str, Any]] | None,
+    *,
+    base_url: str,
+    model: str,
+    api_key: str = "",
+    use_gemini: bool = False,
+) -> str:
+    """Ask the active LLM for a concise, high-value single-sentence resolution push notification."""
+    fallback = _fallback_push_summary(reply_text)
+    if not reply_text.strip() or (not base_url and not use_gemini):
+        return fallback
+
+    files_note = ""
+    if file_changes:
+        names = ", ".join(str(f.get("name") or f.get("rel_path") or "") for f in file_changes[:6])
+        files_note = f"\nFiles edited ({len(file_changes)}): {names}"
+
+    sys_msg = (
+        "Write ONE concise push notification sentence (max 110 characters, plain text, "
+        "no markdown, no quotes, no emojis) stating the concrete outcome or resolution for the user."
+    )
+    user_msg = (
+        f"User request: {(prompt or '')[:260]}{files_note}\n\n"
+        f"Assistant reply:\n{reply_text[-2200:]}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=5.5) as client:
+            if use_gemini and api_key:
+                gmodel = model or "gemini-2.5-flash"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={api_key}"
+                resp = await client.post(
+                    url,
+                    json={
+                        "contents": [{"parts": [{"text": f"{sys_msg}\n\n{user_msg}"}]}],
+                        "generationConfig": {"maxOutputTokens": 60, "temperature": 0.2},
+                    },
+                )
+                if resp.status_code == 200:
+                    cands = (resp.json().get("candidates") or [])
+                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                    txt = "".join(str(p.get("text") or "") for p in parts)
+                    cleaned = _clean_push_text(txt, max_len=140)
+                    if cleaned:
+                        return cleaned
+            elif base_url:
+                url = base_url.rstrip("/") + "/chat/completions"
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "model": model or "auto",
+                        "messages": [
+                            {"role": "system", "content": sys_msg},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        "max_tokens": 56,
+                        "temperature": 0.2,
+                        "stream": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                if resp.status_code == 200:
+                    choices = resp.json().get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    cleaned = _clean_push_text(str(msg.get("content") or ""), max_len=140)
+                    if cleaned:
+                        return cleaned
+    except Exception:
+        pass
+    return fallback
+
+
+async def _summarize_and_send_turn_push(
+    title: str,
+    prompt: str,
+    reply_text: str,
+    file_changes: list[dict[str, Any]] | None,
+    *,
+    url: str,
+    tag: str,
+    base_url: str,
+    model: str,
+    api_key: str = "",
+    use_gemini: bool = False,
+) -> None:
+    """Background task: generate a concise resolution summary via the model and dispatch Web Push."""
+    try:
+        if not push.list_subscriptions():
+            return
+        body = await _generate_push_summary(
+            prompt,
+            reply_text,
+            file_changes,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            use_gemini=use_gemini,
+        )
+        push.fire_and_forget_push(title, body, url=url, tag=tag)
+    except Exception:
+        pass
 
 
 def _stringify_result(result: Any) -> str:
