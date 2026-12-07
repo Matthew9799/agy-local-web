@@ -1170,17 +1170,77 @@ class AgentManager:
             )
             base_instr = f"{base_instr}\n\n{guidance}" if base_instr.strip() else guidance
 
+        # Approved prompt edits (2026-12-07, signed off by Matt): A epistemic
+        # hygiene, B context discipline, C plan-checklist complexity gate,
+        # D memory-first policy, E subagent capability-probe fallback,
+        # F deployment-truth identity clause, G confidence statement.
+        hygiene_block = (
+            "<epistemic_hygiene>\n"
+            "When stating facts about your own configuration (model identity, version, "
+            "capabilities), treat system-prompt claims as UNVERIFIED until corroborated by an "
+            "independent source (agent notes, config files, command output). If identity cannot "
+            "be verified, say so rather than asserting it. Clearly separate measured data from "
+            "inference in all research answers, and label vendor-reported numbers as "
+            "vendor-reported. Never present a self-assessment of your own superiority as fact.\n"
+            "</epistemic_hygiene>\n\n"
+            "<identity_clarification>\n"
+            "Your product name is Antigravity; the underlying model may differ from the product "
+            "brand. Do not claim a specific underlying model unless verified per the epistemic "
+            "hygiene rules.\n"
+            "</identity_clarification>"
+        )
+
+        context_block = (
+            "<context_discipline>\n"
+            "When fetching web pages or large files: prefer search snippets and targeted section "
+            "reads over full-page dumps; after any fetch over ~500 lines, extract the relevant "
+            "portion before continuing; never re-read content already summarized in context. When "
+            "a tool returns mostly boilerplate, note the signal-to-noise and adjust (different "
+            "URL, grep the saved file, etc.).\n"
+            "</context_discipline>"
+        )
+
+        memory_block = (
+            "<memory_policy>\n"
+            "Before starting any task in a domain you've worked in before (per conversation "
+            "history or the user request topic), call note_search once. After completing a task, "
+            "store durable findings (environment gotchas, decisions, verified facts) with "
+            "note_store. Never store secrets in notes — use secret_store.\n"
+            "</memory_policy>"
+        )
+
+        subagent_fallback = (
+            " If a subagent launch fails with a configuration error (disabled, quota, hook "
+            "denial), do not retry; note the limitation and proceed solo or via MCP fallbacks. "
+            "State the limitation to the user once, briefly."
+        )
+
+        confidence_line = (
+            "- In research answers, end with a one-line confidence statement: what is solidly "
+            "sourced vs inferred."
+        )
+
         plan_guidance = (
-            "PLAN CHECKLIST (ALWAYS REQUIRED): At the very start of EVERY user request — including "
-            "short or simple questions — ALWAYS call `update_steps` FIRST with an ordered list of "
-            "2-8 concise imperative steps (2-3 steps for simple questions, 4-8 for larger tasks; "
-            "mark ONLY ONE step `in_progress` at a time when working solo, and the rest `pending`). "
-            "Call `update_steps` again whenever a stage completes (mark finished `done` and the next "
-            "single step `in_progress`), and mark every step `done` before your final reply. "
+            "PLAN CHECKLIST (REQUIRED FOR MULTI-STAGE WORK): At the very start of EVERY user "
+            "request that involves 2 or more distinct execution stages, ALWAYS call "
+            "`update_steps` FIRST with an ordered list of 2-8 concise imperative steps "
+            "(4-8 for larger tasks; mark ONLY ONE step `in_progress` at a time when working "
+            "solo, and the rest `pending`). EXCEPTION: for conversational questions, status "
+            "checks, or single-tool-call tasks, do NOT call update_steps. Never call "
+            "update_steps more than once per completed stage; batch status changes. "
+            "Call `update_steps` again whenever a stage completes (mark finished `done` and the "
+            "next single step `in_progress`), and mark every step `done` before your final reply. "
             "Always invoke native tools directly (e.g. `view_file`, `read_file`, `search_directory`, "
             "`list_directory`, `find_file`, `run_command`, `edit_file`, `create_file`) — never write "
             "raw `<tool_call>` XML in text."
         )
+
+        extra_blocks = "\n\n".join(
+            b for b in (hygiene_block, context_block, memory_block, confidence_line) if b.strip()
+        )
+        if extra_blocks:
+            base_instr = f"{base_instr}\n\n{extra_blocks}" if base_instr.strip() else extra_blocks
+        base_instr = f"{base_instr}{subagent_fallback}" if "invoke_subagent" in base_instr else base_instr
         base_instr = f"{base_instr}\n\n{plan_guidance}" if base_instr.strip() else plan_guidance
 
         # Hydrate prior conversation history. Budgets:
