@@ -9,6 +9,7 @@ import functools
 import hmac
 import io
 import json
+import logging
 import os
 import pty
 import re
@@ -184,7 +185,7 @@ async def lifespan(_: FastAPI):
     _LLM_PROXY_CLIENT = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0),
         follow_redirects=True,
-        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=8, keepalive_expiry=30.0),
     )
     _IDLE_TASK = asyncio.create_task(_idle_unload_loop())
     _SCHED_TASK = asyncio.create_task(_schedule_loop())
@@ -212,7 +213,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.33", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.34", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -877,13 +878,59 @@ async def internal_llm_proxy(token: str, path: str, request: Request):
         timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0),
         follow_redirects=True,
     )
-    req = client.build_request(request.method, target_url, headers=fwd_headers, content=body_bytes)
-    try:
-        resp = await client.send(req, stream=True)
-    except Exception as e:
+    retryable_exc = (
+        httpx.RemoteProtocolError,
+        httpx.ConnectError,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+    )
+    resp = None
+    last_err: Exception | None = None
+    for attempt in range(3):
+        if attempt > 0:
+            # Retry on a brand-new connection so a stale/reset keep-alive socket never causes a 502.
+            if owns_client:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+            owns_client = True
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0),
+                follow_redirects=True,
+            )
+            await asyncio.sleep(0.5 * attempt)
+        req = client.build_request(request.method, target_url, headers=fwd_headers, content=body_bytes)
+        try:
+            resp = await client.send(req, stream=True)
+            last_err = None
+            break
+        except retryable_exc as e:
+            last_err = e
+            logging.warning(
+                "Upstream LLM proxy transient error (attempt %d/3, %s %s): %s: %s",
+                attempt + 1, request.method, target_url, type(e).__name__, e,
+            )
+            continue
+        except Exception as e:
+            last_err = e
+            logging.warning(
+                "Upstream LLM proxy error (%s %s): %s: %s",
+                request.method, target_url, type(e).__name__, e,
+            )
+            break
+
+    if resp is None:
         if owns_client:
-            await client.aclose()
-        raise HTTPException(status_code=502, detail=f"Upstream LLM request failed: {e}")
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+        err_cls = type(last_err).__name__ if last_err else "Error"
+        err_msg = str(last_err) if last_err and str(last_err) else "upstream connection dropped"
+        raise HTTPException(status_code=502, detail=f"Upstream LLM request failed ({err_cls}): {err_msg}")
 
     resp_headers = {}
     for hk in ("content-type", "cache-control", "x-request-id"):

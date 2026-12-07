@@ -2358,14 +2358,42 @@ class AgentManager:
             except Exception:
                 pass
         user_msg = db.add_message(cid, role="user", content=prompt, status="done")
-        if conv["title"] == "New conversation":
+        is_new_conv = conv["title"] == "New conversation"
+        if is_new_conv:
             short_title = " ".join(raw_prompt.strip().split())[:64]
             if short_title:
                 db.update_conversation(cid, title=short_title)
+                conv["title"] = short_title
                 turn.emit("title", {"title": short_title})
 
         assistant_msg = db.add_message(cid, role="assistant", content="", thoughts="", tools=[], usage={}, status="streaming")
         turn.emit("start", {"user_message_id": user_msg["id"], "assistant_message_id": assistant_msg["id"], "prompt": prompt})
+
+        if is_new_conv and raw_prompt.strip():
+            # Generate a concise LLM sidebar summary/title right at conversation initialization
+            # (before the main agent turn occupies single-slot Strata). Tight 3.5s timeout; never blocks or fails the turn.
+            try:
+                up_init = providers.get_provider_upstream(cfg)
+                use_gem_init = (backend == "gemini") or (up_init.get("type") == "gemini")
+                init_key = get_gemini_api_key() if use_gem_init else str(up_init.get("api_key") or "")
+                init_summary = await asyncio.wait_for(
+                    _generate_initial_sidebar_summary(
+                        raw_prompt,
+                        base_url=str(up_init.get("base_url") or ""),
+                        model=str(up_init.get("model") or ""),
+                        api_key=init_key,
+                        use_gemini=use_gem_init,
+                    ),
+                    timeout=3.5,
+                )
+                if init_summary:
+                    db.update_conversation(cid, title=init_summary, summary=init_summary)
+                    conv["title"] = init_summary
+                    conv["summary"] = init_summary
+                    turn.emit("title", {"title": init_summary})
+                    turn.emit("summary", {"summary": init_summary})
+            except Exception:
+                pass
 
         self.active_turns += 1
         try:
@@ -3167,6 +3195,74 @@ def _conversation_summary_transcript(messages: list[dict[str, Any]], *, max_msgs
         who = "User" if m.get("role") == "user" else "Assistant"
         parts.append(f"{who}: {text}")
     return "\n".join(parts)
+
+
+async def _generate_initial_sidebar_summary(
+    first_prompt: str,
+    *,
+    base_url: str,
+    model: str,
+    api_key: str = "",
+    use_gemini: bool = False,
+) -> str:
+    """Generate a concise 4-8 word LLM sidebar summary/title right when a new conversation initializes."""
+    text = str(first_prompt or "").strip()
+    if not text or (not base_url and not use_gemini):
+        return ""
+    sys_msg = (
+        "Summarize the user's opening message into ONE short, specific sidebar title/summary "
+        "(4 to 8 words, max 60 characters). Plain text only: no markdown, no quotes, no emojis, "
+        "no trailing period, no leading 'Summary:' or 'Title:'."
+    )
+    user_msg = f"Opening message:\n{text[:600]}"
+    try:
+        async with httpx.AsyncClient(timeout=3.2) as client:
+            if use_gemini and api_key:
+                gmodel = model or "gemini-2.5-flash"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={api_key}"
+                resp = await client.post(
+                    url,
+                    json={
+                        "contents": [{"parts": [{"text": f"{sys_msg}\n\n{user_msg}"}]}],
+                        "generationConfig": {"maxOutputTokens": 40, "temperature": 0.2},
+                    },
+                )
+                if resp.status_code == 200:
+                    cands = resp.json().get("candidates") or []
+                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                    txt = "".join(str(p.get("text") or "") for p in parts)
+                    cleaned = _clean_push_text(txt, max_len=64).rstrip(".")
+                    if cleaned:
+                        return cleaned
+            elif base_url:
+                url = base_url.rstrip("/") + "/chat/completions"
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "model": model or "auto",
+                        "messages": [
+                            {"role": "system", "content": sys_msg},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        "max_tokens": 36,
+                        "temperature": 0.2,
+                        "stream": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                if resp.status_code == 200:
+                    choices = resp.json().get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    cleaned = _clean_push_text(str(msg.get("content") or ""), max_len=64).rstrip(".")
+                    if cleaned:
+                        return cleaned
+    except Exception:
+        pass
+    return ""
 
 
 async def _generate_conversation_summary(

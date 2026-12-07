@@ -759,6 +759,49 @@ async def test_llm_push_summary_generates_concise_resolution_and_falls_back_clea
     assert "###" not in fb and "**" not in fb and "nginx restarted and healthy." in fb
 
 
+@pytest.mark.asyncio
+async def test_initial_sidebar_summary_generates_concise_title_on_init(monkeypatch):
+    """Verify _generate_initial_sidebar_summary produces a clean sidebar title/summary at conversation init."""
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": '<think>short</think> "Investigate LLM Disconnect and Sidebar Title."'}},
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["json"] = json
+            return FakeResp()
+
+    monkeypatch.setattr(agent_manager.httpx, "AsyncClient", FakeClient)
+
+    title = await agent_manager._generate_initial_sidebar_summary(
+        "It somehow disconnected from the llm server while working, investigate and also generate sidebar summary.",
+        base_url="http://127.0.0.1:1234/v1",
+        model="qwen4",
+    )
+    assert captured["url"] == "http://127.0.0.1:1234/v1/chat/completions"
+    assert captured["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert title == "Investigate LLM Disconnect and Sidebar Title"
+
+
+
 
 
 
