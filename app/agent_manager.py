@@ -2919,6 +2919,15 @@ class AgentManager:
                             use_gemini=use_gem_push,
                         )
                     )
+                    # Sidebar preview: refresh the LLM-written conversation summary (throttled,
+                    # best-effort). Emits an SSE `summary` event so open clients update live.
+                    schedule_conversation_summary(
+                        cid,
+                        base_url=sess.base_url or str(up_push.get("base_url") or ""),
+                        model=sess.model or str(up_push.get("model") or ""),
+                        api_key=push_api_key,
+                        use_gemini=use_gem_push,
+                    )
             except asyncio.CancelledError:
                 if turn.interrupted_for_queue:
                     _finish_running_tools("done")
@@ -3127,6 +3136,190 @@ async def _summarize_and_send_turn_push(
             use_gemini=use_gemini,
         )
         push.fire_and_forget_push(title, body, url=url, tag=tag)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ Conversation sidebar summaries
+_SUMMARY_MIN_NEW_MESSAGES = 2  # regenerate only after this many messages since the last summary
+_SUMMARY_MAX_CHARS = 160  # hard cap so the sidebar preview stays ~2 lines
+
+
+def _fallback_conversation_summary(conv: dict[str, Any], messages: list[dict[str, Any]]) -> str:
+    """Heuristic preview line when LLM summarization is unavailable: last exchange, cleaned."""
+    for m in reversed(messages):
+        if m.get("role") == "assistant" and str(m.get("content") or "").strip():
+            return _clean_push_text(m["content"], max_len=_SUMMARY_MAX_CHARS)
+    for m in reversed(messages):
+        if m.get("role") == "user" and str(m.get("content") or "").strip():
+            return _clean_push_text(m["content"], max_len=_SUMMARY_MAX_CHARS)
+    return str(conv.get("title") or "").strip()
+
+
+def _conversation_summary_transcript(messages: list[dict[str, Any]], *, max_msgs: int = 8, per_msg: int = 700) -> str:
+    """Build a compact user/assistant transcript for the summarizer (no tool noise)."""
+    parts: list[str] = []
+    turns = [m for m in messages if m.get("role") in ("user", "assistant")]
+    for m in turns[-max_msgs:]:
+        text = _clean_push_text(m.get("content") or "", max_len=per_msg)
+        if not text:
+            continue
+        who = "User" if m.get("role") == "user" else "Assistant"
+        parts.append(f"{who}: {text}")
+    return "\n".join(parts)
+
+
+async def _generate_conversation_summary(
+    transcript: str,
+    *,
+    previous_summary: str = "",
+    base_url: str,
+    model: str,
+    api_key: str = "",
+    use_gemini: bool = False,
+) -> str:
+    """Ask the active LLM for ONE short sidebar-preview sentence describing the discussion."""
+    if not transcript.strip():
+        return ""
+    sys_msg = (
+        "Summarize the conversation so far as ONE plain-text sentence for a sidebar preview "
+        f"(max {_SUMMARY_MAX_CHARS} characters). No markdown, no quotes, no emojis, no leading "
+        "'Summary:'. State what the discussion is about or the current outcome. "
+        "If an earlier summary is provided, fold in any new developments."
+    )
+    prev_note = f"\n\nEarlier summary: {previous_summary.strip()}" if str(previous_summary or "").strip() else ""
+    user_msg = f"Conversation transcript:{prev_note}\n\n{transcript}"
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            if use_gemini and api_key:
+                gmodel = model or "gemini-2.5-flash"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={api_key}"
+                resp = await client.post(
+                    url,
+                    json={
+                        "contents": [{"parts": [{"text": f"{sys_msg}\n\n{user_msg}"}]}],
+                        "generationConfig": {"maxOutputTokens": 80, "temperature": 0.2},
+                    },
+                )
+                if resp.status_code == 200:
+                    cands = (resp.json().get("candidates") or [])
+                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                    txt = "".join(str(p.get("text") or "") for p in parts)
+                    cleaned = _clean_push_text(txt, max_len=_SUMMARY_MAX_CHARS)
+                    if cleaned:
+                        return cleaned
+            elif base_url:
+                url = base_url.rstrip("/") + "/chat/completions"
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "model": model or "auto",
+                        "messages": [
+                            {"role": "system", "content": sys_msg},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        "max_tokens": 80,
+                        "temperature": 0.2,
+                        "stream": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                if resp.status_code == 200:
+                    choices = resp.json().get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    cleaned = _clean_push_text(str(msg.get("content") or ""), max_len=_SUMMARY_MAX_CHARS)
+                    if cleaned:
+                        return cleaned
+    except Exception:
+        pass
+    return ""
+
+
+async def refresh_conversation_summary(
+    cid: str,
+    *,
+    base_url: str = "",
+    model: str = "",
+    api_key: str = "",
+    use_gemini: bool = False,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Regenerate the sidebar preview summary for a conversation (best-effort, never raises).
+
+    Throttling: without force, skips when fewer than _SUMMARY_MIN_NEW_MESSAGES
+    messages were written since the last summary. Falls back to the cleaned last
+    exchange when the LLM call fails or is unavailable, so the pane is never
+    stuck on the first-message snippet. Persists via db.update_conversation
+    (summary-only writes do not bump updated_at, so sidebar order is stable)
+    and emits an SSE `summary` event when a turn stream is live.
+    """
+    try:
+        conv = db.get_conversation(cid)
+        if not conv:
+            return None
+        total = int(db.count_messages(cid))
+        last_at = float(conv.get("summary_updated_at") or 0)
+        if not force and conv.get("summary") and total == 0:
+            return conv
+        if not force and conv.get("summary"):
+            since = await asyncio.to_thread(db.count_messages_since, cid, last_at)
+            if since < _SUMMARY_MIN_NEW_MESSAGES:
+                return conv
+        messages = await asyncio.to_thread(db.get_messages_for_summary, cid)
+        if not messages:
+            return conv
+        transcript = _conversation_summary_transcript(messages)
+        summary = ""
+        if transcript and (base_url or use_gemini):
+            summary = await _generate_conversation_summary(
+                transcript,
+                previous_summary=str(conv.get("summary") or ""),
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                use_gemini=use_gemini,
+            )
+        if not summary:
+            summary = _fallback_conversation_summary(conv, messages)
+        if not summary or summary == str(conv.get("summary") or ""):
+            return conv
+        updated = db.update_conversation(cid, summary=summary)
+        # Live-update any open stream for this conversation so the sidebar refreshes without a reload.
+        try:
+            live_turn = manager._live_turns.get(cid)
+            if live_turn is not None and not live_turn.done:
+                live_turn.emit("summary", {"summary": summary})
+        except Exception:
+            pass
+        return updated or conv
+    except Exception:
+        return None
+
+
+def schedule_conversation_summary(
+    cid: str,
+    *,
+    base_url: str = "",
+    model: str = "",
+    api_key: str = "",
+    use_gemini: bool = False,
+) -> None:
+    """Fire-and-forget sidebar summary refresh after a turn settles (never blocks the turn)."""
+    try:
+        asyncio.get_running_loop().create_task(
+            refresh_conversation_summary(
+                cid,
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                use_gemini=use_gemini,
+            )
+        )
     except Exception:
         pass
 

@@ -197,7 +197,10 @@ html, body {
 
 /* Sidebar */
 .sidebar {
-  width: 292px;
+  width: var(--sidebar-w, 292px);
+  min-width: 220px;
+  max-width: 560px;
+  position: relative;
   flex-shrink: 0;
   background: var(--bg-elev);
   border-right: 1px solid var(--border);
@@ -235,7 +238,7 @@ html, body {
 }
 .conv-item {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
   padding: 8px 9px;
@@ -252,6 +255,45 @@ html, body {
 .conv-info { min-width: 0; flex: 1; }
 .conv-title { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv-meta { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-summary {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  margin-top: 2px;
+  /* Clamp to 2 lines at any sidebar width; ellipsizes the overflow. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  hyphens: auto;
+}
+.conv-item.is-running .conv-summary { opacity: 0.75; }
+/* Narrow sidebar: drop to a single summary line and tighten type so rows stay scannable. */
+.sidebar.is-narrow .conv-summary {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  font-size: 11px;
+}
+.sidebar.is-narrow .conv-title { font-size: 12.5px; }
+.sidebar.is-narrow .conv-age { display: none; }
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 40;
+  background: transparent;
+  transition: background 0.15s;
+  touch-action: none;
+}
+.sidebar-resizer:hover, .sidebar-resizer.dragging { background: rgba(96, 165, 250, 0.35); }
+body.sidebar-resizing { cursor: col-resize; user-select: none; }
+body.sidebar-resizing * { pointer-events: none; }
 .conv-actions { display: flex; gap: 2px; opacity: 0; }
 .conv-item:hover .conv-actions, .conv-item.active .conv-actions { opacity: 1; }
 .conv-act-btn {
@@ -1104,9 +1146,11 @@ html, body {
     top: 0; left: 0; bottom: 0;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
-    width: min(86vw, 320px);
+    width: min(86vw, 320px) !important;
+    max-width: none;
   }
   .sidebar.open { transform: translateX(0); }
+  .sidebar-resizer { display: none; }
   .sidebar-header {
     padding-top: calc(12px + env(safe-area-inset-top));
   }
@@ -2613,7 +2657,7 @@ html, body {
 .conv-item {
   position: relative;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
   padding: 10px 10px !important;
@@ -2645,6 +2689,12 @@ html, body {
   color: #f4f4f5 !important;
   font-weight: 500 !important;
 }
+.sidebar .conv-summary {
+  color: #8b8b92;
+}
+.conv-item.active .conv-summary, .conv-item:hover .conv-summary {
+  color: #a1a1aa;
+}
 .conv-pin-ico {
   font-size: 11px;
   margin-right: 4px;
@@ -2656,6 +2706,7 @@ html, body {
   align-items: center;
   justify-content: flex-end;
   min-width: 24px;
+  min-height: 20px; /* keeps age/dot optically aligned with the title line */
 }
 .conv-age {
   font-size: 12.5px;

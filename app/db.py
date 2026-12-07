@@ -326,6 +326,10 @@ def init_db() -> None:
             conn.execute("ALTER TABLE conversations ADD COLUMN allow_outside_reads INTEGER NOT NULL DEFAULT 1")
         if "review_file_edits" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN review_file_edits INTEGER NOT NULL DEFAULT 1")
+        if "summary" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+        if "summary_updated_at" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN summary_updated_at REAL NOT NULL DEFAULT 0")
 
         msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         if "usage_json" not in msg_cols:
@@ -658,7 +662,7 @@ def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
     allowed = {
         "title", "workspace", "proxy_mode", "backend", "model", "persona_id",
         "lightweight", "allow_all_tools", "allow_outside_reads", "review_file_edits",
-        "pinned", "mcp_servers", "sdk_conversation_id",
+        "pinned", "mcp_servers", "sdk_conversation_id", "summary",
     }
     updates: dict[str, Any] = {}
     for k, v in fields.items():
@@ -672,7 +676,12 @@ def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
             updates[k] = v
     if not updates:
         return get_conversation(cid)
-    updates["updated_at"] = time.time()
+    # A pure summary refresh must NOT reorder the sidebar (updated_at drives
+    # list order) — stamp summary_updated_at instead and leave updated_at alone.
+    if set(updates.keys()) == {"summary"}:
+        updates["summary_updated_at"] = time.time()
+    else:
+        updates["updated_at"] = time.time()
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     vals = list(updates.values()) + [cid]
     with _LOCK:
@@ -997,6 +1006,41 @@ def get_messages(conversation_id: str) -> list[dict[str, Any]]:
                 "segments": segments, "usage": usage, "status": r["status"], "created_at": r["created_at"],
             })
         return out
+
+
+def count_messages(conversation_id: str) -> int:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
+def count_messages_since(conversation_id: str, since_ts: float) -> int:
+    """Messages written after a timestamp — drives sidebar-summary refresh throttling."""
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND created_at > ?",
+            (conversation_id, float(since_ts or 0)),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
+def get_messages_for_summary(conversation_id: str, limit: int = 12) -> list[dict[str, Any]]:
+    """Cheap tail fetch for summarization: role+content only, no JSON blob deserialization."""
+    with _LOCK:
+        conn = _connect()
+        rows = conn.execute(
+            """
+            SELECT role, content FROM messages
+            WHERE conversation_id = ? AND status = 'done'
+            ORDER BY created_at DESC, rowid DESC LIMIT ?
+            """,
+            (conversation_id, max(1, int(limit))),
+        ).fetchall()
+        return [{"role": r["role"], "content": r["content"] or ""} for r in reversed(rows)]
 
 
 def get_messages_page(

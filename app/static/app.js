@@ -910,6 +910,7 @@
     item.innerHTML = `
       <div class="conv-info">
         <div class="conv-title">${c.pinned ? `<span class="conv-pin-ico">${iconSvg("pin", "agy-ic-xs")}</span>` : ""}${escapeHtml(c.title)}</div>
+        ${c.summary ? `<div class="conv-summary" title="${escapeHtml(c.summary)}">${escapeHtml(c.summary)}</div>` : ""}
       </div>
       <div class="conv-right">${rightMeta}</div>
       <div class="conv-actions">
@@ -2777,6 +2778,9 @@
           } else if (evName === "title" && payload.title) {
             const c = state.conversations.find((x) => x.id === cid);
             if (c) { c.title = payload.title; renderConversations(); }
+          } else if (evName === "summary" && payload.summary) {
+            const c = state.conversations.find((x) => x.id === cid);
+            if (c && c.summary !== payload.summary) { c.summary = payload.summary; renderConversations(); }
           } else if (evName === "status") {
             if (isActiveConv()) {
               $("stream-banner-text").textContent = payload.detail || payload.stage || "Working…";
@@ -2972,6 +2976,10 @@
               renderQueueBanner();
             }
             settleLiveUi("done");
+            // The backend refreshes the sidebar summary asynchronously after the
+            // turn settles (it may miss this stream's close) — re-sync the list
+            // so the preview line appears/updates without a manual reload.
+            setTimeout(() => { loadConversations($("conv-search").value).catch(() => {}); }, 1200);
           } else if (evName === "error") {
             terminalEvent = "error";
             for (const t of asstMsg.tools) {
@@ -4981,6 +4989,57 @@
 
   // ------------------------------------------------------------------ Event Wiring
   function wireEvents() {
+    // ---- Sidebar resize: drag the edge handle to set width, persisted per browser ----
+    const SIDEBAR_W_KEY = "agy_sidebar_w";
+    const SIDEBAR_W_MIN = 220;
+    const SIDEBAR_W_MAX = 560;
+    const applySidebarWidth = (px) => {
+      const w = Math.max(SIDEBAR_W_MIN, Math.min(SIDEBAR_W_MAX, Math.round(px)));
+      document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
+      $("sidebar").classList.toggle("is-narrow", w < 260);
+      return w;
+    };
+    try {
+      const savedW = parseInt(localStorage.getItem(SIDEBAR_W_KEY) || "", 10);
+      if (Number.isFinite(savedW) && savedW > 0) applySidebarWidth(savedW);
+    } catch {}
+    const resizer = $("sidebar-resizer");
+    if (resizer) {
+      let dragStartX = 0;
+      let dragStartW = 0;
+      let dragging = false;
+      resizer.addEventListener("pointerdown", (ev) => {
+        if (window.matchMedia("(max-width: 900px)").matches) return; // mobile: fixed width
+        ev.preventDefault();
+        dragging = true;
+        dragStartX = ev.clientX;
+        dragStartW = $("sidebar").getBoundingClientRect().width;
+        resizer.classList.add("dragging");
+        document.body.classList.add("sidebar-resizing");
+        resizer.setPointerCapture(ev.pointerId);
+      });
+      resizer.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        applySidebarWidth(dragStartW + (ev.clientX - dragStartX));
+      });
+      const endDrag = (ev) => {
+        if (!dragging) return;
+        dragging = false;
+        resizer.classList.remove("dragging");
+        document.body.classList.remove("sidebar-resizing");
+        try { if (ev.pointerId != null) resizer.releasePointerCapture(ev.pointerId); } catch {}
+        const cur = parseInt(document.documentElement.style.getPropertyValue("--sidebar-w"), 10) || 292;
+        try { localStorage.setItem(SIDEBAR_W_KEY, String(cur)); } catch {}
+      };
+      resizer.addEventListener("pointerup", endDrag);
+      resizer.addEventListener("pointercancel", endDrag);
+      resizer.addEventListener("dblclick", () => {
+        // Double-click resets to the default width.
+        const w = applySidebarWidth(292);
+        try { localStorage.setItem(SIDEBAR_W_KEY, String(w)); } catch {}
+      });
+    }
+
     document.addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();

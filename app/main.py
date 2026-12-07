@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 import httpx
 
 from . import auth, cache, db, mcp_registry, providers, push, strata
-from .agent_manager import available_mcp_servers, get_gemini_api_key, manager
+from .agent_manager import available_mcp_servers, get_gemini_api_key, manager, refresh_conversation_summary
 from .config import (
     PROVIDER_PRESETS,
     get_default_workspace,
@@ -212,7 +212,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.32", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.33", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -1515,6 +1515,28 @@ async def update_conversation(cid: str, body: UpdateConversationRequest, _: dict
     if body.workspace is not None and not Path(body.workspace).exists():
         raise HTTPException(status_code=400, detail=f"Workspace path does not exist: {body.workspace}")
     conv = db.update_conversation(cid, **body.model_dump(exclude_none=True))
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"conversation": conv}
+
+
+@app.post("/api/conversations/{cid}/summary")
+async def regenerate_conversation_summary(cid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    """Force an LLM sidebar-summary refresh for one conversation (bypasses throttling)."""
+    if not db.get_conversation(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    cfg = load_config_cached()
+    up = providers.get_provider_upstream(cfg)
+    use_gemini = up.get("type") == "gemini"
+    api_key = get_gemini_api_key() if use_gemini else str(up.get("api_key") or "")
+    conv = await refresh_conversation_summary(
+        cid,
+        base_url=str(up.get("base_url") or ""),
+        model=str(up.get("model") or ""),
+        api_key=api_key,
+        use_gemini=use_gemini,
+        force=True,
+    )
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return {"conversation": conv}
