@@ -1142,14 +1142,15 @@ class AgentManager:
             base_instr = f"{base_instr}\n\n{guidance}" if base_instr.strip() else guidance
 
         plan_guidance = (
-            "MULTI-STEP PLAN CHECKLIST: For any multi-step task (2+ stages: exploring, editing, "
-            "reviewing, testing, deploying, etc.), call `update_steps` FIRST with an ordered list of "
-            "3-8 concise imperative steps (mark ONLY ONE step `in_progress` at a time when working solo, "
-            "and the rest `pending`). Call `update_steps` again whenever a stage completes (mark finished "
-            "`done` and the next single step `in_progress`), and mark all steps `done` before your final "
-            "reply. Skip `update_steps` for simple 1-step questions. Always invoke native tools directly "
-            "(e.g. `view_file`, `search_directory`, `list_directory`, `find_file`, `run_command`, "
-            "`edit_file`, `create_file`) — never write raw `<tool_call>` XML in text."
+            "PLAN CHECKLIST (ALWAYS REQUIRED): At the very start of EVERY user request — including "
+            "short or simple questions — ALWAYS call `update_steps` FIRST with an ordered list of "
+            "2-8 concise imperative steps (2-3 steps for simple questions, 4-8 for larger tasks; "
+            "mark ONLY ONE step `in_progress` at a time when working solo, and the rest `pending`). "
+            "Call `update_steps` again whenever a stage completes (mark finished `done` and the next "
+            "single step `in_progress`), and mark every step `done` before your final reply. "
+            "Always invoke native tools directly (e.g. `view_file`, `read_file`, `search_directory`, "
+            "`list_directory`, `find_file`, `run_command`, `edit_file`, `create_file`) — never write "
+            "raw `<tool_call>` XML in text."
         )
         base_instr = f"{base_instr}\n\n{plan_guidance}" if base_instr.strip() else plan_guidance
 

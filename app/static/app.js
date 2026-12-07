@@ -4157,10 +4157,17 @@
     });
 
     const msgBox = $("messages");
+    let _programmaticScrollUntil = 0;
+    let _userScrolledUp = false;
     let touchStartY = 0;
     msgBox.addEventListener("wheel", (ev) => {
       if (ev.deltaY < 0) {
+        _userScrolledUp = true;
         state.autoScroll = false;
+        updateJumpButton();
+      } else if (ev.deltaY > 0 && isNearBottom(msgBox, 20)) {
+        _userScrolledUp = false;
+        state.autoScroll = true;
         updateJumpButton();
       }
     }, { passive: true });
@@ -4169,18 +4176,40 @@
     }, { passive: true });
     msgBox.addEventListener("touchmove", (ev) => {
       if (ev.touches.length && ev.touches[0].clientY > touchStartY + 8) {
+        _userScrolledUp = true;
         state.autoScroll = false;
         updateJumpButton();
       }
     }, { passive: true });
+    // Pause auto-scroll whenever the user opens an activity/command list so streaming text never hops it away
+    msgBox.addEventListener("toggle", (ev) => {
+      const det = ev.target;
+      if (det && det.tagName === "DETAILS" && (det.classList.contains("agy-activity") || det.classList.contains("tool-card"))) {
+        if (det.open) {
+          _userScrolledUp = true;
+          state.autoScroll = false;
+          updateJumpButton();
+        }
+      }
+    }, true);
     msgBox.addEventListener("scroll", () => {
+      if (Date.now() < _programmaticScrollUntil) return;
       const gap = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight;
-      if (gap <= 24) state.autoScroll = true;
-      else if (gap > 80) state.autoScroll = false;
+      if (gap <= 12 && !msgBox.querySelector("details.agy-activity[open]")) {
+        _userScrolledUp = false;
+        state.autoScroll = true;
+      } else if (gap > 40) {
+        _userScrolledUp = true;
+        state.autoScroll = false;
+      }
       const btn = $("btn-jump-bottom");
       if (btn) btn.classList.toggle("hidden", state.autoScroll || gap <= 120);
     }, { passive: true });
-    $("btn-jump-bottom").addEventListener("click", () => scrollToBottom(true));
+    $("btn-jump-bottom").addEventListener("click", () => {
+      _userScrolledUp = false;
+      _programmaticScrollUntil = Date.now() + 180;
+      scrollToBottom(true);
+    });
 
     $("btn-passkey-login").addEventListener("click", loginWithPasskey);
     $("btn-passkey-register").addEventListener("click", registerPasskey);

@@ -2298,6 +2298,19 @@ html, body {
   transform: rotate(90deg);
 }
 
+/* Keep scroll position rock-steady while streaming into expanded command/activity lists */
+.messages {
+  overflow-anchor: none;
+}
+.agy-activity[open] > summary {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: #000000;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
 /* Minimalist Antigravity composer: hide prompt-processing & compaction popups above chat bar */
 #stream-banner,
 #compaction-banner {
