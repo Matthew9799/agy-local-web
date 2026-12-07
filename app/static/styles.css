@@ -350,8 +350,6 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
 }
 .msg-row.user { align-items: flex-end; }
 .msg-bubble.user {

@@ -4336,10 +4336,6 @@
         _userScrolledUp = true;
         state.autoScroll = false;
         updateJumpButton();
-      } else if (ev.deltaY > 0 && isNearBottom(msgBox, 20)) {
-        _userScrolledUp = false;
-        state.autoScroll = true;
-        updateJumpButton();
       }
     }, { passive: true });
     msgBox.addEventListener("touchstart", (ev) => {
@@ -4366,10 +4362,7 @@
     msgBox.addEventListener("scroll", () => {
       if (Date.now() < _programmaticScrollUntil) return;
       const gap = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight;
-      if (gap <= 16 && !msgBox.querySelector("details.agy-activity[open]")) {
-        _userScrolledUp = false;
-        state.autoScroll = true;
-      } else if (gap > 40) {
+      if (gap > 8) {
         _userScrolledUp = true;
         state.autoScroll = false;
       }

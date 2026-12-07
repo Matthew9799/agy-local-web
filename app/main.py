@@ -182,7 +182,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.23", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.24", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
