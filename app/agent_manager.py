@@ -204,6 +204,7 @@ class LiveTurn:
     completed_tool_ids: set[str] = field(default_factory=set)
     interrupt_for_queue: bool = False
     interrupted_for_queue: bool = False
+    cancelled: bool = False
     approvals_log: list[dict[str, Any]] = field(default_factory=list)
     steps: list[dict[str, str]] = field(default_factory=list)
     # M2: explicit /compact signal from the client (chat API force_compact or the
@@ -782,23 +783,47 @@ class AgentManager:
         # Invalidate any client stream attached to the current turn so it
         # re-syncs from the DB instead of replaying cancelled state.
         self._turn_gen[conversation_id] = self._turn_gen.get(conversation_id, 0) + 1
+        live = self._live_turns.get(conversation_id)
+        if live is not None:
+            live.cancelled = True
         for aid, pend in list(self._approvals.items()):
             if pend.conversation_id == conversation_id:
                 self._approvals.pop(aid, None)
                 if not pend.future.done():
                     pend.future.set_result(False)
         sess = self._sessions.get(conversation_id)
+        had_running_tools = bool(live and live.running_tools > 0)
+        cancelled_any = False
+        cancel_timed_out = False
         if sess and sess.active_response is not None:
+            cancelled_any = True
             try:
-                await sess.active_response.cancel()
-                return True
+                await asyncio.wait_for(sess.active_response.cancel(), timeout=1.5)
+            except asyncio.TimeoutError:
+                cancel_timed_out = True
             except Exception:
                 pass
-        live = self._live_turns.get(conversation_id)
+        # Always cancel the live turn task even if active_response.cancel()
+        # succeeded — an in-flight tool or MCP call can otherwise keep the task
+        # blocked until the tool finishes.
         if live and live.task and not live.task.done():
             live.task.cancel()
-            return True
-        return False
+            cancelled_any = True
+        # If a tool/MCP call was actively running (or SDK cancel timed out),
+        # evict and tear down the SDK session so any stuck subprocess/MCP call
+        # is aborted immediately instead of continuing in the background.
+        if sess is not None and (had_running_tools or cancel_timed_out):
+            if self._sessions.get(conversation_id) is sess:
+                self._sessions.pop(conversation_id, None)
+
+            async def _teardown_cancelled_session(s: ActiveSession) -> None:
+                try:
+                    await asyncio.wait_for(s.agent.__aexit__(None, None, None), timeout=3.0)
+                except Exception:
+                    pass
+
+            asyncio.create_task(_teardown_cancelled_session(sess))
+        return cancelled_any
 
     async def _get_or_create_session(
         self,
@@ -980,6 +1005,8 @@ class AgentManager:
                 m = re.search(r"TerminalID[:\s=]+([A-Za-z0-9_-]+)", res_text)
                 if m:
                     self._term_lru[cid] = m.group(1)
+            if live_ref.cancelled:
+                return
             if live_ref.interrupt_for_queue and live_ref.running_tools == 0 and not live_ref.interrupted_for_queue:
                 asyncio.create_task(self._interrupt_for_steering(cid))
 
@@ -1008,6 +1035,8 @@ class AgentManager:
         async def policy_and_host_hook(tool_call: types.ToolCall) -> hooks_mod.HookResult:
             sess_ref_early = sess_holder["sess"]
             live_ref_early = sess_ref_early.live_turn if sess_ref_early else None
+            if live_ref_early and live_ref_early.cancelled:
+                return hooks_mod.HookResult(allow=False, message="Turn cancelled by user.")
             if live_ref_early and live_ref_early.interrupt_for_queue:
                 asyncio.create_task(self._interrupt_for_steering(cid))
                 return hooks_mod.HookResult(allow=False, message="Paused to process queued user instruction.")
@@ -2276,6 +2305,8 @@ class AgentManager:
                     response = await sess.agent.chat(cur_prompt)
                     sess.active_response = response
                     async for chunk in response.chunks:
+                        if turn.cancelled:
+                            raise asyncio.CancelledError()
                         cls_name = type(chunk).__name__
                         if cls_name == "Text":
                             _finish_running_tools("done")
@@ -2375,6 +2406,8 @@ class AgentManager:
                             if turn.interrupt_for_queue and turn.running_tools == 0 and not turn.interrupted_for_queue:
                                 asyncio.create_task(self._interrupt_for_steering(cid))
 
+                    if turn.cancelled:
+                        raise asyncio.CancelledError()
                     leaked_fn = _detect_leaked_tool_call("".join(attempt_text_parts))
                     if leaked_fn and not turn.interrupted_for_queue:
                         if _attempt < 2:

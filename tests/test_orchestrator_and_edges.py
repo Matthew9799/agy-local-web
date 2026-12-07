@@ -601,5 +601,62 @@ def test_read_file_alias_tool_respects_workspace_and_slices(tmp_path):
     assert "outside the active workspace" in denied
 
 
+@pytest.mark.asyncio
+async def test_cancel_turn_stops_task_and_evicts_stuck_tool_session():
+    """Verify cancel_turn marks live.cancelled, cancels BOTH active_response and
+    live.task, and tears down sessions with actively running tools."""
+    mgr = agent_manager.AgentManager()
+    cid = "conv-cancel-tools"
+
+    resp_cancelled = {"called": False}
+    agent_exited = {"called": False}
+
+    class FakeResp:
+        async def cancel(self):
+            resp_cancelled["called"] = True
+
+    class FakeAgent:
+        is_started = True
+        conversation_id = "sdk-c"
+
+        async def __aexit__(self, *a):
+            agent_exited["called"] = True
+
+    stuck_task = asyncio.create_task(asyncio.sleep(30))
+    live = agent_manager.LiveTurn(conversation_id=cid, prompt="search web", task=stuck_task, running_tools=2)
+    sess = agent_manager.ActiveSession(
+        conversation_id=cid,
+        agent=FakeAgent(),
+        workspace="/tmp",
+        backend="strata",
+        model="qwen",
+        base_url="http://127.0.0.1:1234/v1",
+        proxy_mode="direct",
+        persona_id="default",
+        lightweight=False,
+        allow_all_tools=True,
+        allow_outside_reads=True,
+        review_file_edits=False,
+        mcp_servers=(),
+        active_response=FakeResp(),
+        live_turn=live,
+    )
+    mgr._live_turns[cid] = live
+    mgr._sessions[cid] = sess
+
+    ok = await mgr.cancel_turn(cid)
+    assert ok is True
+    assert live.cancelled is True
+    assert resp_cancelled["called"] is True
+    assert stuck_task.cancelling() > 0 or stuck_task.cancelled()
+    # Session with running tools must be evicted & torn down
+    assert cid not in mgr._sessions
+    await asyncio.sleep(0.05)
+    assert agent_exited["called"] is True
+    with pytest.raises(asyncio.CancelledError):
+        await stuck_task
+
+
+
 
 
