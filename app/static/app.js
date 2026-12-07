@@ -2253,6 +2253,8 @@
 
   let _programmaticScrollUntil = 0;
   let _userScrolledUp = false;
+  let _lastSseByteMs = 0;
+  let _activeStreamReader = null;
 
   function updateJumpButton() {
     const box = $("messages");
@@ -2782,11 +2784,21 @@
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let lastByteMs = Date.now();
+    _lastSseByteMs = lastByteMs;
+    _activeStreamReader = reader;
+    const staleWatchdog = setInterval(() => {
+      if (Date.now() - lastByteMs > 16000) {
+        try { reader.cancel(); } catch {}
+      }
+    }, 4000);
 
     try {
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
+        lastByteMs = Date.now();
+        _lastSseByteMs = lastByteMs;
         buf += decoder.decode(value, { stream: true });
         const parts = buf.split("\n\n");
         buf = parts.pop() || "";
@@ -3040,6 +3052,8 @@
         }
       }
     } finally {
+      clearInterval(staleWatchdog);
+      if (_activeStreamReader === reader) _activeStreamReader = null;
       if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
       if (thoughtRenderTimer) { clearTimeout(thoughtRenderTimer); }
       if (asstMsg.thoughts) flushThoughtRender(true);
@@ -5702,6 +5716,11 @@
         refreshLiveContext(true);
         if (state.streaming) {
           syncPendingApprovals(state.activeConvId);
+          // If the SSE stream went silent while backgrounded/locked (common on iOS/mobile),
+          // cancel the stalled reader so the built-in reconnect loop replays the latest state immediately.
+          if (_activeStreamReader && _lastSseByteMs && Date.now() - _lastSseByteMs > 6000) {
+            try { _activeStreamReader.cancel(); } catch {}
+          }
         } else {
           // Cross-device live turn sync: auto-attach if another device started a turn
           api(`/api/conversations/${state.activeConvId}/approvals`).then((d) => {

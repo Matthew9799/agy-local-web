@@ -2310,7 +2310,7 @@ class AgentManager:
                 return
             while True:
                 try:
-                    item = await asyncio.wait_for(q.get(), timeout=8.0)
+                    item = await asyncio.wait_for(q.get(), timeout=5.0)
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
                     continue
