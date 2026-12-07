@@ -745,7 +745,8 @@ async def test_llm_push_summary_generates_concise_resolution_and_falls_back_clea
         model="qwen4",
     )
     assert captured["url"] == "http://127.0.0.1:1234/v1/chat/completions"
-    assert captured["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in captured["json"]
+    assert captured["json"]["max_tokens"] >= 256
     assert summary == "Fixed the scroll bug and deployed v4.1.31 cleanly."
 
     # Fallback when provider URL is unavailable strips markdown cleanly
@@ -797,7 +798,8 @@ async def test_initial_sidebar_summary_generates_concise_title_on_init(monkeypat
         model="qwen4",
     )
     assert captured["url"] == "http://127.0.0.1:1234/v1/chat/completions"
-    assert captured["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in captured["json"]
+    assert captured["json"]["max_tokens"] >= 256
     assert title == "Investigate LLM Disconnect and Sidebar Title"
 
 

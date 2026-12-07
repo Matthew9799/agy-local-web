@@ -2371,7 +2371,7 @@ class AgentManager:
 
         if is_new_conv and raw_prompt.strip():
             # Generate a concise LLM sidebar summary/title right at conversation initialization
-            # (before the main agent turn occupies single-slot Strata). Tight 3.5s timeout; never blocks or fails the turn.
+            # (before the main agent turn occupies single-slot Strata). Lax timeout; never fails the turn.
             try:
                 up_init = providers.get_provider_upstream(cfg)
                 use_gem_init = (backend == "gemini") or (up_init.get("type") == "gemini")
@@ -2384,7 +2384,7 @@ class AgentManager:
                         api_key=init_key,
                         use_gemini=use_gem_init,
                     ),
-                    timeout=3.5,
+                    timeout=15.0,
                 )
                 if init_summary:
                     db.update_conversation(cid, title=init_summary, summary=init_summary)
@@ -3088,7 +3088,7 @@ async def _generate_push_summary(
     )
 
     try:
-        async with httpx.AsyncClient(timeout=5.5) as client:
+        async with httpx.AsyncClient(timeout=15.0) as client:
             if use_gemini and api_key:
                 gmodel = model or "gemini-2.5-flash"
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={api_key}"
@@ -3096,7 +3096,7 @@ async def _generate_push_summary(
                     url,
                     json={
                         "contents": [{"parts": [{"text": f"{sys_msg}\n\n{user_msg}"}]}],
-                        "generationConfig": {"maxOutputTokens": 60, "temperature": 0.2},
+                        "generationConfig": {"maxOutputTokens": 512, "temperature": 0.3},
                     },
                 )
                 if resp.status_code == 200:
@@ -3120,10 +3120,9 @@ async def _generate_push_summary(
                             {"role": "system", "content": sys_msg},
                             {"role": "user", "content": user_msg},
                         ],
-                        "max_tokens": 56,
-                        "temperature": 0.2,
+                        "max_tokens": 512,
+                        "temperature": 0.3,
                         "stream": False,
-                        "chat_template_kwargs": {"enable_thinking": False},
                     },
                 )
                 if resp.status_code == 200:
@@ -3216,7 +3215,7 @@ async def _generate_initial_sidebar_summary(
     )
     user_msg = f"Opening message:\n{text[:600]}"
     try:
-        async with httpx.AsyncClient(timeout=3.2) as client:
+        async with httpx.AsyncClient(timeout=14.0) as client:
             if use_gemini and api_key:
                 gmodel = model or "gemini-2.5-flash"
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={api_key}"
@@ -3224,7 +3223,7 @@ async def _generate_initial_sidebar_summary(
                     url,
                     json={
                         "contents": [{"parts": [{"text": f"{sys_msg}\n\n{user_msg}"}]}],
-                        "generationConfig": {"maxOutputTokens": 40, "temperature": 0.2},
+                        "generationConfig": {"maxOutputTokens": 512, "temperature": 0.3},
                     },
                 )
                 if resp.status_code == 200:
@@ -3248,10 +3247,9 @@ async def _generate_initial_sidebar_summary(
                             {"role": "system", "content": sys_msg},
                             {"role": "user", "content": user_msg},
                         ],
-                        "max_tokens": 36,
-                        "temperature": 0.2,
+                        "max_tokens": 512,
+                        "temperature": 0.3,
                         "stream": False,
-                        "chat_template_kwargs": {"enable_thinking": False},
                     },
                 )
                 if resp.status_code == 200:
@@ -3287,7 +3285,7 @@ async def _generate_conversation_summary(
     user_msg = f"Conversation transcript:{prev_note}\n\n{transcript}"
 
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=20.0) as client:
             if use_gemini and api_key:
                 gmodel = model or "gemini-2.5-flash"
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={api_key}"
@@ -3295,7 +3293,7 @@ async def _generate_conversation_summary(
                     url,
                     json={
                         "contents": [{"parts": [{"text": f"{sys_msg}\n\n{user_msg}"}]}],
-                        "generationConfig": {"maxOutputTokens": 80, "temperature": 0.2},
+                        "generationConfig": {"maxOutputTokens": 512, "temperature": 0.3},
                     },
                 )
                 if resp.status_code == 200:
@@ -3319,10 +3317,9 @@ async def _generate_conversation_summary(
                             {"role": "system", "content": sys_msg},
                             {"role": "user", "content": user_msg},
                         ],
-                        "max_tokens": 80,
-                        "temperature": 0.2,
+                        "max_tokens": 512,
+                        "temperature": 0.3,
                         "stream": False,
-                        "chat_template_kwargs": {"enable_thinking": False},
                     },
                 )
                 if resp.status_code == 200:
