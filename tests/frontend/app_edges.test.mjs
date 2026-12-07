@@ -173,3 +173,61 @@ test("slash /compact, /export, /regen, /stop, PTY ws events, push disable, MCP a
     ctx.cleanup();
   }
 });
+
+test("refresh preserves URL ?cid conversation, anchors jump-bottom inside messages-stage, and scrolls live turn to bottom", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c2",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [
+          { id: "c1", title: "First Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+          { id: "c2", title: "Active In-Progress Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        ],
+      }),
+      "GET /api/conversations/c2": () => okJson({
+        conversation: { id: "c2", title: "Active In-Progress Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [
+          { id: "m1", role: "user", content: "Run long job", status: "done" },
+          { id: "m2", role: "assistant", content: "Working...", status: "streaming" },
+        ],
+        running: true,
+        gen: 3,
+      }),
+      "GET /api/conversations/c2/stream": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([
+          ["text", { delta: "still running..." }],
+          ["done", { message_id: "m2" }],
+        ]),
+      }),
+    },
+  });
+  try {
+    const doc = ctx.document;
+    // Simulate scrollable container before boot finishes
+    const msgBox = doc.getElementById("messages");
+    Object.defineProperty(msgBox, "scrollHeight", { configurable: true, get: () => 2400 });
+    Object.defineProperty(msgBox, "clientHeight", { configurable: true, get: () => 600 });
+
+    await ctx.flush(20);
+
+    // 1. Jump-to-bottom button must live inside .messages-stage so it can never overlap the composer
+    const jumpBtn = doc.getElementById("btn-jump-bottom");
+    assert.ok(jumpBtn.parentElement.classList.contains("messages-stage"));
+
+    // 2. Active conversation must stay on c2 (from ?cid=c2), NOT flip to c1
+    assert.equal(ctx.window.localStorage.getItem("agy_last_cid"), "c2");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_tab_cid"), "c2");
+    const activeRow = doc.querySelector(".conv-item.active");
+    assert.ok(activeRow && activeRow.textContent.includes("Active In-Progress Chat"));
+
+    // 3. Reconnected live turn must scroll to the bottom and keep jump button hidden
+    assert.equal(msgBox.scrollTop, 2400);
+    assert.ok(jumpBtn.classList.contains("hidden"));
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=46" />
+  <link rel="stylesheet" href="/static/styles.css?v=47" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -231,21 +231,23 @@
             <span id="child-parent-label" class="small truncate">⚡ Viewing subagent conversation</span>
             <button id="btn-back-to-parent" type="button" class="btn btn-ghost btn-xs">← Back to parent</button>
           </div>
-          <div id="messages" class="messages">
-            <div id="empty-state" class="empty-state">
-              <div class="brand-orb lg"></div>
-              <h2>Antigravity Local</h2>
-              <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings (⚙️).</p>
-              <div class="quick-chips">
-                <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
-                <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
-                <button class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
-                <button class="chip" data-prompt="/status">Engine status</button>
+          <div class="messages-stage">
+            <div id="messages" class="messages">
+              <div id="empty-state" class="empty-state">
+                <div class="brand-orb lg"></div>
+                <h2>Antigravity Local</h2>
+                <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings (⚙️).</p>
+                <div class="quick-chips">
+                  <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
+                  <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
+                  <button class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
+                  <button class="chip" data-prompt="/status">Engine status</button>
+                </div>
               </div>
             </div>
-          </div>
 
-          <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
+            <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
+          </div>
 
           <div id="queue-banner" class="queue-banner hidden">
             <span id="queue-banner-text">1 follow-up queued</span>
@@ -893,6 +895,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=46" defer></script>
+  <script src="/static/app.js?v=47" defer></script>
 </body>
 </html>

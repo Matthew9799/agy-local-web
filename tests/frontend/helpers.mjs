@@ -271,6 +271,7 @@ export function mountApp({ authed = true, routes = {}, initialCid = "" } = {}) {
   assignGlobal("location", win.location);
   assignGlobal("history", win.history);
   assignGlobal("localStorage", fakeStorage);
+  assignGlobal("sessionStorage", win.sessionStorage);
   assignGlobal("navigator", fakeNavigator);
   assignGlobal("fetch", fakeFetch);
   assignGlobal("WebSocket", FakeWebSocket);

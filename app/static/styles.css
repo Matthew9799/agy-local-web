@@ -989,12 +989,20 @@ html, body {
 }
 .ops-row:last-child { border-bottom: none; }
 
-/* Sticky scroll jump button */
+/* Sticky scroll jump button anchored strictly inside the messages viewport so it can never overlap the composer */
 .chat-pane { position: relative; }
+.messages-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 .jump-bottom {
   position: absolute;
-  right: 22px;
-  bottom: 108px;
+  right: 20px;
+  bottom: 14px;
   z-index: 20;
   padding: 6px 12px;
   border-radius: 999px;

@@ -978,6 +978,7 @@
     const conv = data.conversation;
     state.conversations.unshift(conv);
     state.activeConvId = conv.id;
+    persistActiveConvId(conv.id);
     resetContextPillState(conv.id);
     state.messages = [];
     state.queue = [];
@@ -987,6 +988,7 @@
     renderQueueBanner();
     $("active-workspace-pill").textContent = conv.workspace;
     updateContextPillFromMessages();
+    saveBootCache();
     refreshLiveContext(true);
     closeSidebar();
     $("prompt-input").focus();
@@ -1048,6 +1050,36 @@
     }
   }
 
+  function getInitialConvId() {
+    try {
+      const qs = new URLSearchParams(window.location.search || "");
+      const fromUrl = (qs.get("cid") || "").trim();
+      if (fromUrl) return fromUrl;
+    } catch {}
+    try {
+      const fromTab = (sessionStorage.getItem("agy_tab_cid") || "").trim();
+      if (fromTab) return fromTab;
+    } catch {}
+    try {
+      return (localStorage.getItem("agy_last_cid") || "").trim();
+    } catch { return ""; }
+  }
+
+  function persistActiveConvId(cid) {
+    if (!cid) return;
+    try { sessionStorage.setItem("agy_tab_cid", cid); } catch {}
+    try { localStorage.setItem("agy_last_cid", cid); } catch {}
+    try {
+      if (window.location && /^https?:$/.test(window.location.protocol) && window.history?.replaceState) {
+        const u = new URL(window.location.href);
+        if (u.searchParams.get("cid") !== cid) {
+          u.searchParams.set("cid", cid);
+          window.history.replaceState(null, "", u.pathname + u.search + u.hash);
+        }
+      }
+    } catch {}
+  }
+
   function saveBootCache() {
     try {
       if (!state.activeConvId || !state.conversations.length) return;
@@ -1068,8 +1100,14 @@
       const snap = JSON.parse(raw);
       if (!snap || !snap.conversations?.length || Date.now() - (snap.ts || 0) > 86400000) return false;
       state.conversations = snap.conversations;
-      state.activeConvId = snap.activeConvId;
-      state.messages = snap.messages || [];
+      const desiredCid = getInitialConvId();
+      if (!desiredCid || desiredCid === snap.activeConvId) {
+        state.activeConvId = snap.activeConvId;
+        state.messages = snap.messages || [];
+      } else {
+        state.activeConvId = desiredCid;
+        state.messages = [];
+      }
       renderConversations();
       renderMessages();
       updateContextPillFromMessages();
@@ -1119,7 +1157,7 @@
         $("child-parent-label").textContent = `⚡ Viewing subagent: ${conv.title || conv.id}`;
       }
     }
-    try { localStorage.setItem("agy_last_cid", conv.id); } catch {}
+    persistActiveConvId(conv.id);
     state.messages = data.messages || [];
     state.hasMoreMessages = Boolean(data.has_more);
     state.oldestMsgId = data.oldest_id || (state.messages[0]?.id || null);
@@ -1899,18 +1937,29 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
   }
 
+  let _programmaticScrollUntil = 0;
+  let _userScrolledUp = false;
+
   function updateJumpButton() {
     const box = $("messages");
     const btn = $("btn-jump-bottom");
     if (!box || !btn) return;
-    btn.classList.toggle("hidden", state.autoScroll || isNearBottom(box, 120));
+    const hasOverflow = box.scrollHeight > box.clientHeight + 40;
+    const hide = !hasOverflow || state.autoScroll || isNearBottom(box, 60);
+    btn.classList.toggle("hidden", hide);
   }
 
   let _scrollRaf = null;
   function scrollToBottom(force = false) {
     const box = $("messages");
     if (!box) return;
-    if (force) state.autoScroll = true;
+    if (force) {
+      _userScrolledUp = false;
+      state.autoScroll = true;
+      _programmaticScrollUntil = Date.now() + 250;
+      box.scrollTop = box.scrollHeight;
+      updateJumpButton();
+    }
     if (!state.autoScroll) {
       updateJumpButton();
       return;
@@ -1919,6 +1968,7 @@
     _scrollRaf = requestAnimationFrame(() => {
       _scrollRaf = null;
       if (state.autoScroll && box) {
+        _programmaticScrollUntil = Date.now() + 200;
         box.scrollTop = box.scrollHeight;
       }
       updateJumpButton();
@@ -2662,6 +2712,7 @@
     const ac = new AbortController();
     state.abortController = ac;
     setStreamingUi(true, "Reconnected to live turn…");
+    if (!_userScrolledUp) scrollToBottom(true);
     let term = null;
     try {
       for (let attempt = 0; attempt < 3 && !term && !ac.signal.aborted; attempt++) {
@@ -4272,8 +4323,6 @@
     });
 
     const msgBox = $("messages");
-    let _programmaticScrollUntil = 0;
-    let _userScrolledUp = false;
     let touchStartY = 0;
     msgBox.addEventListener("wheel", (ev) => {
       if (ev.deltaY < 0) {
@@ -4310,19 +4359,16 @@
     msgBox.addEventListener("scroll", () => {
       if (Date.now() < _programmaticScrollUntil) return;
       const gap = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight;
-      if (gap <= 12 && !msgBox.querySelector("details.agy-activity[open]")) {
+      if (gap <= 16 && !msgBox.querySelector("details.agy-activity[open]")) {
         _userScrolledUp = false;
         state.autoScroll = true;
       } else if (gap > 40) {
         _userScrolledUp = true;
         state.autoScroll = false;
       }
-      const btn = $("btn-jump-bottom");
-      if (btn) btn.classList.toggle("hidden", state.autoScroll || gap <= 120);
+      updateJumpButton();
     }, { passive: true });
     $("btn-jump-bottom").addEventListener("click", () => {
-      _userScrolledUp = false;
-      _programmaticScrollUntil = Date.now() + 180;
       scrollToBottom(true);
     });
 
@@ -4352,6 +4398,7 @@
         localStorage.removeItem("agy_boot_cache");
         localStorage.removeItem("agy_boot_cache_v1");
         localStorage.removeItem("agy_last_cid");
+        try { sessionStorage.removeItem("agy_tab_cid"); } catch {}
       } catch {}
       try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}
       showLogin();
@@ -4874,7 +4921,8 @@
     restoreBootCache();
 
     // Fire config, conversations list, and last active conversation in ONE parallel burst!
-    const lastCid = (() => { try { return localStorage.getItem("agy_last_cid") || ""; } catch { return ""; } })();
+    const bootSeq = _selectConvSeq;
+    const lastCid = getInitialConvId();
     const [cfgData, convsData, prefetchedConv] = await Promise.all([
       api("/api/config").catch(() => null),
       api("/api/conversations").catch(() => ({ conversations: [] })),
@@ -4911,10 +4959,15 @@
     renderConversations();
 
     // Load active conversation immediately without waiting on slow LLM /api/status!
-    if (prefetchedConv?.conversation && state.conversations.some((c) => c.id === prefetchedConv.conversation.id)) {
-      await selectConversation(prefetchedConv.conversation.id, prefetchedConv);
-    } else if (state.conversations.length > 0) {
-      await selectConversation(state.conversations[0].id);
+    // Never clobber a conversation the user already clicked while boot was in flight.
+    if (_selectConvSeq === bootSeq) {
+      if (prefetchedConv?.conversation) {
+        await selectConversation(prefetchedConv.conversation.id, prefetchedConv);
+      } else if (lastCid && state.conversations.some((c) => c.id === lastCid)) {
+        await selectConversation(lastCid);
+      } else if (state.conversations.length > 0) {
+        await selectConversation(state.conversations[0].id);
+      }
     }
 
     // First-run onboarding: open LLM Connection settings automatically on fresh installs
