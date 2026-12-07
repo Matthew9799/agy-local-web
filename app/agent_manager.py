@@ -2180,6 +2180,7 @@ class AgentManager:
                     "secs": last_u.get("secs"),
                     "context_native": ctx_native,
                     "estimated": False,
+                    "source": "usage_log",
                 }
                 usage_cursor["latest"] = u
                 turn.emit("usage", u)
@@ -2223,6 +2224,7 @@ class AgentManager:
                         "prompt_tokens": base_toks + est_added,
                         "context_native": ctx_native,
                         "estimated": True,
+                        "source": "estimate",
                     }
                     usage_cursor["latest"] = est_u
                     orig_emit("usage", est_u)

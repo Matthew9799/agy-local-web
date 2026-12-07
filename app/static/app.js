@@ -978,6 +978,7 @@
     const conv = data.conversation;
     state.conversations.unshift(conv);
     state.activeConvId = conv.id;
+    resetContextPillState(conv.id);
     state.messages = [];
     state.queue = [];
     state.artifacts = [];
@@ -986,6 +987,7 @@
     renderQueueBanner();
     $("active-workspace-pill").textContent = conv.workspace;
     updateContextPillFromMessages();
+    refreshLiveContext(true);
     closeSidebar();
     $("prompt-input").focus();
     return conv;
@@ -1108,6 +1110,7 @@
     if (mySeq !== _selectConvSeq) return; // stale response from superseded click
     const conv = data.conversation;
     state.activeConvId = conv.id;
+    resetContextPillState(conv.id);
     _activeParentConvId = parentHint || null;
     const cpBanner = $("child-parent-banner");
     if (cpBanner) {
@@ -1177,6 +1180,44 @@
     } catch (e) { showToast(e.message); }
   }
 
+  // ------------------------------------------------------------------ Context pill (accuracy + stability)
+  // The pill is fed by three writers with different trust levels: the live
+  // /context poll (engine ground truth), SSE `usage` events (real per-request
+  // counts), and optimistic char-based estimates emitted mid-turn for big tool
+  // outputs. Rendering all of them raw made the bar hop between sources and
+  // jump up/down. Rules now:
+  //   1. Trust order: engine > usage_log > message > sdk > estimate.
+  //      A lower-trust source can never override a higher-trust reading for
+  //      the same conversation — except a monotonic increase, which is always
+  //      shown (context only grows within a turn except at compaction).
+  //   2. Estimates only fill forward (max of current vs estimate); a real
+  //      reading always replaces an estimate, even if lower.
+  //   3. Visual hysteresis: color band and sub-1% width changes are ignored,
+  //      so tiny jitter never repaints the bar.
+  //   4. All state is keyed by conversation id and reset on switch so a new
+  //      conversation never inherits (or fights with) the previous bar.
+  const CTX_SRC_RANK = { none: 0, message: 1, sdk: 2, estimate: 3, usage_log: 4, engine: 5 };
+  let _ctxPill = { cid: "", source: "none", rank: -1, used: 0, ctx: 0, ts: 0, band: "", width: -1 };
+  let _ctxPillWasEstimated = false;
+  let _ctxPillBandSet = false;
+
+  function resetContextPillState(cid) {
+    _ctxPill = { cid: cid || "", source: "none", rank: -1, used: 0, ctx: 0, ts: 0, band: "", width: -1 };
+    _ctxPillWasEstimated = false;
+    _ctxPillBandSet = false;
+  }
+
+  function ctxSourceOf(usage) {
+    const src = String(usage && usage.source || "message");
+    let rank = CTX_SRC_RANK[src];
+    if (rank == null) rank = CTX_SRC_RANK.message;
+    const estimated = Boolean(usage && usage.estimated);
+    // Estimates always rank below every real source (and below real "estimate"-tagged
+    // readings) so a real count can never be overridden by a char-based guess.
+    if (estimated) rank = Math.min(rank, CTX_SRC_RANK.estimate);
+    return { source: src, rank, estimated };
+  }
+
   function renderContextPill(usage) {
     const fill = $("context-bar-fill");
     const label = $("context-label");
@@ -1184,29 +1225,88 @@
     if (!fill || !label || !meter || !usage) return;
     const used = Number(usage.prompt_tokens || 0);
     const ctx = Number(usage.context_native) || 262144;
-    const pctRaw = ctx > 0 ? (used / ctx) * 100 : 0;
+    if (!(used > 0)) return;
+
+    const { source, rank, estimated } = ctxSourceOf(usage);
+    const sameConv = _ctxPill.cid === state.activeConvId;
+    const stale = Date.now() - _ctxPill.ts > 15000; // a long gap means a real state change (compaction, new turn)
+    const fresh = sameConv && !stale && _ctxPill.rank >= 0;
+
+    let shownUsed = used;
+    const shownCtx = ctx;
+    if (fresh) {
+      const higherTrust = rank > _ctxPill.rank;
+      const monotonic = used > _ctxPill.used;
+      if (estimated) {
+        // Estimate: only fill forward, and cap spikes at 2x the last real reading.
+        const base = _ctxPill.used > 0 ? _ctxPill.used : used;
+        const cap = base * 2 + 2000;
+        if (used <= _ctxPill.used) return; // estimates never go backwards
+        shownUsed = Math.min(used, cap); // a spike that hits the cap still renders (at the cap)
+      } else if (!higherTrust) {
+        if (!monotonic) return; // ignore downgrades & jitter from weaker sources
+        // same-rank real reading that grew (e.g. usage_log refining usage_log): authoritative
+        shownUsed = used;
+      } else {
+        // a more trustworthy source always wins, even downward (e.g. post-compaction engine truth)
+        shownUsed = used;
+      }
+    } else if (estimated && _ctxPill.used > 0) {
+      // Stale previous reading, but an estimate can still never spike more than
+      // 2x past the last known anchor — accuracy first.
+      shownUsed = Math.min(used, _ctxPill.used * 2 + 2000);
+    }
+
+    _ctxPill = {
+      cid: state.activeConvId || "",
+      source,
+      rank,
+      used: shownUsed,
+      ctx: shownCtx,
+      ts: Date.now(),
+      band: _ctxPill.band,
+      width: _ctxPill.width,
+    };
+    _ctxPillWasEstimated = estimated;
+
+    const pctRaw = shownCtx > 0 ? (shownUsed / shownCtx) * 100 : 0;
     const pctClamped = Math.max(0, Math.min(100, pctRaw));
-    const widthPct = used > 0 ? Math.max(2, pctClamped) : 0;
+    const widthPct = Math.max(2, pctClamped);
 
-    fill.style.width = `${widthPct.toFixed(1)}%`;
-    fill.classList.remove("ctx-green", "ctx-yellow", "ctx-red");
-    if (pctRaw >= 80) fill.classList.add("ctx-red");
-    else if (pctRaw >= 55) fill.classList.add("ctx-yellow");
-    else fill.classList.add("ctx-green");
+    // Hysteresis: repaint color only when the band actually changes, and skip
+    // sub-0.75pp width updates so the bar doesn't shimmer on tiny deltas.
+    const band = pctRaw >= 80 ? "ctx-red" : pctRaw >= 55 ? "ctx-yellow" : "ctx-green";
+    if (!_ctxPillBandSet || band !== _ctxPill.band) {
+      fill.classList.remove("ctx-green", "ctx-yellow", "ctx-red");
+      fill.classList.add(band);
+      _ctxPill.band = band;
+      _ctxPillBandSet = true;
+    }
+    if (_ctxPill.width < 0 || Math.abs(widthPct - _ctxPill.width) >= 0.75) {
+      fill.style.width = `${widthPct.toFixed(1)}%`;
+      _ctxPill.width = widthPct;
+    }
 
-    const usedStr = used >= 1000 ? `${(used / 1000).toFixed(1)}k` : String(used);
-    const ctxStr = `${Math.round(ctx / 1024)}k`;
-    const pctStr = pctRaw < 10 && used > 0 ? pctRaw.toFixed(1) : Math.round(pctRaw);
-    const estPrefix = usage.estimated ? "~" : "";
+    const usedStr = shownUsed >= 1000 ? `${(shownUsed / 1000).toFixed(1)}k` : String(shownUsed);
+    const ctxStr = `${Math.round(shownCtx / 1024)}k`;
+    const pctStr = pctRaw < 10 ? pctRaw.toFixed(1) : String(Math.round(pctRaw));
+    const estPrefix = estimated ? "~" : "";
     label.textContent = `${estPrefix}${usedStr} / ${ctxStr} (${pctStr}%)`;
     const cacheInfo = usage.cache_n && used ? ` · ${Math.round((usage.cache_n / used) * 100)}% KV cache` : "";
-    const srcNote = usage.source && usage.source !== "message" ? ` · live: ${usage.source}` : "";
-    meter.title = `Context: ${used.toLocaleString()} / ${ctx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${cacheInfo}${srcNote}`;
+    const srcNote = source && source !== "message" ? ` · live: ${source}${estimated ? " (est)" : ""}` : "";
+    meter.title = `Context: ${shownUsed.toLocaleString()} / ${shownCtx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${cacheInfo}${srcNote}`;
   }
 
   function updateContextPillFromMessages() {
     const last = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
-    if (last) renderContextPill(last.usage);
+    if (!last) return;
+    const msgRank = ctxSourceOf({ ...last.usage, source: last.usage.source || "message" }).rank;
+    // A message-borne reading never overrides a strictly more-trustworthy fresher
+    // anchor (e.g. live engine truth) — unless it is an estimate, which may still
+    // fill the bar forward (renderContextPill caps estimate spikes).
+    const isEst = Boolean(last.usage.estimated);
+    if (!isEst && _ctxPill.cid === state.activeConvId && _ctxPill.rank > msgRank && Date.now() - _ctxPill.ts < 15000) return;
+    renderContextPill({ ...last.usage, source: last.usage.source || "message" });
   }
 
   // Live context tracking: poll the backend for real token counts (SDK session
@@ -1223,7 +1323,9 @@
     try {
       const u = await api(`/api/conversations/${cid}/context`);
       if (state.activeConvId !== cid) return;
-      renderContextPill(u);
+      // The backend ranks its own sources (engine > usage_log > message > sdk);
+      // pass them through unchanged so the pill's trust rules apply.
+      renderContextPill({ source: "none", ...u });
     } catch {}
   }
 
@@ -2380,6 +2482,16 @@
                 const newK = payload.new_tokens ? `${(payload.new_tokens / 1000).toFixed(1)}k` : "";
                 const lbl = (oldK && newK) ? `Context compacted: ${oldK} → ~${newK} tok` : "Context compacted";
                 stopCompactionProgress(true, lbl);
+                // Compaction legitimately shrinks context: drop the pill's anchor
+                // AND the stale persisted usage on the last message (which would
+                // otherwise re-render the pre-compaction number), then refetch the
+                // engine's new occupancy immediately.
+                if (isActiveConv()) {
+                  resetContextPillState(state.activeConvId);
+                  const lastMsg = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
+                  if (lastMsg) lastMsg.usage = {};
+                  refreshLiveContext(true);
+                }
                 if (oldK && newK) showToast(`⚡ ${lbl}`, 4500);
               }
             }
@@ -2485,7 +2597,10 @@
               renderQueueBanner();
             }
           } else if (evName === "usage") {
-            asstMsg.usage = payload;
+            // Tag the source so the pill can rank real usage-log readings above
+            // stale message usage; mid-turn estimates keep a lower trust rank
+            // (the `estimated` flag is preserved for the fill-forward rule).
+            asstMsg.usage = { ...payload, source: payload.source || (payload.estimated ? "estimate" : "usage_log") };
             if (isActiveConv()) updateContextPillFromMessages();
           } else if (evName === "done") {
             terminalEvent = "done";
