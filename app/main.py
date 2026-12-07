@@ -72,6 +72,31 @@ async def _execute_schedule(sched: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         next_run = None
     db.update_schedule(sid, last_run_at=now, last_status="running", next_run_at=next_run)
+    # Workflow schedule: the row carries a step plan; launch a fresh workflow
+    # per firing instead of a single conversation turn.
+    steps: list[Any] = []
+    try:
+        steps = json.loads(sched.get("steps_json") or "[]")
+    except ValueError:
+        steps = []
+    if steps:
+        try:
+            conv = db.create_conversation(
+                title=f"[Scheduled] {sched['name']}",
+                workspace=sched.get("workspace") or get_default_workspace(),
+                backend=sched.get("backend") or "primary",
+                persona_id=sched.get("persona_id") or "homelab-ops",
+                allow_all_tools=os.environ.get("AGY_SCHEDULE_ALLOW_ALL_TOOLS", "0") == "1",
+                review_file_edits=True,
+            )
+            out = await manager.start_workflow(conv["id"], steps, title=sched["name"])
+            db.update_schedule(sid, last_conversation_id=conv["id"])
+            summary = f"Workflow launched ({len(steps)} steps) — {out['workflow']['id']}"
+            db.update_schedule(sid, last_status="running", last_output=summary[:8000])
+            return db.get_schedule(sid) or sched
+        except Exception as e:  # noqa: BLE001 — surfaced as schedule error
+            db.update_schedule(sid, last_status="error", last_output=str(e)[:4000])
+            return db.get_schedule(sid) or sched
     sched_allow_all = os.environ.get("AGY_SCHEDULE_ALLOW_ALL_TOOLS", "0") == "1"
     conv = db.create_conversation(
         title=f"[Scheduled] {sched['name']}",
@@ -187,7 +212,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.31", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.1.32", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -556,11 +581,12 @@ class ProfileSaveRequest(BaseModel):
 class ScheduleCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     cron_expr: str = Field(..., min_length=5, max_length=64)
-    prompt: str = Field(..., min_length=1)
+    prompt: str = Field(default="", max_length=16_000)
     workspace: str = ""
     backend: str = "primary"
     persona_id: str = "homelab-ops"
     enabled: bool = True
+    steps: list[WorkflowStep] = Field(default_factory=list, max_length=16)
 
 
 class ScheduleUpdateRequest(BaseModel):
@@ -568,6 +594,17 @@ class ScheduleUpdateRequest(BaseModel):
     cron_expr: str | None = None
     prompt: str | None = None
     enabled: bool | None = None
+    steps: list[WorkflowStep] | None = None
+
+
+class WorkflowTemplateCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    steps: list[WorkflowStep] = Field(..., min_length=1, max_length=16)
+
+
+class WorkflowTemplateUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    steps: list[WorkflowStep] | None = Field(default=None, min_length=1, max_length=16)
 
 
 # ------------------------------------------------------------------ Public / PWA / Health
@@ -1856,6 +1893,75 @@ async def delete_workflow(wid: str, _: dict[str, Any] = Depends(auth.require_ses
     return {"ok": True}
 
 
+# ------------------------------------------------------------ workflow templates
+# Saved step plans that can be re-launched on demand or scheduled on a cron.
+
+@app.get("/api/workflow-templates")
+async def list_workflow_templates(_: dict[str, Any] = Depends(auth.require_session)):
+    return {"templates": db.wf_templates_list()}
+
+
+@app.post("/api/workflow-templates")
+async def create_workflow_template(body: WorkflowTemplateCreateRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    try:
+        from . import workflows as wf_mod
+
+        normalized = wf_mod.normalize_spec([s.model_dump() for s in body.steps])
+    except ValueError as e:  # WorkflowSpecError
+        raise HTTPException(status_code=422, detail=str(e))
+    tpl = db.wf_template_create(name=body.name, steps=normalized)
+    return {"ok": True, "template": tpl}
+
+
+@app.get("/api/workflow-templates/{tid}")
+async def get_workflow_template(tid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    tpl = db.wf_template_get(tid)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found")
+    return {"template": tpl}
+
+
+@app.patch("/api/workflow-templates/{tid}")
+async def update_workflow_template(tid: str, body: WorkflowTemplateUpdateRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    if not db.wf_template_get(tid):
+        raise HTTPException(status_code=404, detail="Template not found")
+    fields = body.model_dump(exclude_none=True)
+    if "steps" in fields:
+        try:
+            from . import workflows as wf_mod
+
+            fields["steps"] = wf_mod.normalize_spec(fields["steps"])
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    tpl = db.wf_template_update(tid, **fields)
+    return {"ok": True, "template": tpl}
+
+
+@app.delete("/api/workflow-templates/{tid}")
+async def delete_workflow_template(tid: str, _: dict[str, Any] = Depends(auth.require_session)):
+    if not db.wf_template_delete(tid):
+        raise HTTPException(status_code=404, detail="Template not found")
+    return {"ok": True}
+
+
+class WorkflowLaunchRequest(BaseModel):
+    conversation_id: str = Field(..., min_length=1, max_length=64)
+
+
+@app.post("/api/workflow-templates/{tid}/launch")
+async def launch_workflow_template(tid: str, body: WorkflowLaunchRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    """Launch a fresh workflow from a saved template in a conversation."""
+    if not db.get_conversation(body.conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if not db.wf_template_get(tid):
+        raise HTTPException(status_code=404, detail="Template not found")
+    try:
+        out = await manager.launch_workflow_template(tid, body.conversation_id)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True, **out, "stats": db.workflow_stats(out["workflow"]["id"])}
+
+
 @app.post("/api/subagents/{rid}/synthesize")
 async def synthesize_subagent(rid: str, _: dict[str, Any] = Depends(auth.require_session)):
     """Queue a completed subagent's findings into its parent conversation."""
@@ -2285,10 +2391,13 @@ async def create_schedule(body: ScheduleCreateRequest, _: dict[str, Any] = Depen
         nxt = _compute_next_run(body.cron_expr)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid cron expression: {e}")
+    if not body.prompt and not body.steps:
+        raise HTTPException(status_code=422, detail="A schedule needs either a prompt or workflow steps")
     sched = db.create_schedule(
         name=body.name, cron_expr=body.cron_expr, prompt=body.prompt,
         workspace=body.workspace, backend=body.backend, persona_id=body.persona_id,
         enabled=body.enabled, next_run_at=nxt,
+        steps=[s.model_dump() for s in body.steps],
     )
     return {"schedule": sched}
 
@@ -2296,6 +2405,8 @@ async def create_schedule(body: ScheduleCreateRequest, _: dict[str, Any] = Depen
 @app.patch("/api/schedules/{sid}")
 async def update_schedule(sid: str, body: ScheduleUpdateRequest, _: dict[str, Any] = Depends(auth.require_session)):
     fields = body.model_dump(exclude_none=True)
+    if "steps" in fields:
+        fields["steps_json"] = json.dumps(fields.pop("steps"), ensure_ascii=False)
     if "cron_expr" in fields:
         try:
             fields["next_run_at"] = _compute_next_run(fields["cron_expr"])

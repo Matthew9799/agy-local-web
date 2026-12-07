@@ -2186,6 +2186,21 @@ class AgentManager:
         self._emit_workflow_event(self._parent_cid_of(wf or {}), {"workflow": wf})
         return {"workflow": wf, "stats": db.workflow_stats(wid)}
 
+    # ------------------------------------------------- templates & schedules
+
+    async def launch_workflow_template(self, template_id: str, parent_cid: str) -> dict[str, Any]:
+        """Launch a fresh workflow from a saved template in a conversation."""
+        tpl = db.wf_template_get(template_id)
+        if not tpl:
+            raise RuntimeError("Workflow template not found")
+        conv = db.get_conversation(parent_cid)
+        if not conv:
+            raise RuntimeError("Parent conversation not found")
+        steps = tpl.get("steps") or []
+        if not steps:
+            raise RuntimeError("Template has no steps")
+        return await self.start_workflow(parent_cid, steps, title=tpl.get("name") or "Workflow")
+
     async def context_usage(self, conversation_id: str) -> dict[str, Any]:
         """Live context-window usage for the context pill.
 

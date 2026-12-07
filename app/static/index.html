@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=56" />
+  <link rel="stylesheet" href="/static/styles.css?v=57" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -912,6 +912,16 @@
           <label class="field-label" for="wf-title">Title</label>
           <input id="wf-title" class="input-text" type="text" placeholder="e.g. Repo audit pipeline" maxlength="120" />
         </div>
+        <div class="field-group wf-tpl-bar">
+          <label class="field-label" for="wf-template-select">Templates</label>
+          <div class="row-gap-sm" style="display:flex; gap:8px; align-items:center;">
+            <select id="wf-template-select" class="input-select" style="flex:1;"></select>
+            <button id="btn-wf-tpl-load" type="button" class="btn btn-ghost btn-xs" title="Load the selected template into these rows">Load</button>
+            <button id="btn-wf-tpl-save" type="button" class="btn btn-ghost btn-xs" title="Save these rows as a reusable template">Save as template</button>
+            <button id="btn-wf-tpl-schedule" type="button" class="btn btn-ghost btn-xs" title="Run these steps on a cron schedule">Schedule…</button>
+            <button id="btn-wf-tpl-del" type="button" class="btn btn-ghost btn-xs" title="Delete the selected template">Delete</button>
+          </div>
+        </div>
         <div id="wf-rows" class="orch-batch-rows"></div>
         <div class="row-gap-sm">
           <button id="btn-wf-add" type="button" class="btn btn-ghost btn-xs">+ Add step</button>
@@ -933,6 +943,11 @@
       <button id="btn-wf-list-close" type="button" class="btn btn-ghost btn-xs">✕</button>
     </div>
     <div id="wf-list-body" class="orch-batch-rows" style="max-height:60vh; overflow:auto;"></div>
+    <div class="orch-batch-head" style="border-top:1px solid var(--border); padding-top:8px;">
+      <strong>Saved templates</strong>
+      <button id="btn-wf-tpl-new" type="button" class="btn btn-ghost btn-xs">+ New</button>
+    </div>
+    <div id="wf-tpl-list" class="orch-batch-rows" style="max-height:30vh; overflow:auto;"></div>
   </div>
 
   <!-- Turn Diff Review Sheet (Antigravity-style code diff viewer) -->
@@ -959,6 +974,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=56" defer></script>
+  <script src="/static/app.js?v=57" defer></script>
 </body>
 </html>

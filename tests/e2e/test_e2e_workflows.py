@@ -275,3 +275,131 @@ def test_workflow_step_steer_endpoint_and_button(page, client):
     assert not steer_btns, "settled steps must not offer a Steer button"
 
     client.delete(f"/api/workflows/{wid}")
+def test_workflow_template_bar_and_list_panel(page, client):
+    """Template bar in the builder + saved-templates section in the list panel.
+
+    Covers the API contract (create/list/launch/delete) and the UI contract
+    (select populated, Load fills rows, list panel renders template cards
+    with launch/edit/schedule/delete actions).
+    """
+    page.click("#btn-new-chat")
+    page.wait_for_timeout(300)
+
+    # --- API leg: create a template ----------------------------------------
+    created = client.post(
+        "/api/workflow-templates",
+        json={
+            "name": "E2E template audit",
+            "steps": [
+                {"title": "Scan", "prompt": "e2e template step one"},
+                {"title": "Report", "prompt": "e2e template step two {{prev}}", "level": 1},
+            ],
+        },
+    )
+    assert created.status_code == 200, created.text
+    tid = created.json()["template"]["id"]
+
+    # --- UI leg: builder modal shows the template bar -----------------------
+    page.evaluate("document.getElementById('btn-workflow-new').click()")
+    page.wait_for_selector("#workflow-modal:not(.hidden)", timeout=5000)
+    assert page.query_selector("#wf-template-select") is not None, "template select missing"
+    assert page.query_selector("#btn-wf-tpl-load") is not None
+    assert page.query_selector("#btn-wf-tpl-save") is not None
+    assert page.query_selector("#btn-wf-tpl-schedule") is not None
+    assert page.query_selector("#btn-wf-tpl-del") is not None
+
+    # select gets populated (poll: refreshWorkflowTemplates is async)
+    deadline = __import__("time").time() + 8
+    while __import__("time").time() < deadline:
+        opts = page.evaluate(
+            "[...document.querySelectorAll('#wf-template-select option')].map(o => o.value)"
+        )
+        if tid in opts:
+            break
+        page.wait_for_timeout(300)
+    assert tid in opts, f"template {tid} not in select options: {opts}"
+
+    # Load fills the rows + title
+    page.select_option("#wf-template-select", tid)
+    page.click("#btn-wf-tpl-load")
+    page.wait_for_timeout(300)
+    assert page.input_value("#wf-title") == "E2E template audit", "title loaded from template"
+    rows = page.query_selector_all("#wf-rows .wf-row")
+    assert len(rows) == 2, f"expected 2 template rows, got {len(rows)}"
+    prompts = [r.query_selector(".wf-row-prompt").input_value() for r in rows]
+    assert prompts[1] == "e2e template step two {{prev}}"
+
+    # close the modal
+    page.click("#btn-wf-cancel")
+    page.wait_for_timeout(200)
+
+    # --- UI leg: list panel renders the saved template card -----------------
+    page.evaluate("document.getElementById('btn-workflows').click()")
+    page.wait_for_selector("#workflow-list-pop:not(.hidden)", timeout=5000)
+    deadline = __import__("time").time() + 8
+    while __import__("time").time() < deadline:
+        card = page.query_selector(f'#wf-tpl-list [data-tpl-id="{tid}"]')
+        if card:
+            break
+        page.wait_for_timeout(300)
+    assert card, f"template card {tid} missing from #wf-tpl-list"
+    assert card.query_selector("[data-wf-tpl-launch]"), "launch action missing"
+    assert card.query_selector("[data-wf-tpl-edit]"), "edit action missing"
+    assert card.query_selector("[data-wf-tpl-sched]"), "schedule action missing"
+    assert card.query_selector("[data-wf-tpl-del]"), "delete action missing"
+
+    # "+ New" in the templates section resets the builder to a blank plan
+    page.click("#btn-wf-tpl-new")
+    page.wait_for_timeout(300)
+    assert page.evaluate("document.getElementById('wf-title').value") == "", "New cleared the title"
+    assert page.evaluate("document.getElementById('wf-template-select').value") == "", "New cleared the selection"
+    page.click("#btn-wf-list-close")
+
+    # --- API leg: launch the template into a conversation --------------------
+    conv = client.post("/api/conversations", json={"title": "E2E tpl launch host"}).json()["conversation"]
+    launched = client.post(f"/api/workflow-templates/{tid}/launch", json={"conversation_id": conv["id"]})
+    assert launched.status_code == 200, launched.text
+    wid = launched.json()["workflow"]["id"]
+    assert launched.json()["workflow"]["title"] == "E2E template audit"
+    _wait_workflow_stats(page, wid, done=2, total=2, timeout_ms=20000)
+
+    # --- cleanup: delete template + workflow --------------------------------
+    assert client.delete(f"/api/workflow-templates/{tid}").status_code == 200
+    assert client.get(f"/api/workflow-templates/{tid}").status_code == 404
+    client.delete(f"/api/workflows/{wid}")
+
+
+def test_workflow_schedule_api_carries_steps(page, client):
+    """A schedule can carry workflow steps; the ops panel badges it as a workflow."""
+    # steps-only schedule is valid
+    r = client.post(
+        "/api/schedules",
+        json={"name": "E2E wf schedule", "cron_expr": "0 9 * * *", "steps": [{"prompt": "e2e scheduled step"}]},
+    )
+    assert r.status_code == 200, r.text
+    sid = r.json()["schedule"]["id"]
+    assert r.json()["schedule"]["steps_json"].startswith("[")
+
+    # neither prompt nor steps -> 422
+    r = client.post("/api/schedules", json={"name": "E2E empty sched", "cron_expr": "0 9 * * *"})
+    assert r.status_code == 422
+
+    # invalid cron -> 400 (must be >=5 chars to pass the min_length validator first)
+    r = client.post("/api/schedules", json={"name": "E2E bad cron", "cron_expr": "nope nope", "prompt": "x"})
+    assert r.status_code == 400
+
+    # the ops panel renders the workflow badge for step-carrying schedules
+    page.evaluate("document.getElementById('tools-drawer').classList.remove('hidden'); document.querySelector('.tab-btn[data-tab=\"ops\"]').click()")
+    page.wait_for_timeout(600)
+    deadline = __import__("time").time() + 8
+    while __import__("time").time() < deadline:
+        badge = page.evaluate(
+            """() => [...document.querySelectorAll('#ops-schedules .badge-indigo')]
+                .some(b => (b.getAttribute('title') || '').includes('workflow'))"""
+        )
+        if badge:
+            break
+        page.wait_for_timeout(400)
+    assert badge, "workflow badge never rendered in the ops schedules panel"
+
+    client.delete(f"/api/schedules/{sid}")

@@ -3683,7 +3683,7 @@
           const nextStr = sc.next_run_at ? new Date(sc.next_run_at * 1000).toLocaleString() : "—";
           row.innerHTML = `
             <div style="min-width:0">
-              <div><strong>${escapeHtml(sc.name)}</strong> <code class="small muted">${escapeHtml(sc.cron_expr)}</code></div>
+              <div><strong>${escapeHtml(sc.name)}</strong> <code class="small muted">${escapeHtml(sc.cron_expr)}</code>${sc.steps_json && sc.steps_json !== "[]" ? ` <span class="badge badge-indigo" title="Launches a workflow on each firing">⧉ workflow</span>` : ""}</div>
               <div class="muted small truncate">Next: ${escapeHtml(nextStr)}${sc.last_status ? ` · Last: ${escapeHtml(sc.last_status)}` : ""}</div>
             </div>
             <div class="docker-btns">
@@ -4470,6 +4470,7 @@
     $("wf-title").value = "";
     $("wf-rows").innerHTML = "";
     wfRow(); wfRow();
+    refreshWorkflowTemplates();
     $("workflow-modal").classList.remove("hidden");
     $("wf-title").focus();
   }
@@ -4511,19 +4512,7 @@
   async function launchWorkflow() {
     const errEl = $("wf-error");
     errEl.classList.add("hidden");
-    const steps = [];
-    document.querySelectorAll("#wf-rows .wf-row").forEach((row) => {
-      const prompt = row.querySelector(".wf-row-prompt").value.trim();
-      if (!prompt) return;
-      steps.push({
-        title: row.querySelector(".wf-row-title").value.trim(),
-        prompt,
-        level: Math.max(0, Math.min(16, Number(row.querySelector(".wf-row-lvl").value) || 0)),
-        use_subagent: row.querySelector(".wf-row-sub").checked,
-        on_error: row.querySelector(".wf-row-err").value,
-        max_retries: Number(row.querySelector(".wf-row-retries").value) || 0,
-      });
-    });
+    const steps = wfRowsToSteps();
     if (!steps.length) { errEl.textContent = "Add at least one step prompt"; errEl.classList.remove("hidden"); return; }
     try {
       const res = await api(`/api/conversations/${state.activeConvId}/workflows`, {
@@ -4542,7 +4531,7 @@
   }
 
   async function workflowListAction(ev) {
-    const btn = ev.target.closest("[data-wf-toggle], [data-wf-cancel], [data-wf-delete], [data-wf-retry-step], [data-wf-steer-step]");
+    const btn = ev.target.closest("[data-wf-toggle], [data-wf-cancel], [data-wf-delete], [data-wf-retry-step], [data-wf-steer-step], [data-wf-tpl-launch], [data-wf-tpl-del]");
     if (!btn) return;
     try {
       if (btn.dataset.wfToggle) {
@@ -4568,8 +4557,167 @@
         await api(`/api/workflows/${wid}/steps/${stepNo}/retry`, { method: "POST" });
         showToast("↻ Retrying step…");
         refreshWorkflowPanel();
+      } else if (btn.dataset.wfTplLaunch) {
+        if (!state.activeConvId) { showToast("Open a conversation first"); return; }
+        const res = await api(`/api/workflow-templates/${btn.dataset.wfTplLaunch}/launch`, {
+          method: "POST",
+          body: JSON.stringify({ conversation_id: state.activeConvId }),
+        });
+        showToast(`⧉ Template launched: ${res.steps.length} step${res.steps.length === 1 ? "" : "s"}`);
+        _wfOpenWid = res.workflow.id;
+        $("workflow-list-pop")?.classList.remove("hidden");
+        refreshWorkflowPanel();
+      } else if (btn.dataset.wfTplDel) {
+        if (!confirm("Delete this workflow template?")) return;
+        await api(`/api/workflow-templates/${btn.dataset.wfTplDel}`, { method: "DELETE" });
+        showToast("Template deleted");
+        refreshWorkflowTemplates();
       }
     } catch (e) { showToast(`Workflow action failed: ${e.message}`); }
+  }
+
+  // ------------------------------------------------- workflow templates
+  let _wfTplCache = [];   // [{id, name, steps, updated_at}]
+
+  async function refreshWorkflowTemplates() {
+    try {
+      const { templates } = await api("/api/workflow-templates");
+      _wfTplCache = templates || [];
+    } catch { _wfTplCache = []; }
+    renderWorkflowTemplates();
+    renderTemplateSelect();
+  }
+
+  function renderWorkflowTemplates() {
+    const box = $("wf-tpl-list");
+    if (!box) return;
+    if (!_wfTplCache.length) {
+      box.innerHTML = `<div class="muted small">No saved templates. Build a workflow, then <b>Save as template</b>.</div>`;
+      return;
+    }
+    box.innerHTML = _wfTplCache.map((t) => `
+      <div class="wf-card" data-tpl-id="${escapeHtml(t.id)}">
+        <div class="wf-card-head">
+          <span class="wf-card-title">${escapeHtml(t.name || t.id)}</span>
+          <span class="badge">${(t.steps || []).length} step${(t.steps || []).length === 1 ? "" : "s"}</span>
+        </div>
+        <div class="wf-card-actions">
+          <button class="btn btn-primary btn-xs" data-wf-tpl-launch="${escapeHtml(t.id)}">${iconSvg("play", "agy-ic-xs")}Launch</button>
+          <button class="btn btn-ghost btn-xs" data-wf-tpl-edit="${escapeHtml(t.id)}">Edit in builder</button>
+          <button class="btn btn-ghost btn-xs" data-wf-tpl-sched="${escapeHtml(t.id)}">Schedule…</button>
+          <button class="btn btn-danger btn-xs" data-wf-tpl-del="${escapeHtml(t.id)}">${iconSvg("trash", "agy-ic-xs")}</button>
+        </div>
+      </div>`).join("");
+  }
+
+  function renderTemplateSelect() {
+    const sel = $("wf-template-select");
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = `<option value="">— none —</option>` + _wfTplCache
+      .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name || t.id)}</option>`).join("");
+    if (cur && _wfTplCache.some((t) => t.id === cur)) sel.value = cur;
+  }
+
+  function wfRowsToSteps() {
+    const steps = [];
+    document.querySelectorAll("#wf-rows .wf-row").forEach((row) => {
+      const prompt = row.querySelector(".wf-row-prompt").value.trim();
+      if (!prompt) return;
+      steps.push({
+        title: row.querySelector(".wf-row-title").value.trim(),
+        prompt,
+        level: Math.max(0, Math.min(16, Number(row.querySelector(".wf-row-lvl").value) || 0)),
+        use_subagent: row.querySelector(".wf-row-sub").checked,
+        on_error: row.querySelector(".wf-row-err").value,
+        max_retries: Number(row.querySelector(".wf-row-retries").value) || 0,
+      });
+    });
+    return steps;
+  }
+
+  function loadTemplateIntoRows(tpl) {
+    const rows = $("wf-rows");
+    rows.innerHTML = "";
+    (tpl.steps || []).forEach((s) => wfRow(s));
+    if (!rows.children.length) wfRow();
+  }
+
+  async function saveCurrentAsTemplate() {
+    const name = ($("wf-title").value.trim() || window.prompt("Template name:") || "").trim();
+    if (!name) { showToast("Template needs a name"); return; }
+    const steps = wfRowsToSteps();
+    if (!steps.length) { showToast("Add at least one step prompt first"); return; }
+    try {
+      await api("/api/workflow-templates", { method: "POST", body: JSON.stringify({ name, steps }) });
+      showToast(`Template saved: ${name}`);
+      await refreshWorkflowTemplates();
+    } catch (e) { showToast(`Save failed: ${e.message}`); }
+  }
+
+  async function scheduleTemplateSteps(steps, name) {
+    const cron = (window.prompt(`Run "${name}" on a cron schedule.\n5-field expression (e.g. '0 8 * * *' for 8 AM daily):`, "0 8 * * *") || "").trim();
+    if (!cron) return;
+    try {
+      await api("/api/schedules", {
+        method: "POST",
+        body: JSON.stringify({
+          name, cron_expr: cron, steps,
+          workspace: getSelectedWorkspace(),
+          backend: $("backend-select")?.value || "primary",
+        }),
+      });
+      showToast(`⏱ Scheduled: ${name}`);
+    } catch (e) { showToast(`Schedule failed: ${e.message}`); }
+  }
+
+  async function templateBarAction(ev) {
+    const btn = ev.target.closest("#btn-wf-tpl-load, #btn-wf-tpl-save, #btn-wf-tpl-schedule, #btn-wf-tpl-del, #btn-wf-tpl-new");
+    if (!btn) return;
+    if (btn.id === "btn-wf-tpl-new") {
+      $("wf-rows").innerHTML = "";
+      wfRow(); wfRow();
+      $("wf-title").value = "";
+      $("wf-template-select").value = "";
+      $("wf-title").focus();
+      return;
+    }
+    const sel = $("wf-template-select");
+    const tpl = _wfTplCache.find((t) => t.id === sel.value);
+    try {
+      if (btn.id === "btn-wf-tpl-load") {
+        if (!tpl) { showToast("Pick a template first"); return; }
+        loadTemplateIntoRows(tpl);
+        $("wf-title").value = tpl.name || "";
+        showToast(`Loaded template: ${tpl.name}`);
+      } else if (btn.id === "btn-wf-tpl-save") {
+        await saveCurrentAsTemplate();
+      } else if (btn.id === "btn-wf-tpl-schedule") {
+        const steps = wfRowsToSteps();
+        if (!steps.length) { showToast("Add at least one step prompt first"); return; }
+        await scheduleTemplateSteps(steps, $("wf-title").value.trim() || "Workflow schedule");
+      } else if (btn.id === "btn-wf-tpl-del") {
+        if (!tpl) { showToast("Pick a template first"); return; }
+        if (!confirm(`Delete template "${tpl.name}"?`)) return;
+        await api(`/api/workflow-templates/${tpl.id}`, { method: "DELETE" });
+        showToast("Template deleted");
+        await refreshWorkflowTemplates();
+      }
+    } catch (e) { showToast(`Template action failed: ${e.message}`); }
+  }
+
+  async function wfTemplateListAction(ev) {
+    const btn = ev.target.closest("[data-wf-tpl-edit], [data-wf-tpl-sched]");
+    if (!btn) return;
+    const tpl = _wfTplCache.find((t) => t.id === (btn.dataset.wfTplEdit || btn.dataset.wfTplSched));
+    if (!tpl) return;
+    if (btn.dataset.wfTplEdit) {
+      openWorkflowModal();
+      loadTemplateIntoRows(tpl);
+      $("wf-title").value = tpl.name || "";
+    } else {
+      await scheduleTemplateSteps(tpl.steps || [], tpl.name || "Workflow schedule");
+    }
   }
 
   // ------------------------------------------------------------------ Security & Settings Modal (Tabbed)
@@ -5208,10 +5356,13 @@
       const pop = $("workflow-list-pop");
       if (!pop) return;
       pop.classList.toggle("hidden");
-      if (!pop.classList.contains("hidden")) renderWorkflowList();
+      if (!pop.classList.contains("hidden")) { renderWorkflowList(); refreshWorkflowTemplates(); }
     });
     $("btn-wf-list-close")?.addEventListener("click", () => $("workflow-list-pop")?.classList.add("hidden"));
     $("wf-list-body")?.addEventListener("click", workflowListAction);
+    $("wf-tpl-list")?.addEventListener("click", (ev) => { workflowListAction(ev); wfTemplateListAction(ev); });
+    $("btn-wf-tpl-new")?.addEventListener("click", () => templateBarAction({ target: $("btn-wf-tpl-new") }));
+    document.querySelector(".wf-tpl-bar")?.addEventListener("click", templateBarAction);
     $("btn-mcp-scan")?.addEventListener("click", () => loadMcpSettings(true));
     $("btn-mcp-add-toggle")?.addEventListener("click", () => $("mcp-add-panel")?.classList.toggle("hidden"));
     $("btn-mcp-add-close")?.addEventListener("click", () => $("mcp-add-panel")?.classList.add("hidden"));
@@ -5530,6 +5681,7 @@
     renderTemplates();
     renderMcpList();
     renderProfilesUi();
+    refreshWorkflowTemplates();
 
     state.conversations = convsData?.conversations || [];
     renderConversations();

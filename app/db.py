@@ -217,7 +217,9 @@ def init_db() -> None:
                 last_output TEXT NOT NULL DEFAULT '',
                 last_conversation_id TEXT,
                 next_run_at REAL,
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                workflow_id TEXT NOT NULL DEFAULT '',
+                steps_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS agent_resume_notes (
                 conversation_id TEXT PRIMARY KEY,
@@ -265,6 +267,14 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_workflow_steps_wf
                 ON workflow_steps(workflow_id, step_no);
+
+            CREATE TABLE IF NOT EXISTS workflow_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS subagent_runs (
                 id TEXT PRIMARY KEY,
@@ -322,6 +332,12 @@ def init_db() -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
         if "segments_json" not in msg_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN segments_json TEXT NOT NULL DEFAULT '[]'")
+
+        sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "workflow_id" not in sched_cols:
+            conn.execute("ALTER TABLE schedules ADD COLUMN workflow_id TEXT NOT NULL DEFAULT ''")
+        if "steps_json" not in sched_cols:
+            conn.execute("ALTER TABLE schedules ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'")
 
         now = time.time()
         for pid, pname, pinstr in BUILTIN_PERSONAS:
@@ -1234,35 +1250,41 @@ def create_schedule(
     *,
     name: str,
     cron_expr: str,
-    prompt: str,
+    prompt: str = "",
     workspace: str = "",
     backend: str = "primary",
     persona_id: str = "homelab-ops",
     enabled: bool = True,
     next_run_at: float | None = None,
+    steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if not workspace:
         from .config import get_default_workspace
         workspace = get_default_workspace()
     sid = uuid.uuid4().hex[:10]
     now = time.time()
+    steps_json = json.dumps(steps or [], ensure_ascii=False)
     with _LOCK:
         conn = _connect()
         conn.execute(
             """
             INSERT INTO schedules (
-                id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at, steps_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (sid, name.strip(), cron_expr.strip(), prompt, workspace, backend, persona_id, int(enabled), next_run_at, now),
+            (sid, name.strip(), cron_expr.strip(), prompt, workspace, backend, persona_id, int(enabled), next_run_at, now, steps_json),
         )
         conn.commit()
     return get_schedule(sid)  # type: ignore[return-value]
 
 
 def update_schedule(sid: str, **fields: Any) -> dict[str, Any] | None:
-    allowed = {"name", "cron_expr", "prompt", "workspace", "backend", "persona_id", "enabled", "last_run_at", "last_status", "last_output", "last_conversation_id", "next_run_at"}
-    updates = {k: (int(bool(v)) if k == "enabled" else v) for k, v in fields.items() if k in allowed and v is not None}
+    allowed = {"name", "cron_expr", "prompt", "workspace", "backend", "persona_id", "enabled", "last_run_at", "last_status", "last_output", "last_conversation_id", "next_run_at", "steps_json"}
+    updates: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k not in allowed or v is None:
+            continue
+        updates[k] = int(bool(v)) if k == "enabled" else v
     if not updates:
         return get_schedule(sid)
     set_clause = ", ".join(f"{k} = ?" for k in updates)
@@ -1491,3 +1513,76 @@ def workflow_stats(wid: str) -> dict[str, Any]:
         "tokens": tokens,
         "finished": done + failed + sum(1 for s in steps if s["status"] == "skipped") >= total and total > 0,
     }
+# ---------------------------------------------------------------------------
+# Workflow templates: saved step plans that can be re-launched on demand or
+# scheduled on a cron (a scheduled workflow schedule carries the steps and the
+# engine launches a fresh workflow per firing).
+# ---------------------------------------------------------------------------
+
+def wf_template_create(*, name: str, steps: list[dict[str, Any]]) -> dict[str, Any]:
+    tid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        conn.execute(
+            "INSERT INTO workflow_templates (id, name, steps_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (tid, str(name).strip()[:120], json.dumps(steps or [], ensure_ascii=False), now, now),
+        )
+        conn.commit()
+    return wf_template_get(tid)  # type: ignore[return-value]
+
+
+def wf_template_get(tid: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute("SELECT * FROM workflow_templates WHERE id = ?", (tid,)).fetchone()
+    if not row:
+        return None
+    out = dict(row)
+    try:
+        out["steps"] = json.loads(out.pop("steps_json") or "[]")
+    except ValueError:
+        out["steps"] = []
+    return out
+
+
+def wf_templates_list(limit: int = 100) -> list[dict[str, Any]]:
+    with _LOCK:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT * FROM workflow_templates ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["steps"] = json.loads(item.pop("steps_json") or "[]")
+        except ValueError:
+            item["steps"] = []
+        out.append(item)
+    return out
+
+
+def wf_template_update(tid: str, *, name: str | None = None, steps: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    fields: list[str] = ["updated_at = ?"]
+    vals: list[Any] = [time.time()]
+    if name is not None:
+        fields.append("name = ?")
+        vals.append(str(name).strip()[:120])
+    if steps is not None:
+        fields.append("steps_json = ?")
+        vals.append(json.dumps(steps, ensure_ascii=False))
+    vals.append(tid)
+    with _LOCK:
+        conn = _connect()
+        conn.execute(f"UPDATE workflow_templates SET {', '.join(fields)} WHERE id = ?", vals)
+        conn.commit()
+    return wf_template_get(tid)
+
+
+def wf_template_delete(tid: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        cur = conn.execute("DELETE FROM workflow_templates WHERE id = ?", (tid,))
+        conn.commit()
+        return cur.rowcount > 0

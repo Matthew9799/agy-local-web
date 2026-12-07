@@ -267,3 +267,150 @@ test("steered steps show the steered indicator after a steer lands", async () =>
     ctx.cleanup();
   }
 });
+
+// ------------------------------------------------------------ templates
+const TPL = {
+  id: "tpl1",
+  name: "Nightly audit",
+  steps: [
+    { title: "Scan", prompt: "scan repo", level: 0, use_subagent: false, on_error: "stop", max_retries: 0 },
+    { title: "Report", prompt: "summarize {{prev}}", level: 1, use_subagent: false, on_error: "stop", max_retries: 0 },
+  ],
+  created_at: 1,
+  updated_at: 2,
+};
+
+function tplRoutes(extra = {}) {
+  return {
+    "GET /api/workflow-templates": jsonRoute({ templates: [TPL] }),
+    ...extra,
+  };
+}
+
+test("builder modal shows template bar and saves rows as a template", async () => {
+  let saved = null;
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: tplRoutes({
+      "POST /api/workflow-templates": (opts) => {
+        saved = JSON.parse(opts.body);
+        return jsonRoute({ ok: true, template: TPL })(opts);
+      },
+    }),
+  });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    doc.getElementById("btn-workflow-new").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+
+    // template select populated from the API
+    const sel = doc.getElementById("wf-template-select");
+    assert.ok(sel, "template select exists");
+    assert.ok([...sel.options].some((o) => o.value === "tpl1"), "template listed in select");
+
+    // fill row prompts, then save as template using the title as name
+    doc.getElementById("wf-title").value = "My pipe";
+    const rows = doc.querySelectorAll("#wf-rows .wf-row");
+    rows[0].querySelector(".wf-row-prompt").value = "step one prompt";
+    doc.getElementById("btn-wf-tpl-save").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+
+    assert.ok(saved, "template POST fired");
+    assert.equal(saved.name, "My pipe");
+    assert.equal(saved.steps.length, 1);
+    assert.equal(saved.steps[0].prompt, "step one prompt");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("load template fills the builder rows and title", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1", routes: tplRoutes() });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    doc.getElementById("btn-workflow-new").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+
+    const sel = doc.getElementById("wf-template-select");
+    sel.value = "tpl1";
+    doc.getElementById("btn-wf-tpl-load").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(10);
+
+    assert.equal(doc.getElementById("wf-title").value, "Nightly audit", "title filled from template");
+    const rows = doc.querySelectorAll("#wf-rows .wf-row");
+    assert.equal(rows.length, 2, "template steps loaded into rows");
+    assert.equal(rows[1].querySelector(".wf-row-prompt").value, "summarize {{prev}}");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("template list panel renders launch/edit/schedule/delete actions and launches", async () => {
+  let launched = null;
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      ...tplRoutes(),
+      "GET /api/workflows": jsonRoute({ workflows: [WF] }),
+      "GET /api/workflows/wf1": jsonRoute({ workflow: WF, steps: WF_STEPS, stats: WF_STATS }),
+      "POST /api/workflow-templates/tpl1/launch": (opts) => {
+        launched = JSON.parse(opts.body);
+        return jsonRoute({ ok: true, workflow: WF, steps: WF_STEPS, stats: WF_STATS })(opts);
+      },
+    },
+  });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    doc.getElementById("btn-workflows").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+
+    const pop = doc.getElementById("workflow-list-pop");
+    const tplCard = pop.querySelector("#wf-tpl-list .wf-card");
+    assert.ok(tplCard, "template card rendered in list panel");
+    assert.ok(tplCard.textContent.includes("Nightly audit"), "template name shown");
+    assert.ok(tplCard.querySelector("[data-wf-tpl-launch]"), "launch button present");
+    assert.ok(tplCard.querySelector("[data-wf-tpl-edit]"), "edit button present");
+    assert.ok(tplCard.querySelector("[data-wf-tpl-sched]"), "schedule button present");
+    assert.ok(tplCard.querySelector("[data-wf-tpl-del]"), "delete button present");
+
+    tplCard.querySelector("[data-wf-tpl-launch]").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+    assert.ok(launched, "launch POST fired");
+    assert.equal(launched.conversation_id, "c1");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("schedule button prompts for cron and posts a workflow schedule", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1", routes: tplRoutes() });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    doc.getElementById("btn-workflows").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+
+    globalThis.__promptOverride = () => "0 8 * * *";
+    let posted = null;
+    ctx.setRoute("POST /api/schedules", (opts) => {
+      posted = JSON.parse(opts.body);
+      return jsonRoute({ ok: true, schedule: { id: "sc1" } })(opts);
+    });
+    doc.querySelector("#wf-tpl-list [data-wf-tpl-sched]").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+    await ctx.flush(15);
+    delete globalThis.__promptOverride;
+
+    assert.ok(posted, "schedule POST fired");
+    assert.equal(posted.cron_expr, "0 8 * * *");
+    assert.equal(posted.name, "Nightly audit");
+    assert.equal(posted.steps.length, 2, "template steps attached to the schedule");
+    assert.equal(posted.prompt, undefined, "no prompt for a workflow schedule");
+  } finally {
+    ctx.cleanup();
+  }
+});
