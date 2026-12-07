@@ -657,6 +657,55 @@ async def test_cancel_turn_stops_task_and_evicts_stuck_tool_session():
         await stuck_task
 
 
+def test_file_diff_entry_and_turn_file_changes_segment(tmp_path: Path):
+    """Verify per-turn structured diff capture computes hunks, gap_before, net multi-edit diffs, and added/deleted files."""
+    f1 = tmp_path / "index.html"
+    before_lines = [f"line {i}" for i in range(1, 30)]
+    before_text = "\n".join(before_lines) + "\n"
+    f1.write_text(before_text, encoding="utf-8")
+
+    # Edit lines 2 and 25 so there are 2 separate hunks with a gap between them
+    after_lines = list(before_lines)
+    after_lines[1] = "line 2 updated"
+    after_lines[24] = "line 25 updated"
+    after_text = "\n".join(after_lines) + "\n"
+    f1.write_text(after_text, encoding="utf-8")
+
+    # Also test a newly created file
+    f2 = tmp_path / "new.py"
+    f2.write_text("print('hi')\nprint('bye')\n", encoding="utf-8")
+
+    # Unchanged file must return None
+    assert agent_manager._build_file_diff_entry(f1, str(tmp_path), after_text, after_text) is None
+
+    turn = agent_manager.LiveTurn(conversation_id="c-diff", prompt="Update index.html and add new.py")
+    turn.file_snapshots[str(f1)] = before_text
+    turn.edited_file_order.append(str(f1))
+    turn.file_snapshots[str(f2)] = None
+    turn.edited_file_order.append(str(f2))
+
+    seg = agent_manager._build_file_changes_segment(turn, str(tmp_path))
+    assert seg is not None
+    assert seg["type"] == "file_changes"
+    assert seg["total_added"] == 4
+    assert seg["total_removed"] == 2
+    assert len(seg["files"]) == 2
+
+    e1 = seg["files"][0]
+    assert e1["name"] == "index.html"
+    assert e1["ext"] == "html"
+    assert e1["status"] == "modified"
+    assert e1["added"] == 2 and e1["removed"] == 2
+    assert len(e1["hunks"]) == 2
+    assert e1["hunks"][1]["gap_before"] > 0
+
+    e2 = seg["files"][1]
+    assert e2["name"] == "new.py"
+    assert e2["status"] == "added"
+    assert e2["added"] == 2 and e2["removed"] == 0
+
+
+
 
 
 

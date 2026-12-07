@@ -1620,6 +1620,237 @@
     return formatActivityToolRowHtml(t, msgId);
   }
 
+  function fileIconBadge(ext) {
+    const e = String(ext || "").toLowerCase();
+    if (e === "html" || e === "htm" || e === "xml" || e === "svg") return { text: "</>", cls: "fc-icon-html" };
+    if (e === "js" || e === "mjs" || e === "cjs" || e === "jsx") return { text: "JS", cls: "fc-icon-js" };
+    if (e === "ts" || e === "tsx") return { text: "TS", cls: "fc-icon-ts" };
+    if (e === "py" || e === "pyi") return { text: "Py", cls: "fc-icon-py" };
+    if (e === "css" || e === "scss" || e === "less") return { text: "{}", cls: "fc-icon-css" };
+    if (e === "json" || e === "yaml" || e === "yml" || e === "toml") return { text: "{}", cls: "fc-icon-json" };
+    if (e === "rs") return { text: "RS", cls: "fc-icon-rs" };
+    if (e === "sh" || e === "bash" || e === "zsh") return { text: "$_", cls: "fc-icon-sh" };
+    if (e === "md" || e === "txt") return { text: "MD", cls: "fc-icon-md" };
+    return { text: "📄", cls: "fc-icon-default" };
+  }
+
+  function formatShortDir(dir) {
+    const raw = String(dir || "").trim();
+    if (!raw || raw === ".") return "";
+    if (raw.length <= 36) return raw;
+    return "…" + raw.slice(-34);
+  }
+
+  function computeInlineWordDiff(oldStr, newStr) {
+    const a = String(oldStr ?? "");
+    const b = String(newStr ?? "");
+    if (!a || !b || a === b) {
+      return { oldHtml: escapeHtml(a), newHtml: escapeHtml(b) };
+    }
+    let start = 0;
+    const minLen = Math.min(a.length, b.length);
+    while (start < minLen && a.charCodeAt(start) === b.charCodeAt(start)) start += 1;
+    let endA = a.length;
+    let endB = b.length;
+    while (endA > start && endB > start && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) {
+      endA -= 1;
+      endB -= 1;
+    }
+    // Expand to full alphanumeric token boundaries (e.g. highlight "47" -> "49" instead of "7" -> "9")
+    const isWord = (ch) => /[A-Za-z0-9_]/.test(ch);
+    while (start > 0 && isWord(a[start - 1]) && ((start < endA && isWord(a[start])) || (start < endB && isWord(b[start])))) {
+      start -= 1;
+    }
+    while (endA < a.length && isWord(a[endA]) && endA > start && isWord(a[endA - 1])) endA += 1;
+    while (endB < b.length && isWord(b[endB]) && endB > start && isWord(b[endB - 1])) endB += 1;
+    const oldMid = a.slice(start, endA);
+    const newMid = b.slice(start, endB);
+    const oldHtml = escapeHtml(a.slice(0, start))
+      + (oldMid ? `<mark class="dr-hl-del">${escapeHtml(oldMid)}</mark>` : "")
+      + escapeHtml(a.slice(endA));
+    const newHtml = escapeHtml(b.slice(0, start))
+      + (newMid ? `<mark class="dr-hl-add">${escapeHtml(newMid)}</mark>` : "")
+      + escapeHtml(b.slice(endB));
+    return { oldHtml, newHtml };
+  }
+
+  function buildHunkLinesHtml(lines) {
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (cur.type === "del") {
+        // Pair consecutive del block with immediately following add block for inline token highlighting
+        const dels = [];
+        while (i < lines.length && lines[i].type === "del") { dels.push(lines[i]); i += 1; }
+        const adds = [];
+        while (i < lines.length && lines[i].type === "add") { adds.push(lines[i]); i += 1; }
+        const pairCount = Math.min(dels.length, adds.length);
+        const paired = [];
+        for (let k = 0; k < pairCount; k++) {
+          paired.push(computeInlineWordDiff(dels[k].text, adds[k].text));
+        }
+        for (let k = 0; k < dels.length; k++) {
+          const ln = dels[k].old != null ? String(dels[k].old) : "";
+          const html = k < pairCount ? paired[k].oldHtml : escapeHtml(dels[k].text || "");
+          out.push(`<div class="dr-line del"><span class="dr-ln">${ln}</span><span class="dr-text">${html || " "}</span></div>`);
+        }
+        for (let k = 0; k < adds.length; k++) {
+          const ln = adds[k].new != null ? String(adds[k].new) : "";
+          const html = k < pairCount ? paired[k].newHtml : escapeHtml(adds[k].text || "");
+          out.push(`<div class="dr-line add"><span class="dr-ln">${ln}</span><span class="dr-text">${html || " "}</span></div>`);
+        }
+      } else if (cur.type === "add") {
+        const ln = cur.new != null ? String(cur.new) : "";
+        out.push(`<div class="dr-line add"><span class="dr-ln">${ln}</span><span class="dr-text">${escapeHtml(cur.text || "") || " "}</span></div>`);
+        i += 1;
+      } else {
+        const ln = cur.new != null ? String(cur.new) : (cur.old != null ? String(cur.old) : "");
+        out.push(`<div class="dr-line ctx"><span class="dr-ln">${ln}</span><span class="dr-text">${escapeHtml(cur.text || "") || " "}</span></div>`);
+        i += 1;
+      }
+    }
+    return out.join("");
+  }
+
+  function closeDiffReviewModal() {
+    $("diff-review-modal")?.classList.add("hidden");
+  }
+
+  function openDiffReviewModal(fcSeg, focusPath = null) {
+    const modal = $("diff-review-modal");
+    const body = $("diff-review-body");
+    const promptEl = $("diff-review-prompt");
+    const totalsEl = $("diff-review-totals");
+    if (!modal || !body || !fcSeg || !Array.isArray(fcSeg.files) || !fcSeg.files.length) return;
+
+    const files = fcSeg.files;
+    const totalAdded = Number(fcSeg.total_added ?? files.reduce((a, f) => a + Number(f.added || 0), 0));
+    const totalRemoved = Number(fcSeg.total_removed ?? files.reduce((a, f) => a + Number(f.removed || 0), 0));
+    if (totalsEl) {
+      totalsEl.innerHTML = `${files.length} file${files.length === 1 ? "" : "s"} <span class="fc-add">+${totalAdded}</span> <span class="fc-del">-${totalRemoved}</span>`;
+    }
+    if (promptEl) {
+      promptEl.textContent = fcSeg.prompt || "Changes in this turn";
+      promptEl.title = fcSeg.prompt || "";
+    }
+
+    body.innerHTML = "";
+    let focusEl = null;
+    for (const f of files) {
+      const icon = fileIconBadge(f.ext);
+      const sec = document.createElement("section");
+      sec.className = "dr-file";
+      sec.dataset.filePath = f.path || f.rel_path || f.name || "";
+
+      const head = document.createElement("button");
+      head.type = "button";
+      head.className = "dr-file-head";
+      head.innerHTML = `
+        <span class="fc-icon ${icon.cls}">${escapeHtml(icon.text)}</span>
+        <span class="fc-name">${escapeHtml(f.name || f.rel_path || "file")}</span>
+        <span class="fc-dir" title="${escapeHtml(f.dir || "")}">${escapeHtml(formatShortDir(f.dir))}</span>
+        <span class="fc-counts">
+          <span class="fc-add">+${Number(f.added || 0)}</span>
+          <span class="fc-del">-${Number(f.removed || 0)}</span>
+        </span>
+        <span class="dr-file-chev">⌄</span>
+      `;
+      head.addEventListener("click", () => sec.classList.toggle("is-collapsed"));
+
+      const fBody = document.createElement("div");
+      fBody.className = "dr-file-body";
+      const codeDiv = document.createElement("div");
+      codeDiv.className = "dr-code";
+      const hunks = Array.isArray(f.hunks) ? f.hunks : [];
+      if (!hunks.length) {
+        codeDiv.innerHTML = `<div class="dr-trunc-note">No textual diff preview available (${escapeHtml(f.status || "changed")}).</div>`;
+      } else {
+        codeDiv.innerHTML = hunks.map((h) => {
+          const gapHtml = Number(h.gap_before || 0) > 0
+            ? `<div class="dr-gap"><span>+${Number(h.gap_before)} more lines</span></div>`
+            : "";
+          return gapHtml + buildHunkLinesHtml(h.lines || []);
+        }).join("");
+      }
+      fBody.appendChild(codeDiv);
+      if (f.truncated) {
+        const note = document.createElement("div");
+        note.className = "dr-trunc-note";
+        note.textContent = "Diff truncated for large file — inspect full file in the Files/Git tab.";
+        fBody.appendChild(note);
+      }
+
+      sec.appendChild(head);
+      sec.appendChild(fBody);
+      body.appendChild(sec);
+      if (focusPath && (f.path === focusPath || f.rel_path === focusPath || f.name === focusPath)) {
+        focusEl = sec;
+      }
+    }
+
+    modal.classList.remove("hidden");
+    body.scrollTop = 0;
+    if (focusEl && typeof focusEl.scrollIntoView === "function") {
+      try { focusEl.scrollIntoView({ block: "start" }); } catch {}
+    }
+  }
+
+  function buildFileChangesCardEl(fcSeg) {
+    const files = Array.isArray(fcSeg?.files) ? fcSeg.files : [];
+    const totalAdded = Number(fcSeg?.total_added ?? files.reduce((a, f) => a + Number(f.added || 0), 0));
+    const totalRemoved = Number(fcSeg?.total_removed ?? files.reduce((a, f) => a + Number(f.removed || 0), 0));
+
+    const card = document.createElement("div");
+    card.className = "fc-card";
+
+    const head = document.createElement("div");
+    head.className = "fc-head";
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "fc-toggle";
+    toggle.innerHTML = `
+      <span>${files.length} file${files.length === 1 ? "" : "s"} changed</span>
+      <span class="fc-add">+${totalAdded}</span>
+      <span class="fc-del">-${totalRemoved}</span>
+      <span class="fc-chev">⌄</span>
+    `;
+    toggle.addEventListener("click", () => card.classList.toggle("is-collapsed"));
+
+    const revBtn = document.createElement("button");
+    revBtn.type = "button";
+    revBtn.className = "fc-review-btn";
+    revBtn.innerHTML = `<span aria-hidden="true">📄</span><span>Review</span>`;
+    revBtn.addEventListener("click", () => openDiffReviewModal(fcSeg));
+
+    head.appendChild(toggle);
+    head.appendChild(revBtn);
+    card.appendChild(head);
+
+    const list = document.createElement("div");
+    list.className = "fc-list";
+    for (const f of files) {
+      const icon = fileIconBadge(f.ext);
+      const rowBtn = document.createElement("button");
+      rowBtn.type = "button";
+      rowBtn.className = "fc-row";
+      rowBtn.innerHTML = `
+        <span class="fc-icon ${icon.cls}">${escapeHtml(icon.text)}</span>
+        <span class="fc-name">${escapeHtml(f.name || f.rel_path || "file")}</span>
+        <span class="fc-dir" title="${escapeHtml(f.dir || "")}">${escapeHtml(formatShortDir(f.dir))}</span>
+        <span class="fc-counts">
+          <span class="fc-add">+${Number(f.added || 0)}</span>
+          <span class="fc-del">-${Number(f.removed || 0)}</span>
+        </span>
+      `;
+      rowBtn.addEventListener("click", () => openDiffReviewModal(fcSeg, f.path || f.rel_path || f.name));
+      list.appendChild(rowBtn);
+    }
+    card.appendChild(list);
+    return card;
+  }
+
   function renderMessageNode(m, index) {
     const row = document.createElement("div");
     row.className = `msg-row ${m.role}`;
@@ -1660,6 +1891,7 @@
     timeline.className = "msg-timeline";
     const toolMap = new Map((m.tools || []).map((t) => [t.id, t]));
     let latestSteps = null;
+    let latestFileChanges = null;
 
     if (m.segments && m.segments.length) {
       let pendingSubs = [];
@@ -1675,6 +1907,10 @@
       for (const seg of m.segments) {
         if (seg.type === "steps" && Array.isArray(seg.steps) && seg.steps.length) {
           latestSteps = seg.steps;
+          continue;
+        }
+        if (seg.type === "file_changes" && Array.isArray(seg.files) && seg.files.length) {
+          latestFileChanges = seg;
           continue;
         }
         if (seg.type === "tool") {
@@ -1772,6 +2008,10 @@
       wrap.appendChild(actDet);
     }
     wrap.appendChild(timeline);
+
+    if (latestFileChanges && Array.isArray(latestFileChanges.files) && latestFileChanges.files.length) {
+      wrap.appendChild(buildFileChangesCardEl(latestFileChanges));
+    }
 
     if (m.status !== "streaming") {
       wrap.appendChild(buildAssistantFooter(m, index));
@@ -2575,6 +2815,29 @@
               stopStartupProgress();
               const activeStep = payload.steps.find((s) => s.status === "in_progress");
               if (activeStep && activeStep.title) setLiveActivity(activeStep.title, "");
+            }
+            scrollToBottom(false);
+          } else if (evName === "file_changes" && Array.isArray(payload.files) && payload.files.length) {
+            const fcSeg = {
+              type: "file_changes",
+              files: payload.files,
+              total_added: Number(payload.total_added || 0),
+              total_removed: Number(payload.total_removed || 0),
+              prompt: payload.prompt || "",
+            };
+            const existingIdx = asstMsg.segments.findIndex((s) => s.type === "file_changes");
+            if (existingIdx >= 0) asstMsg.segments[existingIdx] = fcSeg;
+            else asstMsg.segments.push(fcSeg);
+            const wrapEl = getLiveWrap();
+            if (wrapEl) {
+              const fresh = buildFileChangesCardEl(fcSeg);
+              const old = wrapEl.querySelector(":scope > .fc-card");
+              if (old) old.replaceWith(fresh);
+              else {
+                const footerEl = wrapEl.querySelector(":scope > .msg-footer");
+                if (footerEl) wrapEl.insertBefore(fresh, footerEl);
+                else wrapEl.appendChild(fresh);
+              }
             }
             scrollToBottom(false);
           } else if (evName === "thought") {
@@ -4847,6 +5110,21 @@
     $("btn-workflow-new")?.addEventListener("click", openWorkflowModal);
     $("btn-close-workflow")?.addEventListener("click", () => $("workflow-modal")?.classList.add("hidden"));
     $("btn-wf-cancel")?.addEventListener("click", () => $("workflow-modal")?.classList.add("hidden"));
+    $("btn-close-diff-review")?.addEventListener("click", closeDiffReviewModal);
+    $("diff-review-modal")?.addEventListener("click", (ev) => {
+      if (ev.target === $("diff-review-modal")) closeDiffReviewModal();
+    });
+    $("btn-diff-review-toggle-all")?.addEventListener("click", () => {
+      const files = Array.from(document.querySelectorAll("#diff-review-body .dr-file"));
+      if (!files.length) return;
+      const anyExpanded = files.some((el) => !el.classList.contains("is-collapsed"));
+      files.forEach((el) => el.classList.toggle("is-collapsed", anyExpanded));
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && $("diff-review-modal") && !$("diff-review-modal").classList.contains("hidden")) {
+        closeDiffReviewModal();
+      }
+    });
     $("btn-wf-add")?.addEventListener("click", () => wfRow());
     $("btn-wf-launch")?.addEventListener("click", launchWorkflow);
     $("btn-workflows")?.addEventListener("click", () => {

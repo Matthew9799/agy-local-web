@@ -231,3 +231,98 @@ test("refresh preserves URL ?cid conversation, anchors jump-bottom inside messag
     ctx.cleanup();
   }
 });
+
+test("inline file-changes summary card and Antigravity Review diff viewer render hunks and inline highlights", async () => {
+  const fcSeg = {
+    type: "file_changes",
+    prompt: "Bump static cache versions",
+    total_added: 2,
+    total_removed: 2,
+    files: [
+      {
+        path: "/home/matt/agy-local-web/app/static/index.html",
+        rel_path: "app/static/index.html",
+        name: "index.html",
+        dir: "/home/matt/agy-local-web/app/static",
+        ext: "html",
+        status: "modified",
+        added: 2,
+        removed: 2,
+        hunks: [
+          {
+            old_start: 14, old_count: 3, new_start: 14, new_count: 3, gap_before: 11,
+            lines: [
+              { type: "ctx", old: 14, new: 14, text: "  <head>" },
+              { type: "del", old: 15, new: null, text: '  <link href="/static/styles.css?v=47" />' },
+              { type: "add", old: null, new: 15, text: '  <link href="/static/styles.css?v=49" />' },
+            ],
+          },
+          {
+            old_start: 897, old_count: 2, new_start: 897, new_count: 2, gap_before: 876,
+            lines: [
+              { type: "del", old: 898, new: null, text: '  <script src="/static/app.js?v=48"></script>' },
+              { type: "add", old: null, new: 898, text: '  <script src="/static/app.js?v=49"></script>' },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c-diff",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [{ id: "c-diff", title: "Diff Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c-diff": () => okJson({
+        conversation: { id: "c-diff", title: "Diff Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [
+          { id: "u1", role: "user", content: "Bump static cache versions", status: "done" },
+          { id: "a1", role: "assistant", content: "Updated cache versions.", status: "done", segments: [{ type: "text", text: "Updated cache versions." }, fcSeg] },
+        ],
+        running: false,
+      }),
+    },
+  });
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    const card = doc.querySelector(".fc-card");
+    assert.ok(card, "inline .fc-card should render");
+    assert.ok(card.textContent.includes("1 file changed"));
+    assert.ok(card.textContent.includes("+2"));
+    assert.ok(card.textContent.includes("-2"));
+    assert.ok(card.textContent.includes("index.html"));
+
+    // Toggle collapse on inline card
+    card.querySelector(".fc-toggle").click();
+    assert.ok(card.classList.contains("is-collapsed"));
+    card.querySelector(".fc-toggle").click();
+    assert.ok(!card.classList.contains("is-collapsed"));
+
+    // Click Review button -> opens #diff-review-modal with hunks, gaps, and inline highlights
+    card.querySelector(".fc-review-btn").click();
+    const modal = doc.getElementById("diff-review-modal");
+    assert.ok(!modal.classList.contains("hidden"));
+    assert.equal(doc.getElementById("diff-review-prompt").textContent, "Bump static cache versions");
+    assert.ok(doc.getElementById("diff-review-body").textContent.includes("+876 more lines"));
+    const delHl = doc.querySelector("#diff-review-body mark.dr-hl-del");
+    const addHl = doc.querySelector("#diff-review-body mark.dr-hl-add");
+    assert.ok(delHl && delHl.textContent === "47");
+    assert.ok(addHl && addHl.textContent === "49");
+
+    // Toggle-all collapses and expands all file accordions
+    doc.getElementById("btn-diff-review-toggle-all").click();
+    assert.ok(doc.querySelector("#diff-review-body .dr-file").classList.contains("is-collapsed"));
+    doc.getElementById("btn-diff-review-toggle-all").click();
+    assert.ok(!doc.querySelector("#diff-review-body .dr-file").classList.contains("is-collapsed"));
+
+    // Close modal
+    doc.getElementById("btn-close-diff-review").click();
+    assert.ok(modal.classList.contains("hidden"));
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -207,6 +207,9 @@ class LiveTurn:
     cancelled: bool = False
     approvals_log: list[dict[str, Any]] = field(default_factory=list)
     steps: list[dict[str, str]] = field(default_factory=list)
+    file_snapshots: dict[str, str | None] = field(default_factory=dict)
+    edited_file_order: list[str] = field(default_factory=list)
+    file_changes: list[dict[str, Any]] = field(default_factory=list)
     # M2: explicit /compact signal from the client (chat API force_compact or the
     # COMPACT_MARKER stamped by the frontend). Never inferred from message text.
     force_compact: bool = False
@@ -413,6 +416,196 @@ def _make_read_file_tool(workspace: str, allow_outside_reads: bool):
 def _is_file_modify_tool(name: str) -> bool:
     n = name.lower()
     return any(k in n for k in ("write", "edit", "replace", "delete", "patch", "create_file", "remove_file"))
+
+
+def _extract_file_path_from_args(args: dict[str, Any], workspace: str) -> Path | None:
+    """Resolve the target file path from a file-modify tool call's arguments."""
+    raw_path = (
+        args.get("path")
+        or args.get("Path")
+        or args.get("TargetFile")
+        or args.get("file_path")
+        or args.get("AbsolutePath")
+        or args.get("FilePath")
+        or ""
+    )
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    p = Path(raw_path.strip()).expanduser()
+    if not p.is_absolute():
+        p = Path(workspace) / p
+    try:
+        return p.resolve()
+    except Exception:
+        return p
+
+
+def _read_text_snapshot(path: Path, max_bytes: int = 512_000) -> str | None:
+    """Read UTF-8 text snapshot of an existing file (None if missing/too large)."""
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > max_bytes:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def _build_file_diff_entry(
+    path: Path,
+    workspace: str,
+    before_text: str | None,
+    after_text: str | None,
+    *,
+    context_lines: int = 3,
+    max_stored_lines: int = 350,
+) -> dict[str, Any] | None:
+    """Compute a structured per-file diff entry with hunks, line numbers, and gap counts."""
+    import difflib
+
+    if before_text == after_text:
+        return None
+    if before_text is None and after_text is None:
+        return None
+
+    status = "added" if before_text is None else ("deleted" if after_text is None else "modified")
+    old_lines = (before_text or "").splitlines()
+    new_lines = (after_text or "").splitlines()
+
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines)
+    hunks: list[dict[str, Any]] = []
+    total_added = 0
+    total_removed = 0
+    stored_lines = 0
+    truncated = False
+    prev_new_end = 0
+
+    for group in sm.get_grouped_opcodes(n=context_lines):
+        first_old = group[0][1]
+        first_new = group[0][3]
+        last_old = group[-1][2]
+        last_new = group[-1][4]
+        gap_before = max(0, first_new - prev_new_end)
+        prev_new_end = last_new
+
+        hunk_lines: list[dict[str, Any]] = []
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for offset in range(i2 - i1):
+                    if stored_lines < max_stored_lines:
+                        hunk_lines.append({
+                            "type": "ctx",
+                            "old": i1 + offset + 1,
+                            "new": j1 + offset + 1,
+                            "text": old_lines[i1 + offset],
+                        })
+                        stored_lines += 1
+                    else:
+                        truncated = True
+            elif tag in ("replace", "delete"):
+                for oi in range(i1, i2):
+                    total_removed += 1
+                    if stored_lines < max_stored_lines:
+                        hunk_lines.append({
+                            "type": "del",
+                            "old": oi + 1,
+                            "new": None,
+                            "text": old_lines[oi],
+                        })
+                        stored_lines += 1
+                    else:
+                        truncated = True
+                if tag == "replace":
+                    for nj in range(j1, j2):
+                        total_added += 1
+                        if stored_lines < max_stored_lines:
+                            hunk_lines.append({
+                                "type": "add",
+                                "old": None,
+                                "new": nj + 1,
+                                "text": new_lines[nj],
+                            })
+                            stored_lines += 1
+                        else:
+                            truncated = True
+            elif tag == "insert":
+                for nj in range(j1, j2):
+                    total_added += 1
+                    if stored_lines < max_stored_lines:
+                        hunk_lines.append({
+                            "type": "add",
+                            "old": None,
+                            "new": nj + 1,
+                            "text": new_lines[nj],
+                        })
+                        stored_lines += 1
+                    else:
+                        truncated = True
+
+        if hunk_lines:
+            hunks.append({
+                "old_start": first_old + 1,
+                "old_count": last_old - first_old,
+                "new_start": first_new + 1,
+                "new_count": last_new - first_new,
+                "gap_before": gap_before,
+                "lines": hunk_lines,
+            })
+
+    if total_added == 0 and total_removed == 0:
+        return None
+
+    try:
+        rel_path = str(path.relative_to(Path(workspace).resolve()))
+    except Exception:
+        rel_path = str(path)
+
+    return {
+        "path": str(path),
+        "rel_path": rel_path,
+        "name": path.name,
+        "dir": str(path.parent),
+        "ext": path.suffix.lstrip(".").lower(),
+        "status": status,
+        "added": total_added,
+        "removed": total_removed,
+        "truncated": truncated,
+        "hunks": hunks,
+    }
+
+
+def _recompute_turn_file_changes(turn: LiveTurn, workspace: str) -> list[dict[str, Any]]:
+    """Recompute net per-file diffs for all files edited so far in this turn."""
+    entries: list[dict[str, Any]] = []
+    for raw_p in turn.edited_file_order:
+        p = Path(raw_p)
+        before_text = turn.file_snapshots.get(raw_p)
+        after_text = _read_text_snapshot(p)
+        entry = _build_file_diff_entry(p, workspace, before_text, after_text)
+        if entry is not None:
+            entries.append(entry)
+    turn.file_changes = entries
+    return entries
+
+
+def _build_file_changes_segment(turn: LiveTurn, workspace: str) -> dict[str, Any] | None:
+    """Build a persisted `file_changes` message segment if any files changed in this turn."""
+    if not turn.edited_file_order and not turn.file_changes:
+        return None
+    try:
+        changes = _recompute_turn_file_changes(turn, workspace) if turn.edited_file_order else list(turn.file_changes)
+    except Exception:
+        changes = list(turn.file_changes)
+    if not changes:
+        return None
+    return {
+        "type": "file_changes",
+        "files": changes,
+        "total_added": sum(int(f.get("added") or 0) for f in changes),
+        "total_removed": sum(int(f.get("removed") or 0) for f in changes),
+        "prompt": (turn.prompt or "")[:140],
+    }
 
 
 def _compute_approval_diff(tool_name: str, args: dict[str, Any], workspace: str) -> str:
@@ -1001,6 +1194,21 @@ class AgentManager:
             )
             if _is_file_modify_tool(tname):
                 _maybe_trigger_mcp_scan()
+                if not err_text and live_ref.edited_file_order:
+                    try:
+                        seg = _build_file_changes_segment(live_ref, workspace)
+                        if seg:
+                            live_ref.emit(
+                                "file_changes",
+                                {
+                                    "files": seg["files"],
+                                    "total_added": seg["total_added"],
+                                    "total_removed": seg["total_removed"],
+                                    "prompt": seg["prompt"],
+                                },
+                            )
+                    except Exception:
+                        pass
             if tname == "run_command" and res_text:
                 # Scrape the harness's TerminalID from run_command results so the
                 # next run_command call can auto-chain onto this warm terminal.
@@ -1154,6 +1362,17 @@ class AgentManager:
                         mod[cmd_key] = _wrap_host_command(targs[cmd_key], str(wd))
                     if mod != targs:
                         return hooks_mod.HookResult(allow=True, modified_args=mod)
+
+            if is_mod:
+                sess_ref_snap = sess_holder["sess"]
+                live_ref_snap = sess_ref_snap.live_turn if sess_ref_snap else None
+                if live_ref_snap is not None:
+                    target_file = _extract_file_path_from_args(targs, workspace)
+                    if target_file is not None:
+                        key = str(target_file)
+                        if key not in live_ref_snap.file_snapshots:
+                            live_ref_snap.file_snapshots[key] = _read_text_snapshot(target_file)
+                            live_ref_snap.edited_file_order.append(key)
 
             return hooks_mod.HookResult(allow=True)
 
@@ -2614,6 +2833,9 @@ class AgentManager:
                         pass
 
                 final_segments = list(segments) + list(turn.approvals_log)
+                fc_seg = _build_file_changes_segment(turn, sess.workspace)
+                if fc_seg:
+                    final_segments.append(fc_seg)
                 final_text = "".join(text_parts)
 
                 # If this was a manual /compact turn, anchor the State Snapshot & reset the SDK session so context actually drops!
@@ -2673,6 +2895,9 @@ class AgentManager:
                     _finish_running_tools("done")
                     _finalize_turn_steps("done")
                     final_segments = list(segments) + list(turn.approvals_log)
+                    fc_seg = _build_file_changes_segment(turn, sess.workspace)
+                    if fc_seg:
+                        final_segments.append(fc_seg)
                     _emit_usage_if_updated()
                     db.update_message(
                         assistant_msg["id"],
@@ -2688,6 +2913,9 @@ class AgentManager:
                     _finish_running_tools("cancelled")
                     _finalize_turn_steps("cancelled")
                     final_segments = list(segments) + list(turn.approvals_log)
+                    fc_seg = _build_file_changes_segment(turn, sess.workspace)
+                    if fc_seg:
+                        final_segments.append(fc_seg)
                     db.update_message(
                         assistant_msg["id"],
                         content="".join(text_parts),

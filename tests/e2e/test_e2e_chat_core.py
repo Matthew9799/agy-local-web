@@ -296,3 +296,25 @@ def test_prompt_history_arrow_up(page):
     page.wait_for_timeout(200)
     assert page.input_value("#prompt-input") == "history probe prompt"
     page.fill("#prompt-input", "")
+
+
+def test_diff_review_modal_toggle_and_close(page):
+    """Turn diff review sheet opens, toggles file accordions (#btn-diff-review-toggle-all), and closes (#btn-close-diff-review)."""
+    page.evaluate(
+        """() => {
+            const modal = document.getElementById('diff-review-modal');
+            const body = document.getElementById('diff-review-body');
+            const promptEl = document.getElementById('diff-review-prompt');
+            promptEl.textContent = 'E2E diff check';
+            body.innerHTML = '<section class="dr-file"><button class="dr-file-head" type="button">demo.py</button><div class="dr-file-body"><div class="dr-code"><div class="dr-line add"><span class="dr-ln">1</span><span class="dr-text">x = 1</span></div></div></div></section>';
+            modal.classList.remove('hidden');
+        }"""
+    )
+    page.wait_for_selector("#diff-review-modal:not(.hidden)", timeout=3000)
+    page.click("#btn-diff-review-toggle-all")
+    assert page.evaluate("document.querySelector('#diff-review-body .dr-file').classList.contains('is-collapsed')")
+    page.click("#btn-diff-review-toggle-all")
+    assert not page.evaluate("document.querySelector('#diff-review-body .dr-file').classList.contains('is-collapsed')")
+    page.click("#btn-close-diff-review")
+    assert page.evaluate("document.getElementById('diff-review-modal').classList.contains('hidden')")
+

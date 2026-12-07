@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=51" />
+  <link rel="stylesheet" href="/static/styles.css?v=52" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -935,7 +935,30 @@
     <div id="wf-list-body" class="orch-batch-rows" style="max-height:60vh; overflow:auto;"></div>
   </div>
 
+  <!-- Turn Diff Review Sheet (Antigravity-style code diff viewer) -->
+  <div id="diff-review-modal" class="modal-overlay dr-overlay hidden" role="dialog" aria-modal="true" aria-label="Review code changes">
+    <div class="dr-sheet">
+      <div class="dr-grabber"></div>
+      <div class="dr-topbar">
+        <div class="dr-tab-pill">
+          <span class="dr-tab-icon" aria-hidden="true">📄</span>
+          <span>Review</span>
+          <button id="btn-close-diff-review" type="button" class="dr-tab-close" title="Close Review" aria-label="Close Review">✕</button>
+        </div>
+        <div class="dr-topbar-actions">
+          <span id="diff-review-totals" class="dr-totals"></span>
+          <button id="btn-diff-review-toggle-all" type="button" class="icon-btn dr-toggle-all" title="Collapse / Expand all files" aria-label="Toggle all files">☰</button>
+        </div>
+      </div>
+      <div class="dr-turn-bar">
+        <span class="dr-turn-badge">For Turn</span>
+        <span id="diff-review-prompt" class="dr-turn-prompt truncate"></span>
+      </div>
+      <div id="diff-review-body" class="dr-body"></div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=51" defer></script>
+  <script src="/static/app.js?v=52" defer></script>
 </body>
 </html>
