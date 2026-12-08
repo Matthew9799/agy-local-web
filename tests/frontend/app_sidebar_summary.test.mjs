@@ -29,7 +29,7 @@ const convWithSummary = (summary) => ({
   summary_updated_at: 1,
 });
 
-test("sidebar: conversation row renders the LLM summary preview line", async () => {
+test("sidebar: conversation row hides bottom description preview even when summary is set", async () => {
   const ctx = mountApp({
     authed: true,
     routes: { "GET /api/conversations": () => okJson({ conversations: [convWithSummary("Fixed the deploy pipeline and verified health green.")] }) },
@@ -37,17 +37,16 @@ test("sidebar: conversation row renders the LLM summary preview line", async () 
   try {
     await ctx.flush(12);
     const doc = ctx.document;
-    const summaryEl = doc.querySelector("#conv-list .conv-item .conv-summary");
-    assert.ok(summaryEl, "expected a .conv-summary preview line");
-    assert.equal(summaryEl.textContent, "Fixed the deploy pipeline and verified health green.");
-    // full text available as tooltip for long summaries
-    assert.equal(summaryEl.getAttribute("title"), "Fixed the deploy pipeline and verified health green.");
+    assert.equal(doc.querySelectorAll("#conv-list .conv-item .conv-summary").length, 0);
+    const titleEl = doc.querySelector("#conv-list .conv-item .conv-title");
+    assert.ok(titleEl, "title renders cleanly");
+    assert.equal(titleEl.textContent, "First Chat");
   } finally {
     ctx.cleanup();
   }
 });
 
-test("sidebar: rows without a summary render no preview element", async () => {
+test("sidebar: rows without a summary render only the title", async () => {
   const ctx = mountApp({
     authed: true,
     routes: { "GET /api/conversations": () => okJson({ conversations: [convWithSummary("")] }) },
@@ -62,32 +61,32 @@ test("sidebar: rows without a summary render no preview element", async () => {
   }
 });
 
-test("sidebar: summary SSE event live-updates the preview without reload", async () => {
+test("sidebar: title SSE event live-updates without rendering bottom description", async () => {
   const ctx = mountApp({ authed: true, initialCid: "c1" });
   try {
     await ctx.flush(12);
     const doc = ctx.document;
     assert.equal(doc.querySelectorAll("#conv-list .conv-summary").length, 0, "no summary before the turn");
 
-    // Mid-turn stream delivers a `summary` event (emitted by the backend when the
-    // summarizer persists a fresh preview). The row must update in place.
     ctx.setRoute("POST /api/conversations/c1/chat", () => ({
       ok: true,
       status: 200,
       headers: { get: () => "text/event-stream" },
       body: sseBody([
         ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
-        ["summary", { summary: "Discussed the resize handle and clamped it to two lines." }],
+        ["title", { title: "Run Docker FFmpeg Version" }],
+        ["summary", { summary: "Should remain hidden under chat row." }],
         ["done", { message_id: "a1", stop_reason: "end_turn" }],
       ]),
     }));
-    doc.getElementById("prompt-input").value = "tell me about the resize handle";
+    doc.getElementById("prompt-input").value = "run docker ffmpeg version";
     doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
     await ctx.flush(30);
 
-    const summaryEl = doc.querySelector("#conv-list .conv-item .conv-summary");
-    assert.ok(summaryEl, "expected live-updated summary preview");
-    assert.equal(summaryEl.textContent, "Discussed the resize handle and clamped it to two lines.");
+    const row = doc.querySelector('#conv-list .conv-item[data-conv-id="c1"]');
+    assert.ok(row, "expected row");
+    assert.equal(row.querySelector(".conv-title").textContent, "Run Docker FFmpeg Version");
+    assert.equal(doc.querySelectorAll("#conv-list .conv-summary").length, 0, "description stays hidden");
   } finally {
     ctx.cleanup();
   }
@@ -195,7 +194,7 @@ test("sidebar: double-click on resizer resets to the default width", async () =>
   }
 });
 
-test("sidebar: streamed title + summary SSE updates title, topbar, summary, and flash style live before done", async () => {
+test("sidebar: streamed title SSE updates title, topbar, and keeps description hidden before done", async () => {
   const ctx = mountApp({ authed: true, initialCid: "c1" });
   try {
     await ctx.flush(12);
@@ -206,21 +205,20 @@ test("sidebar: streamed title + summary SSE updates title, topbar, summary, and 
       headers: { get: () => "text/event-stream" },
       body: sseBody([
         ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
-        ["title", { title: "Streamed AI Title" }],
-        ["summary", { summary: "Updated from first streamed token." }],
+        ["title", { title: "Install Sportarr Docker Container" }],
         ["text", { delta: "Hello!" }],
         ["done", { message_id: "a1", stop_reason: "end_turn" }],
       ]),
     }));
-    doc.getElementById("prompt-input").value = "check ram";
+    doc.getElementById("prompt-input").value = "install sportarr docker container";
     doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
     await ctx.flush(30);
 
     const row = doc.querySelector('#conv-list .conv-item[data-conv-id="c1"]');
     assert.ok(row, "expected row with data-conv-id=c1");
-    assert.match(row.querySelector(".conv-title").textContent, /Streamed AI Title/);
-    assert.equal(doc.getElementById("topbar-conv-title").textContent, "Streamed AI Title");
-    assert.equal(row.querySelector(".conv-summary").textContent, "Updated from first streamed token.");
+    assert.match(row.querySelector(".conv-title").textContent, /Install Sportarr Docker Container/);
+    assert.equal(doc.getElementById("topbar-conv-title").textContent, "Install Sportarr Docker Container");
+    assert.equal(row.querySelector(".conv-summary"), null);
   } finally {
     ctx.cleanup();
   }

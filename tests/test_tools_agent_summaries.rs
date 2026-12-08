@@ -236,6 +236,13 @@ async fn test_mock_openai_turn_summaries_and_subagents() {
 
 #[test]
 fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
+    // Title-Case normalization with technical acronyms
+    assert_eq!(format_clean_chat_title("run docker ffmpeg version."), "Run Docker FFmpeg Version");
+    assert_eq!(format_clean_chat_title("uninstall unsloth and daemon"), "Uninstall Unsloth And Daemon");
+    assert_eq!(format_clean_chat_title("web server access troubleshooting"), "Web Server Access Troubleshooting");
+    assert_eq!(format_clean_chat_title("install sportarr docker container"), "Install Sportarr Docker Container");
+    assert_eq!(format_clean_chat_title("Install Sportarr Docker Container"), "Install Sportarr Docker Container");
+
     // Plain text must flush immediately on first non-`[` token with zero buffering
     let mut plain = StreamMetaParser::new(true);
     let (m0, v0) = plain.push("Hello ");
@@ -245,14 +252,14 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
     assert!(m1.is_none());
     assert_eq!(v1, "world");
 
-    // Split [[CHAT_META: ...]] across arbitrary chunk boundaries + leading whitespace/newline
+    // Split [[CHAT_TITLE: ...]] across arbitrary chunk boundaries + leading whitespace/newline
     let mut tagged = StreamMetaParser::new(true);
-    for ch in ["  [", "[CHAT_", "META: title=\"Fix ", "Memory\" | summary=\"", "Trimming allocator buffers.\"", "]]\nActual ", "answer"] {
+    for ch in ["  [", "[CHAT_", "TITLE: run docker ", "ffmpeg version", "]]\nActual ", "answer"] {
         let (meta, vis) = tagged.push(ch);
         if ch.contains("Actual") {
-            let (t, s) = meta.expect("expected parsed metadata when ]] arrives");
-            assert_eq!(t, "Fix Memory");
-            assert_eq!(s, "Trimming allocator buffers.");
+            let (t, s) = meta.expect("expected parsed title when ]] arrives");
+            assert_eq!(t, "Run Docker FFmpeg Version");
+            assert_eq!(s, "");
             assert_eq!(vis, "Actual ");
         } else if ch == "answer" {
             assert!(meta.is_none());
@@ -264,17 +271,16 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
     }
     assert!(tagged.finish().is_empty());
 
+    // Legacy [[CHAT_META: ...]] also still parses & strips cleanly without emitting description
+    let mut legacy = StreamMetaParser::new(true);
+    let (lm, lv) = legacy.push("[[CHAT_META: title=\"web server access troubleshooting\" | summary=\"Ignored\"]]\nOK");
+    assert_eq!(lm.unwrap().0, "Web Server Access Troubleshooting");
+    assert_eq!(lv, "OK");
+
     // Malformed / short bracket is flushed cleanly on finish
     let mut short = StreamMetaParser::new(true);
     assert_eq!(short.push("[").1, "");
     assert_eq!(short.finish(), "[");
-
-    // Tool action summary fallback
-    let draft = draft_tool_action_summary(
-        "Check container RAM usage",
-        &json!({"function": {"name": "run_command", "arguments": "{\"CommandLine\": \"docker stats\"}"}}),
-    );
-    assert!(draft.contains("Running docker stats"));
 }
 
 #[tokio::test]
@@ -284,7 +290,7 @@ async fn test_streamed_chat_meta_updates_title_and_summary_live() {
 
     let mock_llm = common::start_mock_http(|path, _body| {
         if path.ends_with("/chat/completions") {
-            let c1 = json!({"choices": [{"index": 0, "delta": {"content": "[[CHAT_META: title=\"Docker RAM Audit\" | summary=\"Checking live container memory and worker limits.\"]]\n"}}]}).to_string();
+            let c1 = json!({"choices": [{"index": 0, "delta": {"content": "[[CHAT_TITLE: install sportarr docker container]]\n"}}]}).to_string();
             let c2 = json!({
                 "choices": [{"index": 0, "delta": {"content": "All services are healthy."}}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 8}
@@ -311,21 +317,20 @@ async fn test_streamed_chat_meta_updates_title_and_summary_live() {
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
-    let (_queued, handle) = env.manager.start_or_queue(&cid, "Check docker container ram");
+    let (_queued, handle) = env.manager.start_or_queue(&cid, "install sportarr container please");
     let turn = env.manager.get_live_turn(&cid).expect("expected active live turn");
     if let Some(h) = handle {
         h.await.unwrap();
     }
 
     let events = turn.lock().unwrap().history.clone();
-    let idx_title = events.iter().position(|(k, v)| k == "title" && v["title"] == "Docker RAM Audit").expect("live AI title event");
-    let idx_sum = events.iter().position(|(k, v)| k == "summary" && v["summary"] == "Checking live container memory and worker limits.").expect("live AI summary event");
+    let idx_title = events.iter().position(|(k, v)| k == "title" && v["title"] == "Install Sportarr Docker Container").expect("live AI Title-Case event");
     let idx_end = events.iter().position(|(k, _)| k == "done").expect("done event");
-    assert!(idx_title < idx_end && idx_sum < idx_end, "title & summary must emit before done");
+    assert!(idx_title < idx_end, "title must emit before done");
 
     let msgs = env.db.get_messages(&cid);
     assert_eq!(msgs[1]["content"], json!("All services are healthy."));
     let conv_after = env.db.get_conversation(&cid).unwrap();
-    assert_eq!(conv_after["title"], json!("Docker RAM Audit"));
-    assert_eq!(conv_after["summary"], json!("Checking live container memory and worker limits."));
+    assert_eq!(conv_after["title"], json!("Install Sportarr Docker Container"));
+    assert_eq!(conv_after["summary"], json!(""));
 }

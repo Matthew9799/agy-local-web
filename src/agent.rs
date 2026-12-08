@@ -777,7 +777,6 @@ impl AgentManager {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
             meta_from_llm: false,
-            draft_emitted: false,
         };
 
         for _step_iter in 0..48 {
@@ -862,16 +861,6 @@ impl AgentManager {
                 "content": if step.text.is_empty() { Value::Null } else { json!(step.text) },
                 "tool_calls": step.tool_calls,
             }));
-
-            if meta_ctx.enabled && !meta_ctx.meta_from_llm && !meta_ctx.draft_emitted {
-                if let Some(first_tc) = step.tool_calls.first() {
-                    let draft = draft_tool_action_summary(prompt, first_tc);
-                    if !draft.is_empty() {
-                        self.apply_live_chat_meta(cid, turn, "", &draft);
-                        meta_ctx.draft_emitted = true;
-                    }
-                }
-            }
 
             for tc in &step.tool_calls {
                 let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
@@ -1285,34 +1274,17 @@ impl AgentManager {
                 if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
                     if !c.is_empty() {
                         let (parsed_meta, visible) = meta_parser.push(c);
-                        if let Some((m_title, m_summary)) = parsed_meta {
-                            self.apply_live_chat_meta(
-                                cid,
-                                turn,
-                                if meta_ctx.allow_ai_title { &m_title } else { "" },
-                                &m_summary,
-                            );
-                            if !m_summary.is_empty() || !m_title.is_empty() {
+                        if let Some((m_title, _)) = parsed_meta {
+                            if !m_title.is_empty() && meta_ctx.allow_ai_title {
+                                self.apply_live_chat_meta(cid, turn, &m_title, "");
                                 meta_ctx.meta_from_llm = true;
                             }
                         }
                         if !visible.is_empty() {
                             text.push_str(&visible);
-                            {
-                                let mut g = turn.lock().unwrap();
-                                g.content.push_str(&visible);
-                                g.emit("text", json!({"delta": visible}));
-                            }
-                            if meta_ctx.enabled && !meta_ctx.meta_from_llm && !meta_ctx.draft_emitted {
-                                let t_len = text.chars().count();
-                                if t_len >= 85 || (t_len >= 28 && (text.contains('\n') || text.contains(". "))) {
-                                    let draft = clean_push_text(&text, 120);
-                                    if !draft.is_empty() {
-                                        self.apply_live_chat_meta(cid, turn, "", &draft);
-                                        meta_ctx.draft_emitted = true;
-                                    }
-                                }
-                            }
+                            let mut g = turn.lock().unwrap();
+                            g.content.push_str(&visible);
+                            g.emit("text", json!({"delta": visible}));
                         }
                     }
                 }
@@ -1505,34 +1477,17 @@ impl AgentManager {
                         if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                             if !t.is_empty() {
                                 let (parsed_meta, visible) = meta_parser.push(t);
-                                if let Some((m_title, m_summary)) = parsed_meta {
-                                    self.apply_live_chat_meta(
-                                        cid,
-                                        turn,
-                                        if meta_ctx.allow_ai_title { &m_title } else { "" },
-                                        &m_summary,
-                                    );
-                                    if !m_summary.is_empty() || !m_title.is_empty() {
+                                if let Some((m_title, _)) = parsed_meta {
+                                    if !m_title.is_empty() && meta_ctx.allow_ai_title {
+                                        self.apply_live_chat_meta(cid, turn, &m_title, "");
                                         meta_ctx.meta_from_llm = true;
                                     }
                                 }
                                 if !visible.is_empty() {
                                     text.push_str(&visible);
-                                    {
-                                        let mut g = turn.lock().unwrap();
-                                        g.content.push_str(&visible);
-                                        g.emit("text", json!({"delta": visible}));
-                                    }
-                                    if meta_ctx.enabled && !meta_ctx.meta_from_llm && !meta_ctx.draft_emitted {
-                                        let t_len = text.chars().count();
-                                        if t_len >= 85 || (t_len >= 28 && (text.contains('\n') || text.contains(". "))) {
-                                            let draft = clean_push_text(&text, 120);
-                                            if !draft.is_empty() {
-                                                self.apply_live_chat_meta(cid, turn, "", &draft);
-                                                meta_ctx.draft_emitted = true;
-                                            }
-                                        }
-                                    }
+                                    let mut g = turn.lock().unwrap();
+                                    g.content.push_str(&visible);
+                                    g.emit("text", json!({"delta": visible}));
                                 }
                             }
                         }
@@ -1665,11 +1620,20 @@ impl AgentManager {
 
         if subagent_role.is_empty() {
             sections.push(
-                "<sidebar_metadata>\n\
-                 At the very start of your response (first token, before any visible prose), emit a single compact line:\n\
-                 [[CHAT_META: title=\"<3-6 word title>\" | summary=\"<one concise <=16-word sentence describing this chat>\"]]\n\
-                 The web app strips this tag automatically and uses it to update the sidebar title and summary immediately as you stream.\n\
-                 </sidebar_metadata>"
+                "<conversation_title>\n\
+                 At the very start of your response (first line, before any visible prose), emit a single compact hidden header:\n\
+                 [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
+                 Style rules:\n\
+                 - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
+                 - Succinctly capture the core task or ask (preserve acronyms/names like Docker, FFmpeg, GPU, SSH, API).\n\
+                 - Never include quotes, trailing periods, or filler prefixes (no \"Help with\", \"Question about\", or \"Checking\").\n\
+                 - Reference examples:\n\
+                   Run Docker FFmpeg Version\n\
+                   Uninstall Unsloth And Daemon\n\
+                   Web Server Access Troubleshooting\n\
+                   Install Sportarr Docker Container\n\
+                 The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
+                 </conversation_title>"
                     .to_string(),
             );
         }
@@ -1791,17 +1755,23 @@ impl AgentManager {
             || existing_title.starts_with("Chat ");
 
         let prompt = format!(
-            "Summarize this conversation for a sidebar label.\nReply with TWO lines:\nTITLE: <3-6 word concise title>\nSUMMARY: <one concise sentence <=18 words>\n\n{transcript}"
+            "Write ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
+             Rules:\n\
+             - Preserve acronyms/names (Docker, FFmpeg, GPU, SSH, API, MCP).\n\
+             - No quotes, no trailing punctuation, no filler (\"Help With\", \"Discussion Of\", \"User Wants\").\n\
+             - Examples:\n\
+               Run Docker FFmpeg Version\n\
+               Uninstall Unsloth And Daemon\n\
+               Web Server Access Troubleshooting\n\
+               Install Sportarr Docker Container\n\
+             Reply ONLY with:\nTITLE: <title>\n\n{transcript}"
         );
-        let raw = self.one_shot_completion(&upstream, &prompt, 120).await;
-        let (mut new_title, mut summary) = raw
+        let raw = self.one_shot_completion(&upstream, &prompt, 48).await;
+        let (mut new_title, _) = raw
             .as_deref()
             .map(parse_title_and_summary)
             .unwrap_or_default();
 
-        if summary.is_empty() {
-            summary = fallback_conversation_summary(&conv, &msgs);
-        }
         if !is_generic && !force {
             new_title.clear();
         }
@@ -1809,18 +1779,15 @@ impl AgentManager {
         if !new_title.is_empty() {
             updates.insert("title".to_string(), json!(new_title));
         }
-        updates.insert("summary".to_string(), json!(summary));
+        updates.insert("summary".to_string(), json!(""));
         let updated = self.db.update_conversation_fields(cid, &updates);
         if let Some(turn) = self.get_live_turn(cid) {
             let mut g = turn.lock().unwrap();
             if !new_title.is_empty() {
                 g.emit("title", json!({"title": new_title}));
             }
-            if !summary.is_empty() {
-                g.emit("summary", json!({"summary": summary}));
-            }
         }
-        json!({"ok": true, "summary": summary, "conversation": updated})
+        json!({"ok": true, "title": new_title, "summary": "", "conversation": updated})
     }
 
     fn apply_live_chat_meta(
@@ -2398,10 +2365,9 @@ struct StreamStepMetaCtx {
     enabled: bool,
     allow_ai_title: bool,
     meta_from_llm: bool,
-    draft_emitted: bool,
 }
 
-/// Stateful zero-latency stream prefix filter for `[[CHAT_META: title="..." | summary="..."]]`.
+/// Stateful zero-latency stream prefix filter for `[[CHAT_TITLE: ...]]` and `[[CHAT_META: title="..." ...]]`.
 pub struct StreamMetaParser {
     enabled: bool,
     decided: bool,
@@ -2418,7 +2384,7 @@ impl StreamMetaParser {
     }
 
     /// Push a streamed text delta. Returns `(Some((title, summary)), visible_text)` once
-    /// a `[[CHAT_META:...]]` tag is complete, or `(None, visible_text)` for normal text.
+    /// a leading `[[CHAT_TITLE:...]]` or `[[CHAT_META:...]]` tag completes, or `(None, visible_text)`.
     pub fn push(&mut self, delta: &str) -> (Option<(String, String)>, String) {
         if !self.enabled || self.decided {
             return (None, delta.to_string());
@@ -2432,34 +2398,44 @@ impl StreamMetaParser {
             }
             return (None, String::new());
         }
-        const PREFIX: &str = "[[chat_meta:";
-        let low_prefix: String = trimmed
+        const P_TITLE: &str = "[[chat_title:";
+        const P_META: &str = "[[chat_meta:";
+        let low_head: String = trimmed
             .chars()
-            .take(PREFIX.len())
+            .take(P_TITLE.len())
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if low_prefix.len() < PREFIX.len() {
-            if PREFIX.starts_with(&low_prefix) && self.buf.len() < 48 {
+        let matched_prefix = if low_head.starts_with(P_TITLE) {
+            Some(P_TITLE)
+        } else if low_head.starts_with(P_META) {
+            Some(P_META)
+        } else {
+            None
+        };
+        let Some(prefix) = matched_prefix else {
+            let could_match = P_TITLE.starts_with(&low_head) || P_META.starts_with(&low_head);
+            if could_match && self.buf.len() < 48 {
                 return (None, String::new());
             }
             self.decided = true;
             return (None, std::mem::take(&mut self.buf));
-        }
-        if low_prefix != PREFIX {
-            self.decided = true;
-            return (None, std::mem::take(&mut self.buf));
-        }
-        let prefix_byte_len: usize = trimmed.chars().take(PREFIX.len()).map(|c| c.len_utf8()).sum();
+        };
+        let prefix_byte_len: usize = trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
         if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
             let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
-            let parsed = parse_chat_meta_tag(inner);
+            let parsed = if prefix == P_TITLE {
+                (format_clean_chat_title(inner), String::new())
+            } else {
+                let (t, _) = parse_chat_meta_tag(inner);
+                (format_clean_chat_title(&t), String::new())
+            };
             let after = &trimmed[prefix_byte_len + rel_end + 2..];
             let visible = after.trim_start_matches(['\r', '\n']).to_string();
             self.buf.clear();
             self.decided = true;
             return (Some(parsed), visible);
         }
-        if self.buf.len() > 360 {
+        if self.buf.len() > 280 {
             self.decided = true;
             return (None, std::mem::take(&mut self.buf));
         }
@@ -2473,6 +2449,83 @@ impl StreamMetaParser {
             self.decided = true;
             std::mem::take(&mut self.buf)
         }
+    }
+}
+
+pub fn format_clean_chat_title(raw: &str) -> String {
+    let mut s = clean_push_text(raw, 80);
+    let low = s.to_ascii_lowercase();
+    if let Some(rest) = low
+        .strip_prefix("title:")
+        .or_else(|| low.strip_prefix("chat title:"))
+    {
+        let off = s.len() - rest.len();
+        s = s[off..].trim().to_string();
+    }
+    s = s
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '_' | '-' | ' '))
+        .trim_end_matches(|c: char| matches!(c, '.' | ':' | ';' | '!' | '?'))
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    let formatted: Vec<String> = s
+        .split_whitespace()
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            match lower.as_str() {
+                "ffmpeg" => return "FFmpeg".to_string(),
+                "docker" => return "Docker".to_string(),
+                "sqlite" => return "SQLite".to_string(),
+                "github" => return "GitHub".to_string(),
+                "openai" => return "OpenAI".to_string(),
+                "rocm" => return "ROCm".to_string(),
+                "gpu" | "cpu" | "ram" | "vram" | "api" | "ssh" | "cli" | "ui" | "ux" | "sse"
+                | "mcp" | "llm" | "ai" | "sql" | "json" | "yaml" | "toml" | "html" | "css"
+                | "js" | "ts" | "http" | "https" | "dns" | "tls" | "ssl" | "os" | "cuda"
+                | "gguf" => return lower.to_ascii_uppercase(),
+                _ => {}
+            }
+            // Preserve intentional mixed/uppercase technical identifiers like "Sportarr", "llama.cpp", "iOS"
+            let has_inner_upper = w.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            if has_inner_upper {
+                return w.to_string();
+            }
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_lowercase() => {
+                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+
+    let joined = formatted.join(" ");
+    if joined.chars().count() <= 56 {
+        return joined;
+    }
+    let mut out = String::new();
+    for word in formatted {
+        let next_len = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > 56 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&word);
+    }
+    if out.is_empty() {
+        truncate_chars(&joined, 56)
+    } else {
+        out
     }
 }
 
@@ -2723,13 +2776,15 @@ pub fn parse_title_and_summary(raw: &str) -> (String, String) {
         let t = line.trim();
         let low = t.to_ascii_lowercase();
         if low.starts_with("title:") {
-            title = clean_push_text(&t[6..], 56);
+            title = format_clean_chat_title(&t[6..]);
         } else if low.starts_with("summary:") {
             summary = clean_push_text(&t[8..], 140);
         }
     }
-    if summary.is_empty() && !raw.trim().is_empty() {
-        summary = clean_push_text(raw, 140);
+    if title.is_empty() {
+        if let Some(first_non_empty) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
+            title = format_clean_chat_title(first_non_empty);
+        }
     }
     (title, summary)
 }

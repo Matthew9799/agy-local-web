@@ -22,38 +22,36 @@ def _wait_conv_summary(page, cid: str, timeout_ms: int = 12000):
 
 # ---------------------------------------------------------------- summary preview
 
-def test_conversation_summary_preview_renders_after_turn(page):
-    """After a mocked turn the sidebar row grows a .conv-summary preview line."""
+def test_conversation_summary_preview_is_hidden_after_turn(page):
+    """After a mocked turn the sidebar shows a cleanly padded title row with no bottom description."""
     page.click("#btn-new-chat")
     page.wait_for_timeout(200)
-    page.fill("#prompt-input", "summarize me please")
+    page.fill("#prompt-input", "run docker ffmpeg version check")
     page.keyboard.press("Enter")
     page.wait_for_function(
         "() => document.getElementById('messages').textContent.includes('Mock response')",
         timeout=15000,
     )
-    # The backend schedules a summary refresh when the turn settles; the SSE
-    # `summary` event (or the next list reload) must surface a preview line.
-    page.wait_for_function(
+    page.wait_for_timeout(300)
+    layout = page.evaluate(
         """() => {
-            const rows = document.querySelectorAll('#conv-list .conv-item');
-            return [...rows].some(r => r.querySelector('.conv-summary'));
-        }""",
-        timeout=12000,
-    )
-    summary_text = page.evaluate(
-        """() => {
-            const rows = document.querySelectorAll('#conv-list .conv-item');
-            for (const r of rows) {
-                const s = r.querySelector('.conv-summary');
-                if (s && s.textContent.trim()) return s.textContent.trim();
-            }
-            return '';
+            const list = document.getElementById('conv-list');
+            const rows = [...document.querySelectorAll('#conv-list .conv-item')];
+            const first = rows[0];
+            const csList = list ? getComputedStyle(list) : null;
+            const csRow = first ? getComputedStyle(first) : null;
+            return {
+                summaryCount: document.querySelectorAll('#conv-list .conv-summary').length,
+                titleText: first?.querySelector('.conv-title')?.textContent?.trim() || '',
+                rowGap: csList ? parseFloat(csList.rowGap || csList.gap || '0') : 0,
+                padTop: csRow ? parseFloat(csRow.paddingTop || '0') : 0,
+            };
         }"""
     )
-    assert summary_text, "expected a non-empty summary preview"
-    # Concise enough for the side pane: hard cap enforced server-side.
-    assert len(summary_text) <= 200
+    assert layout["summaryCount"] == 0, f"expected hidden/absent .conv-summary, got {layout}"
+    assert layout["titleText"], "expected a non-empty sidebar title"
+    assert layout["rowGap"] >= 6, f"expected >= 6px spacing between chats, got {layout}"
+    assert layout["padTop"] >= 10, f"expected comfortable row padding, got {layout}"
 
 
 def test_summary_endpoint_via_api(page):
@@ -175,12 +173,12 @@ def test_sidebar_width_clamped_to_bounds(page):
 
 
 def test_streamed_chat_meta_updates_sidebar_immediately_and_strips_tag(page):
-    """[[CHAT_META:...]] streamed at start of LLM response updates title & summary immediately and stays hidden from bubble."""
+    """[[CHAT_TITLE:...]] streamed at start of LLM response updates Title-Case label immediately and stays hidden from bubble."""
     from tests.e2e.mock_model import MockAgent, Text
 
     def script(_prompt, _idx):
         return [
-            Text('[[CHAT_META: title="Live GPU Memory" | summary="Inspecting VRAM footprint and streaming metadata cleanly."]]\n'),
+            Text('[[CHAT_TITLE: install sportarr docker container]]\n'),
             Text("Visible answer after tag."),
         ]
 
@@ -188,25 +186,23 @@ def test_streamed_chat_meta_updates_sidebar_immediately_and_strips_tag(page):
     try:
         page.click("#btn-new-chat")
         page.wait_for_timeout(150)
-        page.fill("#prompt-input", "streamed metadata test")
+        page.fill("#prompt-input", "install sportarr docker container")
         page.keyboard.press("Enter")
         page.wait_for_function(
             "() => document.getElementById('messages').textContent.includes('Visible answer after tag.')",
             timeout=15000,
         )
-        # Wait briefly for live SSE title & summary DOM application
         page.wait_for_function(
             """() => {
                 const t = document.querySelector('#conv-list .conv-item.active .conv-title');
-                const s = document.querySelector('#conv-list .conv-item.active .conv-summary');
-                return t && t.textContent.includes('Live GPU Memory')
-                    && s && s.textContent.includes('Inspecting VRAM footprint');
+                return t && t.textContent.includes('Install Sportarr Docker Container');
             }""",
             timeout=10000,
         )
         msg_text = page.evaluate("document.getElementById('messages').textContent")
-        assert "CHAT_META" not in msg_text, f"CHAT_META leaked into messages: {msg_text}"
-        assert page.evaluate("document.getElementById('topbar-conv-title').textContent") == "Live GPU Memory"
+        assert "CHAT_TITLE" not in msg_text, f"CHAT_TITLE leaked into messages: {msg_text}"
+        assert page.evaluate("document.getElementById('topbar-conv-title').textContent") == "Install Sportarr Docker Container"
+        assert page.evaluate("document.querySelectorAll('#conv-list .conv-summary').length") == 0
     finally:
         MockAgent.reset()
 

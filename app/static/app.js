@@ -944,8 +944,7 @@
       : `<span class="conv-age">${escapeHtml(age)}</span>`;
     item.innerHTML = `
       <div class="conv-info">
-        <div class="conv-title">${c.pinned ? `<span class="conv-pin-ico">${iconSvg("pin", "agy-ic-xs")}</span>` : ""}${escapeHtml(c.title)}</div>
-        ${c.summary ? `<div class="conv-summary" title="${escapeHtml(c.summary)}">${escapeHtml(c.summary)}</div>` : ""}
+        <div class="conv-title" title="${escapeHtml(c.title)}">${c.pinned ? `<span class="conv-pin-ico">${iconSvg("pin", "agy-ic-xs")}</span>` : ""}${escapeHtml(c.title)}</div>
       </div>
       <div class="conv-right">${rightMeta}</div>
       <div class="conv-actions">
