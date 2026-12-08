@@ -4136,3 +4136,106 @@ body.sidebar-resizing * { pointer-events: none; }
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* Antigravity-Style Scrollbars */
+/* Matches sidebar scroll behavior: thin, rounded, subtle, palette-matched */
+
+/* WebKit (Chrome, Edge, Safari) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  transition: background 0.2s ease;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: rgba(96, 165, 250, 0.4); /* accent color on drag */
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Firefox */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+/* Preserve intentional scrollbar hiding in tab bars */
+.settings-tabs,
+.drawer-tabs {
+  scrollbar-width: none;
+}
+
+.settings-tabs::-webkit-scrollbar,
+.drawer-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+/* Sidebar conversation list — same treatment (inherits global, but explicit for clarity) */
+.conv-list {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+.conv-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.conv-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.conv-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  transition: background 0.2s ease;
+}
+
+.conv-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.conv-list::-webkit-scrollbar-thumb:active {
+  background: rgba(96, 165, 250, 0.4);
+}
+
+/* Chat messages pane — same treatment */
+.messages {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+.messages::-webkit-scrollbar {
+  width: 6px;
+}
+
+.messages::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.messages::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  transition: background 0.2s ease;
+}
+
+.messages::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.messages::-webkit-scrollbar-thumb:active {
+  background: rgba(96, 165, 250, 0.4);
+}

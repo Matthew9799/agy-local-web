@@ -58,3 +58,45 @@ def test_ui_javascript_files_pass_node_syntax_check():
             check=False,
         )
         assert res.returncode == 0, f"{fname} syntax error: {res.stderr}"
+def test_ui_css_has_antigravity_style_scrollbars():
+    """Regression: app-wide scrollbar styling matches Antigravity sidebar behavior (thin, rounded, palette-matched)."""
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    
+    # Global WebKit scrollbar rules present (width, track, thumb states)
+    assert "::-webkit-scrollbar" in css
+    assert "::-webkit-scrollbar-track" in css
+    assert "::-webkit-scrollbar-thumb" in css
+    assert "::-webkit-scrollbar-thumb:hover" in css
+    assert "::-webkit-scrollbar-thumb:active" in css
+    assert "::-webkit-scrollbar-corner" in css
+    
+    # Firefox scrollbar properties present
+    assert "scrollbar-width: thin" in css or "scrollbar-width:thin" in css
+    assert "scrollbar-color" in css
+    
+    # Thumb colors use palette-matched values (rgba white/accent, not hard-coded black/grey)
+    assert "rgba(255, 255, 255, 0.12)" in css or "rgba(255,255,255,0.12)" in css  # base
+    assert "rgba(96, 165, 250, 0.4)" in css or "rgba(96,165,250,0.4)" in css  # active accent
+    
+    # Explicit .conv-list and .messages rules for clarity
+    assert ".conv-list" in css
+    assert ".messages" in css
+    
+    # Intentional hiding of scrollbars in tab bars (.settings-tabs, .drawer-tabs)
+    assert ".settings-tabs" in css and "scrollbar-width: none" in css
+    assert ".drawer-tabs" in css and "display: none" in css
+
+
+def test_ui_assets_cache_version_bumped_to_70():
+    """Regression: CSS/JS cache-busting version bumped from v69 to v70 after scrollbar styling."""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
+    
+    # index.html references v=70 for styles.css and app.js
+    assert 'href="/static/styles.css?v=70"' in html
+    assert 'src="/static/app.js?v=70"' in html
+    
+    # sw.js CACHE constant and SHELL array also at v=70
+    assert 'const CACHE = "agy-local-v70"' in sw_js
+    assert '"/static/styles.css?v=70"' in sw_js
+    assert '"/static/app.js?v=70"' in sw_js
