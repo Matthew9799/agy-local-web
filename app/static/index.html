@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=66" />
+  <link rel="stylesheet" href="/static/styles.css?v=68" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -308,7 +308,7 @@
               <textarea
                 id="prompt-input"
                 rows="1"
-                placeholder="Ask Antigravity anything… (or drop files, /status, !cmd)"
+                placeholder="Ask Antigravity anything…"
                 autocomplete="off"
               ></textarea>
               <div class="composer-toolbar">
@@ -343,8 +343,10 @@
             <button class="tab-btn" data-tab="logs">Logs</button>
             <button class="tab-btn" data-tab="artifacts">Art</button>
             <button class="tab-btn" data-tab="subagents">Agents</button>
-            <button id="btn-drawer-maximize" type="button" class="icon-btn" title="Maximize side panel" aria-label="Maximize side panel"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
-            <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
+            <div class="drawer-head-actions">
+              <button id="btn-drawer-maximize" type="button" class="icon-btn" title="Maximize side panel" aria-label="Maximize side panel"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
+              <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
+            </div>
           </div>
 
           <!-- Real WebSocket PTY Terminal Tab -->
@@ -1121,6 +1123,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=66" defer></script>
+  <script src="/static/app.js?v=68" defer></script>
 </body>
 </html>

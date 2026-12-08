@@ -327,7 +327,7 @@ def browser_ctx(e2e_env):
 
 
 @pytest.fixture
-def logged_out(e2e_env):
+def logged_out(e2e_env, request):
     """A fresh, logged-OUT context sitting on the login view (for auth UX tests)."""
     pytest.importorskip("playwright.sync_api", reason="playwright not installed")
     from playwright.sync_api import sync_playwright
@@ -340,16 +340,41 @@ def logged_out(e2e_env):
     page = context.new_page()
     page.goto(e2e_env["base_url"])
     page.wait_for_selector("#login-view:not(.hidden)", timeout=15000)
+    shot_dir = Path(__file__).resolve().parents[2] / "reports" / "e2e_screenshots" if os.environ.get("AGY_E2E_SCREENSHOTS") == "1" else None
+    if shot_dir:
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            page.screenshot(path=str(shot_dir / f"{request.node.name}__01_before.png"))
+        except Exception:
+            pass
     yield page
+    if shot_dir:
+        try:
+            page.screenshot(path=str(shot_dir / f"{request.node.name}__02_after.png"))
+        except Exception:
+            pass
     context.close()
     browser.close()
     pw.stop()
 
 
 @pytest.fixture
-def page(browser_ctx):
+def page(browser_ctx, request):
     """A ready page already inside the app shell (first tab)."""
-    return browser_ctx.pages[0]
+    p = browser_ctx.pages[0]
+    shot_dir = Path(__file__).resolve().parents[2] / "reports" / "e2e_screenshots" if os.environ.get("AGY_E2E_SCREENSHOTS") == "1" else None
+    if shot_dir:
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            p.screenshot(path=str(shot_dir / f"{request.node.name}__01_before.png"))
+        except Exception:
+            pass
+    yield p
+    if shot_dir:
+        try:
+            p.screenshot(path=str(shot_dir / f"{request.node.name}__02_after.png"))
+        except Exception:
+            pass
 
 
 @pytest.fixture
