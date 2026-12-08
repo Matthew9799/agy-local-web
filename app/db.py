@@ -346,6 +346,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE conversations ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
         if "summary_updated_at" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN summary_updated_at REAL NOT NULL DEFAULT 0")
+        if "reasoning_level" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN reasoning_level TEXT NOT NULL DEFAULT 'medium'")
 
         msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         if "usage_json" not in msg_cols:
@@ -666,6 +668,7 @@ def create_conversation(
     allow_outside_reads: bool = True,
     review_file_edits: bool = True,
     mcp_servers: list[str] | None = None,
+    reasoning_level: str = "medium",
 ) -> dict[str, Any]:
     if not workspace:
         from .config import get_default_workspace
@@ -673,6 +676,7 @@ def create_conversation(
     cid = uuid.uuid4().hex[:12]
     now = time.time()
     mcp_json = json.dumps(mcp_servers or [])
+    r_level = reasoning_level if reasoning_level in ("low", "medium", "high") else "medium"
     with _LOCK:
         conn = _connect()
         conn.execute(
@@ -680,13 +684,13 @@ def create_conversation(
             INSERT INTO conversations (
                 id, title, workspace, proxy_mode, backend, model, persona_id,
                 lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
-                mcp_servers_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mcp_servers_json, reasoning_level, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid, title, workspace, proxy_mode, backend, model, persona_id,
                 int(lightweight), int(allow_all_tools), int(allow_outside_reads), int(review_file_edits),
-                mcp_json, now, now,
+                mcp_json, r_level, now, now,
             ),
         )
         conn.commit()
@@ -733,7 +737,7 @@ def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
     allowed = {
         "title", "workspace", "proxy_mode", "backend", "model", "persona_id",
         "lightweight", "allow_all_tools", "allow_outside_reads", "review_file_edits",
-        "pinned", "mcp_servers", "sdk_conversation_id", "summary",
+        "pinned", "mcp_servers", "sdk_conversation_id", "summary", "reasoning_level",
     }
     updates: dict[str, Any] = {}
     for k, v in fields.items():
@@ -741,6 +745,8 @@ def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
             continue
         if k == "mcp_servers":
             updates["mcp_servers_json"] = json.dumps(list(v))
+        elif k == "reasoning_level":
+            updates[k] = v if v in ("low", "medium", "high") else "medium"
         elif k in ("lightweight", "allow_all_tools", "allow_outside_reads", "review_file_edits", "pinned"):
             updates[k] = int(bool(v))
         else:
@@ -1288,6 +1294,8 @@ def _row_to_conv(row: sqlite3.Row) -> dict[str, Any]:
     d["pinned"] = bool(d.get("pinned", 0))
     d.setdefault("backend", "strata")
     d.setdefault("persona_id", "default")
+    if d.get("reasoning_level") not in ("low", "medium", "high"):
+        d["reasoning_level"] = "medium"
     try:
         d["mcp_servers"] = json.loads(d.pop("mcp_servers_json", "[]") or "[]")
     except ValueError:

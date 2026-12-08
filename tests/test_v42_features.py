@@ -224,3 +224,26 @@ def test_shared_skills_crud_prompt_and_read_access(tmp_path: Path):
     r_del = client.delete("/api/skills/python-testing")
     assert r_del.status_code == 200
     assert client.delete("/api/skills/python-testing").status_code == 404
+
+
+def test_reasoning_level_persistence_and_model_brand_assets():
+    client = _authed_client()
+    r = client.post("/api/conversations", json={"title": "Reasoning Test", "workspace": "/tmp", "reasoning_level": "high"})
+    assert r.status_code == 200
+    conv = r.json()["conversation"]
+    assert conv["reasoning_level"] == "high"
+
+    r_patch = client.patch(f"/api/conversations/{conv['id']}", json={"reasoning_level": "low"})
+    assert r_patch.status_code == 200
+    assert r_patch.json()["conversation"]["reasoning_level"] == "low"
+
+    # Invalid value falls back safely to medium
+    r_bad = client.patch(f"/api/conversations/{conv['id']}", json={"reasoning_level": "ultra"})
+    assert r_bad.status_code == 200
+    assert r_bad.json()["conversation"]["reasoning_level"] == "medium"
+
+    # Brand SVG icons are stored and served
+    for brand in ("gemini", "claude", "openai", "qwen", "llama", "deepseek", "mistral", "gemma", "glm", "kimi", "grok", "default"):
+        res = client.get(f"/static/models/{brand}.svg")
+        assert res.status_code == 200, f"missing brand svg: {brand}"
+        assert "<svg" in res.text

@@ -62,6 +62,9 @@
     contextConversations: [],
     drawerMaximized: false,
     previewChunk: null,
+    reasoningLevel: "medium",
+    liveModelName: "",
+    availableModels: [],
     queue: [],
     turnGen: 0,
     streaming: false,
@@ -681,9 +684,11 @@
     try {
       const st = await api("/api/status");
       state.geminiConfigured = Boolean(st.gemini_configured);
+      if (st.model) state.liveModelName = String(st.model);
       const ptype = st.provider_type || "strata";
       const plabel = st.provider_label || st.engine || "LLM";
       applyProviderChrome(ptype, plabel);
+      syncComposerModelChip();
 
       const dot = $("status-dot");
       const dotCls = "status-dot " + (st.desktop_reachable ? (st.loaded ? "online" : "standby") : "offline");
@@ -978,6 +983,7 @@
 
   function renderConversations() {
     syncTopbarTitle();
+    syncComposerModelChip();
     const list = $("conv-list");
     list.innerHTML = "";
     if (!state.groupByWorkspace) {
@@ -1050,6 +1056,105 @@
     closeSidebar();
     $("prompt-input").focus();
     return conv;
+  }
+
+  function resolveModelBrand(name, backendType = "") {
+    const raw = `${name || ""} ${backendType || ""}`.toLowerCase();
+    if (raw.includes("gemini")) return { id: "gemini", label: "Gemini", icon: "/static/models/gemini.svg" };
+    if (raw.includes("claude") || raw.includes("anthropic") || raw.includes("opus") || raw.includes("sonnet") || raw.includes("haiku")) {
+      return { id: "claude", label: "Claude", icon: "/static/models/claude.svg" };
+    }
+    if (raw.includes("gpt") || raw.includes("openai") || /\bo[134](-|\b)/.test(raw)) {
+      return { id: "openai", label: "OpenAI", icon: "/static/models/openai.svg" };
+    }
+    if (raw.includes("qwen")) return { id: "qwen", label: "Qwen", icon: "/static/models/qwen.svg" };
+    if (raw.includes("llama") || raw.includes("meta-llama")) return { id: "llama", label: "Llama", icon: "/static/models/llama.svg" };
+    if (raw.includes("deepseek")) return { id: "deepseek", label: "DeepSeek", icon: "/static/models/deepseek.svg" };
+    if (raw.includes("mistral") || raw.includes("mixtral") || raw.includes("codestral")) {
+      return { id: "mistral", label: "Mistral", icon: "/static/models/mistral.svg" };
+    }
+    if (raw.includes("gemma")) return { id: "gemma", label: "Gemma", icon: "/static/models/gemma.svg" };
+    if (raw.includes("glm") || raw.includes("zhipu")) return { id: "glm", label: "GLM", icon: "/static/models/glm.svg" };
+    if (raw.includes("kimi") || raw.includes("moonshot")) return { id: "kimi", label: "Kimi", icon: "/static/models/kimi.svg" };
+    if (raw.includes("grok") || raw.includes("xai")) return { id: "grok", label: "Grok", icon: "/static/models/grok.svg" };
+    return { id: "default", label: "Model", icon: "/static/models/default.svg" };
+  }
+
+  function formatReasoningLabel(level) {
+    const l = String(level || "medium").toLowerCase();
+    if (l === "low") return "Low";
+    if (l === "high") return "High";
+    return "Medium";
+  }
+
+  function getActiveModelDisplay() {
+    const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
+    const backend = activeConv?.backend || $("backend-select")?.value || "primary";
+    if (backend === "gemini") {
+      return { name: "Gemini Cloud", backend: "gemini" };
+    }
+    const convModel = activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "";
+    const connModel = state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "";
+    const liveName = state.liveModelName || "";
+    const raw = convModel || liveName || connModel || state.connection?.label || "Primary Model";
+    const pretty = raw.split("/").pop().replace(/\.gguf$/i, "");
+    return { name: pretty || raw, backend: state.connection?.type || backend };
+  }
+
+  function syncComposerModelChip() {
+    const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
+    const level = activeConv?.reasoning_level || state.reasoningLevel || "medium";
+    state.reasoningLevel = level;
+    const { name, backend } = getActiveModelDisplay();
+    const brand = resolveModelBrand(name, backend);
+    const rLabel = formatReasoningLabel(level);
+
+    const ic = $("composer-model-icon");
+    if (ic) ic.src = brand.icon;
+    const nm = $("composer-model-name");
+    if (nm) nm.textContent = name;
+    const rl = $("composer-reasoning-label");
+    if (rl) rl.textContent = rLabel;
+
+    const uIc = $("usage-model-icon");
+    if (uIc) uIc.src = brand.icon;
+    const uTitle = $("usage-model-title");
+    if (uTitle) uTitle.textContent = name;
+    const uReas = $("usage-reasoning-val");
+    if (uReas) uReas.textContent = rLabel;
+
+    document.querySelectorAll(".reasoning-opt").forEach((b) => {
+      b.classList.toggle("active", b.dataset.reasoning === level);
+    });
+  }
+
+  function syncUsageRings(pctUsed, cacheInfo = "") {
+    const clampedUsed = Math.max(0, Math.min(100, Number(pctUsed || 0)));
+    const leftPct = Math.max(0, Math.round(100 - clampedUsed));
+    const ringCls = clampedUsed >= 80 ? "ctx-ring-red" : clampedUsed >= 55 ? "ctx-ring-amber" : "ctx-ring-green";
+
+    const miniRing = $("usage-mini-ring");
+    if (miniRing) {
+      const c = 56.55;
+      miniRing.style.strokeDashoffset = (c * (clampedUsed / 100)).toFixed(2);
+      miniRing.classList.remove("ctx-ring-green", "ctx-ring-amber", "ctx-ring-red");
+      miniRing.classList.add(ringCls);
+    }
+    const miniPct = $("usage-mini-pct");
+    if (miniPct) miniPct.textContent = `${leftPct}% left`;
+
+    const heroRing = $("usage-hero-ring-fg");
+    if (heroRing) {
+      const c = 207.35;
+      heroRing.style.strokeDashoffset = (c * (clampedUsed / 100)).toFixed(2);
+      heroRing.classList.remove("ctx-ring-green", "ctx-ring-amber", "ctx-ring-red");
+      heroRing.classList.add(ringCls);
+    }
+    const heroPct = $("usage-hero-pct");
+    if (heroPct) heroPct.textContent = `${leftPct}%`;
+
+    const kvEl = $("usage-kv-label");
+    if (kvEl) kvEl.textContent = cacheInfo ? cacheInfo.replace(/^\s*·\s*/, "") : "Live context occupancy";
   }
 
   function renderProfilesUi() {
@@ -1389,6 +1494,7 @@
     _ctxPill = { cid: cid || "", source: "none", rank: -1, used: 0, ctx: 0, ts: 0, band: "", width: -1 };
     _ctxPillWasEstimated = false;
     _ctxPillBandSet = false;
+    syncUsageRings(0, "");
   }
 
   function ctxSourceOf(usage) {
@@ -1479,6 +1585,7 @@
     const cacheInfo = usage.cache_n && used ? ` · ${Math.round((usage.cache_n / used) * 100)}% KV cache` : "";
     const srcNote = source && source !== "message" ? ` · live: ${source}${estimated ? " (est)" : ""}` : "";
     meter.title = `Context: ${shownUsed.toLocaleString()} / ${shownCtx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${cacheInfo}${srcNote}`;
+    syncUsageRings(pctClamped, cacheInfo || (srcNote ? srcNote.replace(/^\s*·\s*/, "") : ""));
   }
 
   function updateContextPillFromMessages() {
@@ -2612,8 +2719,14 @@
     state.streaming = active;
     $("btn-stop").classList.toggle("hidden", !active);
     const sendBtn = $("btn-send");
-    sendBtn.textContent = active ? "Steer ↵" : "Send ↑";
-    sendBtn.title = active ? "Queue steering message (runs as soon as current step finishes)" : "Send message";
+    sendBtn.classList.toggle("is-steer", Boolean(active));
+    if (active) {
+      sendBtn.textContent = "Steer ↵";
+      sendBtn.title = "Queue steering message (runs as soon as current step finishes)";
+    } else {
+      sendBtn.innerHTML = '<svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>';
+      sendBtn.title = "Send message";
+    }
     $("stream-banner").classList.toggle("hidden", !active);
     if (active) {
       startApprovalHeartbeat(state.activeConvId);
@@ -5698,6 +5811,158 @@
       a.download = `${state.activeArtifact.title.replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
+    // Model & Usage Bottom Sheet
+    function showModelSheetView(view = "model") {
+      $("model-sheet-main")?.classList.toggle("hidden", view !== "model");
+      $("model-sheet-usage")?.classList.toggle("hidden", view !== "usage");
+    }
+
+    function renderModelSheetList() {
+      const list = $("model-sheet-list");
+      if (!list) return;
+      const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
+      const activeBackend = activeConv?.backend || $("backend-select")?.value || "primary";
+      const activeModel = activeConv?.model || "auto";
+      const rLabel = formatReasoningLabel(state.reasoningLevel);
+
+      const entries = [];
+      // 1. Active primary connection / live model
+      const primaryName = state.liveModelName || (state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "") || state.connection?.label || "Primary Local Model";
+      entries.push({
+        key: "primary:auto",
+        name: primaryName.split("/").pop().replace(/\.gguf$/i, ""),
+        backend: "primary",
+        model: "auto",
+        brandHint: state.connection?.type || "strata",
+        badge: state.connection?.label || "Local",
+        active: activeBackend !== "gemini" && (!activeModel || activeModel === "auto"),
+      });
+
+      // 2. Any fetched models from the active provider
+      for (const mid of (state.availableModels || []).slice(0, 10)) {
+        if (!mid || mid === primaryName) continue;
+        entries.push({
+          key: `primary:${mid}`,
+          name: String(mid).split("/").pop().replace(/\.gguf$/i, ""),
+          backend: "primary",
+          model: mid,
+          brandHint: state.connection?.type || "",
+          badge: "",
+          active: activeBackend !== "gemini" && activeModel === mid,
+        });
+      }
+
+      // 3. Saved connection profiles
+      for (const prof of state.profiles || []) {
+        entries.push({
+          key: `profile:${prof.id}`,
+          name: prof.model && prof.model !== "auto" ? prof.model : prof.name,
+          backend: "profile",
+          profileId: prof.id,
+          brandHint: prof.type || "",
+          badge: prof.name,
+          active: false,
+        });
+      }
+
+      // 4. Gemini Cloud fallback
+      if (state.geminiConfigured) {
+        entries.push({
+          key: "gemini:cloud",
+          name: "Gemini Cloud",
+          backend: "gemini",
+          model: "auto",
+          brandHint: "gemini",
+          badge: "Cloud",
+          active: activeBackend === "gemini",
+        });
+      }
+
+      list.innerHTML = "";
+      for (const item of entries) {
+        const brand = resolveModelBrand(item.name, item.brandHint);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `ms-row${item.active ? " active" : ""}`;
+        btn.innerHTML = `
+          <span class="ms-row-left">
+            <img class="model-brand-ic" src="${escapeHtml(brand.icon)}" alt="" />
+            <span class="ms-row-name truncate">${escapeHtml(item.name)}</span>
+            <span class="ms-row-sub">${escapeHtml(rLabel)}</span>
+            ${item.badge ? `<span class="ms-row-pill">${escapeHtml(item.badge)}</span>` : ""}
+          </span>
+          <span>${item.active ? "✓" : "›"}</span>
+        `;
+        btn.addEventListener("click", async () => {
+          try {
+            if (item.backend === "profile" && item.profileId) {
+              await api(`/api/settings/profiles/${encodeURIComponent(item.profileId)}/activate`, { method: "POST" });
+              await loadConfig();
+              await refreshStatus();
+              showToast(`Switched profile: ${item.badge || item.name}`);
+            } else {
+              const sel = $("backend-select");
+              if (sel) sel.value = item.backend === "gemini" ? "gemini" : "primary";
+              if (state.activeConvId) {
+                const res = await api(`/api/conversations/${state.activeConvId}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ backend: item.backend === "gemini" ? "gemini" : "primary", model: item.model || "auto" }),
+                });
+                const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+                if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
+              }
+              showToast(`Model set to ${item.name}`);
+            }
+            syncComposerModelChip();
+            $("model-sheet-modal")?.classList.add("hidden");
+          } catch (e) { showToast(e.message); }
+        });
+        list.appendChild(btn);
+      }
+    }
+
+    async function setReasoningLevel(level) {
+      const clean = ["low", "medium", "high"].includes(level) ? level : "medium";
+      state.reasoningLevel = clean;
+      syncComposerModelChip();
+      renderModelSheetList();
+      if (state.activeConvId) {
+        try {
+          const res = await api(`/api/conversations/${state.activeConvId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ reasoning_level: clean }),
+          });
+          const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+          if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
+        } catch (e) { showToast(e.message); }
+      }
+    }
+
+    $("btn-model-picker")?.addEventListener("click", () => {
+      syncComposerModelChip();
+      renderModelSheetList();
+      showModelSheetView("model");
+      $("model-sheet-modal")?.classList.remove("hidden");
+      refreshLiveContext(true);
+    });
+    $("btn-close-model-sheet")?.addEventListener("click", () => $("model-sheet-modal")?.classList.add("hidden"));
+    $("model-sheet-modal")?.addEventListener("click", (ev) => {
+      if (ev.target === $("model-sheet-modal")) $("model-sheet-modal").classList.add("hidden");
+    });
+    $("btn-open-usage-view")?.addEventListener("click", () => {
+      syncComposerModelChip();
+      showModelSheetView("usage");
+      refreshLiveContext(true);
+    });
+    $("btn-usage-back")?.addEventListener("click", () => showModelSheetView("model"));
+    $("btn-usage-compact")?.addEventListener("click", () => {
+      $("model-sheet-modal")?.classList.add("hidden");
+      sendPrompt("/compact");
+    });
+    document.querySelectorAll(".reasoning-opt").forEach((b) => {
+      b.addEventListener("click", () => setReasoningLevel(b.dataset.reasoning));
     });
 
     // Security & Settings Modal

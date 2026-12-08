@@ -89,3 +89,34 @@ def test_auto_resume_and_shared_skills_in_settings(page):
         del_btn.click()
         page.wait_for_timeout(250)
     page.click("#btn-close-security")
+
+
+def test_premium_model_picker_reasoning_and_usage_sheet(page):
+    """Exercise #btn-model-picker, reasoning toggle, #btn-open-usage-view, #btn-usage-back, #btn-usage-compact, #btn-close-model-sheet."""
+    # Ensure no .composer-meta clutter under the chat
+    assert page.locator(".composer-meta").count() == 0
+
+    page.click("#btn-model-picker")
+    page.wait_for_timeout(250)
+    assert not page.evaluate("document.getElementById('model-sheet-modal').classList.contains('hidden')")
+
+    # Switch reasoning level to High and back to Medium
+    page.click(".reasoning-opt[data-reasoning='high']")
+    page.wait_for_timeout(200)
+    assert page.evaluate("document.getElementById('composer-reasoning-label').textContent.trim()") == "High"
+    page.click(".reasoning-opt[data-reasoning='medium']")
+    page.wait_for_timeout(200)
+
+    # Open Usage view
+    page.click("#btn-open-usage-view")
+    page.wait_for_timeout(250)
+    assert not page.evaluate("document.getElementById('model-sheet-usage').classList.contains('hidden')")
+    assert page.locator("#btn-usage-compact").is_visible()
+
+    # Back to Model view and close
+    page.click("#btn-usage-back")
+    page.wait_for_timeout(200)
+    assert not page.evaluate("document.getElementById('model-sheet-main').classList.contains('hidden')")
+    page.click("#btn-close-model-sheet")
+    page.wait_for_timeout(200)
+    assert page.evaluate("document.getElementById('model-sheet-modal').classList.contains('hidden')")

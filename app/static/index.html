@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=63" />
+  <link rel="stylesheet" href="/static/styles.css?v=64" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -306,32 +306,30 @@
 
           <form id="composer" class="composer">
             <div id="attach-chips" class="attach-chips hidden"></div>
-            <div class="composer-box">
+            <div class="composer-box composer-card">
               <input id="file-upload-input" type="file" multiple class="hidden" />
-              <button id="btn-attach" type="button" class="icon-btn btn-flat" title="Attach file (or drag & drop)" aria-label="Attach file"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
-              <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates" aria-label="Prompt templates"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg></button>
               <textarea
                 id="prompt-input"
                 rows="1"
                 placeholder="Ask Antigravity anything… (or drop files, /status, !cmd)"
                 autocomplete="off"
               ></textarea>
-              <div class="composer-buttons">
-                <button id="btn-stop" type="button" class="btn btn-danger btn-sm hidden">■ Stop</button>
-                <button id="btn-send" type="submit" class="btn btn-primary btn-sm">Send ↑</button>
-              </div>
-            </div>
-            <div class="composer-meta">
-              <div class="meta-left">
-                <span id="active-workspace-pill" class="meta-pill">/workspace</span>
-                <div id="context-meter" class="ctx-meter" title="Context window usage">
-                  <div class="ctx-track">
-                    <div id="context-bar-fill" class="ctx-fill ctx-green" style="width: 0%"></div>
-                  </div>
-                  <span id="context-label" class="ctx-label">0 / 256k (0%)</span>
+              <div class="composer-toolbar">
+                <div class="composer-toolbar-left">
+                  <button id="btn-attach" type="button" class="icon-btn composer-plus-btn" title="Attach file (or drag & drop)" aria-label="Attach file"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+                  <button id="btn-model-picker" type="button" class="composer-model-btn" title="Choose model, reasoning level &amp; context usage" aria-label="Select model">
+                    <img id="composer-model-icon" class="model-brand-ic" src="/static/models/default.svg" alt="" />
+                    <span id="composer-model-name" class="composer-model-name truncate">Model</span>
+                    <span id="composer-reasoning-label" class="composer-reasoning-label">Medium</span>
+                    <svg class="agy-ic agy-ic-xs composer-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+                <div class="composer-toolbar-right">
+                  <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates" aria-label="Prompt templates"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg></button>
+                  <button id="btn-stop" type="button" class="btn btn-danger btn-sm hidden">■ Stop</button>
+                  <button id="btn-send" type="submit" class="composer-send-circle" title="Send message" aria-label="Send message"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></button>
                 </div>
               </div>
-              <span class="muted small desktop-only">Enter send · Shift+Enter newline · Ctrl+K palette</span>
             </div>
           </form>
         </section>
@@ -1023,6 +1021,100 @@
     </div>
   </div>
 
+  <!-- Premium Model Selector & Context Usage Bottom Sheet -->
+  <div id="model-sheet-modal" class="modal-overlay ms-overlay hidden" role="dialog" aria-modal="true" aria-label="Model and usage">
+    <div class="ms-sheet">
+      <div class="ms-grabber"></div>
+
+      <!-- View 1: Model & Reasoning Level -->
+      <div id="model-sheet-main">
+        <div class="ms-head">
+          <span class="ms-title">Model</span>
+          <button id="btn-close-model-sheet" type="button" class="icon-btn" title="Close" aria-label="Close">✕</button>
+        </div>
+
+        <div class="ms-reasoning-row">
+          <span class="ms-reasoning-caption">Reasoning level</span>
+          <div class="reasoning-seg" role="group" aria-label="Reasoning level">
+            <button type="button" class="reasoning-opt" data-reasoning="low">Low</button>
+            <button type="button" class="reasoning-opt active" data-reasoning="medium">Medium</button>
+            <button type="button" class="reasoning-opt" data-reasoning="high">High</button>
+          </div>
+        </div>
+
+        <div id="model-sheet-list" class="ms-list"></div>
+
+        <div class="ms-divider"></div>
+        <button id="btn-open-usage-view" type="button" class="ms-usage-trigger">
+          <span class="ms-usage-trigger-left">
+            <svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/><path d="M13.4 10.6 17 7"/><path d="M4.93 19.07a10 10 0 1 1 14.14 0"/></svg>
+            <span>View Usage</span>
+          </span>
+          <span class="ms-usage-trigger-right">
+            <span id="usage-mini-pct" class="muted small">100% left</span>
+            <svg class="usage-ring-svg usage-ring-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <circle class="usage-ring-bg" cx="12" cy="12" r="9"/>
+              <circle id="usage-mini-ring" class="usage-ring-fg ctx-ring-green" cx="12" cy="12" r="9" stroke-dasharray="56.55" stroke-dashoffset="0"/>
+            </svg>
+            <svg class="agy-ic agy-ic-xs muted" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </span>
+        </button>
+      </div>
+
+      <!-- View 2: Premium Context Usage Sheet -->
+      <div id="model-sheet-usage" class="hidden">
+        <div class="ms-head">
+          <button id="btn-usage-back" type="button" class="ms-back-btn">
+            <svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>Usage</span>
+          </button>
+          <button id="btn-usage-compact" type="button" class="btn btn-ghost btn-xs">Compact Context</button>
+        </div>
+
+        <div class="usage-hero">
+          <div class="usage-hero-ring">
+            <svg class="usage-ring-svg usage-ring-lg" viewBox="0 0 80 80" aria-hidden="true">
+              <circle class="usage-ring-bg" cx="40" cy="40" r="33"/>
+              <circle id="usage-hero-ring-fg" class="usage-ring-fg ctx-ring-green" cx="40" cy="40" r="33" stroke-dasharray="207.35" stroke-dashoffset="0"/>
+            </svg>
+            <div class="usage-hero-center">
+              <strong id="usage-hero-pct">100%</strong>
+              <span class="muted tiny">left</span>
+            </div>
+          </div>
+          <div class="usage-hero-meta">
+            <div class="usage-hero-model-row">
+              <img id="usage-model-icon" class="model-brand-ic" src="/static/models/default.svg" alt="" />
+              <strong id="usage-model-title" class="truncate">Active Model</strong>
+            </div>
+            <div id="context-meter" class="ctx-meter ctx-meter-premium" title="Context window usage">
+              <div class="ctx-track ctx-track-premium">
+                <div id="context-bar-fill" class="ctx-fill ctx-green" style="width: 0%"></div>
+              </div>
+              <span id="context-label" class="ctx-label">0 / 256k (0%)</span>
+            </div>
+            <div id="usage-kv-label" class="muted tiny">Live context occupancy</div>
+          </div>
+        </div>
+
+        <div class="usage-rows">
+          <div class="usage-row">
+            <div>
+              <div class="usage-row-title">Active Workspace</div>
+              <div id="active-workspace-pill" class="muted tiny mono">/workspace</div>
+            </div>
+          </div>
+          <div class="usage-row">
+            <div>
+              <div class="usage-row-title">Reasoning Effort</div>
+              <div id="usage-reasoning-val" class="muted tiny">Medium</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Floating Agent Pill (visible when side panel is maximized) -->
   <div id="floating-agent-pill" class="floating-pill hidden" role="region" aria-label="Floating agent status">
     <span id="pill-status-dot" class="pill-dot"></span>
@@ -1032,6 +1124,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=63" defer></script>
+  <script src="/static/app.js?v=64" defer></script>
 </body>
 </html>

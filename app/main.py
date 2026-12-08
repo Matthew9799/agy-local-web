@@ -252,7 +252,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.2.0", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.2.1", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -422,6 +422,7 @@ class CreateConversationRequest(BaseModel):
     allow_outside_reads: bool = True
     review_file_edits: bool = True
     mcp_servers: list[str] = Field(default_factory=list)
+    reasoning_level: str = "medium"
 
 
 class UpdateConversationRequest(BaseModel):
@@ -437,6 +438,7 @@ class UpdateConversationRequest(BaseModel):
     review_file_edits: bool | None = None
     pinned: bool | None = None
     mcp_servers: list[str] | None = None
+    reasoning_level: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -1620,6 +1622,7 @@ async def create_conversation(body: CreateConversationRequest, _: dict[str, Any]
         allow_outside_reads=body.allow_outside_reads,
         review_file_edits=body.review_file_edits,
         mcp_servers=body.mcp_servers,
+        reasoning_level=body.reasoning_level,
     )
     return {"conversation": conv}
 

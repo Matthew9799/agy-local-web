@@ -216,3 +216,51 @@ test("v4.2: Settings General loads Auto Resume toggle and Shared Skills CRUD", a
     ctx.cleanup();
   }
 });
+
+
+test("v4.2.1: Premium composer hides bottom meta bar, shows brand icon + reasoning level, and opens Model/Usage sheets", async () => {
+  let patchedReasoning = null;
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/status": () => okJson({ desktop_reachable: true, loaded: true, model: "Qwen3.5-27B", provider_type: "strata", provider_label: "Strata", gemini_configured: true }),
+      "PATCH /api/conversations/c1": (opts) => {
+        const body = JSON.parse(opts.body);
+        patchedReasoning = body.reasoning_level || patchedReasoning;
+        return okJson({ conversation: { id: "c1", title: "First Chat", workspace: "/workspace", backend: "primary", reasoning_level: patchedReasoning || "medium" } });
+      },
+    },
+  });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    // No .composer-meta row under the chat anymore
+    assert.equal(doc.querySelector(".composer-meta"), null);
+    // Brand icon resolves to Qwen SVG
+    assert.match(doc.getElementById("composer-model-icon").getAttribute("src"), /\/static\/models\/qwen\.svg$/);
+    assert.match(doc.getElementById("composer-model-name").textContent, /Qwen3\.5-27B/);
+
+    // Open model sheet and switch reasoning level to High
+    doc.getElementById("btn-model-picker").click();
+    await ctx.flush(6);
+    assert.ok(!doc.getElementById("model-sheet-modal").classList.contains("hidden"));
+    doc.querySelector('.reasoning-opt[data-reasoning="high"]').click();
+    await ctx.flush(8);
+    assert.equal(patchedReasoning, "high");
+    assert.equal(doc.getElementById("composer-reasoning-label").textContent, "High");
+
+    // Navigate to Usage sheet & back
+    doc.getElementById("btn-open-usage-view").click();
+    await ctx.flush(4);
+    assert.ok(!doc.getElementById("model-sheet-usage").classList.contains("hidden"));
+    assert.ok(doc.getElementById("model-sheet-main").classList.contains("hidden"));
+
+    doc.getElementById("btn-usage-back").click();
+    await ctx.flush(4);
+    assert.ok(!doc.getElementById("model-sheet-main").classList.contains("hidden"));
+    doc.getElementById("btn-close-model-sheet").click();
+    assert.ok(doc.getElementById("model-sheet-modal").classList.contains("hidden"));
+  } finally {
+    ctx.cleanup();
+  }
+});

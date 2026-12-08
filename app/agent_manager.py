@@ -1418,6 +1418,14 @@ class AgentManager:
         except Exception:
             pass
 
+        r_level = str(conv.get("reasoning_level") or "medium").lower()
+        if r_level == "low":
+            r_clause = "<reasoning_effort>low: Be direct, concise, and fast; minimize intermediate reasoning and avoid unnecessary detours.</reasoning_effort>"
+            base_instr = f"{base_instr}\n\n{r_clause}" if base_instr.strip() else r_clause
+        elif r_level == "high":
+            r_clause = "<reasoning_effort>high: Think deeply and thoroughly before acting; verify edge cases, assumptions, and outputs carefully.</reasoning_effort>"
+            base_instr = f"{base_instr}\n\n{r_clause}" if base_instr.strip() else r_clause
+
         # Approved prompt edits (2026-12-07, signed off by Matt): A epistemic
         # hygiene, B context discipline, C plan-checklist complexity gate,
         # D memory-first policy, E subagent capability-probe fallback,
