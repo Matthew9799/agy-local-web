@@ -817,6 +817,50 @@ async def test_initial_sidebar_summary_generates_concise_title_on_init(monkeypat
     assert fin[0]["status"] == "cancelled"
 
 
+@pytest.mark.asyncio
+async def test_context_usage_rejects_cumulative_overflow_and_cross_chat_bleed(monkeypatch):
+    """Verify context_usage rejects bogus cumulative readings (> context_native) and never bleeds into empty chats."""
+    mgr = agent_manager.AgentManager()
+    c_heavy = db.create_conversation(title="Heavy Chat")
+    db.add_message(c_heavy["id"], role="user", content="Audit everything", status="done")
+    db.add_message(
+        c_heavy["id"],
+        role="assistant",
+        content="Done auditing." * 200,
+        status="done",
+        usage={"prompt_tokens": 5887179, "completion_tokens": 27000, "context_native": 262144},
+    )
+    c_empty = db.create_conversation(title="Empty Chat")
+    db.add_message(c_empty["id"], role="user", content="Hi", status="done")
+    db.add_message(c_empty["id"], role="assistant", content="", status="cancelled")
+
+    monkeypatch.setattr(agent_manager, "load_config", lambda: {
+        "provider": {"type": "strata", "base_url": "http://127.0.0.1:9999/v1", "api_key": "", "model": "qwen"},
+        "desktop": {"host": "127.0.0.1", "port": 9999},
+        "strata": {"api_key": "", "fallback_model": "qwen"},
+    })
+    monkeypatch.setattr(
+        strata,
+        "get_live_context",
+        lambda cfg: asyncio.sleep(0, result={"context_native": 262144, "context_used": 0}),
+    )
+    monkeypatch.setattr(
+        agent_manager,
+        "_read_last_usage",
+        lambda: (100, {"conversation_id": c_heavy["id"], "prompt_tokens": 5887179}),
+    )
+
+    # Empty/cancelled chat must NOT inherit Heavy Chat's usage
+    u_empty = await mgr.context_usage(c_empty["id"])
+    assert u_empty["prompt_tokens"] == 0
+
+    # Heavy chat must reject 5,887,179 (> 262,144) and fall back to a bounded estimate
+    u_heavy = await mgr.context_usage(c_heavy["id"])
+    assert 0 < u_heavy["prompt_tokens"] <= 262144
+    assert u_heavy["source"] == "estimate"
+
+
+
 
 
 

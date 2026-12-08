@@ -2224,58 +2224,84 @@ class AgentManager:
         }
         cfg = load_config()
         is_strata = providers.get_provider_upstream(cfg)["type"] == "strata"
+        try:
+            msgs = db.get_messages(conversation_id)
+        except Exception:
+            msgs = []
+        has_completed_reply = any(
+            m.get("role") == "assistant" and m.get("status") == "done" and (m.get("content") or m.get("tools"))
+            for m in msgs
+        )
 
         if is_strata:
             try:
                 live = await strata.get_live_context(cfg)
                 out["context_native"] = live.get("context_native")
-                if live.get("context_used"):
-                    out["prompt_tokens"] = int(live["context_used"])
+                ctx_cap_live = int(out["context_native"] or 262144)
+                live_used = int(live.get("context_used") or 0)
+                # Only attribute Strata's global slot to this conversation if it is running
+                # or actually has completed turns (prevents bleeding into empty/fresh chats).
+                if 0 < live_used <= ctx_cap_live and (out["running"] or has_completed_reply or conversation_id in self._sessions):
+                    out["prompt_tokens"] = live_used
                     out["cache_n"] = int(live.get("cache_n") or 0)
                     out["completion_tokens"] = int(live.get("completion_tokens") or 0)
                     out["source"] = "engine"
             except Exception:
                 pass
 
+        if not out["context_native"]:
+            out["context_native"] = 262144
+        ctx_cap = int(out["context_native"] or 262144)
+
         if not out["prompt_tokens"]:
             sz, last_u = _read_last_usage()
             if isinstance(last_u, dict) and last_u.get("prompt_tokens"):
-                out["prompt_tokens"] = int(last_u["prompt_tokens"])
-                out["completion_tokens"] = int(last_u.get("completion_tokens") or 0)
-                out["cache_n"] = int(last_u.get("cache_n") or 0)
-                out["source"] = "usage_log"
-        if not out["context_native"]:
-            out["context_native"] = 262144
+                u_cid = last_u.get("conversation_id")
+                u_pt = int(last_u["prompt_tokens"])
+                # Guard against cross-conversation bleed and cumulative multi-step sums (> ctx_cap)
+                if (not u_cid or u_cid == conversation_id) and 0 < u_pt <= ctx_cap:
+                    out["prompt_tokens"] = u_pt
+                    out["completion_tokens"] = int(last_u.get("completion_tokens") or 0)
+                    out["cache_n"] = int(last_u.get("cache_n") or 0)
+                    out["source"] = "usage_log"
 
         if not out["prompt_tokens"]:
-            # SDK cumulative usage: last resort (session-wide sums, not window occupancy).
+            # SDK cumulative usage: last resort (session-wide sums, never allow > ctx_cap).
             sess = self._sessions.get(conversation_id)
             try:
                 if sess is not None and sess.agent.is_started:
                     conv = sess.agent.conversation
                     usage = getattr(conv, "total_usage", None)
                     if usage is not None:
-                        out["prompt_tokens"] = int(getattr(usage, "prompt_token_count", 0) or 0)
-                        out["completion_tokens"] = int(getattr(usage, "candidates_token_count", 0) or 0)
-                        out["cache_n"] = int(getattr(usage, "cached_content_token_count", 0) or 0)
-                        out["source"] = "sdk"
+                        sdk_pt = int(getattr(usage, "prompt_token_count", 0) or 0)
+                        if 0 < sdk_pt <= ctx_cap:
+                            out["prompt_tokens"] = sdk_pt
+                            out["completion_tokens"] = int(getattr(usage, "candidates_token_count", 0) or 0)
+                            out["cache_n"] = int(getattr(usage, "cached_content_token_count", 0) or 0)
+                            out["source"] = "sdk"
             except Exception:
                 pass
-        if not out["prompt_tokens"]:
-            # Fall back to the persisted last assistant message usage
+        if not out["prompt_tokens"] and msgs:
+            # Fall back to the persisted last assistant message usage (rejecting cumulative sums > ctx_cap)
             try:
-                msgs = db.get_messages(conversation_id)
                 for m in reversed(msgs):
                     u = m.get("usage") or {}
-                    if u.get("prompt_tokens"):
-                        out["prompt_tokens"] = int(u["prompt_tokens"])
+                    m_cap = int(u.get("context_native") or ctx_cap)
+                    m_pt = int(u.get("prompt_tokens") or 0)
+                    if 0 < m_pt <= m_cap:
+                        out["prompt_tokens"] = m_pt
                         out["completion_tokens"] = int(u.get("completion_tokens") or 0)
                         out["cache_n"] = int(u.get("cache_n") or 0)
-                        out["context_native"] = u.get("context_native") or out["context_native"]
+                        out["context_native"] = m_cap
                         out["source"] = "message"
                         break
             except Exception:
                 pass
+        if not out["prompt_tokens"] and has_completed_reply:
+            # All stored readings were cumulative (> ctx_cap); estimate current window occupancy from history
+            total_chars = sum(len(str(m.get("content") or "")) + len(str(m.get("thoughts") or "")) for m in msgs)
+            out["prompt_tokens"] = min(ctx_cap, max(400, total_chars // 4))
+            out["source"] = "estimate"
         return out
 
     async def subscribe_turn(self, conversation_id: str, gen: int | None = None) -> AsyncIterator[str]:
@@ -2850,17 +2876,38 @@ class AgentManager:
                             outn = int(getattr(meta, "candidates_token_count", 0) or 0)
                             thn = int(getattr(meta, "thoughts_token_count", 0) or 0)
                             if pn > 0 or outn > 0:
+                                # On multi-step tool turns, SDK `prompt_token_count` is the cumulative sum
+                                # across every tool-call request (e.g. 5.8M tokens across 60 steps), NOT
+                                # single-window context occupancy. Prefer Strata's live slot reading or a
+                                # bounded estimate whenever `pn` exceeds `ctx_native` or tools ran.
+                                ctx_cap_turn = int(ctx_native or 262144)
+                                eff_pn = pn
+                                eff_cn = cn
+                                if eff_pn > ctx_cap_turn or (len(tools) > 1 and eff_pn > int(ctx_cap_turn * 0.8)):
+                                    try:
+                                        if active_provider == "strata":
+                                            live_c = await strata.get_live_context(cfg)
+                                            lv = int(live_c.get("context_used") or 0)
+                                            if 0 < lv <= ctx_cap_turn:
+                                                eff_pn = lv
+                                                eff_cn = min(eff_pn, int(live_c.get("cache_n") or 0))
+                                    except Exception:
+                                        pass
+                                if eff_pn > ctx_cap_turn:
+                                    # Still cumulative — approximate per-step window size cleanly
+                                    eff_pn = min(ctx_cap_turn, max(400, eff_pn // max(1, len(tools) + 1)))
+                                    eff_cn = min(eff_pn, eff_cn)
                                 turn_secs = max(0.05, time.monotonic() - turn_t0)
                                 gen_secs = max(0.05, turn_secs - prefill_secs)
                                 row = {
                                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                     "source": "app",
                                     "conversation_id": cid,
-                                    "est_prompt": pn,
-                                    "prompt_tokens": pn,
+                                    "est_prompt": eff_pn,
+                                    "prompt_tokens": eff_pn,
                                     "completion_tokens": outn + thn,
-                                    "cache_n": cn,
-                                    "prompt_n": max(1, pn - cn),
+                                    "cache_n": eff_cn,
+                                    "prompt_n": max(1, eff_pn - eff_cn),
                                     "prompt_ms": round(prefill_ms, 1),
                                     "predicted_n": outn,
                                     "predicted_per_second": round((outn / gen_secs), 1) if outn else None,
@@ -2872,9 +2919,9 @@ class AgentManager:
                                 if sz_after > usage_cursor["size"]:
                                     usage_cursor["size"] = sz_after
                                     usage_cursor["latest"] = {
-                                        "prompt_tokens": pn,
+                                        "prompt_tokens": eff_pn,
                                         "completion_tokens": outn + thn,
-                                        "cache_n": cn,
+                                        "cache_n": eff_cn,
                                         "predicted_per_second": row["predicted_per_second"],
                                         "secs": row["secs"],
                                         "context_native": ctx_native,
