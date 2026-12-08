@@ -1346,6 +1346,10 @@
         conversations: state.conversations.slice(0, 30),
         activeConvId: state.activeConvId,
         messages: state.messages.slice(-20),
+        mcpCatalog: state.mcpCatalog || [],
+        personas: state.personas || [],
+        workspaces: state.workspaces || [],
+        connection: state.connection || null,
       };
       localStorage.setItem("agy_boot_cache_v1", JSON.stringify(snap));
     } catch {}
@@ -1357,6 +1361,22 @@
       if (!raw) return false;
       const snap = JSON.parse(raw);
       if (!snap || !snap.conversations?.length || Date.now() - (snap.ts || 0) > 86400000) return false;
+      if (Array.isArray(snap.mcpCatalog) && snap.mcpCatalog.length) {
+        state.mcpCatalog = snap.mcpCatalog;
+        renderMcpList();
+      }
+      if (Array.isArray(snap.personas) && snap.personas.length) {
+        state.personas = snap.personas;
+        populatePersonas();
+      }
+      if (Array.isArray(snap.workspaces) && snap.workspaces.length) {
+        state.workspaces = snap.workspaces;
+        populateWorkspaces();
+      }
+      if (snap.connection) {
+        state.connection = snap.connection;
+        applyProviderChrome(snap.connection.type, snap.connection.label);
+      }
       state.conversations = snap.conversations;
       const desiredCid = getInitialConvId();
       if (!desiredCid || desiredCid === snap.activeConvId) {
@@ -3677,11 +3697,11 @@
       $("messages").appendChild(asstRow);
       scrollToBottom(false);
     } else {
-      asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
+      asstMsg.status = "streaming";
       if (!asstRow || !asstRow.isConnected) {
         asstRow = $("messages").lastElementChild;
       }
-      if (asstRow && asstRow.isConnected) {
+      if (asstRow && asstRow.isConnected && !asstMsg.content && !asstMsg.thoughts && !(asstMsg.tools && asstMsg.tools.length)) {
         const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
         asstRow.replaceWith(freshRow);
         asstRow = freshRow;
@@ -3700,12 +3720,13 @@
           $("stream-banner-text").textContent = `Reconnecting to live turn (${attempt}/2)…`;
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
-          asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = [];
-          const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
-          if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
         }
         const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
         if (res.ok && res.body) {
+          // Reset right before replaying authoritative stream frames so there is no blank flicker
+          asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
+          const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
+          if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
           term = await consumeSseResponse(res, cid, asstMsg, null, asstRow);
         }
       }
@@ -6881,7 +6902,10 @@
         if (_sessionEpoch === myEpoch && d && d.running && !state.streaming) reconnectLiveTurn(state.activeConvId);
       }).catch(() => {});
     }, 6000);
-    window.addEventListener("beforeunload", teardownApp, { once: true });
+    window.addEventListener("beforeunload", () => {
+      try { saveBootCache(); } catch {}
+      teardownApp();
+    }, { once: true });
   }
 
   async function init() {

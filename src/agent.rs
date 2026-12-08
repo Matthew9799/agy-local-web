@@ -154,11 +154,61 @@ impl LiveTurn {
         if let Some(obj) = data.as_object_mut() {
             obj.entry("gen").or_insert_with(|| json!(self.gen));
         }
-        self.history.push((event.to_string(), data.clone()));
-        if self.history.len() > 250 {
-            self.history.drain(..self.history.len() - 250);
+        // Coalesce consecutive delta frames so long generations never evict
+        // earlier text, thoughts, start, title, or tool_call history.
+        let mut coalesced = false;
+        if matches!(event, "text" | "thought") {
+            if let Some((last_ev, last_val)) = self.history.last_mut() {
+                if last_ev == event {
+                    if let (Some(prev_d), Some(new_d)) = (
+                        last_val.get("delta").and_then(|v| v.as_str()).map(str::to_string),
+                        data.get("delta").and_then(|v| v.as_str()),
+                    ) {
+                        if let Some(o) = last_val.as_object_mut() {
+                            o.insert("delta".to_string(), json!(format!("{prev_d}{new_d}")));
+                            coalesced = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !coalesced {
+            self.history.push((event.to_string(), data.clone()));
+            if self.history.len() > 2000 {
+                self.history.drain(..self.history.len() - 2000);
+            }
         }
         let _ = self.tx.send((event.to_string(), data));
+    }
+
+    pub fn build_live_segments(&self) -> Vec<Value> {
+        let mut segments = Vec::new();
+        if !self.thinking.is_empty() {
+            segments.push(json!({"type": "thinking", "text": self.thinking}));
+        }
+        for t in &self.tools {
+            if let Some(tid) = t.get("id").and_then(|v| v.as_str()) {
+                segments.push(json!({"type": "tool", "tool_id": tid}));
+            }
+        }
+        if !self.steps.is_empty() {
+            segments.push(json!({"type": "steps", "steps": self.steps}));
+        }
+        if !self.file_changes.is_empty() {
+            let ta: i64 = self.file_changes.iter().filter_map(|f| f["added"].as_i64()).sum();
+            let tr: i64 = self.file_changes.iter().filter_map(|f| f["removed"].as_i64()).sum();
+            segments.push(json!({
+                "type": "file_changes",
+                "files": self.file_changes,
+                "total_added": ta,
+                "total_removed": tr,
+                "prompt": truncate_chars(&self.prompt, 140),
+            }));
+        }
+        if !self.content.is_empty() {
+            segments.push(json!({"type": "text", "text": self.content}));
+        }
+        segments
     }
 
     pub fn snapshot(&self, pending: Vec<Value>) -> Value {
@@ -251,8 +301,27 @@ impl AgentManager {
         false
     }
 
+    pub fn get_turn_gen(&self, cid: &str) -> u64 {
+        self.turn_gens.lock().unwrap().get(cid).copied().unwrap_or(0)
+    }
+
     pub fn get_live_turn(&self, cid: &str) -> Option<Arc<Mutex<LiveTurn>>> {
         self.turns.lock().unwrap().get(cid).cloned()
+    }
+
+    pub fn live_turn_msg_overlay(&self, cid: &str) -> Option<(String, String, String, Vec<Value>, Vec<Value>)> {
+        let t = self.get_live_turn(cid)?;
+        let g = t.lock().unwrap();
+        if g.done {
+            return None;
+        }
+        Some((
+            g.assistant_msg_id.clone(),
+            g.content.clone(),
+            g.thinking.clone(),
+            g.tools.clone(),
+            g.build_live_segments(),
+        ))
     }
 
     pub fn get_queue(&self, cid: &str) -> Vec<String> {
@@ -948,6 +1017,23 @@ impl AgentManager {
                     if g.interrupt_for_queue && !g.interrupted_for_queue {
                         g.interrupted_for_queue = true;
                         g.cancel_notify.notify_waiters();
+                    }
+                    let mid = g.assistant_msg_id.clone();
+                    let snap_c = g.content.clone();
+                    let snap_t = g.thinking.clone();
+                    let snap_tools = g.tools.clone();
+                    let snap_segs = g.build_live_segments();
+                    drop(g);
+                    if !mid.is_empty() {
+                        let _ = self.db.update_message(
+                            &mid,
+                            Some(&snap_c),
+                            Some(&snap_t),
+                            Some(&json!(snap_tools)),
+                            None,
+                            Some(&json!(snap_segs)),
+                            Some("streaming"),
+                        );
                     }
                 }
 

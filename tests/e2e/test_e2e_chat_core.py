@@ -318,3 +318,38 @@ def test_diff_review_modal_toggle_and_close(page):
     page.click("#btn-close-diff-review")
     assert page.evaluate("document.getElementById('diff-review-modal').classList.contains('hidden')")
 
+
+def test_initial_load_mcp_badge_and_reload_during_stream(page, client):
+    """Initial page load shows enabled MCP servers on the sidebar badge immediately,
+    and reloading mid-stream keeps the in-progress assistant message visible while it finishes."""
+    from tests.e2e.mock_model import MockAgent, Text, slow_stream
+
+    # Add an enabled MCP server via API and reload cleanly to test first-load /api/config hydration
+    r_mcp = client.post(
+        "/api/mcp/servers",
+        json={"id": "e2e_mcp_demo", "name": "E2E Demo MCP", "transport": "stdio", "command": "echo", "enabled": True},
+    )
+    assert r_mcp.status_code == 200
+    page.reload(wait_until="networkidle")
+    page.wait_for_function(
+        "() => (document.getElementById('mcp-enabled-badge')?.textContent || '').includes('enabled') && !document.getElementById('mcp-enabled-badge')?.textContent.startsWith('0 ')",
+        timeout=8000,
+    )
+
+    # Start a slow stream so we can reload mid-generation and confirm partial output + continuation survive reload
+    MockAgent.instances[-1].set_script(
+        lambda p, i: slow_stream([Text("chunkA "), Text("chunkB "), Text("chunkC "), Text("chunkD ")], 0.4)
+    )
+    page.click("#btn-new-chat")
+    page.wait_for_timeout(200)
+    page.fill("#prompt-input", "reload mid stream test")
+    page.click("#btn-send")
+    _wait_messages_contain(page, "chunkA", 8000)
+
+    # Refresh mid-turn while chunks are still streaming
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector("#app-view:not(.hidden)", timeout=10000)
+    _wait_messages_contain(page, "chunkA", 8000)
+    _wait_messages_contain(page, "chunkD", 15000)
+    client.delete("/api/mcp/servers/e2e_mcp_demo")
+

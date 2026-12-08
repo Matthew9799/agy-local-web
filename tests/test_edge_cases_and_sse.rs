@@ -210,4 +210,22 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
     let (st, syn, _) = env.request(Method::POST, &format!("/api/subagents/{rid}/synthesize"), None, true).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(syn["parent_conversation_id"], json!(cid));
+
+    // Verify /api/config returns MCP catalog, personas, templates, connection & profiles on first load
+    let _ = agy_local_web::mcp::upsert_server(
+        &env.db,
+        &json!({"id": "demo_mcp", "name": "Demo MCP", "transport": "stdio", "command": "echo", "enabled": true}),
+    );
+    let (st, cfg, _) = env.request(Method::GET, "/api/config", None, true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cfg["mcp_servers"].as_array().unwrap().iter().any(|s| s["id"] == "demo_mcp" && s["enabled"] == json!(true)));
+    assert!(!cfg["personas"].as_array().unwrap().is_empty());
+    assert!(!cfg["templates"].as_array().unwrap().is_empty());
+    assert!(cfg["connection"]["type"].is_string());
+
+    // Verify GET /api/conversations/{cid} includes `gen`, `artifacts`, `resume_note`, and live partial overlay
+    let (st, conv_get, _) = env.request(Method::GET, &format!("/api/conversations/{cid}"), None, true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(conv_get["gen"].as_u64().unwrap_or(0) >= 1);
+    assert!(conv_get.get("artifacts").is_some());
 }

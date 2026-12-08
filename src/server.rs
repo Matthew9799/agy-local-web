@@ -846,6 +846,41 @@ async fn strata_unload_handler(
     Ok(Json(res))
 }
 
+fn redact_extra_headers(hdrs: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = hdrs.as_object() {
+        for (k, v) in obj {
+            let low = k.to_ascii_lowercase();
+            let sensitive = ["auth", "key", "token", "secret", "cookie", "pass"]
+                .iter()
+                .any(|p| low.contains(p));
+            out.insert(k.clone(), json!(if sensitive { "***".to_string() } else { v.as_str().unwrap_or("").to_string() }));
+        }
+    }
+    Value::Object(out)
+}
+
+fn build_connection_view(cfg: &Value) -> Value {
+    let up = get_provider_upstream(cfg);
+    json!({
+        "type": up["type"],
+        "label": up["label"],
+        "base_url": up["base_url"],
+        "has_api_key": !up["api_key"].as_str().unwrap_or("").is_empty(),
+        "model": up["model"],
+        "extra_headers": redact_extra_headers(&up["extra_headers"]),
+        "compaction_token_threshold": cfg["agent"]["compaction_token_threshold"].as_i64().unwrap_or(96000),
+        "strata_host": cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+        "strata_port": cfg["desktop"]["port"].as_u64().unwrap_or(1234),
+        "strata_mac": cfg["desktop"]["mac"].as_str().unwrap_or(""),
+        "wol_enabled": cfg["desktop"]["wol_enabled"].as_bool().unwrap_or(false),
+        "wol_broadcasts": cfg["desktop"]["wol_broadcasts"],
+        "proxy_mode": cfg["proxy"]["mode"].as_str().unwrap_or("direct"),
+        "lms2_proxy_url": cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or(""),
+        "lms_proxy_url": cfg["proxy"]["lms_proxy_url"].as_str().unwrap_or(""),
+    })
+}
+
 async fn get_connection_handler(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -853,7 +888,7 @@ async fn get_connection_handler(
     require_auth(&st.db, &headers)?;
     let cfg = load_config(&st.db);
     Ok(Json(json!({
-        "connection": cfg["provider"],
+        "connection": build_connection_view(&cfg),
         "presets": provider_presets(),
         "saved": st.db.get_setting("llm_connection"),
         "gemini_api_key_set": !get_gemini_api_key(&st.db).is_empty(),
@@ -896,7 +931,7 @@ async fn put_connection_handler(
     .await;
     Ok(Json(json!({
         "ok": true,
-        "connection": cfg["provider"],
+        "connection": build_connection_view(&cfg),
         "models": models,
     })))
 }
@@ -993,7 +1028,7 @@ async fn activate_profile_handler(
     let _ = st.db.set_setting("llm_connection", &conn);
     invalidate_config_cache();
     let cfg = load_config(&st.db);
-    Ok(Json(json!({"ok": true, "connection": cfg["provider"]})))
+    Ok(Json(json!({"ok": true, "connection": build_connection_view(&cfg)})))
 }
 
 async fn delete_profile_handler(
@@ -1021,15 +1056,74 @@ async fn get_config_handler(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
-    let cfg = load_config(&st.db);
+    let mut cfg = load_config(&st.db);
+    let conn_view = build_connection_view(&cfg);
+    if let Some(s) = cfg.get_mut("strata").and_then(|v| v.as_object_mut()) {
+        if s.get("api_key").and_then(|v| v.as_str()).map(|x| !x.is_empty()).unwrap_or(false) {
+            s.insert("api_key".to_string(), json!("***REDACTED***"));
+        }
+    }
+    if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+        if p.get("api_key").and_then(|v| v.as_str()).map(|x| !x.is_empty()).unwrap_or(false) {
+            p.insert("api_key".to_string(), json!("***REDACTED***"));
+        }
+    }
+    let mut workspaces: Vec<String> = get_default_workspaces()
+        .into_iter()
+        .filter(|w| std::path::Path::new(w).exists())
+        .collect();
+    if workspaces.is_empty() {
+        workspaces.push(get_default_workspace());
+    }
+    let profiles_raw = st
+        .db
+        .get_setting("llm_profiles")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let profiles: Vec<Value> = profiles_raw
+        .into_iter()
+        .map(|mut p| {
+            let has_key = !p["api_key"].as_str().unwrap_or("").is_empty()
+                || !p["connection"]["api_key"].as_str().unwrap_or("").is_empty();
+            if let Some(o) = p.as_object_mut() {
+                if o.contains_key("api_key") {
+                    o.insert("api_key".to_string(), json!(""));
+                }
+                o.insert("has_api_key".to_string(), json!(has_key));
+            }
+            p
+        })
+        .collect();
+    let has_saved_conn = st
+        .db
+        .get_setting("llm_connection")
+        .and_then(|v| v.as_object().map(|o| !o.is_empty()))
+        .unwrap_or(false);
+    let has_env_conn = ["LLM_BASE_URL", "AGY_LOCAL_CONFIG", "STRATA_HOST", "GEMINI_API_KEY"]
+        .iter()
+        .any(|k| !std::env::var(k).unwrap_or_default().is_empty());
     let presets = provider_presets();
     let strata_url = strata_base_url(&cfg);
     let proxy_info = resolve_proxy_url(&cfg, None).await.ok();
+    let idle_unload = st
+        .db
+        .get_setting("idle_unload_minutes")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(30);
     Ok(Json(json!({
         "config": cfg,
+        "connection": conn_view,
+        "profiles": profiles,
+        "needs_setup": !(has_saved_conn || has_env_conn),
         "presets": presets,
-        "workspaces": get_default_workspaces(),
+        "workspaces": workspaces,
         "default_workspace": get_default_workspace(),
+        "host_exec": crate::config::host_exec_available(),
+        "mcp_servers": list_servers(&st.db),
+        "personas": st.db.list_personas(),
+        "templates": st.db.list_templates(),
+        "idle_unload_minutes": idle_unload,
+        "gemini_configured": !get_gemini_api_key(&st.db).is_empty(),
         "strata_url": strata_url,
         "proxy": proxy_info,
     })))
@@ -1174,7 +1268,7 @@ async fn patch_mcp_handler(
     require_auth(&st.db, &headers)?;
     if let Some(enabled) = body["enabled"].as_bool() {
         if let Some(srv) = set_server_enabled(&st.db, &sid, enabled) {
-            return Ok(Json(json!({"ok": true, "server": srv})));
+            return Ok(Json(json!({"ok": true, "server": srv, "servers": list_servers(&st.db)})));
         }
     }
     let mut servers = list_servers(&st.db);
@@ -1187,8 +1281,8 @@ async fn patch_mcp_handler(
         }
     }
     let updated = servers[pos].clone();
-    save_servers(&st.db, &servers);
-    Ok(Json(json!({"ok": true, "server": updated})))
+    let saved = save_servers(&st.db, &servers);
+    Ok(Json(json!({"ok": true, "server": updated, "servers": saved})))
 }
 
 async fn delete_mcp_handler(
@@ -1200,7 +1294,7 @@ async fn delete_mcp_handler(
     if !delete_server(&st.db, &sid) {
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
     }
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({"ok": true, "servers": list_servers(&st.db)})))
 }
 
 async fn import_mcp_handler(
@@ -1223,8 +1317,9 @@ async fn set_mcp_scan_dirs_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
-    let dirs: Vec<String> = body["scan_dirs"]
+    let dirs: Vec<String> = body["dirs"]
         .as_array()
+        .or_else(|| body["scan_dirs"].as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     let updated = set_scan_dirs(&st.db, &dirs);
@@ -1634,11 +1729,42 @@ async fn get_conv_handler(
     let Some(conv) = st.db.get_conversation(&cid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
-    let page = st.db.get_messages_page(
+    let mut page = st.db.get_messages_page(
         &cid,
         q.limit.unwrap_or(100),
         q.before_id.as_deref(),
     );
+    // Overlay live in-progress turn text/thoughts/tools onto the streaming message so
+    // page reloads immediately display the partial response before SSE replay settles.
+    if let Some((amid, live_c, live_t, live_tools, live_segs)) = st.manager.live_turn_msg_overlay(&cid) {
+        if let Some(msgs) = page.get_mut("messages").and_then(|v| v.as_array_mut()) {
+            let target = msgs.iter_mut().rev().find(|m| {
+                (!amid.is_empty() && m["id"].as_str() == Some(&amid))
+                    || m["status"].as_str() == Some("streaming")
+            });
+            if let Some(m) = target {
+                if let Some(o) = m.as_object_mut() {
+                    o.insert("content".to_string(), json!(live_c));
+                    o.insert("thoughts".to_string(), json!(live_t));
+                    o.insert("tools".to_string(), json!(live_tools));
+                    o.insert("segments".to_string(), json!(live_segs));
+                    o.insert("status".to_string(), json!("streaming"));
+                }
+            } else {
+                msgs.push(json!({
+                    "id": if amid.is_empty() { "a-live" } else { &amid },
+                    "conversation_id": cid,
+                    "role": "assistant",
+                    "content": live_c,
+                    "thoughts": live_t,
+                    "tools": live_tools,
+                    "segments": live_segs,
+                    "usage": {},
+                    "status": "streaming",
+                }));
+            }
+        }
+    }
     Ok(Json(json!({
         "conversation": conv,
         "messages": page["messages"],
@@ -1646,8 +1772,11 @@ async fn get_conv_handler(
         "total_messages": page["total_messages"],
         "oldest_id": page["oldest_id"],
         "running": st.manager.is_running(&cid),
+        "gen": st.manager.get_turn_gen(&cid),
         "queue": st.manager.get_queue(&cid),
+        "artifacts": st.db.list_artifacts(Some(&cid)),
         "pending_approvals": st.manager.list_pending_approvals(&cid),
+        "resume_note": st.db.agent_note_get(&cid),
     })))
 }
 
@@ -1815,7 +1944,7 @@ fn build_turn_sse_response(
     };
 
     if let Some(qg) = req_gen {
-        if qg != turn_gen {
+        if qg > 0 && qg != turn_gen {
             let stream = stream::once(async move {
                 Ok::<_, Infallible>(
                     axum::response::sse::Event::default()
