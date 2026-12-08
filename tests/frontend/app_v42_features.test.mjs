@@ -316,3 +316,55 @@ test("v4.2.2: Dynamic reasoning levels from /api/status, robust regex brand mapp
     ctx.cleanup();
   }
 });
+
+
+test("v4.2.3: Assistant footer hides token speed/cache usage pill and work expansion shows file-type SVG icons + descriptive verbs", async () => {
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/conversations/c1": () =>
+        okJson({
+          conversation: { id: "c1", title: "Work Audit", workspace: "/workspace", backend: "strata", persona_id: "default" },
+          messages: [
+            { id: "u1", role: "user", content: "Inspect files", status: "done" },
+            {
+              id: "a1",
+              role: "assistant",
+              content: "Done inspecting.",
+              status: "done",
+              usage: { prompt_tokens: 12000, completion_tokens: 340, predicted_per_second: 118.4, cache_n: 10000 },
+              tools: [
+                { id: "t1", name: "read_file", status: "done", args: { Path: "/app/strata.py", StartLine: 1, EndLine: 120 } },
+                { id: "t2", name: "edit_file", status: "done", args: { Path: "/app/static/index.html" } },
+                { id: "t3", name: "view_file", status: "done", args: { Path: "/app/static/styles.css", StartLine: 640, EndLine: 675 } },
+                { id: "t4", name: "run_command", status: "done", args: { toolSummary: "inspect live Strata status" } },
+                { id: "t5", name: "search_web", status: "done", args: { query: "qwen4 reasoning_effort" } },
+              ],
+            },
+          ],
+          has_more: false,
+          total: 2,
+        }),
+    },
+  });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    // Token speed / cache usage bar is removed from assistant footer
+    assert.equal(doc.querySelector(".msg-footer .usage-pill"), null);
+
+    // Rich filetype SVG icons + plain-English verbs in work expansion
+    const rows = [...doc.querySelectorAll(".agy-act-row")];
+    assert.equal(rows.length, 5);
+    assert.ok(rows[0].querySelector(".ft-py"), "expected Python filetype SVG");
+    assert.match(rows[0].textContent, /Analyzed.*strata\.py.*#L1-120/s);
+    assert.ok(rows[1].querySelector(".ft-html"), "expected HTML filetype SVG");
+    assert.match(rows[1].textContent, /Edited.*index\.html/s);
+    assert.ok(rows[2].querySelector(".ft-css"), "expected CSS filetype SVG");
+    assert.match(rows[2].textContent, /Analyzed.*styles\.css.*#L640-675/s);
+    assert.match(rows[3].textContent, /Ran.*inspect live Strata status/s);
+    assert.match(rows[4].textContent, /Searched web.*qwen4 reasoning_effort/s);
+  } finally {
+    ctx.cleanup();
+  }
+});

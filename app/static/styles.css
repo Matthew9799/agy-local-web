@@ -3867,3 +3867,57 @@ body.sidebar-resizing * { pointer-events: none; }
   font-weight: 500;
   color: var(--text);
 }
+
+/* ===== v4.2.3: Rich Antigravity Work Expansion Rows & File-Type Icons ===== */
+.agy-act-row > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 4px;
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.72);
+  list-style: none;
+  cursor: pointer;
+}
+.agy-act-row > summary::-webkit-details-marker { display: none; }
+.agy-act-verb {
+  color: rgba(255, 255, 255, 0.52);
+  font-weight: 400;
+  flex-shrink: 0;
+}
+.agy-act-file-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ft-ic {
+  display: block;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.agy-act-target {
+  color: rgba(255, 255, 255, 0.86);
+  font-weight: 450;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agy-act-lines {
+  color: rgba(255, 255, 255, 0.45);
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.agy-act-chev {
+  color: rgba(255, 255, 255, 0.36);
+  margin-left: 2px;
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+.agy-act-row[open] > summary .agy-act-chev {
+  transform: rotate(90deg);
+}

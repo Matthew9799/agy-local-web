@@ -1867,15 +1867,66 @@
   }
 
   function fileIconForPath(p) {
-    const s = String(p || "").toLowerCase();
-    if (s.endsWith(".py")) return iconSvg("file-code", "agy-ic-sm agy-ic-blue");
-    if (s.endsWith(".js") || s.endsWith(".mjs") || s.endsWith(".ts") || s.endsWith(".tsx")) return iconSvg("file-code", "agy-ic-sm agy-ic-amber");
-    if (s.endsWith(".css") || s.endsWith(".scss")) return iconSvg("palette", "agy-ic-sm agy-ic-blue");
-    if (s.endsWith(".html") || s.endsWith(".htm")) return iconSvg("globe", "agy-ic-sm agy-ic-accent");
-    if (s.endsWith(".md")) return iconSvg("file-text", "agy-ic-sm agy-ic-muted");
-    if (s.endsWith(".json") || s.endsWith(".yml") || s.endsWith(".yaml")) return iconSvg("braces", "agy-ic-sm agy-ic-accent");
-    if (s.endsWith(".sh")) return iconSvg("terminal", "agy-ic-sm agy-ic-green");
-    return iconSvg("file-text", "agy-ic-sm agy-ic-muted");
+    const raw = String(p || "").trim();
+    const base = raw.split("/").pop().toLowerCase();
+    const ext = base.includes(".") ? base.split(".").pop() : "";
+    const wrap = (cls, svgInner) =>
+      `<svg class="ft-ic ${cls}" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">${svgInner}</svg>`;
+
+    // Dockerfile / Compose
+    if (base === "dockerfile" || base.startsWith("dockerfile.") || base === ".dockerignore" || base.startsWith("docker-compose")) {
+      return wrap("ft-docker", '<rect x="2" y="6.5" width="3" height="2.6" rx="0.5" fill="#38BDF8"/><rect x="5.6" y="6.5" width="3" height="2.6" rx="0.5" fill="#38BDF8"/><rect x="9.2" y="6.5" width="3" height="2.6" rx="0.5" fill="#38BDF8"/><rect x="5.6" y="3.3" width="3" height="2.6" rx="0.5" fill="#0EA5E9"/><path d="M1.5 10.2h12.2c-.6 2.3-2.5 3.6-5.7 3.6-3.5 0-5.9-1.3-6.5-3.6Z" fill="#0284C7"/>');
+    }
+    // Python (iconic dual-tone python emblem)
+    if (ext === "py" || ext === "pyi" || ext === "pyx" || ext === "ipynb") {
+      return wrap("ft-py", '<path d="M7.9 1.5c-2.5 0-2.4 1.1-2.4 1.1v1.2h2.5v.4H4.5S2.8 4 2.8 6.6c0 2.5 1.5 2.4 1.5 2.4h.9V7.8s-.1-1.5 1.4-1.5h2.4s1.4 0 1.4-1.3V2.8s.2-1.3-2.5-1.3Zm-1.3.8a.45.45 0 1 1 0 .9.45.45 0 0 1 0-.9Z" fill="#38BDF8"/><path d="M8.1 14.5c2.5 0 2.4-1.1 2.4-1.1v-1.2H8v-.4h3.5s1.7.2 1.7-2.4c0-2.5-1.5-2.4-1.5-2.4h-.9v1.2s.1 1.5-1.4 1.5H7s-1.4 0-1.4 1.3v2.2s-.2 1.3 2.5 1.3Zm1.3-.8a.45.45 0 1 1 0-.9.45.45 0 0 1 0 .9Z" fill="#2DD4BF"/>');
+    }
+    // HTML / XML / SVG
+    if (ext === "html" || ext === "htm" || ext === "xhtml" || ext === "xml") {
+      return wrap("ft-html", '<path d="M5.4 4.4 2.2 8l3.2 3.6M10.6 4.4 13.8 8l-3.2 3.6M9.1 3.4 6.9 12.6" stroke="#F97316" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>');
+    }
+    // CSS / SCSS / LESS
+    if (ext === "css" || ext === "scss" || ext === "sass" || ext === "less") {
+      return wrap("ft-css", '<path d="M5.8 3.2C4.5 3.2 4.2 4 4.2 5v1.6c0 .8-.5 1.4-1.2 1.4.7 0 1.2.6 1.2 1.4V11c0 1 .3 1.8 1.6 1.8M10.2 3.2c1.3 0 1.6.8 1.6 1.8v1.6c0 .8.5 1.4 1.2 1.4-.7 0-1.2.6-1.2 1.4V11c0 1-.3 1.8-1.6 1.8" stroke="#38BDF8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>');
+    }
+    // JavaScript
+    if (ext === "js" || ext === "mjs" || ext === "cjs" || ext === "jsx") {
+      return wrap("ft-js", '<rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="#FACC15"/><text x="8" y="11.3" text-anchor="middle" font-size="7.6" font-weight="800" font-family="system-ui,sans-serif" fill="#18181B">JS</text>');
+    }
+    // TypeScript
+    if (ext === "ts" || ext === "tsx") {
+      return wrap("ft-ts", '<rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="#3B82F6"/><text x="8" y="11.3" text-anchor="middle" font-size="7.6" font-weight="800" font-family="system-ui,sans-serif" fill="#FFFFFF">TS</text>');
+    }
+    // JSON
+    if (ext === "json" || ext === "jsonc" || ext === "jsonl") {
+      return wrap("ft-json", '<path d="M5.8 3.2C4.5 3.2 4.2 4 4.2 5v1.6c0 .8-.5 1.4-1.2 1.4.7 0 1.2.6 1.2 1.4V11c0 1 .3 1.8 1.6 1.8M10.2 3.2c1.3 0 1.6.8 1.6 1.8v1.6c0 .8.5 1.4 1.2 1.4-.7 0-1.2.6-1.2 1.4V11c0 1-.3 1.8-1.6 1.8" stroke="#FBBF24" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>');
+    }
+    // Shell / Bash / Scripts
+    if (ext === "sh" || ext === "bash" || ext === "zsh" || ext === "fish" || ext === "ps1") {
+      return wrap("ft-sh", '<path d="M3 5l3.5 3L3 11M8.2 11.5h4.8" stroke="#34D399" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>');
+    }
+    // YAML / TOML / INI / ENV / Config
+    if (ext === "yml" || ext === "yaml" || ext === "toml" || ext === "ini" || ext === "cfg" || ext === "conf" || ext === "env" || base.startsWith(".env")) {
+      return wrap("ft-cfg", '<circle cx="8" cy="8" r="2.5" stroke="#A78BFA" stroke-width="1.5" fill="none"/><path d="M8 2v2M8 12v2M2 8h2M12 8h2M3.8 3.8l1.4 1.4M10.8 10.8l1.4 1.4M12.2 3.8l-1.4 1.4M5.2 10.8l-1.4 1.4" stroke="#A78BFA" stroke-width="1.4" stroke-linecap="round"/>');
+    }
+    // Markdown / Docs / Text
+    if (ext === "md" || ext === "mdx" || ext === "rst" || ext === "txt" || ext === "log") {
+      return wrap("ft-md", '<rect x="2.2" y="2" width="11.6" height="12" rx="2" stroke="#94A3B8" stroke-width="1.4" fill="none"/><path d="M4.8 5.6h6.4M4.8 8.2h6.4M4.8 10.8h4.2" stroke="#94A3B8" stroke-width="1.3" stroke-linecap="round"/>');
+    }
+    // SQL / SQLite / DB
+    if (ext === "sql" || ext === "db" || ext === "sqlite" || ext === "sqlite3") {
+      return wrap("ft-sql", '<ellipse cx="8" cy="4.2" rx="4.8" ry="1.8" stroke="#22D3EE" stroke-width="1.4" fill="none"/><path d="M3.2 4.2v7.6c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8V4.2M3.2 8c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8" stroke="#22D3EE" stroke-width="1.4" fill="none"/>');
+    }
+    // Images / Media
+    if (["png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "bmp"].includes(ext)) {
+      return wrap("ft-img", '<rect x="2" y="2.5" width="12" height="11" rx="2" stroke="#F472B6" stroke-width="1.4" fill="none"/><circle cx="5.6" cy="5.8" r="1.2" fill="#F472B6"/><path d="M2.6 11.4 6 8.2l2.6 2.4 2-1.8 2.8 2.6" stroke="#F472B6" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>');
+    }
+    // Go / Rust / C / C++ / Java / Ruby / PHP / Swift
+    if (["go", "rs", "c", "cpp", "cc", "h", "hpp", "java", "kt", "rb", "php", "swift"].includes(ext)) {
+      const col = ext === "rs" ? "#FB923C" : ext === "go" ? "#38BDF8" : ext === "rb" ? "#F87171" : "#818CF8";
+      return wrap("ft-code", `<path d="M5.4 4.4 2.2 8l3.2 3.6M10.6 4.4 13.8 8l-3.2 3.6" stroke="${col}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`);
+    }
+    return wrap("ft-default", '<path d="M4 2h5.2L12.5 5.3V14H4V2Z" stroke="#9CA3AF" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M9 2v3.5h3.5" stroke="#9CA3AF" stroke-width="1.2" fill="none"/>');
   }
 
   function buildStepsCardHtml(steps, opts = {}) {
@@ -1954,41 +2005,94 @@
     }
   }
 
-  function formatActivityToolRowHtml(t, msgId = "") {
-    if (isSubagentTool(t)) return buildSubagentCardHtml(t, msgId, true);
+  function describeActivityTool(t) {
     const n = String(t.name || "").toLowerCase();
     const a = t.args || {};
-    const status = t.status || "done";
-    const rawPath = String(a.Path || a.path || a.file_path || a.AbsolutePath || a.TargetFile || "");
-    const baseName = rawPath ? rawPath.split("/").pop() : "";
+    const running = (t.status || "done") === "running";
+    const rawPath = String(a.Path || a.path || a.file_path || a.AbsolutePath || a.TargetFile || a.DirectoryPath || a.SearchPath || a.SearchDirectory || "");
+    const baseName = rawPath ? rawPath.replace(/\/+$/, "").split("/").pop() : "";
     const sl = a.StartLine ?? a.start_line;
     const el = a.EndLine ?? a.end_line;
     const lineRange = (sl != null && el != null) ? `#L${sl}-${el}` : (sl != null ? `#L${sl}` : "");
-    let verb = t.name;
-    let icon = "";
-    let target = summarizeToolArgs(t.name, a);
-    if (n === "view_file" || n === "read_file") {
-      verb = "Analyzed";
-      icon = fileIconForPath(rawPath);
-      target = baseName || rawPath;
-    } else if (n === "edit_file" || n === "replace_file_content") {
-      verb = "Edited";
-      icon = fileIconForPath(rawPath);
-      target = baseName || rawPath;
-    } else if (n === "create_file" || n === "write_file") {
-      verb = "Created";
-      icon = fileIconForPath(rawPath);
-      target = baseName || rawPath;
-    } else if (n === "run_command") {
-      verb = "Ran";
-      target = String(a.toolSummary || a.CommandLine || a.command || "").slice(0, 68);
-    } else if (n === "search_dir" || n === "grep_search") {
-      verb = "Searched";
-      target = String(a.Query || a.query || a.pattern || baseName || "");
-    } else if (n === "list_dir" || n === "find_file") {
-      verb = "Listed";
-      target = baseName || rawPath || String(a.pattern || "");
+
+    const cleanCmd = (raw) => {
+      const s = String(raw || "").trim().replace(/\s+/g, " ");
+      if (!s) return "shell command";
+      return s.length > 68 ? s.slice(0, 65) + "…" : s;
+    };
+
+    if (n === "view_file" || n === "read_file" || n === "view_file_outline" || n === "view_code_item") {
+      return { verb: running ? "Analyzing" : "Analyzed", icon: fileIconForPath(rawPath), target: baseName || rawPath || "file", lineRange };
     }
+    if (n === "edit_file" || n === "replace_file_content" || n === "multi_replace_file_content" || n === "patch_file" || n === "apply_patch") {
+      return { verb: running ? "Editing" : "Edited", icon: fileIconForPath(rawPath), target: baseName || rawPath || "file", lineRange };
+    }
+    if (n === "create_file" || n === "write_file" || n === "write_to_file") {
+      return { verb: running ? "Creating" : "Created", icon: fileIconForPath(rawPath), target: baseName || rawPath || "file", lineRange: "" };
+    }
+    if (n === "delete_file" || n === "remove_file") {
+      return { verb: running ? "Deleting" : "Deleted", icon: fileIconForPath(rawPath), target: baseName || rawPath || "file", lineRange: "" };
+    }
+    if (n === "run_command" || n === "shell" || n === "bash" || n === "execute_command") {
+      const summary = a.toolSummary ? String(a.toolSummary).trim() : cleanCmd(a.CommandLine || a.command || a.cmd);
+      return { verb: running ? "Running" : "Ran", icon: "", target: summary.slice(0, 72), lineRange: "" };
+    }
+    if (n === "grep_search" || n === "search_dir" || n === "ripgrep" || n === "search_files") {
+      const q = String(a.Query || a.query || a.pattern || "").trim();
+      const scope = baseName ? ` in ${baseName}` : "";
+      return { verb: running ? "Searching" : "Searched", icon: "", target: (q ? `"${q}"${scope}` : (baseName || "workspace")).slice(0, 72), lineRange: "" };
+    }
+    if (n === "list_dir" || n === "find_file" || n === "find_by_name" || n === "glob") {
+      const target = String(a.Pattern || a.pattern || baseName || rawPath || "workspace");
+      return { verb: running ? "Listing" : "Listed", icon: "", target: target.slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("search_web") || n.includes("web_search") || n.includes("searxng")) {
+      const q = String(a.query || a.Query || a.q || "").trim();
+      return { verb: running ? "Searching web" : "Searched web", icon: iconSvg("globe", "agy-ic-xs agy-ic-blue"), target: (q || "web").slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("fetch_url") || n.includes("read_url") || n.includes("read_webpage") || n.includes("curl")) {
+      const url = String(a.url || a.Url || a.URL || "").trim();
+      let host = url;
+      try { host = new URL(url).hostname; } catch {}
+      return { verb: running ? "Fetching" : "Fetched", icon: iconSvg("globe", "agy-ic-xs agy-ic-blue"), target: (host || url || "page").slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("note_search") || n.includes("memory_search")) {
+      const q = String(a.query || a.q || "").trim();
+      return { verb: running ? "Checking notes" : "Checked notes", icon: "", target: (q || "memory").slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("note_store") || n.includes("secret_store")) {
+      const k = String(a.title || a.key || a.name || "note").trim();
+      return { verb: running ? "Saving note" : "Saved note", icon: "", target: k.slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("docker")) {
+      const act = n.replace(/^docker[_-]?/, "").replace(/_/g, " ") || "containers";
+      return { verb: running ? "Running Docker" : "Docker", icon: fileIconForPath("Dockerfile"), target: `${act} ${a.name || a.container || ""}`.trim().slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("git")) {
+      const act = n.replace(/^git[_-]?/, "").replace(/_/g, " ") || "status";
+      return { verb: running ? "Running Git" : "Git", icon: "", target: `${act} ${summarizeToolArgs(t.name, a)}`.trim().slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("email") || n.includes("mail")) {
+      return { verb: running ? "Sending email" : "Email", icon: "", target: String(a.subject || a.to || "message").slice(0, 72), lineRange: "" };
+    }
+    if (n.includes("schedule")) {
+      return { verb: running ? "Scheduling" : "Scheduled", icon: iconSvg("clock", "agy-ic-xs agy-ic-muted"), target: String(a.Prompt || a.name || "task").slice(0, 72), lineRange: "" };
+    }
+    // Generic MCP / custom tool: convert snake_case to readable phrase
+    const humanVerb = n.replace(/^[a-z0-9-]+__/, "").replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+    return {
+      verb: humanVerb || t.name,
+      icon: rawPath ? fileIconForPath(rawPath) : "",
+      target: (baseName || summarizeToolArgs(t.name, a) || "").slice(0, 72),
+      lineRange,
+    };
+  }
+
+  function formatActivityToolRowHtml(t, msgId = "") {
+    if (isSubagentTool(t)) return buildSubagentCardHtml(t, msgId, true);
+    const a = t.args || {};
+    const status = t.status || "done";
+    const { verb, icon, target, lineRange } = describeActivityTool(t);
     const argsJson = JSON.stringify(a, null, 2);
     const truncNote = t.truncated ? ` <span class="muted tiny">(preview of ${Math.round((t.full_size || 0) / 1024)} KB)</span>` : "";
     const resHtml = t.result ? `<div class="muted tiny" style="margin-top:6px;">Output${truncNote}</div><pre class="tool-pre tool-result-pre">${escapeHtml(t.result)}</pre>` : "";
@@ -2421,7 +2525,6 @@
   function buildAssistantFooter(m, index) {
     const footer = document.createElement("div");
     footer.className = "msg-footer";
-    const usageTxt = formatUsage(m.usage);
     const isLast = index === state.messages.length - 1;
     const isErr = m.status === "error";
     footer.innerHTML = `
@@ -2430,7 +2533,6 @@
         <button type="button" class="btn btn-ghost btn-xs act-artifact">${iconSvg("star", "agy-ic-xs")}Save Artifact</button>
         ${isLast ? `<button type="button" class="btn btn-ghost btn-xs act-regen">${isErr ? "↻ Retry" : "↻ Regenerate"}</button>` : ""}
       </div>
-      ${usageTxt ? `<span class="usage-pill">${escapeHtml(usageTxt)}</span>` : ""}
     `;
     footer.querySelector(".act-copy").addEventListener("click", async () => {
       await navigator.clipboard.writeText(m.content || "").catch(() => {});
