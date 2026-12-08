@@ -21,10 +21,6 @@ E2E_DIR = REPO / "tests" / "e2e"
 
 # Controls intentionally excluded from the click-coverage requirement with reason:
 EXCLUDED = {
-    # Strata-only controls: hidden when provider is llama_cpp (applyProviderChrome)
-    "btn-wake": "strata-only, hidden under llama_cpp provider",
-    "btn-load": "strata-only, hidden under llama_cpp provider",
-    "btn-unload": "strata-only, hidden under llama_cpp provider",
     # Strata/provider-specific connection fields, only visible for those provider types
     "conn-strata-host": "provider-type-specific field (strata)",
     "conn-strata-mac": "provider-type-specific field (strata)",
