@@ -27,6 +27,19 @@ use crate::tools::{
     truncate_chars, ShellPool,
 };
 
+/// Return the largest prefix of `s` that ends on a UTF-8 char boundary at or before `pos`.
+/// `rfind` on a lowercased copy can yield indices that are not char boundaries in the
+/// original string (case folding can change byte length for some code points), and
+/// `String::truncate` panics on non-boundaries — clamp instead.
+pub fn floor_char_boundary(s: &str, pos: usize) -> usize {
+    let mut p = pos.min(s.len());
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    p
+}
+
+
 pub fn get_gemini_api_key(db: &Database) -> String {
     if let Some(cfg) = db.get_setting("llm_connection") {
         if cfg["type"].as_str() == Some("gemini") {
@@ -121,7 +134,7 @@ pub struct LiveTurn {
 }
 
 impl LiveTurn {
-    fn new(cid: &str, gen: u64, prompt: &str, force_compact: bool) -> Self {
+    pub fn new(cid: &str, gen: u64, prompt: &str, force_compact: bool) -> Self {
         let (tx, _) = broadcast::channel(512);
         Self {
             turn_id: Uuid::new_v4().simple().to_string()[..12].to_string(),
@@ -903,6 +916,21 @@ impl AgentManager {
                     step.tool_calls = recovered_calls;
                     let mut g = turn.lock().unwrap();
                     strip_leaked_tool_call_from_turn(&mut g);
+                    let synced = g.content.clone();
+                    g.emit("content_sync", json!({"content": synced}));
+                }
+            } else if !step.text.is_empty() {
+                // v5.0.8: even when nothing was recovered (tool_calls already present via
+                // native path, or extract found no parsable block), scrub any COMPLETE
+                // leaked blocks still sitting in accumulated content so the UI never shows
+                // a false "Truncated / unparsed tool call" warning for well-formed XML.
+                let leaked_blocks_present = {
+                    let low = step.text.to_ascii_lowercase();
+                    low.contains("<tool_call>") && low.contains("</tool_call>")
+                };
+                if leaked_blocks_present {
+                    let mut g = turn.lock().unwrap();
+                    strip_complete_leaked_calls_from_turn(&mut g);
                     let synced = g.content.clone();
                     g.emit("content_sync", json!({"content": synced}));
                 }
@@ -1855,6 +1883,24 @@ impl AgentManager {
             g.emit("compaction", json!({"active": true, "mode": "auto", "detail": "Compacting mid-turn context…"}));
         }
         let split_at = messages.len().saturating_sub(4);
+        // v5.0.8: never cut between an assistant message carrying `tool_calls` and its
+        // `tool` result messages — orphaned tool results make strict upstreams (and
+        // llama.cpp) reject the whole request, which previously surfaced as a silently
+        // truncated/failed turn right after compaction. Slide the split point forward
+        // until the tail starts on a safe boundary (no leading `tool` role).
+        let mut split_at = split_at;
+        while split_at < messages.len()
+            && messages[split_at]["role"].as_str() == Some("tool")
+        {
+            split_at += 1;
+        }
+        if split_at >= messages.len() {
+            // Degenerate: everything after sys+snapshot is tool results — bail out
+            // rather than emit an invalid sequence.
+            let mut g = turn.lock().unwrap();
+            g.emit("compaction", json!({"active": false, "mode": "auto"}));
+            return;
+        }
         let middle = &messages[1..split_at];
         let digest = middle
             .iter()
@@ -1890,7 +1936,34 @@ impl AgentManager {
             "role": "assistant",
             "content": "Understood. Continuing work seamlessly from this compacted state."
         }));
-        messages.extend(tail);
+        // v5.0.8: the synthetic assistant ack above has no `tool_calls`, so the tail must
+        // not begin with orphaned `tool` results; if sliding didn't fully clear them,
+        // re-attach them under a synthetic assistant message instead of dropping them.
+        if tail.first().and_then(|m| m["role"].as_str()) == Some("tool") {
+            let orphan_count = tail
+                .iter()
+                .take_while(|m| m["role"].as_str() == Some("tool"))
+                .count();
+            let synthetic_calls: Vec<Value> = tail[..orphan_count]
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m["tool_call_id"].as_str().unwrap_or("compacted"),
+                        "type": "function",
+                        "function": {"name": "context_note", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            messages.push(json!({
+                "role": "assistant",
+                "content": "(pre-compaction tool results retained for continuity)",
+                "tool_calls": synthetic_calls
+            }));
+            messages.extend(tail.iter().take(orphan_count).cloned());
+            messages.extend(tail.iter().skip(orphan_count).cloned());
+        } else {
+            messages.extend(tail);
+        }
         {
             let mut g = turn.lock().unwrap();
             g.emit("compaction", json!({"active": false, "mode": "auto"}));
@@ -2847,6 +2920,15 @@ fn estimate_messages_tokens(messages: &[Value]) -> usize {
     (chars as f64 / 3.5) as usize
 }
 
+/// True when `text` contains a (possibly partial) leaked tool-call XML fragment.
+/// Pruning must never slice these mid-tag: a half-written `<tool_call>` in
+/// persisted/replayed content is exactly what renders the false "Truncated /
+/// unparsed tool call" warning card in the UI.
+pub fn contains_leaked_tool_markup(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("tool_call") || low.contains("<function=") || low.contains("<parameter=")
+}
+
 /// Prune bulky older `tool` outputs inside `messages` (leaving the latest 6 messages untouched)
 /// to keep long multi-step sessions well inside context without extra LLM calls.
 fn prune_old_tool_outputs(messages: &mut [Value], target_tokens: usize) -> bool {
@@ -2863,7 +2945,10 @@ fn prune_old_tool_outputs(messages: &mut [Value], target_tokens: usize) -> bool 
         let role = msg["role"].as_str().unwrap_or("");
         if role == "tool" {
             if let Some(c) = msg["content"].as_str() {
-                if c.len() > 500 && !c.starts_with("[Compacted earlier tool output") {
+                if c.len() > 500
+                    && !c.starts_with("[Compacted earlier tool output")
+                    && !contains_leaked_tool_markup(c)
+                {
                     let old_len = c.len();
                     let compacted = format!(
                         "[Compacted earlier tool output ({} chars): {}...]",
@@ -2878,7 +2963,7 @@ fn prune_old_tool_outputs(messages: &mut [Value], target_tokens: usize) -> bool 
             }
         } else if role == "assistant" {
             if let Some(c) = msg["content"].as_str() {
-                if c.len() > 1200 {
+                if c.len() > 1200 && !contains_leaked_tool_markup(c) {
                     let old_len = c.len();
                     let compacted = format!("{}...[truncated]", truncate_chars(c, 600));
                     let new_len = compacted.len();
@@ -2895,18 +2980,48 @@ fn prune_old_tool_outputs(messages: &mut [Value], target_tokens: usize) -> bool 
     changed
 }
 
-fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
+pub fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
+    // rfind runs on the lowercased copy; clamp to a char boundary before truncating
+    // the original to avoid a panic when case folding shifts byte offsets.
     let low = g.content.to_ascii_lowercase();
     if let Some(pos) = low.rfind("<tool_call>") {
+        let pos = floor_char_boundary(&g.content, pos);
         g.content.truncate(pos);
-        let trimmed_len = g.content.trim_end().len();
+        let trimmed_len = floor_char_boundary(g.content.trim_end(), g.content.trim_end().len());
         g.content.truncate(trimmed_len);
     } else if let Some(pos) = low.rfind("<function=") {
+        let pos = floor_char_boundary(&g.content, pos);
         g.content.truncate(pos);
-        let trimmed_len = g.content.trim_end().len();
+        let trimmed_len = floor_char_boundary(g.content.trim_end(), g.content.trim_end().len());
         g.content.truncate(trimmed_len);
     }
 }
+
+/// Remove COMPLETE leaked `<tool_call>...</tool_call>` blocks from accumulated turn
+/// content so the UI never renders them as "Truncated / unparsed tool call" warnings.
+/// Incomplete fragments are left for `strip_leaked_tool_call_from_turn` (re-issue nudge).
+pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
+    let mut content = std::mem::take(&mut g.content);
+    loop {
+        let low = content.to_ascii_lowercase();
+        let Some(open_rel) = low.find("<tool_call>") else { break };
+        let Some(close_rel) = low.find("</tool_call>") else { break };
+        if close_rel + "</tool_call>".len() <= open_rel {
+            break;
+        }
+        let open = floor_char_boundary(&content, open_rel);
+        let close = floor_char_boundary(&content, close_rel);
+        let end = floor_char_boundary(&content, (close + "</tool_call>".len()).min(content.len()));
+        if open >= end {
+            break;
+        }
+        content.drain(open..end);
+    }
+    let trimmed_end = floor_char_boundary(content.trim_end(), content.trim_end().len());
+    content.truncate(trimmed_end);
+    g.content = content;
+}
+
 
 struct StreamStepMetaCtx {
     enabled: bool,

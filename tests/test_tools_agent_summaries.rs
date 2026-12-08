@@ -11,6 +11,43 @@ use agy_local_web::tools::*;
 use serde_json::json;
 
 #[test]
+fn test_leaked_markup_helpers_v5_0_8() {
+    // floor_char_boundary clamps non-boundary indices instead of panicking
+    assert_eq!(floor_char_boundary("h\u{e9}llo", 2), 1); // '\u{e9}' spans bytes 1..3
+    assert_eq!(floor_char_boundary("abc", 99), 3);
+    assert_eq!(floor_char_boundary("abc", 1), 1);
+
+    // contains_leaked_tool_markup catches complete + partial fragments
+    assert!(contains_leaked_tool_markup(&format!("text ${}", "<tool".to_string() + "_call> ...")));
+    assert!(contains_leaked_tool_markup(&("partial fragment ".to_string() + "<fun" + "ction=")));
+    assert!(!contains_leaked_tool_markup("Normal reply with no markup."));
+
+    // strip_complete_leaked_calls_from_turn removes well-formed blocks only
+    let open = "<".to_string() + "tool_call>";
+    let close = "</".to_string() + "tool_call>";
+    let mut turn = LiveTurn::new("c1", 1, "p", false);
+    turn.content = format!(
+        "Before block.\n{open}\n<function=view_file>\n<parameter=path>x.rs</parameter>\n</function>\n{close}\nAfter."
+    );
+    strip_complete_leaked_calls_from_turn(&mut turn);
+    assert!(!turn.content.contains("view_file"));
+    assert!(turn.content.contains("Before block.") && turn.content.contains("After."));
+
+    // Incomplete (unclosed) fragment is NOT removed by the complete-block stripper
+    let mut turn2 = LiveTurn::new("c2", 1, "p", false);
+    turn2.content = format!("Working... {open}\n<function=run_command>");
+    let before = turn2.content.clone();
+    strip_complete_leaked_calls_from_turn(&mut turn2);
+    assert_eq!(turn2.content, before, "unclosed fragment must survive for the nudge path");
+
+    // strip_leaked_tool_call_from_turn truncates at the LAST marker, char-boundary safe
+    let mut turn3 = LiveTurn::new("c3", 1, "p", false);
+    turn3.content = format!("caf\u{e9} done {open}\n<function=edit_file>trunc");
+    strip_leaked_tool_call_from_turn(&mut turn3);
+    assert!(turn3.content.ends_with("caf\u{e9} done"), "got: {}", turn3.content);
+}
+
+#[test]
 fn test_skills_extract_diffs_steps_and_compaction_history() {
     let _guard = common::ENV_LOCK.blocking_lock();
     let env = common::TestEnv::new();
