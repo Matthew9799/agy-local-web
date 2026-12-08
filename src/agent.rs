@@ -23,7 +23,7 @@ use crate::strata::{ensure_loaded, get_full_status_cached, get_live_context};
 use crate::tools::{
     build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
     execute_sync_fs_tool, extract_file_path_from_args, finalize_steps, is_file_modify_tool,
-    needs_approval, normalize_steps, read_text_snapshot, truncate_chars, ShellPool,
+    merge_steps, needs_approval, normalize_steps, read_text_snapshot, truncate_chars, ShellPool,
 };
 
 pub fn get_gemini_api_key(db: &Database) -> String {
@@ -914,9 +914,10 @@ impl AgentManager {
                     if fn_name.eq_ignore_ascii_case("update_steps") {
                         let norm = normalize_steps(&args_val["steps"], 1);
                         let mut g = turn.lock().unwrap();
-                        g.steps = norm.clone();
-                        g.emit("steps", json!({"steps": norm}));
-                        "Steps updated.".to_string()
+                        let merged = merge_steps(&g.steps, &norm);
+                        g.steps = merged.clone();
+                        g.emit("steps", json!({"steps": merged}));
+                        format!("Steps updated ({} steps in plan).", merged.len())
                     } else if fn_name.eq_ignore_ascii_case("invoke_subagent") && allow_subagents {
                         let sub_prompt = args_val["Prompt"]
                             .as_str()
@@ -1614,6 +1615,7 @@ impl AgentManager {
              </epistemic_hygiene>\n\n\
              <plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
+             Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              </plan_guidance>\n\n\
              <section_formatting>\n\

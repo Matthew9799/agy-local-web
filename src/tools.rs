@@ -389,6 +389,102 @@ pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<Value> {
     out
 }
 
+pub fn merge_steps(existing: &[Value], incoming: &[Value]) -> Vec<Value> {
+    if existing.is_empty() {
+        return incoming.to_vec();
+    }
+    if incoming.is_empty() {
+        return existing.to_vec();
+    }
+
+    let norm_key = |s: &str| -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let find_match = |title: &str, pool: &[Value]| -> Option<usize> {
+        let k = norm_key(title);
+        if let Some(i) = pool
+            .iter()
+            .position(|p| norm_key(p["title"].as_str().unwrap_or("")) == k)
+        {
+            return Some(i);
+        }
+        // Fuzzy match for minor rewording (prefix/substring or >=60% word overlap)
+        let words: std::collections::HashSet<&str> = k.split_whitespace().collect();
+        pool.iter().position(|p| {
+            let pk = norm_key(p["title"].as_str().unwrap_or(""));
+            if pk.len() >= 6 && k.len() >= 6 && (pk.contains(&k) || k.contains(&pk)) {
+                return true;
+            }
+            let pw: std::collections::HashSet<&str> = pk.split_whitespace().collect();
+            if words.is_empty() || pw.is_empty() {
+                return false;
+            }
+            let shared = words.intersection(&pw).count();
+            shared * 2 >= words.len().max(pw.len())
+        })
+    };
+
+    let matched = incoming
+        .iter()
+        .filter(|inc| find_match(inc["title"].as_str().unwrap_or(""), existing).is_some())
+        .count();
+
+    // If caller sent the complete/expanded list (>= existing length), use it directly.
+    if incoming.len() >= existing.len() && (matched > 0 || incoming.len() >= 2) {
+        return incoming.iter().take(12).cloned().collect();
+    }
+    // Partial update: merge incoming status changes into existing plan without erasing upcoming/past steps.
+    if matched == 0 && incoming.len() >= 2 {
+        return incoming.iter().take(12).cloned().collect();
+    }
+
+    let mut merged = existing.to_vec();
+    let mut active_idx: Option<usize> = None;
+    for inc in incoming {
+        let title = inc["title"].as_str().unwrap_or("");
+        let st = inc["status"].as_str().unwrap_or("pending");
+        if let Some(idx) = find_match(title, &merged) {
+            merged[idx]["status"] = json!(st);
+            if !title.is_empty() {
+                merged[idx]["title"] = json!(title);
+            }
+            if st == "in_progress" {
+                active_idx = Some(idx);
+            }
+        } else if matched == 0 && incoming.len() == 1 {
+            // Single-step unlabeled rename/update applies to current active or first non-done step
+            let target_idx = merged
+                .iter()
+                .position(|s| s["status"].as_str() == Some("in_progress"))
+                .or_else(|| merged.iter().position(|s| s["status"].as_str() == Some("pending")));
+            if let Some(idx) = target_idx {
+                merged[idx]["status"] = json!(st);
+                if st == "in_progress" {
+                    active_idx = Some(idx);
+                }
+            }
+        } else if merged.len() < 12 {
+            merged.push(inc.clone());
+            if st == "in_progress" {
+                active_idx = Some(merged.len() - 1);
+            }
+        }
+    }
+
+    if let Some(a_idx) = active_idx {
+        for (i, item) in merged.iter_mut().enumerate() {
+            if item["status"].as_str() == Some("in_progress") && i != a_idx {
+                item["status"] = json!(if i < a_idx { "done" } else { "pending" });
+            }
+        }
+    }
+    merged.truncate(12);
+    merged
+}
+
 pub fn finalize_steps(steps: &[Value], final_status: &str) -> Vec<Value> {
     if steps.is_empty() {
         return Vec::new();
@@ -867,12 +963,13 @@ pub fn builtin_tool_schemas(
         ),
         fn_schema(
             "update_steps",
-            "Show the user a live multi-step task card of concise, Title-Case stages you are carrying out.",
+            "Show or update the full live task card for all stages of your plan. ALWAYS pass the complete ordered list of ALL steps (including already `done`, current `in_progress`, and remaining `pending` steps) on every call — never omit remaining `pending` or completed steps.",
             json!({
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
+                        "description": "The COMPLETE ordered plan array (always include every done, in_progress, and upcoming pending step).",
                         "items": {
                             "type": "object",
                             "properties": {

@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-web"
-version = "5.0.2"
+version = "5.0.3"
 edition = "2021"
 description = "Memory-efficient Rust backend for Antigravity Local Web Console (llama.cpp, Ollama, LM Studio, OpenAI-compatible, Strata, Gemini)."
 license = "LicenseRef-Proprietary"
