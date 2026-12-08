@@ -227,18 +227,29 @@ def test_shared_skills_crud_prompt_and_read_access(tmp_path: Path):
 
 
 def test_reasoning_level_persistence_and_model_brand_assets():
+    from app import strata
+
+    # Dynamic probing of Qwen4 chat_template
+    qwen4_tmpl = (
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+    )
+    levels, default_lvl = strata.parse_reasoning_levels_from_template(qwen4_tmpl)
+    assert levels == ["off", "low", "high", "xhigh"]
+    assert default_lvl == "high"
+
     client = _authed_client()
-    r = client.post("/api/conversations", json={"title": "Reasoning Test", "workspace": "/tmp", "reasoning_level": "high"})
+    r = client.post("/api/conversations", json={"title": "Reasoning Test", "workspace": "/tmp", "reasoning_level": "xhigh"})
     assert r.status_code == 200
     conv = r.json()["conversation"]
-    assert conv["reasoning_level"] == "high"
+    assert conv["reasoning_level"] == "xhigh"
 
-    r_patch = client.patch(f"/api/conversations/{conv['id']}", json={"reasoning_level": "low"})
+    r_patch = client.patch(f"/api/conversations/{conv['id']}", json={"reasoning_level": "off"})
     assert r_patch.status_code == 200
-    assert r_patch.json()["conversation"]["reasoning_level"] == "low"
+    assert r_patch.json()["conversation"]["reasoning_level"] == "off"
 
-    # Invalid value falls back safely to medium
-    r_bad = client.patch(f"/api/conversations/{conv['id']}", json={"reasoning_level": "ultra"})
+    # Malformed value falls back safely to medium
+    r_bad = client.patch(f"/api/conversations/{conv['id']}", json={"reasoning_level": "bad value!@#"})
     assert r_bad.status_code == 200
     assert r_bad.json()["conversation"]["reasoning_level"] == "medium"
 

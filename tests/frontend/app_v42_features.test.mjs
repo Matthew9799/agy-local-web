@@ -264,3 +264,55 @@ test("v4.2.1: Premium composer hides bottom meta bar, shows brand icon + reasoni
     ctx.cleanup();
   }
 });
+
+
+test("v4.2.2: Dynamic reasoning levels from /api/status, robust regex brand mapping, and no topbar wake/load/unload", async () => {
+  let patchedReasoning = null;
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/status": () =>
+        okJson({
+          desktop_reachable: true,
+          loaded: true,
+          model: "unsloth/qwen4-35b-a3b-ud-q4_k_xl.gguf",
+          provider_type: "strata",
+          provider_label: "Strata",
+          reasoning_levels: ["off", "low", "high", "xhigh"],
+          default_reasoning_level: "high",
+          gemini_configured: true,
+        }),
+      "PATCH /api/conversations/c1": (opts) => {
+        const body = JSON.parse(opts.body);
+        patchedReasoning = body.reasoning_level || patchedReasoning;
+        return okJson({ conversation: { id: "c1", title: "First Chat", workspace: "/workspace", backend: "primary", reasoning_level: patchedReasoning } });
+      },
+    },
+  });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    // Topbar wake/load/unload buttons are removed
+    assert.equal(doc.getElementById("btn-wake"), null);
+    assert.equal(doc.getElementById("btn-load"), null);
+    assert.equal(doc.getElementById("btn-unload"), null);
+
+    // Qwen4 GGUF maps cleanly to qwen.svg
+    assert.match(doc.getElementById("composer-model-icon").getAttribute("src"), /\/static\/models\/qwen\.svg$/);
+    // Unsupported 'medium' snaps to probed default 'high'
+    assert.equal(doc.getElementById("composer-reasoning-label").textContent, "High");
+
+    // Dynamic reasoning segment renders exact probed options: Off | Low | High | X-High
+    doc.getElementById("btn-model-picker").click();
+    await ctx.flush(6);
+    const opts = [...doc.querySelectorAll("#model-sheet-reasoning-seg .reasoning-opt")].map((b) => b.dataset.reasoning);
+    assert.deepEqual(opts, ["off", "low", "high", "xhigh"]);
+
+    doc.querySelector('.reasoning-opt[data-reasoning="xhigh"]').click();
+    await ctx.flush(8);
+    assert.equal(patchedReasoning, "xhigh");
+    assert.equal(doc.getElementById("composer-reasoning-label").textContent, "X-High");
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -180,6 +181,93 @@ async def send_wol(cfg: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+_REASONING_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+def parse_reasoning_levels_from_template(chat_template: str) -> tuple[list[str], str]:
+    """Extract supported reasoning_effort values and default from a Jinja chat_template."""
+    tmpl = chat_template or ""
+    if not tmpl:
+        return [], ""
+    found: list[str] = []
+
+    # 1. Jinja tuple/list membership check: reasoning_effort (not)? in ('xhigh', 'high', 'low', 'off')
+    for m in re.finditer(
+        r"reasoning_effort\s+(?:not\s+)?in\s*[\(\[]\s*([^\)\]]+)[\)\]]",
+        tmpl,
+        re.IGNORECASE,
+    ):
+        for tok in re.findall(r"['\"]([a-zA-Z0-9_-]+)['\"]", m.group(1)):
+            low = tok.strip().lower()
+            if low and low not in found:
+                found.append(low)
+
+    # 2. Fallback: "Supported efforts are xhigh, high, low and off"
+    if not found:
+        m = re.search(r"supported\s+efforts?\s+(?:are|include)\s+([a-zA-Z0-9_,\s-]+?)(?:\.|'|\")", tmpl, re.IGNORECASE)
+        if m:
+            raw_list = re.split(r"[,/]|\band\b|\bor\b", m.group(1), flags=re.IGNORECASE)
+            for tok in raw_list:
+                low = tok.strip().lower()
+                if low in _REASONING_ORDER and low not in found:
+                    found.append(low)
+
+    # 3. Canonical ascending order (off -> low -> medium -> high -> xhigh -> max)
+    order_idx = {name: i for i, name in enumerate(_REASONING_ORDER)}
+    ordered = sorted(found, key=lambda x: (order_idx.get(x, 999), found.index(x)))
+
+    # 4. Detect default effort (e.g. "reasoning_effort if reasoning_effort is not none else 'high'")
+    default_lvl = ""
+    m_def = re.search(
+        r"reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['\"]([a-zA-Z0-9_-]+)['\"]",
+        tmpl,
+        re.IGNORECASE,
+    )
+    if not m_def:
+        m_def = re.search(
+            r"reasoning_effort\s*\|\s*default\(\s*['\"]([a-zA-Z0-9_-]+)['\"]",
+            tmpl,
+            re.IGNORECASE,
+        )
+    if m_def:
+        cand = m_def.group(1).strip().lower()
+        if cand in ordered or not ordered:
+            default_lvl = cand
+    if not default_lvl and ordered:
+        default_lvl = "medium" if "medium" in ordered else ("high" if "high" in ordered else ordered[0])
+
+    return ordered, default_lvl
+
+
+async def probe_reasoning_capabilities(base_url: str, api_key: str | None = None) -> dict[str, Any]:
+    """Probe a llama.cpp / Strata server's /props endpoint for native reasoning_effort support."""
+    root = re.sub(r"/v1/?$", "", (base_url or "").strip().rstrip("/"))
+    if not root:
+        return {"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": False}
+    ckey = f"reasoning_caps|{root}"
+    hit = cache.cache_get(ckey)
+    if isinstance(hit, dict):
+        return dict(hit)
+    code, props, _ = await http_json(f"{root}/props", api_key=api_key, timeout=2.5)
+    levels: list[str] = []
+    default_lvl = ""
+    if code == 200 and isinstance(props, dict):
+        raw_lvls = props.get("reasoning_levels") or props.get("reasoning_efforts")
+        if isinstance(raw_lvls, list) and raw_lvls:
+            levels = [str(x).strip().lower() for x in raw_lvls if str(x).strip()]
+            default_lvl = str(props.get("default_reasoning_level") or "").strip().lower()
+        else:
+            levels, default_lvl = parse_reasoning_levels_from_template(str(props.get("chat_template") or ""))
+    res = {
+        "reasoning_levels": levels,
+        "default_reasoning_level": default_lvl,
+        "native_reasoning_effort": bool(levels),
+    }
+    if code == 200:
+        cache.cache_set(ckey, dict(res), ttl_seconds=30.0)
+    return res
+
+
 async def get_full_status(cfg: dict[str, Any], *, skip_proxy_probes: bool = False) -> dict[str, Any]:
     base = strata_base_url(cfg)
     lms2_url = cfg["proxy"]["lms2_proxy_url"]
@@ -194,9 +282,15 @@ async def get_full_status(cfg: dict[str, Any], *, skip_proxy_probes: bool = Fals
             tcp_reachable(lms_url),
         )
 
+    reachable = code == 200 and isinstance(st, dict)
+    caps = (
+        await probe_reasoning_capabilities(base, api_key=cfg["strata"].get("api_key"))
+        if reachable
+        else {"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": False}
+    )
     gpu = ((st or {}).get("machine") or {}).get("gpu") if isinstance(st, dict) else None
     return {
-        "desktop_reachable": code == 200 and isinstance(st, dict),
+        "desktop_reachable": reachable,
         "auth_error": code in (401, 403),
         "http_status": code,
         "error": None if code == 200 else raw[:200],
@@ -209,6 +303,9 @@ async def get_full_status(cfg: dict[str, Any], *, skip_proxy_probes: bool = Fals
         "context_native": ((st or {}).get("context") or {}).get("native") if isinstance(st, dict) else None,
         "concurrency_serving": int(((st or {}).get("concurrency") or {}).get("serving") or 1) if isinstance(st, dict) else 1,
         "gpu": gpu,
+        "reasoning_levels": caps["reasoning_levels"],
+        "default_reasoning_level": caps["default_reasoning_level"],
+        "native_reasoning_effort": caps["native_reasoning_effort"],
         "proxies": {
             "lms2-proxy": {"url": lms2_url, "reachable": lms2_ok},
             "lms-proxy": {"url": lms_url, "reachable": lms_ok},

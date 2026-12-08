@@ -254,6 +254,9 @@ async def _get_unified_status_uncached(cfg: dict[str, Any], up: dict[str, Any]) 
             "gpu": None,
             "base_url": "",
             "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+            "reasoning_levels": ["off", "low", "medium", "high"],
+            "default_reasoning_level": "medium",
+            "native_reasoning_effort": True,
             "proxies": {},
             "supports_wol": False,
             "supports_load": False,
@@ -270,6 +273,12 @@ async def _get_unified_status_uncached(cfg: dict[str, Any], up: dict[str, Any]) 
     detected_model = up["model"]
     if (not detected_model or detected_model == "auto") and probe["models"]:
         detected_model = probe["models"][0]
+
+    caps = (
+        await strata.probe_reasoning_capabilities(up["base_url"], api_key=up["api_key"])
+        if probe["ok"] and ptype in ("llama_cpp", "openai_compat", "lm_studio")
+        else {"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": False}
+    )
 
     return {
         "provider_type": ptype,
@@ -288,6 +297,9 @@ async def _get_unified_status_uncached(cfg: dict[str, Any], up: dict[str, Any]) 
         "gpu": None,
         "base_url": up["base_url"],
         "models": probe.get("models") or [],
+        "reasoning_levels": caps["reasoning_levels"],
+        "default_reasoning_level": caps["default_reasoning_level"],
+        "native_reasoning_effort": caps["native_reasoning_effort"],
         "latency_ms": probe.get("latency_ms", 0),
         "proxies": {},
         "supports_wol": False,

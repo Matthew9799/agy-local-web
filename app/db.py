@@ -655,6 +655,13 @@ def delete_artifact(aid: str) -> bool:
 
 
 # ------------------------------------------------------------------ Conversations & Messages
+def _sanitize_reasoning_level(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    if s and len(s) <= 24 and all(c.isalnum() or c in ("-", "_") for c in s):
+        return s
+    return "medium"
+
+
 def create_conversation(
     *,
     title: str = "New conversation",
@@ -676,7 +683,7 @@ def create_conversation(
     cid = uuid.uuid4().hex[:12]
     now = time.time()
     mcp_json = json.dumps(mcp_servers or [])
-    r_level = reasoning_level if reasoning_level in ("low", "medium", "high") else "medium"
+    r_level = _sanitize_reasoning_level(reasoning_level)
     with _LOCK:
         conn = _connect()
         conn.execute(
@@ -746,7 +753,7 @@ def update_conversation(cid: str, **fields: Any) -> dict[str, Any] | None:
         if k == "mcp_servers":
             updates["mcp_servers_json"] = json.dumps(list(v))
         elif k == "reasoning_level":
-            updates[k] = v if v in ("low", "medium", "high") else "medium"
+            updates[k] = _sanitize_reasoning_level(v)
         elif k in ("lightweight", "allow_all_tools", "allow_outside_reads", "review_file_edits", "pinned"):
             updates[k] = int(bool(v))
         else:
@@ -1294,8 +1301,7 @@ def _row_to_conv(row: sqlite3.Row) -> dict[str, Any]:
     d["pinned"] = bool(d.get("pinned", 0))
     d.setdefault("backend", "strata")
     d.setdefault("persona_id", "default")
-    if d.get("reasoning_level") not in ("low", "medium", "high"):
-        d["reasoning_level"] = "medium"
+    d["reasoning_level"] = _sanitize_reasoning_level(d.get("reasoning_level"))
     try:
         d["mcp_servers"] = json.loads(d.pop("mcp_servers_json", "[]") or "[]")
     except ValueError:

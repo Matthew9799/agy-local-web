@@ -252,7 +252,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.2.1", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.2.2", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -929,6 +929,21 @@ async def internal_llm_proxy(token: str, path: str, request: Request):
             fwd_headers[str(ek)] = str(ev)
 
     body_bytes = await request.body()
+    # Dynamically forward the active conversation's reasoning_effort when the
+    # upstream model natively supports it (probed via /props chat_template).
+    if request.method.upper() == "POST" and path.lstrip("/").startswith("chat/completions") and body_bytes:
+        try:
+            active_effort = manager.get_active_reasoning_effort()
+            if active_effort:
+                caps = await strata.probe_reasoning_capabilities(upstream_base, api_key=up.get("api_key"))
+                supported = caps.get("reasoning_levels") or []
+                if supported and active_effort in supported:
+                    parsed = json.loads(body_bytes.decode("utf-8"))
+                    if isinstance(parsed, dict) and "reasoning_effort" not in parsed:
+                        parsed["reasoning_effort"] = active_effort
+                        body_bytes = json.dumps(parsed).encode("utf-8")
+        except Exception:
+            pass
     shared_client = _LLM_PROXY_CLIENT if (
         _LLM_PROXY_CLIENT is not None and type(_LLM_PROXY_CLIENT) is httpx.AsyncClient
     ) else None

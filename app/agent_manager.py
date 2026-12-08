@@ -1419,11 +1419,14 @@ class AgentManager:
             pass
 
         r_level = str(conv.get("reasoning_level") or "medium").lower()
-        if r_level == "low":
+        if r_level in ("off", "none"):
+            r_clause = "<reasoning_effort>off: Respond directly and concisely with minimal internal deliberation.</reasoning_effort>"
+            base_instr = f"{base_instr}\n\n{r_clause}" if base_instr.strip() else r_clause
+        elif r_level in ("low", "minimal"):
             r_clause = "<reasoning_effort>low: Be direct, concise, and fast; minimize intermediate reasoning and avoid unnecessary detours.</reasoning_effort>"
             base_instr = f"{base_instr}\n\n{r_clause}" if base_instr.strip() else r_clause
-        elif r_level == "high":
-            r_clause = "<reasoning_effort>high: Think deeply and thoroughly before acting; verify edge cases, assumptions, and outputs carefully.</reasoning_effort>"
+        elif r_level in ("high", "xhigh", "max"):
+            r_clause = f"<reasoning_effort>{r_level}: Think deeply and thoroughly before acting; verify edge cases, assumptions, and outputs carefully.</reasoning_effort>"
             base_instr = f"{base_instr}\n\n{r_clause}" if base_instr.strip() else r_clause
 
         # Approved prompt edits (2026-12-07, signed off by Matt): A epistemic
@@ -1752,6 +1755,16 @@ class AgentManager:
         async with self._global_lock:
             self._sessions[cid] = sess
         return sess, base_url, proxy_name, (resumed_count, resumed_toks)
+
+    def get_active_reasoning_effort(self) -> str:
+        """Return the reasoning_level of the currently active running turn (if any)."""
+        for cid, sess in list(self._sessions.items()):
+            lt = getattr(sess, "live_turn", None)
+            if lt is not None and not getattr(lt, "done", True):
+                conv = db.get_conversation(cid)
+                if conv and conv.get("reasoning_level"):
+                    return str(conv["reasoning_level"]).strip().lower()
+        return ""
 
     async def auto_resume_interrupted(self, interrupted: list[dict[str, Any]]) -> int:
         """Automatically continue conversations whose turn was interrupted by a restart/crash."""

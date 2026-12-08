@@ -93,8 +93,11 @@ def test_auto_resume_and_shared_skills_in_settings(page):
 
 def test_premium_model_picker_reasoning_and_usage_sheet(page):
     """Exercise #btn-model-picker, reasoning toggle, #btn-open-usage-view, #btn-usage-back, #btn-usage-compact, #btn-close-model-sheet."""
-    # Ensure no .composer-meta clutter under the chat
+    # Ensure no .composer-meta clutter under the chat and no wake/load/unload topbar buttons
     assert page.locator(".composer-meta").count() == 0
+    assert page.locator("#btn-wake").count() == 0
+    assert page.locator("#btn-load").count() == 0
+    assert page.locator("#btn-unload").count() == 0
 
     page.click("#btn-model-picker")
     page.wait_for_timeout(250)

@@ -63,6 +63,8 @@
     drawerMaximized: false,
     previewChunk: null,
     reasoningLevel: "medium",
+    reasoningLevels: [],
+    defaultReasoningLevel: "",
     liveModelName: "",
     availableModels: [],
     queue: [],
@@ -675,9 +677,6 @@
     const primaryOpt = $("backend-select")?.querySelector('option[value="primary"]');
     if (primaryOpt) primaryOpt.textContent = `${shortLabels[ptype] || "Primary"} (Active)`;
     $("strata-controls-row")?.classList.toggle("hidden", !isStrata);
-    $("btn-wake")?.classList.toggle("hidden", !isStrata);
-    $("btn-load")?.classList.toggle("hidden", !isStrata);
-    $("btn-unload")?.classList.toggle("hidden", !isStrata);
   }
 
   async function refreshStatus() {
@@ -685,6 +684,12 @@
       const st = await api("/api/status");
       state.geminiConfigured = Boolean(st.gemini_configured);
       if (st.model) state.liveModelName = String(st.model);
+      if (Array.isArray(st.reasoning_levels) && st.reasoning_levels.length) {
+        state.reasoningLevels = st.reasoning_levels.map((x) => String(x).toLowerCase());
+      } else {
+        state.reasoningLevels = [];
+      }
+      state.defaultReasoningLevel = st.default_reasoning_level ? String(st.default_reasoning_level).toLowerCase() : "";
       const ptype = st.provider_type || "strata";
       const plabel = st.provider_label || st.engine || "LLM";
       applyProviderChrome(ptype, plabel);
@@ -1058,34 +1063,93 @@
     return conv;
   }
 
+  // Priority-ordered regex table for robust partial & complete prefix matching
+  // across HuggingFace org prefixes, GGUF quants, Ollama tags, and short aliases.
+  const MODEL_BRAND_RULES = [
+    { id: "qwen",     label: "Qwen",     re: /(?:^|[\s/_:.-])(?:qwen\d*(?:\.\d+)?|qwq|qvq|tongyi)(?:$|[\s/_:.-]|\d)/i },
+    { id: "gemini",   label: "Gemini",   re: /(?:^|[\s/_:.-])gemini(?:$|[\s/_:.-]|\d)/i },
+    { id: "gemma",    label: "Gemma",    re: /(?:^|[\s/_:.-])(?:gemma\d*|codegemma|paligemma)(?:$|[\s/_:.-]|\d)/i },
+    { id: "claude",   label: "Claude",   re: /(?:^|[\s/_:.-])(?:claude|anthropic|sonnet|opus|haiku)(?:$|[\s/_:.-]|\d)/i },
+    { id: "openai",   label: "OpenAI",   re: /(?:^|[\s/_:.-])(?:gpt|chatgpt|openai|o[134](?:[-_.]?(?:mini|pro|preview|high))?)(?:$|[\s/_:.-]|\d)/i },
+    { id: "deepseek", label: "DeepSeek", re: /(?:^|[\s/_:.-])(?:deepseek|ds[-_]?r1)(?:$|[\s/_:.-]|\d)/i },
+    { id: "llama",    label: "Llama",    re: /(?:^|[\s/_:.-])(?:meta[-_]?llama|codellama|llama\d*)(?:$|[\s/_:.-]|\d)/i },
+    { id: "mistral",  label: "Mistral",  re: /(?:^|[\s/_:.-])(?:mistral|mixtral|codestral|devstral|pixtral|ministral|mathstral)(?:$|[\s/_:.-]|\d)/i },
+    { id: "glm",      label: "GLM",      re: /(?:^|[\s/_:.-])(?:chatglm|codegeex|glm\d*|zhipu|zai[-_]?org)(?:$|[\s/_:.-]|\d)/i },
+    { id: "kimi",     label: "Kimi",     re: /(?:^|[\s/_:.-])(?:kimi|moonshot)(?:$|[\s/_:.-]|\d)/i },
+    { id: "grok",     label: "Grok",     re: /(?:^|[\s/_:.-])(?:grok\d*|x[-_]?ai)(?:$|[\s/_:.-]|\d)/i },
+  ];
+
   function resolveModelBrand(name, backendType = "") {
-    const raw = `${name || ""} ${backendType || ""}`.toLowerCase();
-    if (raw.includes("gemini")) return { id: "gemini", label: "Gemini", icon: "/static/models/gemini.svg" };
-    if (raw.includes("claude") || raw.includes("anthropic") || raw.includes("opus") || raw.includes("sonnet") || raw.includes("haiku")) {
-      return { id: "claude", label: "Claude", icon: "/static/models/claude.svg" };
+    const cleanName = String(name || "")
+      .trim()
+      .replace(/\.(?:gguf|safetensors|bin)$/i, "")
+      .replace(/[@:][^/\s]+$/, "");
+    const baseName = cleanName.includes("/") ? cleanName.split("/").pop() : cleanName;
+    // Check basename first, then full org/model string, then backend hint last
+    for (const candidate of [baseName, cleanName, String(backendType || "")]) {
+      if (!candidate) continue;
+      for (const rule of MODEL_BRAND_RULES) {
+        if (rule.re.test(candidate)) {
+          return { id: rule.id, label: rule.label, icon: `/static/models/${rule.id}.svg` };
+        }
+      }
     }
-    if (raw.includes("gpt") || raw.includes("openai") || /\bo[134](-|\b)/.test(raw)) {
-      return { id: "openai", label: "OpenAI", icon: "/static/models/openai.svg" };
-    }
-    if (raw.includes("qwen")) return { id: "qwen", label: "Qwen", icon: "/static/models/qwen.svg" };
-    if (raw.includes("llama") || raw.includes("meta-llama")) return { id: "llama", label: "Llama", icon: "/static/models/llama.svg" };
-    if (raw.includes("deepseek")) return { id: "deepseek", label: "DeepSeek", icon: "/static/models/deepseek.svg" };
-    if (raw.includes("mistral") || raw.includes("mixtral") || raw.includes("codestral")) {
-      return { id: "mistral", label: "Mistral", icon: "/static/models/mistral.svg" };
-    }
-    if (raw.includes("gemma")) return { id: "gemma", label: "Gemma", icon: "/static/models/gemma.svg" };
-    if (raw.includes("glm") || raw.includes("zhipu")) return { id: "glm", label: "GLM", icon: "/static/models/glm.svg" };
-    if (raw.includes("kimi") || raw.includes("moonshot")) return { id: "kimi", label: "Kimi", icon: "/static/models/kimi.svg" };
-    if (raw.includes("grok") || raw.includes("xai")) return { id: "grok", label: "Grok", icon: "/static/models/grok.svg" };
     return { id: "default", label: "Model", icon: "/static/models/default.svg" };
   }
 
-  function formatReasoningLabel(level) {
-    const l = String(level || "medium").toLowerCase();
-    if (l === "low") return "Low";
-    if (l === "high") return "High";
-    return "Medium";
+  function getSupportedReasoningLevels() {
+    if (Array.isArray(state.reasoningLevels) && state.reasoningLevels.length) {
+      return state.reasoningLevels;
+    }
+    return ["low", "medium", "high"];
   }
+
+  function formatReasoningLabel(level) {
+    const l = String(level || "").toLowerCase();
+    const map = {
+      off: "Off",
+      none: "Off",
+      minimal: "Min",
+      low: "Low",
+      medium: "Medium",
+      high: "High",
+      xhigh: "X-High",
+      max: "Max",
+    };
+    return map[l] || (l ? l.charAt(0).toUpperCase() + l.slice(1) : "Medium");
+  }
+
+  function resolveEffectiveReasoningLevel(rawLevel) {
+    const levels = getSupportedReasoningLevels();
+    const clean = String(rawLevel || "").toLowerCase();
+    if (clean && levels.includes(clean)) return clean;
+    if (state.defaultReasoningLevel && levels.includes(state.defaultReasoningLevel)) {
+      return state.defaultReasoningLevel;
+    }
+    if (levels.includes("medium")) return "medium";
+    if (levels.includes("high")) return "high";
+    return levels[0] || "medium";
+  }
+
+  function renderReasoningSeg() {
+    const seg = $("model-sheet-reasoning-seg");
+    if (!seg) return;
+    const levels = getSupportedReasoningLevels();
+    const activeLevel = resolveEffectiveReasoningLevel(state.reasoningLevel);
+    seg.innerHTML = "";
+    for (const lvl of levels) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `reasoning-opt${lvl === activeLevel ? " active" : ""}`;
+      btn.dataset.reasoning = lvl;
+      btn.textContent = formatReasoningLabel(lvl);
+      btn.addEventListener("click", () => {
+        if (typeof _onSelectReasoningLevel === "function") _onSelectReasoningLevel(lvl);
+      });
+      seg.appendChild(btn);
+    }
+  }
+  let _onSelectReasoningLevel = null;
 
   function getActiveModelDisplay() {
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
@@ -1103,7 +1167,8 @@
 
   function syncComposerModelChip() {
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
-    const level = activeConv?.reasoning_level || state.reasoningLevel || "medium";
+    const rawLevel = activeConv?.reasoning_level || state.reasoningLevel || state.defaultReasoningLevel || "medium";
+    const level = resolveEffectiveReasoningLevel(rawLevel);
     state.reasoningLevel = level;
     const { name, backend } = getActiveModelDisplay();
     const brand = resolveModelBrand(name, backend);
@@ -1123,9 +1188,7 @@
     const uReas = $("usage-reasoning-val");
     if (uReas) uReas.textContent = rLabel;
 
-    document.querySelectorAll(".reasoning-opt").forEach((b) => {
-      b.classList.toggle("active", b.dataset.reasoning === level);
-    });
+    renderReasoningSeg();
   }
 
   function syncUsageRings(pctUsed, cacheInfo = "") {
@@ -2717,6 +2780,7 @@
 
   function setStreamingUi(active, bannerText = "") {
     state.streaming = active;
+    $("composer")?.classList.toggle("is-streaming", Boolean(active));
     $("btn-stop").classList.toggle("hidden", !active);
     const sendBtn = $("btn-send");
     sendBtn.classList.toggle("is-steer", Boolean(active));
@@ -4406,9 +4470,9 @@
   function buildPaletteItems() {
     const items = [
       { label: "New conversation", cat: "Action", run: () => createNewConversation() },
-      { label: "Wake Strata desktop (WoL)", cat: "Strata", run: () => $("btn-wake").click() },
-      { label: "Load Strata model", cat: "Strata", run: () => $("btn-load").click() },
-      { label: "Unload Strata model", cat: "Strata", run: () => $("btn-unload").click() },
+      { label: "Wake Strata desktop (WoL)", cat: "Strata", run: async () => { try { await api("/api/strata/wake", { method: "POST" }); showToast("Wake-on-LAN sent"); } catch (e) { showToast(e.message); } } },
+      { label: "Load Strata model", cat: "Strata", run: async () => { showToast("Loading Strata…"); try { await api("/api/strata/load", { method: "POST" }); await refreshStatus(); showToast("Strata loaded"); } catch (e) { showToast(e.message, 4500); } } },
+      { label: "Unload Strata model", cat: "Strata", run: async () => { try { await api("/api/strata/unload", { method: "POST" }); await refreshStatus(); showToast("Strata unloaded"); } catch (e) { showToast(e.message); } } },
       { label: "Open PTY Terminal", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("terminal"); } },
       { label: "Open Docker Containers", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("docker"); } },
       { label: "Open Homelab Ops, Fail2Ban & Schedules", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("ops"); } },
@@ -5667,9 +5731,7 @@
     });
 
     $("btn-refresh-status").addEventListener("click", refreshStatus);
-    $("btn-wake").addEventListener("click", async () => { try { await api("/api/strata/wake", { method: "POST" }); showToast("Wake-on-LAN sent"); } catch (e) { showToast(e.message); } });
-    $("btn-load").addEventListener("click", async () => { showToast("Loading Strata…"); try { await api("/api/strata/load", { method: "POST" }); await refreshStatus(); showToast("Strata loaded"); } catch (e) { showToast(e.message, 4500); } });
-    $("btn-unload").addEventListener("click", async () => { try { await api("/api/strata/unload", { method: "POST" }); await refreshStatus(); showToast("Strata unloaded"); } catch (e) { showToast(e.message); } });
+    // Strata wake/load/unload are now automatic (first message + idle unload timer)
 
     // Attachments & Drag/Drop (Files + Conversations as Context)
     $("btn-attach").addEventListener("click", () => $("file-upload-input").click());
@@ -5924,7 +5986,7 @@
     }
 
     async function setReasoningLevel(level) {
-      const clean = ["low", "medium", "high"].includes(level) ? level : "medium";
+      const clean = resolveEffectiveReasoningLevel(level);
       state.reasoningLevel = clean;
       const activeIdx = state.conversations.findIndex((c) => c.id === state.activeConvId);
       if (activeIdx >= 0) {
@@ -5944,6 +6006,7 @@
         } catch (e) { showToast(e.message); }
       }
     }
+    _onSelectReasoningLevel = setReasoningLevel;
 
     $("btn-model-picker")?.addEventListener("click", () => {
       syncComposerModelChip();

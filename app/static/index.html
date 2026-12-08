@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=64" />
+  <link rel="stylesheet" href="/static/styles.css?v=65" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -214,9 +214,6 @@
             <span id="workflows-label">0 workflows</span>
           </button>
           <button id="btn-workflow-new" class="btn btn-ghost btn-sm hidden desktop-only" title="New workflow (1–n agents)">⧉ Workflow</button>
-          <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span class="desktop-only"> Wake</span></button>
-          <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM" aria-label="Load model into VRAM"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 9-6-6-6 6"/><path d="M12 3v14"/><path d="M5 21h14"/></svg><span class="desktop-only">Load</span></button>
-          <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM" aria-label="Unload model from VRAM"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v14"/><path d="m6 11 6 6 6-6"/><path d="M5 21h14"/></svg><span class="desktop-only">Unload</span></button>
           <button id="btn-cmd-palette" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
           </button>
@@ -1035,7 +1032,7 @@
 
         <div class="ms-reasoning-row">
           <span class="ms-reasoning-caption">Reasoning level</span>
-          <div class="reasoning-seg" role="group" aria-label="Reasoning level">
+          <div id="model-sheet-reasoning-seg" class="reasoning-seg" role="group" aria-label="Reasoning level">
             <button type="button" class="reasoning-opt" data-reasoning="low">Low</button>
             <button type="button" class="reasoning-opt active" data-reasoning="medium">Medium</button>
             <button type="button" class="reasoning-opt" data-reasoning="high">High</button>
@@ -1124,6 +1121,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=64" defer></script>
+  <script src="/static/app.js?v=65" defer></script>
 </body>
 </html>
