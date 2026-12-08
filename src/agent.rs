@@ -790,6 +790,8 @@ impl AgentManager {
         let mut auto_compactions = 0u8;
         let mut bg_wait_retries = 0u8;
         let mut holistic_retries = 0u8;
+        let mut dangling_retries = 0u8;
+        let mut completed_naturally = false;
         let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
@@ -797,21 +799,22 @@ impl AgentManager {
             meta_from_llm: false,
         };
 
-        for _step_iter in 0..64 {
+        for _step_iter in 0..240 {
             {
                 let g = turn.lock().unwrap();
                 if g.cancelled || g.interrupted_for_queue {
                     final_status = if g.cancelled { "cancelled".to_string() } else { "done".to_string() };
+                    completed_naturally = true;
                     break;
                 }
             }
 
-            // Proactive mid-turn context management around 60k-100k+ tokens
-            let soft_limit = (max_ctx_tokens * 68 / 100).max(12_000);
-            let hard_limit = (max_ctx_tokens * 76 / 100).max(14_000);
+            // Proactive mid-turn context management around 60k-100k+ tokens across long multi-step turns
+            let soft_limit = (max_ctx_tokens * 62 / 100).max(12_000);
+            let hard_limit = (max_ctx_tokens * 74 / 100).max(14_000);
             if last_prompt_tokens as usize >= soft_limit || estimate_messages_tokens(&messages) >= soft_limit {
-                let pruned = prune_old_tool_outputs(&mut messages, max_ctx_tokens * 55 / 100);
-                if (pruned || estimate_messages_tokens(&messages) >= hard_limit) && auto_compactions < 2
+                let pruned = prune_old_tool_outputs(&mut messages, max_ctx_tokens * 52 / 100);
+                if (pruned || estimate_messages_tokens(&messages) >= hard_limit) && auto_compactions < 6
                     && (last_prompt_tokens as usize >= hard_limit || estimate_messages_tokens(&messages) >= hard_limit)
                 {
                     auto_compactions += 1;
@@ -853,7 +856,7 @@ impl AgentManager {
                         || low_e.contains("exceed")
                         || low_e.contains("n_ctx")
                         || low_e.contains("maximum");
-                    if is_ctx_err && ctx_recoveries < 2 {
+                    if is_ctx_err && ctx_recoveries < 4 {
                         ctx_recoveries += 1;
                         prune_old_tool_outputs(&mut messages, max_ctx_tokens * 40 / 100);
                         self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
@@ -861,6 +864,7 @@ impl AgentManager {
                     }
                     final_status = "error".to_string();
                     loop_error = e;
+                    completed_naturally = true;
                     break;
                 }
             };
@@ -943,7 +947,7 @@ impl AgentManager {
                         .map(|(done, _, _)| done)
                         .unwrap_or(true)
                 });
-                if !active_bg_cmds.is_empty() && bg_wait_retries < 8 {
+                if !active_bg_cmds.is_empty() && bg_wait_retries < 16 {
                     bg_wait_retries += 1;
                     let summary_list: Vec<String> = active_bg_cmds
                         .values()
@@ -982,6 +986,7 @@ impl AgentManager {
                             self.shell_pool.terminate_bg(id);
                         }
                         final_status = "cancelled".to_string();
+                        completed_naturally = true;
                         break;
                     }
                     let mut updates = Vec::new();
@@ -1022,7 +1027,7 @@ impl AgentManager {
                 }
 
                 // Prevent premature turn termination if the plan still has active/pending steps
-                if holistic_retries < 2 {
+                if holistic_retries < 4 {
                     let incomplete_titles: Vec<String> = {
                         let g = turn.lock().unwrap();
                         g.steps
@@ -1044,6 +1049,22 @@ impl AgentManager {
                         continue;
                     }
                 }
+                // Prevent stopping mid-intent when the reply ends cleanly with a deferred tool lead-in (e.g. "Let me check:")
+                let trimmed_text = step.text.trim_end();
+                if dangling_retries < 2
+                    && _step_iter > 0
+                    && trimmed_text.ends_with(':')
+                    && !trimmed_text.ends_with("```")
+                {
+                    dangling_retries += 1;
+                    messages.push(json!({"role": "assistant", "content": step.text}));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "System notice: Your message stopped after introducing a next step (`...:` ) without invoking a tool call. Execute the next tool call now and continue until the entire task is completed."
+                    }));
+                    continue;
+                }
+                completed_naturally = true;
                 break;
             }
 
@@ -1316,6 +1337,11 @@ impl AgentManager {
                     "content": truncate_chars(&tool_result, 30_000),
                 }));
             }
+        }
+
+        if !completed_naturally && final_status == "done" {
+            final_status = "error".to_string();
+            loop_error = "Turn reached maximum 240 step iterations before completing all tasks.".to_string();
         }
 
         // Persist finalized assistant message & segments

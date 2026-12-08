@@ -321,7 +321,10 @@ pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> 
 /// when an upstream server's XML parser choked on large/nested arguments and leaked them into `text`.
 /// Returns `(cleaned_text, recovered_openai_tool_calls)`.
 pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
-    if !text.to_ascii_lowercase().contains("<tool_call>") {
+    let low_all = text.to_ascii_lowercase();
+    let has_tc = low_all.contains("<tool_call>");
+    let has_bare_fn = low_all.contains("<function=") && low_all.contains("<parameter=");
+    if !has_tc && !has_bare_fn {
         return (text.to_string(), Vec::new());
     }
 
@@ -336,15 +339,31 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
     let boundary_close_re =
         Regex::new(r"(?is)(</parameter>)\s*(?:<parameter=|</function>|</tool_call>|$)").unwrap();
 
-    while let Some(rel_start) = text[cursor..].to_ascii_lowercase().find("<tool_call>") {
-        let blk_start = cursor + rel_start;
-        let after_open = blk_start + "<tool_call>".len();
+    loop {
+        let rem_low = text[cursor..].to_ascii_lowercase();
+        let next_match = match (rem_low.find("<tool_call>"), rem_low.find("<function=")) {
+            (Some(tc), Some(f)) => {
+                if tc <= f {
+                    Some((cursor + tc, true))
+                } else {
+                    Some((cursor + f, false))
+                }
+            }
+            (Some(tc), None) => Some((cursor + tc, true)),
+            (None, Some(f)) => Some((cursor + f, false)),
+            (None, None) => None,
+        };
+        let Some((blk_start, is_tc_wrapped)) = next_match else {
+            break;
+        };
+        let after_open = blk_start + if is_tc_wrapped { "<tool_call>".len() } else { 0 };
+        let fallback_advance = blk_start + if is_tc_wrapped { "<tool_call>".len() } else { "<function=".len() };
         let tail = &text[after_open..];
         let tail_trim = tail.trim_start();
         let trim_offset = tail.len() - tail_trim.len();
 
         // Format B: JSON object <tool_call>{...}</tool_call>
-        if tail_trim.starts_with('{') {
+        if is_tc_wrapped && tail_trim.starts_with('{') {
             if let Some(Ok(val)) = serde_json::Deserializer::from_str(tail_trim)
                 .into_iter::<Value>()
                 .next()
@@ -370,18 +389,18 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
                     }
                 }
             }
-            cursor = after_open;
+            cursor = fallback_advance;
             continue;
         }
 
         // Format A: XML <function=NAME> ... <parameter=KEY>VAL</parameter> ... </function> [</tool_call>]
         let Some(fn_cap) = fn_re.captures(tail_trim) else {
-            cursor = after_open;
+            cursor = fallback_advance;
             continue;
         };
         let fn_name = fn_cap.get(1).map(|m| m.as_str().trim()).unwrap_or("").to_string();
         if fn_name.is_empty() {
-            cursor = after_open;
+            cursor = fallback_advance;
             continue;
         }
 
@@ -463,8 +482,10 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
         }
 
         if let Some(mut blk_end) = parsed_fn_end {
-            if let Some(tc_m) = tc_close_re.find(&text[blk_end..]) {
-                blk_end += tc_m.end();
+            if is_tc_wrapped {
+                if let Some(tc_m) = tc_close_re.find(&text[blk_end..]) {
+                    blk_end += tc_m.end();
+                }
             }
             let id = format!("call_rec_{}", recovered.len() + 1);
             recovered.push(json!({
@@ -478,7 +499,7 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
             remove_ranges.push((blk_start, blk_end));
             cursor = blk_end;
         } else {
-            cursor = after_open;
+            cursor = fallback_advance;
         }
     }
 

@@ -444,4 +444,91 @@ async fn test_agent_waits_for_background_command_instead_of_ending_early() {
     assert!(call_count.load(std::sync::atomic::Ordering::SeqCst) >= 3);
     let msgs = env.db.get_messages(&cid);
     assert!(msgs[1]["content"].as_str().unwrap().contains("TESTS_PASSED_99"));
+
+    // Also test bare <function=edit_file> recovery without <tool_call> wrapper
+    let bare = "<function=edit_file>\n<parameter=path>\n/tmp/x.rs\n</parameter>\n<parameter=Target>\na\n</parameter>\n<parameter=Replacement>\nb\n</parameter>\n</function>";
+    let (cleaned_b, rec_b) = extract_leaked_tool_calls(bare);
+    assert_eq!(cleaned_b, "");
+    assert_eq!(rec_b.len(), 1);
+    assert_eq!(rec_b[0]["function"]["name"], json!("edit_file"));
+}
+
+#[tokio::test]
+async fn test_agent_enforces_holistic_completion_when_plan_steps_remain_pending() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    let step_no = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sn = step_no.clone();
+
+    let mock_llm = common::start_mock_http(move |path, _body| {
+        if path.ends_with("/chat/completions") {
+            let n = sn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Model sets a 2-step plan (step 1 done, step 2 still pending)
+                let c = json!({
+                    "choices": [{"index": 0, "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_plan_1",
+                            "type": "function",
+                            "function": {
+                                "name": "update_steps",
+                                "arguments": "{\"steps\":[{\"title\":\"Survey Changes\",\"status\":\"done\"},{\"title\":\"Apply And Verify\",\"status\":\"pending\"}]}"
+                            }
+                        }]
+                    }}]
+                }).to_string();
+                (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
+            } else if n == 1 {
+                // Model tries to stop right after surveying without finishing pending step 2
+                let c = json!({"choices": [{"index": 0, "delta": {"content": "Now let me apply the changes:"}}]}).to_string();
+                (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
+            } else if n == 2 {
+                // Forced resume: completes step 2 cleanly
+                let c = json!({
+                    "choices": [{"index": 0, "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_plan_2",
+                            "type": "function",
+                            "function": {
+                                "name": "update_steps",
+                                "arguments": "{\"steps\":[{\"title\":\"Survey Changes\",\"status\":\"done\"},{\"title\":\"Apply And Verify\",\"status\":\"done\"}]}"
+                            }
+                        }]
+                    }}]
+                }).to_string();
+                (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
+            } else {
+                let c = json!({"choices": [{"index": 0, "delta": {"content": " All tasks completed and verified."}}]}).to_string();
+                (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
+            }
+        } else {
+            (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: Holistic Task Completion"}}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_q, handle) = env.manager.start_or_queue(&cid, "survey and apply changes");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    assert!(step_no.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+    let msgs = env.db.get_messages(&cid);
+    assert!(msgs[1]["content"].as_str().unwrap().contains("All tasks completed and verified."));
 }
