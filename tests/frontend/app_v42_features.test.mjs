@@ -368,3 +368,59 @@ test("v4.2.3: Assistant footer hides token speed/cache usage pill and work expan
     ctx.cleanup();
   }
 });
+
+
+test("v4.2.6: Uploaded PDF/Office/Code files render as color-coded cards in composer and chat, and open File Viewer modal", async () => {
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/conversations/c1": () =>
+        okJson({
+          conversation: { id: "c1", title: "Estimate Review", workspace: "/workspace", backend: "strata", persona_id: "default" },
+          messages: [
+            {
+              id: "u1",
+              role: "user",
+              content: "Review\n\n[Attached file: Estimate_1284.pdf (/data/uploads/a1b2c3d4_Estimate_1284.pdf)]\n```\nEstimate #1284\n```",
+              status: "done",
+            },
+            { id: "a1", role: "assistant", content: "Looks good.", status: "done" },
+          ],
+          has_more: false,
+          total: 2,
+        }),
+      "GET /api/uploads/a1b2c3d4_Estimate_1284.pdf/preview": () =>
+        okJson({
+          name: "Estimate_1284.pdf",
+          stored_name: "a1b2c3d4_Estimate_1284.pdf",
+          ext: "pdf",
+          size: 42000,
+          is_pdf: true,
+          is_image: false,
+          url: "/api/uploads/a1b2c3d4_Estimate_1284.pdf",
+          content: "Estimate #1284",
+        }),
+    },
+  });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    // User bubble shows only clean 'Review' text, while PDF renders as a clickable card above it
+    const bubble = doc.querySelector(".msg-bubble.user");
+    assert.equal(bubble.textContent.trim(), "Review");
+    const card = doc.querySelector(".chat-upload-card");
+    assert.ok(card, "expected clickable .chat-upload-card above user bubble");
+    assert.ok(card.querySelector(".upload-badge.ub-pdf"), "expected red PDF badge");
+    assert.match(card.textContent, /Estimate_1284\.pdf/);
+
+    // Clicking the card opens the File Viewer modal with PDF iframe
+    card.click();
+    await ctx.flush(10);
+    assert.ok(!doc.getElementById("upload-viewer-modal").classList.contains("hidden"));
+    assert.ok(doc.querySelector("#uv-body iframe.uv-pdf-frame"), "expected native PDF iframe in viewer modal");
+    doc.getElementById("btn-close-upload-viewer").click();
+    assert.ok(doc.getElementById("upload-viewer-modal").classList.contains("hidden"));
+  } finally {
+    ctx.cleanup();
+  }
+});

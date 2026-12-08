@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=68" />
+  <link rel="stylesheet" href="/static/styles.css?v=69" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -302,8 +302,8 @@
           </div>
 
           <form id="composer" class="composer">
-            <div id="attach-chips" class="attach-chips hidden"></div>
             <div class="composer-box composer-card">
+              <div id="attach-chips" class="attach-chips hidden"></div>
               <input id="file-upload-input" type="file" multiple class="hidden" />
               <textarea
                 id="prompt-input"
@@ -1114,6 +1114,26 @@
     </div>
   </div>
 
+  <!-- Uploaded File Viewer Modal (PDF, Office, Code, Images) -->
+  <div id="upload-viewer-modal" class="modal-overlay uv-overlay hidden" role="dialog" aria-modal="true" aria-label="Uploaded file preview">
+    <div class="uv-card">
+      <div class="uv-head">
+        <div class="uv-head-left">
+          <span id="uv-badge" class="upload-badge ub-default">FILE</span>
+          <div style="min-width:0;">
+            <div id="uv-title" class="uv-title truncate">File</div>
+            <div id="uv-meta" class="muted tiny"></div>
+          </div>
+        </div>
+        <div class="uv-head-actions">
+          <button id="btn-uv-download" type="button" class="btn btn-ghost btn-xs">⤓ Download</button>
+          <button id="btn-close-upload-viewer" type="button" class="icon-btn" title="Close preview" aria-label="Close preview">✕</button>
+        </div>
+      </div>
+      <div id="uv-body" class="uv-body"></div>
+    </div>
+  </div>
+
   <!-- Floating Agent Pill (visible when side panel is maximized) -->
   <div id="floating-agent-pill" class="floating-pill hidden" role="region" aria-label="Floating agent status">
     <span id="pill-status-dot" class="pill-dot"></span>
@@ -1123,6 +1143,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=68" defer></script>
+  <script src="/static/app.js?v=69" defer></script>
 </body>
 </html>

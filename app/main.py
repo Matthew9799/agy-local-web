@@ -252,7 +252,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.2.5", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.2.6", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -1520,6 +1520,98 @@ async def delete_artifact(aid: str, _: dict[str, Any] = Depends(auth.require_ses
     return {"ok": True}
 
 
+_OFFICE_EXTS = {"doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"}
+
+
+def _extract_document_text(dest: Path, ext: str, max_chars: int = 30_000) -> str:
+    """Extract readable text from PDF and Office Open XML (.docx/.xlsx/.pptx) uploads."""
+    import xml.etree.ElementTree as ET
+
+    e = (ext or "").lower().lstrip(".")
+    try:
+        if e == "pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(dest))
+            pages: list[str] = []
+            used = 0
+            for idx, page in enumerate(reader.pages, start=1):
+                txt = (page.extract_text() or "").strip()
+                if not txt:
+                    continue
+                block = f"--- Page {idx} ---\n{txt}"
+                pages.append(block)
+                used += len(block)
+                if used >= max_chars:
+                    break
+            return "\n\n".join(pages)[:max_chars]
+
+        if e == "docx":
+            with zipfile.ZipFile(dest, "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    return ""
+                root = ET.fromstring(zf.read("word/document.xml"))
+            paras: list[str] = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    runs = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+                    if runs:
+                        paras.append("".join(runs))
+            return "\n".join(paras)[:max_chars]
+
+        if e == "xlsx":
+            with zipfile.ZipFile(dest, "r") as zf:
+                names = set(zf.namelist())
+                shared: list[str] = []
+                if "xl/sharedStrings.xml" in names:
+                    sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    for si in sroot.iter():
+                        if si.tag.endswith("}si"):
+                            shared.append("".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")))
+                sheet_files = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                out_blocks: list[str] = []
+                for sidx, sf in enumerate(sheet_files, start=1):
+                    root = ET.fromstring(zf.read(sf))
+                    rows_txt: list[str] = [f"--- Sheet {sidx} ---"]
+                    for row in root.iter():
+                        if not row.tag.endswith("}row"):
+                            continue
+                        vals: list[str] = []
+                        for c in row:
+                            if not c.tag.endswith("}c"):
+                                continue
+                            ctype = c.attrib.get("t", "")
+                            v_el = next((ch for ch in c if ch.tag.endswith("}v")), None)
+                            is_el = next((ch for ch in c if ch.tag.endswith("}is")), None)
+                            val = ""
+                            if ctype == "s" and v_el is not None and v_el.text and v_el.text.isdigit():
+                                idx_s = int(v_el.text)
+                                val = shared[idx_s] if 0 <= idx_s < len(shared) else ""
+                            elif is_el is not None:
+                                val = "".join(t.text or "" for t in is_el.iter() if t.tag.endswith("}t"))
+                            elif v_el is not None and v_el.text:
+                                val = v_el.text
+                            vals.append(val)
+                        if any(vals):
+                            rows_txt.append(" | ".join(vals))
+                    out_blocks.append("\n".join(rows_txt))
+                return "\n\n".join(out_blocks)[:max_chars]
+
+        if e == "pptx":
+            with zipfile.ZipFile(dest, "r") as zf:
+                slides = sorted(n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
+                out_blocks = []
+                for idx, sf in enumerate(slides, start=1):
+                    root = ET.fromstring(zf.read(sf))
+                    texts = [t.text.strip() for t in root.iter() if t.tag.endswith("}t") and t.text and t.text.strip()]
+                    if texts:
+                        out_blocks.append(f"--- Slide {idx} ---\n" + "\n".join(texts))
+                return "\n\n".join(out_blocks)[:max_chars]
+    except Exception:
+        return ""
+    return ""
+
+
 # ------------------------------------------------------------------ Uploads / Attachments (Streaming Large Files)
 @app.post("/api/uploads")
 async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(auth.require_session)):
@@ -1564,10 +1656,15 @@ async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(
         raise HTTPException(status_code=500, detail=f"Upload failed: {e}") from e
 
     ctype = (file.content_type or "").lower()
-    is_image = ctype.startswith("image/") or safe_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
-    is_binary = is_image or (b"\x00" in first_chunk)
+    ext = Path(safe_name).suffix.lower().lstrip(".")
+    is_image = ctype.startswith("image/") or ext in ("png", "jpg", "jpeg", "webp", "gif")
+    is_pdf = ctype == "application/pdf" or ext == "pdf"
+    is_office = ext in _OFFICE_EXTS
+    is_binary = is_image or is_pdf or is_office or (b"\x00" in first_chunk)
     truncated_preview = False
-    if is_binary:
+    if is_pdf or ext in ("docx", "xlsx", "pptx"):
+        text_preview = await asyncio.to_thread(_extract_document_text, dest, ext, 30_000)
+    elif is_binary:
         text_preview = ""
     elif total_bytes <= head_cap:
         text_preview = bytes(head_buf).decode("utf-8", errors="replace")
@@ -1580,20 +1677,62 @@ async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(
             f"... [Large file: {total_bytes:,} bytes saved at {dest} — use read_file with start_line/end_line to inspect any section] ...\n\n"
             f"{tail_txt}"
         )
+    file_url = f"/api/uploads/{stored_name}"
     return {
         "name": file.filename or safe_name,
+        "stored_name": stored_name,
+        "ext": ext,
         "path": str(dest),
+        "url": file_url,
         "size": total_bytes,
         "binary": is_binary,
         "is_image": is_image,
+        "is_pdf": is_pdf,
+        "is_office": is_office,
         "truncated_preview": truncated_preview,
         "mime_type": ctype or "application/octet-stream",
-        "preview_url": f"/api/uploads/{stored_name}" if is_image else "",
+        "preview_url": file_url if is_image else "",
         "text": text_preview,
     }
 
 
 _ACTIVE_UPLOAD_EXTS = {".html", ".htm", ".svg", ".js", ".mjs", ".xml", ".xhtml"}
+
+
+@app.get("/api/uploads/{fname}/preview")
+async def preview_upload(fname: str, _: dict[str, Any] = Depends(auth.require_session)):
+    if "/" in fname or "\\" in fname or ".." in fname:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    p = (UPLOAD_DIR / fname).resolve()
+    if not str(p).startswith(str(UPLOAD_DIR.resolve())) or not p.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    ext = p.suffix.lower().lstrip(".")
+    size = p.stat().st_size
+    is_image = ext in ("png", "jpg", "jpeg", "webp", "gif")
+    is_pdf = ext == "pdf"
+    is_office = ext in _OFFICE_EXTS
+    with p.open("rb") as fb:
+        head = fb.read(4096)
+    is_binary = is_image or is_pdf or is_office or (b"\x00" in head)
+    content = ""
+    if is_pdf or ext in ("docx", "xlsx", "pptx"):
+        content = await asyncio.to_thread(_extract_document_text, p, ext, 80_000)
+    elif not is_binary:
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read(120_000)
+    display_name = re.sub(r"^[0-9a-f]{8}_", "", p.name)
+    return {
+        "name": display_name,
+        "stored_name": p.name,
+        "ext": ext,
+        "size": size,
+        "is_image": is_image,
+        "is_pdf": is_pdf,
+        "is_office": is_office,
+        "binary": is_binary,
+        "url": f"/api/uploads/{p.name}",
+        "content": content,
+    }
 
 
 @app.get("/api/uploads/{fname}")
@@ -1604,8 +1743,13 @@ async def serve_upload(fname: str, _: dict[str, Any] = Depends(auth.require_sess
     if not str(p).startswith(str(UPLOAD_DIR.resolve())) or not p.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     headers = {"X-Content-Type-Options": "nosniff"}
-    if p.suffix.lower() in _ACTIVE_UPLOAD_EXTS:
+    suf = p.suffix.lower()
+    if suf in _ACTIVE_UPLOAD_EXTS:
         headers["Content-Disposition"] = f'attachment; filename="{p.name}"'
+    elif suf == ".pdf":
+        headers["Content-Disposition"] = f'inline; filename="{p.name}"'
+        headers["X-Frame-Options"] = "SAMEORIGIN"
+        headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'self'"
     return FileResponse(p, headers=headers)
 
 

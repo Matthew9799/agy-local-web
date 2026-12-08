@@ -123,3 +123,17 @@ def test_premium_model_picker_reasoning_and_usage_sheet(page):
     page.click("#btn-close-model-sheet")
     page.wait_for_timeout(200)
     assert page.evaluate("document.getElementById('model-sheet-modal').classList.contains('hidden')")
+
+
+def test_upload_viewer_modal_buttons(page):
+    """Exercise #upload-viewer-modal, #btn-uv-download, and #btn-close-upload-viewer."""
+    page.evaluate("""() => {
+      document.getElementById('upload-viewer-modal').classList.remove('hidden');
+    }""")
+    page.wait_for_timeout(150)
+    assert not page.evaluate("document.getElementById('upload-viewer-modal').classList.contains('hidden')")
+    page.click("#btn-uv-download")
+    page.wait_for_timeout(100)
+    page.click("#btn-close-upload-viewer")
+    page.wait_for_timeout(150)
+    assert page.evaluate("document.getElementById('upload-viewer-modal').classList.contains('hidden')")

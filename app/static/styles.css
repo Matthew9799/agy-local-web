@@ -3928,3 +3928,211 @@ body.sidebar-resizing * { pointer-events: none; }
 .agy-act-row[open] > summary .agy-act-chev {
   transform: rotate(90deg);
 }
+
+/* ===== v4.2.6: Uploaded File Cards (Composer + Chat) & File Viewer Modal ===== */
+.composer-box.composer-card .attach-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.upload-card {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 220px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.upload-card:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.upload-card-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.upload-card-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #1c1e26;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.upload-card-remove:hover {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+.upload-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: #ffffff;
+  flex-shrink: 0;
+  text-transform: uppercase;
+}
+.ub-pdf     { background: #e5484d; }
+.ub-doc     { background: #2563eb; }
+.ub-xls     { background: #16a34a; }
+.ub-ppt     { background: #ea580c; }
+.ub-py      { background: linear-gradient(135deg, #2563eb, #14b8a6); }
+.ub-js      { background: #eab308; color: #18181b; }
+.ub-ts      { background: #2563eb; }
+.ub-html    { background: #f97316; }
+.ub-css     { background: #0284c7; }
+.ub-json    { background: #d97706; }
+.ub-sh      { background: #10b981; }
+.ub-sql     { background: #0891b2; }
+.ub-cfg     { background: #7c3aed; }
+.ub-docker  { background: #0ea5e9; }
+.ub-md      { background: #475569; }
+.ub-code    { background: #4f46e5; }
+.ub-zip     { background: #b45309; }
+.ub-default { background: #3f3f46; }
+
+.upload-card-thumb {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+/* Chat message uploaded file cards (aligned right above user bubble, matching screenshot) */
+.user-upload-cards {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 6px;
+  max-width: 100%;
+}
+.chat-upload-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(260px, 82vw);
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.chat-upload-card:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+/* File Viewer Modal */
+.uv-overlay {
+  z-index: 95;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.uv-card {
+  width: min(880px, 95vw);
+  height: min(84dvh, 780px);
+  display: flex;
+  flex-direction: column;
+  background: #0d0e13;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+}
+.uv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+.uv-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.uv-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.uv-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.uv-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  background: #08090c;
+}
+.uv-pdf-frame {
+  width: 100%;
+  height: 100%;
+  min-height: 520px;
+  border: none;
+  background: #14161d;
+}
+.uv-img {
+  max-width: 100%;
+  max-height: 100%;
+  margin: auto;
+  padding: 16px;
+  object-fit: contain;
+}
+.uv-code {
+  margin: 0;
+  padding: 16px 18px;
+  font-family: var(--mono, monospace);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #e4e4e7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

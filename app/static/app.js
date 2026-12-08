@@ -1717,6 +1717,118 @@
     return true;
   }
 
+  function getUploadBadgeInfo(name) {
+    const base = String(name || "").trim().split("/").pop().toLowerCase();
+    const ext = base.includes(".") ? base.split(".").pop() : "";
+    if (ext === "pdf") return { label: "PDF", cls: "ub-pdf", isImage: false };
+    if (["doc", "docx", "odt", "rtf"].includes(ext)) return { label: "DOC", cls: "ub-doc", isImage: false };
+    if (["xls", "xlsx", "ods"].includes(ext)) return { label: "XLS", cls: "ub-xls", isImage: false };
+    if (["csv", "tsv"].includes(ext)) return { label: ext.toUpperCase(), cls: "ub-xls", isImage: false };
+    if (["ppt", "pptx", "odp", "key"].includes(ext)) return { label: "PPT", cls: "ub-ppt", isImage: false };
+    if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"].includes(ext)) return { label: "IMG", cls: "ub-default", isImage: true };
+    if (["py", "pyi", "ipynb"].includes(ext)) return { label: "PY", cls: "ub-py", isImage: false };
+    if (["js", "mjs", "cjs", "jsx"].includes(ext)) return { label: "JS", cls: "ub-js", isImage: false };
+    if (["ts", "tsx"].includes(ext)) return { label: "TS", cls: "ub-ts", isImage: false };
+    if (["html", "htm", "xml", "svg"].includes(ext)) return { label: ext === "svg" ? "SVG" : "HTML", cls: "ub-html", isImage: false };
+    if (["css", "scss", "sass", "less"].includes(ext)) return { label: "CSS", cls: "ub-css", isImage: false };
+    if (["json", "jsonc", "jsonl"].includes(ext)) return { label: "JSON", cls: "ub-json", isImage: false };
+    if (["sh", "bash", "zsh", "fish", "ps1"].includes(ext)) return { label: "SH", cls: "ub-sh", isImage: false };
+    if (["sql", "db", "sqlite", "sqlite3"].includes(ext)) return { label: "SQL", cls: "ub-sql", isImage: false };
+    if (["yml", "yaml", "toml", "ini", "cfg", "conf", "env"].includes(ext) || base.startsWith(".env")) return { label: "YML", cls: "ub-cfg", isImage: false };
+    if (base === "dockerfile" || base.startsWith("dockerfile.") || base.startsWith("docker-compose")) return { label: "DKR", cls: "ub-docker", isImage: false };
+    if (["md", "mdx", "rst", "txt", "log"].includes(ext)) return { label: ext === "txt" ? "TXT" : "MD", cls: "ub-md", isImage: false };
+    if (["go", "rs", "c", "cpp", "cc", "h", "hpp", "java", "kt", "rb", "php", "swift", "cs"].includes(ext)) return { label: ext.toUpperCase().slice(0, 4), cls: "ub-code", isImage: false };
+    if (["zip", "tar", "gz", "tgz", "7z", "rar"].includes(ext)) return { label: "ZIP", cls: "ub-zip", isImage: false };
+    return { label: (ext ? ext.toUpperCase().slice(0, 4) : "FILE"), cls: "ub-default", isImage: false };
+  }
+
+  let _activeUploadViewerUrl = "";
+  let _activeUploadViewerName = "";
+
+  async function openUploadViewer(fileMeta) {
+    const modal = $("upload-viewer-modal");
+    const body = $("uv-body");
+    const badgeEl = $("uv-badge");
+    const titleEl = $("uv-title");
+    const metaEl = $("uv-meta");
+    if (!modal || !body) return;
+
+    const name = fileMeta.name || "Uploaded file";
+    const info = getUploadBadgeInfo(name);
+    if (badgeEl) {
+      badgeEl.textContent = info.label;
+      badgeEl.className = `upload-badge ${info.cls}`;
+    }
+    if (titleEl) titleEl.textContent = name;
+    if (metaEl) metaEl.textContent = fileMeta.size ? `${(fileMeta.size >= 1048576 ? (fileMeta.size / 1048576).toFixed(1) + " MB" : Math.ceil(fileMeta.size / 1024) + " KB")}` : "";
+
+    const storedName = fileMeta.stored_name || (fileMeta.path ? String(fileMeta.path).split("/").pop() : "");
+    const directUrl = fileMeta.url || fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}` : "");
+    _activeUploadViewerUrl = directUrl;
+    _activeUploadViewerName = name;
+
+    body.innerHTML = '<div class="muted small" style="padding:18px;">Loading file preview…</div>';
+    modal.classList.remove("hidden");
+
+    let preview = null;
+    if (storedName) {
+      try {
+        preview = await api(`/api/uploads/${encodeURIComponent(storedName)}/preview`);
+      } catch {}
+    }
+
+    const isPdf = Boolean(preview?.is_pdf || fileMeta.is_pdf || info.label === "PDF");
+    const isImage = Boolean(preview?.is_image || fileMeta.is_image || info.isImage);
+    const url = preview?.url || directUrl;
+    if (preview?.size && metaEl) {
+      metaEl.textContent = preview.size >= 1048576 ? `${(preview.size / 1048576).toFixed(1)} MB` : `${Math.ceil(preview.size / 1024)} KB`;
+    }
+    if (url) _activeUploadViewerUrl = url;
+
+    if (isPdf && url) {
+      body.innerHTML = `<iframe class="uv-pdf-frame" src="${escapeHtml(url)}" title="${escapeHtml(name)}"></iframe>`;
+    } else if (isImage && url) {
+      body.innerHTML = `<img class="uv-img" src="${escapeHtml(url)}" alt="${escapeHtml(name)}" />`;
+    } else {
+      const content = (preview && typeof preview.content === "string" && preview.content) || fileMeta.text || "";
+      if (content) {
+        body.innerHTML = `<pre class="uv-code">${escapeHtml(content)}</pre>`;
+      } else {
+        body.innerHTML = `<div class="muted small" style="padding:20px;">Binary file preview unavailable. Click Download to view locally.</div>`;
+      }
+    }
+  }
+
+  function parseUserMessageAttachments(rawText) {
+    let text = String(rawText || "");
+    const files = [];
+    // 1. Parse [Attached file: name (path)]\n```\n...\n``` blocks
+    text = text.replace(/\[Attached file:\s*([^\]]+?)\s*\(([^)]+)\)\]\s*```[\s\S]*?```/g, (_m, fname, fpath) => {
+      const cleanPath = String(fpath || "").trim();
+      const stored = cleanPath.split("/").pop() || "";
+      files.push({
+        name: String(fname || stored).trim(),
+        path: cleanPath,
+        stored_name: stored,
+        url: stored ? `/api/uploads/${encodeURIComponent(stored)}` : "",
+      });
+      return "";
+    });
+    // 2. Parse [Attached binary file: name saved at path] blocks
+    text = text.replace(/\[Attached binary file:\s*([^\]]+?)\s+saved at\s+([^\]]+)\]/g, (_m, fname, fpath) => {
+      const cleanPath = String(fpath || "").trim();
+      const stored = cleanPath.split("/").pop() || "";
+      files.push({
+        name: String(fname || stored).trim(),
+        path: cleanPath,
+        stored_name: stored,
+        url: stored ? `/api/uploads/${encodeURIComponent(stored)}` : "",
+      });
+      return "";
+    });
+    return { cleanText: text.trim(), files };
+  }
+
   function renderAttachments() {
     const box = $("attach-chips");
     box.innerHTML = "";
@@ -1735,15 +1847,23 @@
       box.appendChild(chip);
     });
     state.attachments.forEach((a, idx) => {
-      const chip = document.createElement("span");
-      chip.className = "attach-chip";
-      const thumb = a.is_image && a.preview_url ? `<img class="attach-thumb" src="${escapeHtml(a.preview_url)}" alt="" /> ` : `${iconSvg("paperclip", "agy-ic-xs")} `;
-      chip.innerHTML = `<span>${thumb}${escapeHtml(a.name)} (${Math.ceil(a.size / 1024)} KB)</span><button type="button" title="Remove">✕</button>`;
-      chip.querySelector("button").addEventListener("click", () => {
+      const card = document.createElement("div");
+      card.className = "attach-chip upload-card";
+      const info = getUploadBadgeInfo(a.name);
+      const badgeHtml = (a.is_image && (a.preview_url || a.url))
+        ? `<img class="upload-card-thumb" src="${escapeHtml(a.preview_url || a.url)}" alt="" />`
+        : `<span class="upload-badge ${info.cls}">${escapeHtml(info.label)}</span>`;
+      card.innerHTML = `${badgeHtml}<span class="upload-card-name" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span><button type="button" class="upload-card-remove" title="Remove" aria-label="Remove attachment">✕</button>`;
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest(".upload-card-remove")) return;
+        openUploadViewer(a);
+      });
+      card.querySelector(".upload-card-remove").addEventListener("click", (ev) => {
+        ev.stopPropagation();
         state.attachments.splice(idx, 1);
         renderAttachments();
       });
-      box.appendChild(chip);
+      box.appendChild(card);
     });
   }
 
@@ -2358,13 +2478,30 @@
     row.dataset.msgId = m.id || "";
 
     if (m.role === "user") {
-      row.innerHTML = `<div class="msg-bubble user">${escapeHtml(m.content)}</div><div class="msg-actions"><button type="button" class="btn btn-ghost btn-xs act-fork">⑂ Edit &amp; Fork</button></div>`;
+      const parsed = parseUserMessageAttachments(m.content);
+      const cardsHtml = parsed.files.length
+        ? `<div class="user-upload-cards">${parsed.files.map((f, fIdx) => {
+            const info = getUploadBadgeInfo(f.name);
+            const badgeHtml = info.isImage && f.url
+              ? `<img class="upload-card-thumb" src="${escapeHtml(f.url)}" alt="" />`
+              : `<span class="upload-badge ${info.cls}">${escapeHtml(info.label)}</span>`;
+            return `<button type="button" class="chat-upload-card" data-upload-idx="${fIdx}" title="View ${escapeHtml(f.name)}">${badgeHtml}<span class="upload-card-name">${escapeHtml(f.name)}</span></button>`;
+          }).join("")}</div>`
+        : "";
+      const bubbleHtml = parsed.cleanText ? `<div class="msg-bubble user">${escapeHtml(parsed.cleanText)}</div>` : "";
+      row.innerHTML = `${cardsHtml}${bubbleHtml}<div class="msg-actions"><button type="button" class="btn btn-ghost btn-xs act-fork">⑂ Edit &amp; Fork</button></div>`;
+      row.querySelectorAll(".chat-upload-card").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const f = parsed.files[Number(btn.dataset.uploadIdx)];
+          if (f) openUploadViewer(f);
+        });
+      });
       row.querySelector(".act-fork").addEventListener("click", async () => {
         if (state.streaming || !state.activeConvId) return;
         const data = await api(`/api/conversations/${state.activeConvId}/fork`, { method: "POST", body: JSON.stringify({ up_to_message_id: m.id }) });
         state.conversations.unshift(data.conversation);
         await selectConversation(data.conversation.id);
-        $("prompt-input").value = m.content;
+        $("prompt-input").value = parsed.cleanText || m.content;
         $("prompt-input").focus();
         showToast("Forked conversation — edit and send!");
       });
@@ -3890,9 +4027,9 @@
     const contextConvIds = state.contextConversations.map((c) => c.id);
     if (state.attachments.length) {
       const blocks = state.attachments.map((a) =>
-        a.binary
-          ? `[Attached binary file: ${a.name} saved at ${a.path}]`
-          : `[Attached file: ${a.name} (${a.path})]\n\`\`\`\n${a.text}\n\`\`\``
+        (a.text && a.text.trim())
+          ? `[Attached file: ${a.name} (${a.path})]\n\`\`\`\n${a.text}\n\`\`\``
+          : `[Attached binary file: ${a.name} saved at ${a.path}]`
       );
       prompt = (prompt ? prompt + "\n\n" : "") + blocks.join("\n\n");
       state.attachments = [];
@@ -6133,6 +6270,16 @@
     });
     document.querySelectorAll(".reasoning-opt").forEach((b) => {
       b.addEventListener("click", () => setReasoningLevel(b.dataset.reasoning));
+    });
+
+    $("btn-close-upload-viewer")?.addEventListener("click", () => $("upload-viewer-modal")?.classList.add("hidden"));
+    $("upload-viewer-modal")?.addEventListener("click", (ev) => {
+      if (ev.target === $("upload-viewer-modal")) $("upload-viewer-modal").classList.add("hidden");
+    });
+    $("btn-uv-download")?.addEventListener("click", () => {
+      if (_activeUploadViewerUrl) {
+        downloadViaFetch(_activeUploadViewerUrl, _activeUploadViewerName || "download");
+      }
     });
 
     // Security & Settings Modal

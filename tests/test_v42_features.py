@@ -265,3 +265,65 @@ def test_spurious_sdk_context_canceled_chunk_is_filtered():
     assert agent_manager._is_spurious_sdk_cancel_chunk("  Context Cancelled. \n") is True
     assert agent_manager._is_spurious_sdk_cancel_chunk("The user asked about context canceled errors.") is False
     assert agent_manager._is_spurious_sdk_cancel_chunk("") is False
+
+
+def test_upload_office_and_pdf_extraction_and_preview():
+    import io
+    import zipfile
+
+    client = _authed_client()
+
+    # 1. Minimal DOCX upload + text extraction + preview endpoint
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:p><w:r><w:t>Hello from Word document</w:t></w:r></w:p></w:body></w:document>',
+        )
+    r_doc = client.post(
+        "/api/uploads",
+        files={"file": ("Spec.docx", docx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert r_doc.status_code == 200
+    d_doc = r_doc.json()
+    assert d_doc["is_office"] is True
+    assert d_doc["ext"] == "docx"
+    assert "Hello from Word document" in d_doc["text"]
+    r_prev = client.get(f"/api/uploads/{d_doc['stored_name']}/preview")
+    assert r_prev.status_code == 200
+    assert "Hello from Word document" in r_prev.json()["content"]
+
+    # 2. Minimal XLSX upload + text extraction
+    xlsx_buf = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w") as zf:
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<si><t>Budget</t></si></sst>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>8699.25</v></c></row></sheetData></worksheet>',
+        )
+    r_xls = client.post(
+        "/api/uploads",
+        files={"file": ("Estimate.xlsx", xlsx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_xls.status_code == 200
+    assert "Budget" in r_xls.json()["text"]
+    assert "8699.25" in r_xls.json()["text"]
+
+    # 3. PDF upload serves inline with SAMEORIGIN framing header
+    pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+    r_pdf = client.post("/api/uploads", files={"file": ("Estimate_1284.pdf", pdf_bytes, "application/pdf")})
+    assert r_pdf.status_code == 200
+    d_pdf = r_pdf.json()
+    assert d_pdf["is_pdf"] is True
+    assert d_pdf["url"].startswith("/api/uploads/")
+    r_serve = client.get(d_pdf["url"])
+    assert r_serve.status_code == 200
+    assert r_serve.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert "inline" in (r_serve.headers.get("content-disposition") or "")
