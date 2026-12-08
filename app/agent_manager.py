@@ -431,6 +431,15 @@ def _make_read_file_tool(workspace: str, allow_outside_reads: bool):
     return read_file
 
 
+_SPURIOUS_CANCEL_CHUNK_RE = re.compile(r"^\s*context\s+cancell?ed\.?\s*$", re.IGNORECASE)
+
+
+def _is_spurious_sdk_cancel_chunk(delta: str) -> bool:
+    """Return True when the Go SDK harness emits a stray 'context canceled'
+    Text chunk after an internal background wait/timer cancellation."""
+    return bool(delta and _SPURIOUS_CANCEL_CHUNK_RE.match(delta))
+
+
 def _is_file_modify_tool(name: str) -> bool:
     n = name.lower()
     return any(k in n for k in ("write", "edit", "replace", "delete", "patch", "create_file", "remove_file"))
@@ -2801,6 +2810,7 @@ class AgentManager:
                 leaked_unresolved = False
                 for _attempt in range(3):
                     attempt_text_parts: list[str] = []
+                    saw_spurious_cancel = False
                     response = await sess.agent.chat(cur_prompt)
                     sess.active_response = response
                     async for chunk in response.chunks:
@@ -2810,7 +2820,19 @@ class AgentManager:
                         if cls_name == "Text":
                             _finish_running_tools("done")
                             delta = getattr(chunk, "text", "") or ""
+                            if _is_spurious_sdk_cancel_chunk(delta):
+                                saw_spurious_cancel = True
+                                continue
                             if delta:
+                                if saw_spurious_cancel:
+                                    saw_spurious_cancel = False
+                                    if (
+                                        text_parts
+                                        and text_parts[-1]
+                                        and not text_parts[-1][-1].isspace()
+                                        and not delta[0].isspace()
+                                    ):
+                                        delta = "\n\n" + delta
                                 if not first_delta_seen:
                                     first_delta_seen = True
                                     prefill_secs = time.monotonic() - turn_t0

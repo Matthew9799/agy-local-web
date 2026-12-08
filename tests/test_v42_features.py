@@ -258,3 +258,10 @@ def test_reasoning_level_persistence_and_model_brand_assets():
         res = client.get(f"/static/models/{brand}.svg")
         assert res.status_code == 200, f"missing brand svg: {brand}"
         assert "<svg" in res.text
+
+
+def test_spurious_sdk_context_canceled_chunk_is_filtered():
+    assert agent_manager._is_spurious_sdk_cancel_chunk("context canceled") is True
+    assert agent_manager._is_spurious_sdk_cancel_chunk("  Context Cancelled. \n") is True
+    assert agent_manager._is_spurious_sdk_cancel_chunk("The user asked about context canceled errors.") is False
+    assert agent_manager._is_spurious_sdk_cancel_chunk("") is False
