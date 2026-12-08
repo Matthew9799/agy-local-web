@@ -629,6 +629,11 @@ impl AgentManager {
 
         // Persist user message
         let mut user_msg_id = String::new();
+        // Track whether the conversation had a generic title before prompt auto-titling
+        let initial_title = conv["title"].as_str().unwrap_or("").trim().to_string();
+        let allow_ai_title = initial_title.is_empty()
+            || initial_title == "New Chat"
+            || initial_title.starts_with("Chat ");
         if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
             if let Ok(um) = self.db.add_message(
                 cid,
@@ -643,8 +648,7 @@ impl AgentManager {
                 user_msg_id = um["id"].as_str().unwrap_or("").to_string();
             }
             // Auto-title generic conversations immediately on first prompt
-            let cur_title = conv["title"].as_str().unwrap_or("").trim();
-            if cur_title.is_empty() || cur_title == "New Chat" || cur_title.starts_with("Chat ") {
+            if allow_ai_title {
                 let first_line = prompt.lines().next().unwrap_or(prompt).trim();
                 let auto_title = clean_push_text(first_line, 56);
                 if !auto_title.is_empty() {
@@ -769,6 +773,12 @@ impl AgentManager {
         let mut final_status = "done".to_string();
         let mut loop_error = String::new();
         let mut leaked_retries = 0u8;
+        let mut meta_ctx = StreamStepMetaCtx {
+            enabled: subagent_run_id.is_empty(),
+            allow_ai_title,
+            meta_from_llm: false,
+            draft_emitted: false,
+        };
 
         for _step_iter in 0..48 {
             {
@@ -780,11 +790,28 @@ impl AgentManager {
             }
 
             let step_out = if is_gemini {
-                self.stream_gemini_step(&model_id, &api_key, &messages, &tool_schemas, turn)
-                    .await
+                self.stream_gemini_step(
+                    cid,
+                    &model_id,
+                    &api_key,
+                    &messages,
+                    &tool_schemas,
+                    turn,
+                    &mut meta_ctx,
+                )
+                .await
             } else {
-                self.stream_openai_step(&base_url, &api_key, &model_id, &messages, &tool_schemas, turn)
-                    .await
+                self.stream_openai_step(
+                    cid,
+                    &base_url,
+                    &api_key,
+                    &model_id,
+                    &messages,
+                    &tool_schemas,
+                    turn,
+                    &mut meta_ctx,
+                )
+                .await
             };
 
             let step = match step_out {
@@ -835,6 +862,16 @@ impl AgentManager {
                 "content": if step.text.is_empty() { Value::Null } else { json!(step.text) },
                 "tool_calls": step.tool_calls,
             }));
+
+            if meta_ctx.enabled && !meta_ctx.meta_from_llm && !meta_ctx.draft_emitted {
+                if let Some(first_tc) = step.tool_calls.first() {
+                    let draft = draft_tool_action_summary(prompt, first_tc);
+                    if !draft.is_empty() {
+                        self.apply_live_chat_meta(cid, turn, "", &draft);
+                        meta_ctx.draft_emitted = true;
+                    }
+                }
+            }
 
             for tc in &step.tool_calls {
                 let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
@@ -1139,21 +1176,26 @@ impl AgentManager {
             }
         }
 
-        // Background post-turn tasks: sidebar summary + web push notification
+        // Background post-turn tasks: refine sidebar summary if LLM didn't stream one + web push
         if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty() {
-            self.schedule_conversation_summary(cid);
+            if !meta_ctx.meta_from_llm {
+                self.schedule_conversation_summary(cid);
+            }
             self.send_turn_push(cid, &final_content, &upstream).await;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stream_openai_step(
         &self,
+        cid: &str,
         base_url: &str,
         api_key: &str,
         model: &str,
         messages: &[Value],
         tools: &[Value],
         turn: &Arc<Mutex<LiveTurn>>,
+        meta_ctx: &mut StreamStepMetaCtx,
     ) -> Result<StepOutcome, String> {
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let mut body = json!({
@@ -1186,10 +1228,18 @@ impl AgentManager {
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
         let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
+        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled && !meta_ctx.meta_from_llm);
 
         loop {
             let chunk = tokio::select! {
                 _ = cancel_notify.notified() => {
+                    let rem = meta_parser.finish();
+                    if !rem.is_empty() {
+                        text.push_str(&rem);
+                        let mut g = turn.lock().unwrap();
+                        g.content.push_str(&rem);
+                        g.emit("text", json!({"delta": rem}));
+                    }
                     return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens });
                 }
                 c = stream.next() => c,
@@ -1234,10 +1284,36 @@ impl AgentManager {
                 }
                 if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
                     if !c.is_empty() {
-                        text.push_str(c);
-                        let mut g = turn.lock().unwrap();
-                        g.content.push_str(c);
-                        g.emit("text", json!({"delta": c}));
+                        let (parsed_meta, visible) = meta_parser.push(c);
+                        if let Some((m_title, m_summary)) = parsed_meta {
+                            self.apply_live_chat_meta(
+                                cid,
+                                turn,
+                                if meta_ctx.allow_ai_title { &m_title } else { "" },
+                                &m_summary,
+                            );
+                            if !m_summary.is_empty() || !m_title.is_empty() {
+                                meta_ctx.meta_from_llm = true;
+                            }
+                        }
+                        if !visible.is_empty() {
+                            text.push_str(&visible);
+                            {
+                                let mut g = turn.lock().unwrap();
+                                g.content.push_str(&visible);
+                                g.emit("text", json!({"delta": visible}));
+                            }
+                            if meta_ctx.enabled && !meta_ctx.meta_from_llm && !meta_ctx.draft_emitted {
+                                let t_len = text.chars().count();
+                                if t_len >= 85 || (t_len >= 28 && (text.contains('\n') || text.contains(". "))) {
+                                    let draft = clean_push_text(&text, 120);
+                                    if !draft.is_empty() {
+                                        self.apply_live_chat_meta(cid, turn, "", &draft);
+                                        meta_ctx.draft_emitted = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
@@ -1266,6 +1342,14 @@ impl AgentManager {
             }
         }
 
+        let rem = meta_parser.finish();
+        if !rem.is_empty() {
+            text.push_str(&rem);
+            let mut g = turn.lock().unwrap();
+            g.content.push_str(&rem);
+            g.emit("text", json!({"delta": rem}));
+        }
+
         let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
         indices.sort_unstable();
         let tool_calls = indices
@@ -1288,13 +1372,16 @@ impl AgentManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stream_gemini_step(
         &self,
+        cid: &str,
         model: &str,
         api_key: &str,
         messages: &[Value],
         tools: &[Value],
         turn: &Arc<Mutex<LiveTurn>>,
+        meta_ctx: &mut StreamStepMetaCtx,
     ) -> Result<StepOutcome, String> {
         let mut system_parts = Vec::new();
         let mut contents = Vec::new();
@@ -1377,10 +1464,18 @@ impl AgentManager {
         let mut tool_calls = Vec::new();
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
+        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled && !meta_ctx.meta_from_llm);
 
         loop {
             let chunk = tokio::select! {
                 _ = cancel_notify.notified() => {
+                    let rem = meta_parser.finish();
+                    if !rem.is_empty() {
+                        text.push_str(&rem);
+                        let mut g = turn.lock().unwrap();
+                        g.content.push_str(&rem);
+                        g.emit("text", json!({"delta": rem}));
+                    }
                     return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens });
                 }
                 c = stream.next() => c,
@@ -1409,10 +1504,36 @@ impl AgentManager {
                     for p in parts {
                         if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                             if !t.is_empty() {
-                                text.push_str(t);
-                                let mut g = turn.lock().unwrap();
-                                g.content.push_str(t);
-                                g.emit("text", json!({"delta": t}));
+                                let (parsed_meta, visible) = meta_parser.push(t);
+                                if let Some((m_title, m_summary)) = parsed_meta {
+                                    self.apply_live_chat_meta(
+                                        cid,
+                                        turn,
+                                        if meta_ctx.allow_ai_title { &m_title } else { "" },
+                                        &m_summary,
+                                    );
+                                    if !m_summary.is_empty() || !m_title.is_empty() {
+                                        meta_ctx.meta_from_llm = true;
+                                    }
+                                }
+                                if !visible.is_empty() {
+                                    text.push_str(&visible);
+                                    {
+                                        let mut g = turn.lock().unwrap();
+                                        g.content.push_str(&visible);
+                                        g.emit("text", json!({"delta": visible}));
+                                    }
+                                    if meta_ctx.enabled && !meta_ctx.meta_from_llm && !meta_ctx.draft_emitted {
+                                        let t_len = text.chars().count();
+                                        if t_len >= 85 || (t_len >= 28 && (text.contains('\n') || text.contains(". "))) {
+                                            let draft = clean_push_text(&text, 120);
+                                            if !draft.is_empty() {
+                                                self.apply_live_chat_meta(cid, turn, "", &draft);
+                                                meta_ctx.draft_emitted = true;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         if let Some(fc) = p.get("functionCall") {
@@ -1541,6 +1662,17 @@ impl AgentManager {
              </plan_guidance>"
                 .to_string(),
         );
+
+        if subagent_role.is_empty() {
+            sections.push(
+                "<sidebar_metadata>\n\
+                 At the very start of your response (first token, before any visible prose), emit a single compact line:\n\
+                 [[CHAT_META: title=\"<3-6 word title>\" | summary=\"<one concise <=16-word sentence describing this chat>\"]]\n\
+                 The web app strips this tag automatically and uses it to update the sidebar title and summary immediately as you stream.\n\
+                 </sidebar_metadata>"
+                    .to_string(),
+            );
+        }
 
         let _ = self;
         let _ = conv;
@@ -1679,7 +1811,43 @@ impl AgentManager {
         }
         updates.insert("summary".to_string(), json!(summary));
         let updated = self.db.update_conversation_fields(cid, &updates);
+        if let Some(turn) = self.get_live_turn(cid) {
+            let mut g = turn.lock().unwrap();
+            if !new_title.is_empty() {
+                g.emit("title", json!({"title": new_title}));
+            }
+            if !summary.is_empty() {
+                g.emit("summary", json!({"summary": summary}));
+            }
+        }
         json!({"ok": true, "summary": summary, "conversation": updated})
+    }
+
+    fn apply_live_chat_meta(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        title: &str,
+        summary: &str,
+    ) {
+        let mut updates = serde_json::Map::new();
+        if !title.is_empty() {
+            updates.insert("title".to_string(), json!(title));
+        }
+        if !summary.is_empty() {
+            updates.insert("summary".to_string(), json!(summary));
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let _ = self.db.update_conversation_fields(cid, &updates);
+        let mut g = turn.lock().unwrap();
+        if !title.is_empty() {
+            g.emit("title", json!({"title": title}));
+        }
+        if !summary.is_empty() {
+            g.emit("summary", json!({"summary": summary}));
+        }
     }
 
     async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value) {
@@ -2224,6 +2392,160 @@ struct StepOutcome {
     tool_calls: Vec<Value>,
     prompt_tokens: i64,
     completion_tokens: i64,
+}
+
+struct StreamStepMetaCtx {
+    enabled: bool,
+    allow_ai_title: bool,
+    meta_from_llm: bool,
+    draft_emitted: bool,
+}
+
+/// Stateful zero-latency stream prefix filter for `[[CHAT_META: title="..." | summary="..."]]`.
+pub struct StreamMetaParser {
+    enabled: bool,
+    decided: bool,
+    buf: String,
+}
+
+impl StreamMetaParser {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            decided: !enabled,
+            buf: String::new(),
+        }
+    }
+
+    /// Push a streamed text delta. Returns `(Some((title, summary)), visible_text)` once
+    /// a `[[CHAT_META:...]]` tag is complete, or `(None, visible_text)` for normal text.
+    pub fn push(&mut self, delta: &str) -> (Option<(String, String)>, String) {
+        if !self.enabled || self.decided {
+            return (None, delta.to_string());
+        }
+        self.buf.push_str(delta);
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            if self.buf.len() >= 24 {
+                self.decided = true;
+                return (None, std::mem::take(&mut self.buf));
+            }
+            return (None, String::new());
+        }
+        const PREFIX: &str = "[[chat_meta:";
+        let low_prefix: String = trimmed
+            .chars()
+            .take(PREFIX.len())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if low_prefix.len() < PREFIX.len() {
+            if PREFIX.starts_with(&low_prefix) && self.buf.len() < 48 {
+                return (None, String::new());
+            }
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        }
+        if low_prefix != PREFIX {
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        }
+        let prefix_byte_len: usize = trimmed.chars().take(PREFIX.len()).map(|c| c.len_utf8()).sum();
+        if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
+            let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
+            let parsed = parse_chat_meta_tag(inner);
+            let after = &trimmed[prefix_byte_len + rel_end + 2..];
+            let visible = after.trim_start_matches(['\r', '\n']).to_string();
+            self.buf.clear();
+            self.decided = true;
+            return (Some(parsed), visible);
+        }
+        if self.buf.len() > 360 {
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        }
+        (None, String::new())
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.buf.is_empty() {
+            String::new()
+        } else {
+            self.decided = true;
+            std::mem::take(&mut self.buf)
+        }
+    }
+}
+
+pub fn parse_chat_meta_tag(raw: &str) -> (String, String) {
+    let mut title = String::new();
+    let mut summary = String::new();
+    let extract_val = |s: &str| -> String {
+        let t = s.trim();
+        let unq = if ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\'')))
+            && t.len() >= 2
+        {
+            &t[1..t.len() - 1]
+        } else {
+            t
+        };
+        clean_push_text(unq, 140)
+    };
+    for part in raw.split('|') {
+        let p = part.trim();
+        let low = p.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("title=").or_else(|| low.strip_prefix("title:")) {
+            let offset = p.len() - rest.len();
+            title = clean_push_text(&extract_val(&p[offset..]), 56);
+        } else if let Some(rest) = low.strip_prefix("summary=").or_else(|| low.strip_prefix("summary:")) {
+            let offset = p.len() - rest.len();
+            summary = extract_val(&p[offset..]);
+        }
+    }
+    (title, summary)
+}
+
+pub fn draft_tool_action_summary(prompt: &str, tool_call: &Value) -> String {
+    let fname = tool_call["function"]["name"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let args: Value = serde_json::from_str(
+        tool_call["function"]["arguments"].as_str().unwrap_or("{}"),
+    )
+    .unwrap_or_else(|_| json!({}));
+    let target = ["Path", "path", "file_path", "DirectoryPath", "SearchPath", "CommandLine", "command", "Query", "query"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim();
+    let short_target = target
+        .rsplit('/')
+        .next()
+        .unwrap_or(target)
+        .trim();
+    let action = match fname.as_str() {
+        "read_file" | "view_file" if !short_target.is_empty() => format!("Inspecting {short_target}"),
+        "edit_file" | "replace_file_content" if !short_target.is_empty() => format!("Updating {short_target}"),
+        "create_file" | "write_file" | "write_to_file" if !short_target.is_empty() => format!("Writing {short_target}"),
+        "run_command" if !target.is_empty() => format!("Running {}", clean_push_text(target, 64)),
+        "grep_search" | "search_directory" | "find_file" | "find_by_name" | "list_dir" | "list_directory" => {
+            if !short_target.is_empty() {
+                format!("Searching {short_target}")
+            } else {
+                "Scanning workspace files".to_string()
+            }
+        }
+        _ => String::new(),
+    };
+    let p_clean = clean_push_text(prompt, 72);
+    if action.is_empty() {
+        p_clean
+    } else if p_clean.is_empty() {
+        action
+    } else {
+        clean_push_text(&format!("{action} — {p_clean}"), 120)
+    }
 }
 
 pub fn read_last_usage() -> Option<(u64, Value)> {

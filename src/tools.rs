@@ -945,6 +945,7 @@ pub fn builtin_tool_schemas(
                     "properties": {
                         "CommandLine": {"type": "string"},
                         "Cwd": {"type": "string"},
+                        "toolSummary": {"type": "string", "description": "Optional brief 2-5 word summary of this command"},
                         "WaitMsBeforeAsync": {"type": "integer"},
                         "RunPersistent": {"type": "boolean"},
                         "RequestedTerminalID": {"type": "string"}

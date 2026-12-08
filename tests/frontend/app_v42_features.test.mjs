@@ -424,3 +424,72 @@ test("v4.2.6: Uploaded PDF/Office/Code files render as color-coded cards in comp
     ctx.cleanup();
   }
 });
+
+test("v5.0: run_command & all tool types render hardcoded verbs, representative filetype icons, and fallbacks", async () => {
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/conversations/c1": () =>
+        okJson({
+          conversation: { id: "c1", title: "Shell Ops", workspace: "/workspace", backend: "strata", persona_id: "default" },
+          messages: [
+            { id: "u1", role: "user", content: "Inspect everything", status: "done" },
+            {
+              id: "a1",
+              role: "assistant",
+              content: "Done.",
+              status: "done",
+              tools: [
+                { id: "s1", name: "run_command", status: "done", args: { CommandLine: "git status" } },
+                { id: "s2", name: "run_command", status: "done", args: { CommandLine: "cargo test --locked" } },
+                { id: "s3", name: "run_command", status: "done", args: { CommandLine: "docker compose up -d --build" } },
+                { id: "s4", name: "run_command", status: "done", args: { CommandLine: "cat /app/main.py" } },
+                { id: "s5", name: "run_command", status: "done", args: { CommandLine: "pytest tests/test_unit.py" } },
+                { id: "s6", name: "list_dir", status: "done", args: { DirectoryPath: "/workspace/src" } },
+                { id: "s7", name: "grep_search", status: "done", args: { Query: "LiveTurn", SearchPath: "/workspace/src/agent.rs" } },
+                { id: "s8", name: "command_status", status: "done", args: { CommandId: "cmd_42" } },
+                { id: "s9", name: "mcp_custom__sync_records", status: "done", args: { target: "billing" } },
+              ],
+            },
+          ],
+          has_more: false,
+          total: 2,
+        }),
+    },
+  });
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    const rows = [...doc.querySelectorAll(".agy-act-row")];
+    assert.equal(rows.length, 9);
+
+    assert.match(rows[0].textContent, /Checked Git status.*working tree/s);
+    assert.ok(rows[0].querySelector(".agy-ic-git-branch"), "expected git branch SVG");
+
+    assert.match(rows[1].textContent, /Ran Rust tests.*cargo test/s);
+    assert.ok(rows[1].querySelector(".ft-code"), "expected Rust filetype SVG");
+
+    assert.match(rows[2].textContent, /Deployed Docker.*containers/s);
+    assert.ok(rows[2].querySelector(".ft-docker"), "expected Docker filetype SVG");
+
+    assert.match(rows[3].textContent, /Inspected file.*main\.py/s);
+    assert.ok(rows[3].querySelector(".ft-py"), "expected Python filetype SVG from shell file target");
+
+    assert.match(rows[4].textContent, /Ran Python tests.*test_unit\.py/s);
+    assert.ok(rows[4].querySelector(".ft-py"), "expected Python filetype SVG for pytest");
+
+    assert.match(rows[5].textContent, /Listed.*src/s);
+    assert.ok(rows[5].querySelector(".agy-ic-folder"), "expected folder icon for list_dir");
+
+    assert.match(rows[6].textContent, /Searched.*"LiveTurn" in agent\.rs/s);
+    assert.ok(rows[6].querySelector(".ft-code"), "expected Rust filetype icon for grep_search on .rs file");
+
+    assert.match(rows[7].textContent, /Checked command.*cmd_42/s);
+    assert.ok(rows[7].querySelector(".agy-ic-activity"), "expected activity icon for command_status");
+
+    assert.match(rows[8].textContent, /Sync records.*billing/s);
+    assert.ok(rows[8].querySelector(".agy-ic-bolt"), "expected fallback bolt SVG for unrecognized MCP tool");
+  } finally {
+    ctx.cleanup();
+  }
+});

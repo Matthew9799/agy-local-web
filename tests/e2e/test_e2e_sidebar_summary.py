@@ -172,3 +172,74 @@ def test_sidebar_width_clamped_to_bounds(page):
     )
     w = page.evaluate("document.getElementById('sidebar').getBoundingClientRect().width")
     assert w >= 215, f"expected clamp to >=220, got {w}"
+
+
+def test_streamed_chat_meta_updates_sidebar_immediately_and_strips_tag(page):
+    """[[CHAT_META:...]] streamed at start of LLM response updates title & summary immediately and stays hidden from bubble."""
+    from tests.e2e.mock_model import MockAgent, Text
+
+    def script(_prompt, _idx):
+        return [
+            Text('[[CHAT_META: title="Live GPU Memory" | summary="Inspecting VRAM footprint and streaming metadata cleanly."]]\n'),
+            Text("Visible answer after tag."),
+        ]
+
+    MockAgent.instances[-1].set_script(script)
+    try:
+        page.click("#btn-new-chat")
+        page.wait_for_timeout(150)
+        page.fill("#prompt-input", "streamed metadata test")
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            "() => document.getElementById('messages').textContent.includes('Visible answer after tag.')",
+            timeout=15000,
+        )
+        # Wait briefly for live SSE title & summary DOM application
+        page.wait_for_function(
+            """() => {
+                const t = document.querySelector('#conv-list .conv-item.active .conv-title');
+                const s = document.querySelector('#conv-list .conv-item.active .conv-summary');
+                return t && t.textContent.includes('Live GPU Memory')
+                    && s && s.textContent.includes('Inspecting VRAM footprint');
+            }""",
+            timeout=10000,
+        )
+        msg_text = page.evaluate("document.getElementById('messages').textContent")
+        assert "CHAT_META" not in msg_text, f"CHAT_META leaked into messages: {msg_text}"
+        assert page.evaluate("document.getElementById('topbar-conv-title').textContent") == "Live GPU Memory"
+    finally:
+        MockAgent.reset()
+
+
+def test_executed_shell_commands_render_hardcoded_icons_and_descriptions(page):
+    """Shell commands & fallback tools render representative filetype icons and hardcoded descriptions in UI."""
+    from tests.e2e.mock_model import MockAgent, ToolCall
+
+    def script(_prompt, _idx):
+        return [
+            ToolCall("tc_shell_1", "run_command", {"CommandLine": "cat README.md && git status"}),
+        ]
+
+    MockAgent.instances[-1].set_script(script)
+    try:
+        page.click("#btn-new-chat")
+        page.wait_for_timeout(150)
+        page.fill("#prompt-input", "run shell check")
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            "() => document.querySelectorAll('.agy-act-row').length > 0",
+            timeout=15000,
+        )
+        info = page.evaluate(
+            """() => {
+                const row = document.querySelector('.agy-act-row');
+                return {
+                    text: row ? row.textContent.trim() : '',
+                    hasIcon: !!(row && row.querySelector('.agy-act-file-icon svg')),
+                };
+            }"""
+        )
+        assert info["hasIcon"], f"expected representative SVG icon in {info}"
+        assert "Inspect" in info["text"] or "Checked" in info["text"] or "Ran" in info["text"], info
+    finally:
+        MockAgent.reset()

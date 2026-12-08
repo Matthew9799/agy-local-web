@@ -194,3 +194,34 @@ test("sidebar: double-click on resizer resets to the default width", async () =>
     ctx.cleanup();
   }
 });
+
+test("sidebar: streamed title + summary SSE updates title, topbar, summary, and flash style live before done", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    ctx.setRoute("POST /api/conversations/c1/chat", () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: sseBody([
+        ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+        ["title", { title: "Streamed AI Title" }],
+        ["summary", { summary: "Updated from first streamed token." }],
+        ["text", { delta: "Hello!" }],
+        ["done", { message_id: "a1", stop_reason: "end_turn" }],
+      ]),
+    }));
+    doc.getElementById("prompt-input").value = "check ram";
+    doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+    await ctx.flush(30);
+
+    const row = doc.querySelector('#conv-list .conv-item[data-conv-id="c1"]');
+    assert.ok(row, "expected row with data-conv-id=c1");
+    assert.match(row.querySelector(".conv-title").textContent, /Streamed AI Title/);
+    assert.equal(doc.getElementById("topbar-conv-title").textContent, "Streamed AI Title");
+    assert.equal(row.querySelector(".conv-summary").textContent, "Updated from first streamed token.");
+  } finally {
+    ctx.cleanup();
+  }
+});
