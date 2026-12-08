@@ -1614,7 +1614,12 @@ impl AgentManager {
              </epistemic_hygiene>\n\n\
              <plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
-             </plan_guidance>"
+             Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
+             </plan_guidance>\n\n\
+             <section_formatting>\n\
+             When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
+             Examples: `Docker FFmpeg Verification`, `Daemon Removal Summary`, `Web Server Access Troubleshooting`, `Sportarr Container Setup`.\n\
+             </section_formatting>"
                 .to_string(),
         );
 
@@ -1825,7 +1830,16 @@ impl AgentManager {
             .unwrap_or_else(|| "Antigravity".to_string());
         let fallback = fallback_push_summary(reply_text);
         let prompt = format!(
-            "Summarize this AI assistant reply into one concise push notification sentence (<=120 chars, plain text):\n\n{}",
+            "Write ONE confident, succinct, grammatically clean push notification sentence (<=110 chars, plain text) stating the concrete outcome or action taken.\n\
+             Style rules:\n\
+             - Direct, authoritative, properly capitalized sentence; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
+             - No markdown, no quotes, and no conversational filler (\"I have\", \"Sure!\", \"Here is\", \"Done!\").\n\
+             - Reference tone:\n\
+               Verified Docker FFmpeg version and GPU hardware acceleration.\n\
+               Uninstalled Unsloth and removed background daemon services.\n\
+               Resolved web server LAN access permissions and reloaded Nginx.\n\
+               Installed Sportarr Docker container and confirmed web UI on port 8989.\n\n\
+             Assistant reply:\n{}",
             truncate_chars(reply_text, 1500)
         );
         let summary = self

@@ -867,7 +867,7 @@ pub fn builtin_tool_schemas(
         ),
         fn_schema(
             "update_steps",
-            "Show the user a live multi-step checklist of the stages you are carrying out.",
+            "Show the user a live multi-step task card of concise, Title-Case stages you are carrying out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -876,7 +876,10 @@ pub fn builtin_tool_schemas(
                         "items": {
                             "type": "object",
                             "properties": {
-                                "title": {"type": "string"},
+                                "title": {
+                                    "type": "string",
+                                    "description": "Confident, succinct 3-6 word Title-Case task label naming the exact stage (e.g. 'Run Docker FFmpeg Version', 'Web Server Access Troubleshooting', 'Install Sportarr Docker Container'). Preserve acronyms; no filler or trailing periods."
+                                },
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
                             },
                             "required": ["title", "status"]
@@ -989,7 +992,7 @@ pub fn builtin_tool_schemas(
                 "type": "object",
                 "properties": {
                     "Prompt": {"type": "string", "description": "Clear task prompt and what to return"},
-                    "Role": {"type": "string", "description": "2-5 word job-title role"},
+                    "Role": {"type": "string", "description": "Confident, succinct 2-5 word Title-Case job role (e.g. 'Docker Config Auditor', 'Server Log Troubleshooter')"},
                     "Model": {"type": "string", "description": "Optional model override"},
                     "Workspace": {"type": "string", "description": "Optional workspace override"},
                     "ReadOnly": {"type": "boolean"}
