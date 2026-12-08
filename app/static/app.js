@@ -1608,11 +1608,13 @@
     if (!Array.isArray(steps) || !steps.length) return "";
     const isLive = opts.isLive !== false;
     const finalStatus = String(opts.finalStatus || "done").toLowerCase();
+    let anyCancelled = finalStatus === "cancelled";
     const rows = steps.map((s) => {
       let st = String(s.status || "pending").toLowerCase();
       if (!isLive && st === "in_progress") {
-        st = (finalStatus === "error" || finalStatus === "cancelled") ? "failed" : "done";
+        st = finalStatus === "cancelled" ? "cancelled" : (finalStatus === "error" ? "failed" : "done");
       }
+      if (st === "cancelled") anyCancelled = true;
       const title = escapeHtml(String(s.title || ""));
       let icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/></svg>`;
       if (st === "in_progress") {
@@ -1621,12 +1623,61 @@
         icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 8.2L7.1 10.1L10.9 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
       } else if (st === "failed") {
         icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M5.8 5.8L10.2 10.2M10.2 5.8L5.8 10.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+      } else if (st === "cancelled") {
+        icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 4.5L11.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
       } else if (st === "skipped") {
         icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 8H10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
       }
       return `<div class="agy-steps-row is-${escapeHtml(st)}"><span class="agy-steps-icon">${icon}</span><span class="agy-steps-title" title="${title}">${title}</span></div>`;
     }).join("");
-    return `<div class="agy-steps-card" role="list" aria-label="Plan progress">${rows}</div>`;
+    const cancelBar = (!isLive && anyCancelled)
+      ? `<div class="agy-steps-cancelled">${iconSvg("slash", "agy-ic-xs")}<span>Cancelled</span></div>`
+      : "";
+    return `<div class="agy-steps-card${(!isLive && anyCancelled) ? " is-cancelled" : ""}" role="list" aria-label="Plan progress">${rows}${cancelBar}</div>`;
+  }
+
+  function settleActiveCancelledUi() {
+    const asstMsg = [...state.messages].reverse().find((m) => m.role === "assistant");
+    const box = $("messages");
+    const rows = box ? box.querySelectorAll(".msg-row.assistant") : [];
+    const lastRow = rows.length ? rows[rows.length - 1] : null;
+    const wrapEl = lastRow && lastRow.querySelector(".msg-assistant");
+    if (asstMsg) {
+      asstMsg.status = "cancelled";
+      if (Array.isArray(asstMsg.tools)) {
+        asstMsg.tools.forEach((t) => { if (t.status === "running") t.status = "cancelled"; });
+      }
+      const stepSeg = Array.isArray(asstMsg.segments) && asstMsg.segments.find((s) => s.type === "steps");
+      if (stepSeg && Array.isArray(stepSeg.steps)) {
+        stepSeg.steps = stepSeg.steps.map((s) => (
+          s.status === "in_progress" ? { ...s, status: "cancelled" } : s
+        ));
+        if (wrapEl) {
+          const tmp = document.createElement("div");
+          tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "cancelled" }).trim();
+          const old = wrapEl.querySelector(":scope > .agy-steps-card");
+          if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+        }
+      }
+    }
+    if (wrapEl) {
+      wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => {
+        el.classList.remove("is-live");
+        const titleEl = el.querySelector(":scope > summary .agy-activity-title");
+        if (titleEl && titleEl.textContent === "Working") titleEl.textContent = "Cancelled";
+      });
+      wrapEl.querySelectorAll(".agy-working-line, .agent-state-dot.running").forEach((el) => el.remove());
+      const tl = wrapEl.querySelector(".msg-timeline");
+      if (tl && !tl.querySelector(".agy-cancelled-note")) {
+        const note = document.createElement("div");
+        note.className = "agy-cancelled-note";
+        note.innerHTML = `${iconSvg("slash", "agy-ic-xs")}<span>Generation cancelled</span>`;
+        tl.appendChild(note);
+      }
+      if (lastRow && asstMsg) {
+        finalizeAssistantRow(lastRow, asstMsg, state.messages.length - 1);
+      }
+    }
   }
 
   function formatActivityToolRowHtml(t, msgId = "") {
@@ -5731,12 +5782,14 @@
     });
 
     $("btn-stop").addEventListener("click", async () => {
+      settleActiveCancelledUi();
       if (state.activeConvId) {
         await api(`/api/conversations/${state.activeConvId}/cancel`, { method: "POST" }).catch(() => {});
         state.turnGen += 1;
         refreshLiveContext(true);
       }
       if (state.abortController) state.abortController.abort();
+      showToast("Generation cancelled");
     });
     $("btn-toggle-live-thought")?.addEventListener("click", () => {
       const peek = $("stream-thought-peek");

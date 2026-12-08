@@ -326,7 +326,7 @@ def _finalize_steps(steps: list[dict[str, str]], final_status: str) -> list[dict
     """Ensure no step remains `in_progress` once a turn ends (done/error/cancelled)."""
     if not steps:
         return []
-    replacement = "failed" if final_status in ("error", "cancelled") else "done"
+    replacement = "cancelled" if final_status == "cancelled" else ("failed" if final_status == "error" else "done")
     out: list[dict[str, str]] = []
     for s in steps:
         st = s.get("status", "pending")
@@ -2370,14 +2370,14 @@ class AgentManager:
         turn.emit("start", {"user_message_id": user_msg["id"], "assistant_message_id": assistant_msg["id"], "prompt": prompt})
 
         if is_new_conv and raw_prompt.strip():
-            # Generate a concise LLM sidebar summary/title right at conversation initialization
-            # (before the main agent turn occupies single-slot Strata). Lax timeout; never fails the turn.
+            # Generate a distinct LLM sidebar header title AND short summary right at
+            # conversation initialization (before the main agent turn occupies single-slot Strata).
             try:
                 up_init = providers.get_provider_upstream(cfg)
                 use_gem_init = (backend == "gemini") or (up_init.get("type") == "gemini")
                 init_key = get_gemini_api_key() if use_gem_init else str(up_init.get("api_key") or "")
-                init_summary = await asyncio.wait_for(
-                    _generate_initial_sidebar_summary(
+                init_title, init_summary = await asyncio.wait_for(
+                    _generate_initial_sidebar_meta(
                         raw_prompt,
                         base_url=str(up_init.get("base_url") or ""),
                         model=str(up_init.get("model") or ""),
@@ -2386,12 +2386,19 @@ class AgentManager:
                     ),
                     timeout=15.0,
                 )
-                if init_summary:
-                    db.update_conversation(cid, title=init_summary, summary=init_summary)
-                    conv["title"] = init_summary
-                    conv["summary"] = init_summary
-                    turn.emit("title", {"title": init_summary})
-                    turn.emit("summary", {"summary": init_summary})
+                upd_fields: dict[str, Any] = {}
+                if init_title:
+                    upd_fields["title"] = init_title
+                if init_summary and init_summary.lower() != (init_title or conv["title"]).lower():
+                    upd_fields["summary"] = init_summary
+                if upd_fields:
+                    db.update_conversation(cid, **upd_fields)
+                    if "title" in upd_fields:
+                        conv["title"] = upd_fields["title"]
+                        turn.emit("title", {"title": upd_fields["title"]})
+                    if "summary" in upd_fields:
+                        conv["summary"] = upd_fields["summary"]
+                        turn.emit("summary", {"summary": upd_fields["summary"]})
             except Exception:
                 pass
 
@@ -3196,24 +3203,60 @@ def _conversation_summary_transcript(messages: list[dict[str, Any]], *, max_msgs
     return "\n".join(parts)
 
 
-async def _generate_initial_sidebar_summary(
+def _parse_title_and_summary(raw: str) -> tuple[str, str]:
+    """Parse a distinct (title, summary) pair from JSON or labeled lines returned by the LLM."""
+    cleaned_raw = re.sub(r"<think>[\s\S]*?</think>", "", str(raw or ""), flags=re.I).strip()
+    if not cleaned_raw:
+        return "", ""
+    # Strip optional ```json ... ``` fence
+    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned_raw, flags=re.I).strip()
+    title = ""
+    summary = ""
+    m_obj = re.search(r"\{[\s\S]*\}", fenced)
+    if m_obj:
+        try:
+            obj = json.loads(m_obj.group(0))
+            if isinstance(obj, dict):
+                title = _clean_push_text(str(obj.get("title") or ""), max_len=48).rstrip(".")
+                summary = _clean_push_text(str(obj.get("summary") or ""), max_len=110)
+        except Exception:
+            pass
+    if not title and not summary:
+        for ln in fenced.splitlines():
+            low = ln.strip().lower()
+            if low.startswith("title:"):
+                title = _clean_push_text(ln.split(":", 1)[1], max_len=48).rstrip(".")
+            elif low.startswith("summary:"):
+                summary = _clean_push_text(ln.split(":", 1)[1], max_len=110)
+    if not title and not summary:
+        title = _clean_push_text(fenced.splitlines()[0], max_len=48).rstrip(".")
+    # Guarantee summary is genuinely distinct from the header title
+    if title and summary and summary.rstrip(".").lower() == title.rstrip(".").lower():
+        summary = ""
+    return title, summary
+
+
+async def _generate_initial_sidebar_meta(
     first_prompt: str,
     *,
     base_url: str,
     model: str,
     api_key: str = "",
     use_gemini: bool = False,
-) -> str:
-    """Generate a concise 4-8 word LLM sidebar summary/title right when a new conversation initializes."""
+) -> tuple[str, str]:
+    """Generate a distinct short header title AND very short subtitle summary when a chat initializes."""
     text = str(first_prompt or "").strip()
     if not text or (not base_url and not use_gemini):
-        return ""
+        return "", ""
     sys_msg = (
-        "Summarize the user's opening message into ONE short, specific sidebar title/summary "
-        "(4 to 8 words, max 60 characters). Plain text only: no markdown, no quotes, no emojis, "
-        "no trailing period, no leading 'Summary:' or 'Title:'."
+        "You are naming a new chat in a sidebar that shows TWO distinct lines: a short header title "
+        "and a very short subtitle summary underneath it. Return ONLY valid JSON with two keys: "
+        '{"title": "...", "summary": "..."}. '
+        "Rules: `title` must be a punchy 2-5 word header (max 42 chars, no trailing period). "
+        "`summary` must be a very short 1-sentence subtitle (6-14 words, max 95 chars) describing "
+        "what the user is asking for, and MUST NOT repeat the title verbatim. Plain text only, no markdown or emojis."
     )
-    user_msg = f"Opening message:\n{text[:600]}"
+    user_msg = f"Opening message:\n{text[:700]}"
     try:
         async with httpx.AsyncClient(timeout=14.0) as client:
             if use_gemini and api_key:
@@ -3230,9 +3273,7 @@ async def _generate_initial_sidebar_summary(
                     cands = resp.json().get("candidates") or []
                     parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
                     txt = "".join(str(p.get("text") or "") for p in parts)
-                    cleaned = _clean_push_text(txt, max_len=64).rstrip(".")
-                    if cleaned:
-                        return cleaned
+                    return _parse_title_and_summary(txt)
             elif base_url:
                 url = base_url.rstrip("/") + "/chat/completions"
                 headers = {"Content-Type": "application/json"}
@@ -3255,12 +3296,10 @@ async def _generate_initial_sidebar_summary(
                 if resp.status_code == 200:
                     choices = resp.json().get("choices") or []
                     msg = (choices[0].get("message") or {}) if choices else {}
-                    cleaned = _clean_push_text(str(msg.get("content") or ""), max_len=64).rstrip(".")
-                    if cleaned:
-                        return cleaned
+                    return _parse_title_and_summary(str(msg.get("content") or ""))
     except Exception:
         pass
-    return ""
+    return "", ""
 
 
 async def _generate_conversation_summary(

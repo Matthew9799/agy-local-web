@@ -417,3 +417,75 @@ test("deleting the last conversation clears boot cache, stored cid, and chat UI 
     ctx.cleanup();
   }
 });
+
+test("clicking stop immediately halts steps-table loading dots and shows Cancelled state", async () => {
+  let resolveStream;
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c-stop-steps",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [{ id: "c-stop-steps", title: "Stop Test", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c-stop-steps": () => okJson({
+        conversation: { id: "c-stop-steps", title: "Stop Test", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [
+          { id: "u1", role: "user", content: "Do work", status: "done" },
+          {
+            id: "a1",
+            role: "assistant",
+            content: "",
+            status: "streaming",
+            segments: [{ type: "steps", steps: [{ title: "Inspect repo", status: "in_progress" }, { title: "Deploy", status: "pending" }] }],
+          },
+        ],
+        running: true,
+        gen: 1,
+      }),
+      "GET /api/conversations/c-stop-steps/stream": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: {
+          getReader() {
+            let sent = false;
+            return {
+              async read() {
+                if (!sent) {
+                  sent = true;
+                  return {
+                    done: false,
+                    value: new TextEncoder().encode(
+                      'event: steps\ndata: {"steps":[{"title":"Inspect repo","status":"in_progress"},{"title":"Deploy","status":"pending"}]}\n\n'
+                    ),
+                  };
+                }
+                await new Promise((r) => { resolveStream = r; });
+                return { done: true, value: undefined };
+              },
+              cancel() { if (resolveStream) resolveStream(); },
+            };
+          },
+        },
+      }),
+      "POST /api/conversations/c-stop-steps/cancel": () => okJson({ ok: true }),
+    },
+  });
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    assert.ok(doc.querySelector(".agy-steps-card .agy-step-dots"), "spinner should be active while streaming");
+
+    doc.getElementById("btn-stop").click();
+    await ctx.flush(10);
+
+    assert.equal(doc.querySelector(".agy-steps-card .agy-step-dots"), null, "spinner must stop immediately on cancel");
+    assert.ok(doc.querySelector(".agy-steps-card.is-cancelled"), "steps card should show cancelled state");
+    assert.ok(doc.querySelector(".agy-steps-cancelled")?.textContent.includes("Cancelled"));
+    if (resolveStream) resolveStream();
+    await ctx.flush(5);
+  } finally {
+    if (resolveStream) resolveStream();
+    ctx.cleanup();
+  }
+});

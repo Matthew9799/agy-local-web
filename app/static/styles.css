@@ -2380,6 +2380,36 @@ body.sidebar-resizing * { pointer-events: none; }
   flex-direction: column;
   gap: 2px;
 }
+.agy-steps-card.is-cancelled {
+  border-color: rgba(248, 113, 113, 0.25);
+}
+.agy-steps-row.is-cancelled .agy-steps-icon {
+  color: #f87171;
+}
+.agy-steps-row.is-cancelled .agy-steps-title {
+  color: #a1a1aa;
+  text-decoration: line-through;
+}
+.agy-steps-cancelled {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  color: #f87171;
+  font-size: 12px;
+  font-weight: 500;
+}
+.agy-cancelled-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: #f87171;
+  font-size: 12.5px;
+  font-weight: 500;
+}
 
 .agy-steps-row {
   display: flex;
