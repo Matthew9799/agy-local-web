@@ -253,8 +253,10 @@ pub struct AgentManager {
 
 impl AgentManager {
     pub fn new(db: Arc<Database>) -> Self {
+        // Use connect_timeout instead of a fixed whole-request timeout so large 60k-100k+
+        // token prefill and long multi-minute streams are governed by per-chunk idle timeouts.
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -727,9 +729,17 @@ impl AgentManager {
             }
         }
 
+        let max_ctx_tokens = conv["context_size"]
+            .as_i64()
+            .or_else(|| cfg["strata"]["context_size"].as_i64())
+            .or_else(|| cfg["provider"]["context_size"].as_i64())
+            .unwrap_or(131_072)
+            .max(16_384) as usize;
+        let resume_token_budget = (max_ctx_tokens * 50 / 100).clamp(20_000, 56_000);
+
         // Build system prompt & prior conversation history
         let system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
-        let history_ctx = build_resume_history(&self.db, cid, &HashSet::from([assistant_msg_id.clone()]), 64_000, false);
+        let history_ctx = build_resume_history(&self.db, cid, &HashSet::from([assistant_msg_id.clone()]), resume_token_budget, false);
 
         let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
             .as_array()
@@ -770,21 +780,38 @@ impl AgentManager {
 
         let mut total_prompt_tokens = 0i64;
         let mut total_completion_tokens = 0i64;
+        let mut last_prompt_tokens = 0i64;
         let mut final_status = "done".to_string();
         let mut loop_error = String::new();
         let mut leaked_retries = 0u8;
+        let mut length_retries = 0u8;
+        let mut ctx_recoveries = 0u8;
+        let mut auto_compactions = 0u8;
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
             meta_from_llm: false,
         };
 
-        for _step_iter in 0..48 {
+        for _step_iter in 0..64 {
             {
                 let g = turn.lock().unwrap();
                 if g.cancelled || g.interrupted_for_queue {
                     final_status = if g.cancelled { "cancelled".to_string() } else { "done".to_string() };
                     break;
+                }
+            }
+
+            // Proactive mid-turn context management around 60k-100k+ tokens
+            let soft_limit = (max_ctx_tokens * 68 / 100).max(12_000);
+            let hard_limit = (max_ctx_tokens * 76 / 100).max(14_000);
+            if last_prompt_tokens as usize >= soft_limit || estimate_messages_tokens(&messages) >= soft_limit {
+                let pruned = prune_old_tool_outputs(&mut messages, max_ctx_tokens * 55 / 100);
+                if (pruned || estimate_messages_tokens(&messages) >= hard_limit) && auto_compactions < 2
+                    && (last_prompt_tokens as usize >= hard_limit || estimate_messages_tokens(&messages) >= hard_limit)
+                {
+                    auto_compactions += 1;
+                    self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
                 }
             }
 
@@ -816,6 +843,18 @@ impl AgentManager {
             let step = match step_out {
                 Ok(s) => s,
                 Err(e) => {
+                    let low_e = e.to_ascii_lowercase();
+                    let is_ctx_err = low_e.contains("context")
+                        || low_e.contains("too long")
+                        || low_e.contains("exceed")
+                        || low_e.contains("n_ctx")
+                        || low_e.contains("maximum");
+                    if is_ctx_err && ctx_recoveries < 2 {
+                        ctx_recoveries += 1;
+                        prune_old_tool_outputs(&mut messages, max_ctx_tokens * 40 / 100);
+                        self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
+                        continue;
+                    }
                     final_status = "error".to_string();
                     loop_error = e;
                     break;
@@ -824,6 +863,9 @@ impl AgentManager {
 
             total_prompt_tokens += step.prompt_tokens;
             total_completion_tokens += step.completion_tokens;
+            if step.prompt_tokens > 0 {
+                last_prompt_tokens = step.prompt_tokens;
+            }
             if step.prompt_tokens > 0 || step.completion_tokens > 0 {
                 let mut cu = serde_json::Map::new();
                 cu.insert("context_used".to_string(), json!(step.prompt_tokens + step.completion_tokens));
@@ -839,18 +881,33 @@ impl AgentManager {
                 );
             }
 
-            // Detect raw leaked <tool_call> XML when model forgot structured tool calling
+            // Recover from leaked/truncated <tool_call> XML OR output length truncation
             if step.tool_calls.is_empty() {
                 if let Some(leaked) = detect_leaked_tool_call(&step.text) {
-                    if leaked_retries < 2 {
+                    if leaked_retries < 3 {
                         leaked_retries += 1;
+                        prune_old_tool_outputs(&mut messages, max_ctx_tokens * 55 / 100);
+                        {
+                            let mut g = turn.lock().unwrap();
+                            strip_leaked_tool_call_from_turn(&mut g);
+                        }
                         messages.push(json!({"role": "assistant", "content": step.text}));
                         messages.push(json!({
                             "role": "user",
-                            "content": format!("System notice: You emitted raw `<tool_call>` XML for `{leaked}` instead of invoking the native tool function. Call the tool natively using structured function calling.")
+                            "content": format!("System notice: Your tool call for `{leaked}` was truncated or emitted as raw text instead of executing natively. Re-issue `{leaked}` using native structured function calling (for large edits, break them into smaller targeted chunks).")
                         }));
                         continue;
                     }
+                }
+                if matches!(step.finish_reason.as_str(), "length" | "truncated") && length_retries < 2 {
+                    length_retries += 1;
+                    prune_old_tool_outputs(&mut messages, max_ctx_tokens * 50 / 100);
+                    messages.push(json!({"role": "assistant", "content": step.text}));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "System notice: Your previous generation was cut short mid-response (`finish_reason=length`/stream truncation). Continue directly from where you stopped and finish any pending edits cleanly without repeating earlier text."
+                    }));
+                    continue;
                 }
                 break;
             }
@@ -866,7 +923,18 @@ impl AgentManager {
                 let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
                 let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
                 let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                let parsed_args = if args_str.trim().is_empty() {
+                    Ok(json!({}))
+                } else {
+                    serde_json::from_str::<Value>(args_str)
+                };
+                let (args_val, parse_err) = match parsed_args {
+                    Ok(v) => (v, None),
+                    Err(e) => (
+                        json!({"_raw_truncated_arguments": truncate_chars(args_str, 400)}),
+                        Some(format!("Error: truncated or invalid JSON arguments for `{fn_name}` ({e}). Retry `{fn_name}` with valid JSON (for large `edit_file` edits, use smaller chunks).")),
+                    ),
+                };
 
                 let tool_entry_idx = {
                     let mut g = turn.lock().unwrap();
@@ -885,8 +953,9 @@ impl AgentManager {
                     idx
                 };
 
-                // Approval check when standard mode
-                let approved = if needs_approval(&approval_mode, &fn_name) {
+                let approved = if parse_err.is_some() {
+                    false
+                } else if needs_approval(&approval_mode, &fn_name) {
                     let diff = compute_approval_diff(&fn_name, &args_val, &workspace);
                     self.request_approval(cid, turn, &fn_name, &args_val, &diff).await
                 } else {
@@ -894,7 +963,10 @@ impl AgentManager {
                 };
 
                 let mut tool_err = String::new();
-                let tool_result = if !approved {
+                let tool_result = if let Some(perr) = parse_err {
+                    tool_err = perr.clone();
+                    perr
+                } else if !approved {
                     tool_err = "Tool execution denied by user.".to_string();
                     "Denied by user.".to_string()
                 } else {
@@ -1217,10 +1289,18 @@ impl AgentManager {
         let mut text = String::new();
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
+        let mut finish_reason = String::new();
+        let mut saw_done = false;
+        let mut received_any = false;
         let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
         let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled && !meta_ctx.meta_from_llm);
 
         loop {
+            let idle_dur = if received_any {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(600)
+            };
             let chunk = tokio::select! {
                 _ = cancel_notify.notified() => {
                     let rem = meta_parser.finish();
@@ -1230,13 +1310,22 @@ impl AgentManager {
                         g.content.push_str(&rem);
                         g.emit("text", json!({"delta": rem}));
                     }
-                    return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens });
+                    return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens, finish_reason: "cancelled".to_string() });
                 }
-                c = stream.next() => c,
+                res = tokio::time::timeout(idle_dur, stream.next()) => match res {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Err(format!("Stream idle timeout after {}s", idle_dur.as_secs()));
+                    }
+                },
             };
             let Some(item) = chunk else {
+                if !buf.trim().is_empty() {
+                    buf.push('\n');
+                }
                 break;
             };
+            received_any = true;
             let bytes = item.map_err(|e| format!("Stream read error: {e}"))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
 
@@ -1248,6 +1337,7 @@ impl AgentManager {
                 }
                 let payload = line[5..].trim();
                 if payload == "[DONE]" {
+                    saw_done = true;
                     break;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(payload) else {
@@ -1260,6 +1350,11 @@ impl AgentManager {
                 let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
                     continue;
                 };
+                if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+                    if !fr.is_empty() {
+                        finish_reason = fr.to_string();
+                    }
+                }
                 let delta = &choice["delta"];
                 if let Some(rc) = delta
                     .get("reasoning_content")
@@ -1315,6 +1410,29 @@ impl AgentManager {
             }
         }
 
+        // Flush any trailing unterminated SSE data line at stream EOF
+        for line in buf.lines() {
+            let line = line.trim();
+            if let Some(payload) = line.strip_prefix("data:").map(str::trim) {
+                if payload == "[DONE]" {
+                    saw_done = true;
+                } else if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                    if let Some(usage) = v.get("usage") {
+                        prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
+                        completion_tokens = usage["completion_tokens"].as_i64().unwrap_or(completion_tokens);
+                    }
+                    if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                        if !fr.is_empty() {
+                            finish_reason = fr.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if !saw_done && finish_reason.is_empty() && (!text.is_empty() || !tool_acc.is_empty()) {
+            finish_reason = "truncated".to_string();
+        }
+
         let rem = meta_parser.finish();
         if !rem.is_empty() {
             text.push_str(&rem);
@@ -1342,6 +1460,7 @@ impl AgentManager {
             tool_calls,
             prompt_tokens,
             completion_tokens,
+            finish_reason,
         })
     }
 
@@ -1437,6 +1556,7 @@ impl AgentManager {
         let mut tool_calls = Vec::new();
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
+        let mut finish_reason = String::new();
         let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled && !meta_ctx.meta_from_llm);
 
         loop {
@@ -1449,7 +1569,7 @@ impl AgentManager {
                         g.content.push_str(&rem);
                         g.emit("text", json!({"delta": rem}));
                     }
-                    return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens });
+                    return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens, finish_reason: "cancelled".to_string() });
                 }
                 c = stream.next() => c,
             };
@@ -1472,6 +1592,11 @@ impl AgentManager {
                     completion_tokens = um["candidatesTokenCount"]
                         .as_i64()
                         .unwrap_or(completion_tokens);
+                }
+                if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
+                    if fr.eq_ignore_ascii_case("MAX_TOKENS") {
+                        finish_reason = "length".to_string();
+                    }
                 }
                 if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
                     for p in parts {
@@ -1511,7 +1636,65 @@ impl AgentManager {
             tool_calls,
             prompt_tokens,
             completion_tokens,
+            finish_reason,
         })
+    }
+
+    async fn compact_turn_messages(
+        &self,
+        _cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        upstream: &Value,
+        messages: &mut Vec<Value>,
+    ) {
+        if messages.len() <= 6 {
+            return;
+        }
+        {
+            let mut g = turn.lock().unwrap();
+            g.emit("compaction", json!({"active": true, "mode": "auto", "detail": "Compacting mid-turn context…"}));
+        }
+        let split_at = messages.len().saturating_sub(4);
+        let middle = &messages[1..split_at];
+        let digest = middle
+            .iter()
+            .filter_map(|m| {
+                let role = m["role"].as_str().unwrap_or("");
+                let content = m["content"].as_str().unwrap_or("").trim();
+                if content.is_empty() {
+                    None
+                } else {
+                    Some(format!("{}: {}", role, truncate_chars(content, 400)))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary_prompt = format!(
+            "Compress this active coding session history into a dense factual snapshot (files read/edited, exact current task progress, errors, verified outputs) to continue cleanly:\n\n{}",
+            truncate_chars(&digest, 12_000)
+        );
+        let summary = self
+            .one_shot_completion(upstream, &summary_prompt, 700)
+            .await
+            .unwrap_or_else(|| truncate_chars(&digest, 3500));
+
+        let tail: Vec<Value> = messages[split_at..].to_vec();
+        let sys = messages[0].clone();
+        messages.clear();
+        messages.push(sys);
+        messages.push(json!({
+            "role": "user",
+            "content": format!("[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n{summary}")
+        }));
+        messages.push(json!({
+            "role": "assistant",
+            "content": "Understood. Continuing work seamlessly from this compacted state."
+        }));
+        messages.extend(tail);
+        {
+            let mut g = turn.lock().unwrap();
+            g.emit("compaction", json!({"active": false, "mode": "auto"}));
+        }
     }
 
     async fn request_approval(
@@ -2444,6 +2627,80 @@ struct StepOutcome {
     tool_calls: Vec<Value>,
     prompt_tokens: i64,
     completion_tokens: i64,
+    finish_reason: String,
+}
+
+fn estimate_messages_tokens(messages: &[Value]) -> usize {
+    let chars: usize = messages
+        .iter()
+        .map(|m| {
+            m["content"].as_str().map_or(0, str::len)
+                + m.get("tool_calls")
+                    .map_or(0, |tc| tc.to_string().len())
+        })
+        .sum();
+    (chars as f64 / 3.5) as usize
+}
+
+/// Prune bulky older `tool` outputs inside `messages` (leaving the latest 6 messages untouched)
+/// to keep long multi-step sessions well inside context without extra LLM calls.
+fn prune_old_tool_outputs(messages: &mut [Value], target_tokens: usize) -> bool {
+    if messages.len() <= 8 {
+        return false;
+    }
+    let cutoff = messages.len().saturating_sub(6);
+    let mut changed = false;
+    let mut est = estimate_messages_tokens(messages);
+    if est <= target_tokens {
+        return false;
+    }
+    for msg in &mut messages[1..cutoff] {
+        let role = msg["role"].as_str().unwrap_or("");
+        if role == "tool" {
+            if let Some(c) = msg["content"].as_str() {
+                if c.len() > 500 && !c.starts_with("[Compacted earlier tool output") {
+                    let old_len = c.len();
+                    let compacted = format!(
+                        "[Compacted earlier tool output ({} chars): {}...]",
+                        old_len,
+                        truncate_chars(c, 260)
+                    );
+                    let new_len = compacted.len();
+                    msg["content"] = json!(compacted);
+                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
+                    changed = true;
+                }
+            }
+        } else if role == "assistant" {
+            if let Some(c) = msg["content"].as_str() {
+                if c.len() > 1200 {
+                    let old_len = c.len();
+                    let compacted = format!("{}...[truncated]", truncate_chars(c, 600));
+                    let new_len = compacted.len();
+                    msg["content"] = json!(compacted);
+                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
+                    changed = true;
+                }
+            }
+        }
+        if est <= target_tokens {
+            break;
+        }
+    }
+    changed
+}
+
+fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
+    let low = g.content.to_ascii_lowercase();
+    if let Some(pos) = low.rfind("<tool_call>") {
+        g.content.truncate(pos);
+        let trimmed_len = g.content.trim_end().len();
+        g.content.truncate(trimmed_len);
+    } else if let Some(pos) = low.rfind("<function=") {
+        g.content.truncate(pos);
+        let trimmed_len = g.content.trim_end().len();
+        g.content.truncate(trimmed_len);
+    }
 }
 
 struct StreamStepMetaCtx {

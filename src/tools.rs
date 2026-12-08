@@ -312,16 +312,23 @@ pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> 
 }
 
 pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
-    if !text.to_ascii_lowercase().contains("<tool_call>") {
+    let low = text.to_ascii_lowercase();
+    let has_tc = low.contains("<tool_call>");
+    let has_fn_param = low.contains("<function=") && low.contains("<parameter=");
+    if !has_tc && !has_fn_param {
         return None;
     }
-    let re = Regex::new(r"(?is)<tool_call>\s*<function=([^>\s]+)>").ok()?;
-    let m = re.captures_iter(text).last()?;
-    let whole = m.get(0)?;
-    if text.len().saturating_sub(whole.end()) > 160 {
-        return None;
+    if let Ok(re) = Regex::new(r"(?is)<function=([^>\s]+)>") {
+        if let Some(m) = re.captures_iter(text).last() {
+            return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
+        }
     }
-    Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string())
+    if let Ok(re_json) = Regex::new(r#"(?is)<tool_call>\s*\{[^}]*"name"\s*:\s*"([^"]+)""#) {
+        if let Some(m) = re_json.captures_iter(text).last() {
+            return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
+        }
+    }
+    Some("tool".to_string())
 }
 
 pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<Value> {
