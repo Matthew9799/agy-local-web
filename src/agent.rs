@@ -22,8 +22,9 @@ use crate::skills::build_skills_prompt_block;
 use crate::strata::{ensure_loaded, get_full_status_cached, get_live_context};
 use crate::tools::{
     build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
-    execute_sync_fs_tool, extract_file_path_from_args, finalize_steps, is_file_modify_tool,
-    merge_steps, needs_approval, normalize_steps, read_text_snapshot, truncate_chars, ShellPool,
+    execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, finalize_steps,
+    is_file_modify_tool, merge_steps, needs_approval, normalize_steps, read_text_snapshot,
+    truncate_chars, ShellPool,
 };
 
 pub fn get_gemini_api_key(db: &Database) -> String {
@@ -840,7 +841,7 @@ impl AgentManager {
                 .await
             };
 
-            let step = match step_out {
+            let mut step = match step_out {
                 Ok(s) => s,
                 Err(e) => {
                     let low_e = e.to_ascii_lowercase();
@@ -881,7 +882,25 @@ impl AgentManager {
                 );
             }
 
-            // Recover from leaked/truncated <tool_call> XML OR output length truncation
+            // Recover complete leaked <tool_call> blocks directly (e.g. when llama.cpp's XML parser
+            // chokes on large multi-edit JSON arrays), then retry any truly truncated/unclosed calls.
+            if step.tool_calls.is_empty() && !step.text.is_empty() {
+                let (cleaned_text, recovered_calls) = extract_leaked_tool_calls(&step.text);
+                if !recovered_calls.is_empty() {
+                    tracing::info!(
+                        "Recovered {} leaked XML/JSON tool_call(s) directly on cid={}",
+                        recovered_calls.len(),
+                        cid
+                    );
+                    step.text = cleaned_text;
+                    step.tool_calls = recovered_calls;
+                    let mut g = turn.lock().unwrap();
+                    strip_leaked_tool_call_from_turn(&mut g);
+                    let synced = g.content.clone();
+                    g.emit("content_sync", json!({"content": synced}));
+                }
+            }
+
             if step.tool_calls.is_empty() {
                 if let Some(leaked) = detect_leaked_tool_call(&step.text) {
                     if leaked_retries < 3 {
@@ -890,11 +909,13 @@ impl AgentManager {
                         {
                             let mut g = turn.lock().unwrap();
                             strip_leaked_tool_call_from_turn(&mut g);
+                            let synced = g.content.clone();
+                            g.emit("content_sync", json!({"content": synced}));
                         }
                         messages.push(json!({"role": "assistant", "content": step.text}));
                         messages.push(json!({
                             "role": "user",
-                            "content": format!("System notice: Your tool call for `{leaked}` was truncated or emitted as raw text instead of executing natively. Re-issue `{leaked}` using native structured function calling (for large edits, break them into smaller targeted chunks).")
+                            "content": format!("System notice: Your tool call for `{leaked}` was truncated mid-stream or unclosed. Split large changes into smaller separate `{leaked}` calls (1-2 small Target/Replacement chunks per call) and re-issue natively.")
                         }));
                         continue;
                     }

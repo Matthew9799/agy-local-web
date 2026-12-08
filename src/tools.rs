@@ -216,6 +216,15 @@ pub fn build_file_diff_entry(
     }))
 }
 
+fn extract_edits_list(args: &Value) -> Option<Vec<Value>> {
+    let raw = args.get("Edits").or_else(|| args.get("ReplacementChunks"))?;
+    match raw {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s.trim()).ok(),
+        _ => None,
+    }
+}
+
 pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> String {
     let raw_path = ["path", "Path", "TargetFile", "file_path"]
         .iter()
@@ -261,14 +270,10 @@ pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> 
         if old_text.contains(tgt) {
             new_text = Some(old_text.replacen(tgt, rep, 1));
         }
-    } else if let Some(chunks) = args
-        .get("Edits")
-        .and_then(|v| v.as_array())
-        .or_else(|| args.get("ReplacementChunks").and_then(|v| v.as_array()))
-    {
+    } else if let Some(chunks) = extract_edits_list(args) {
         let mut candidate = old_text.clone();
         let mut changed = false;
-        for ch in chunks {
+        for ch in &chunks {
             let tgt = ch
                 .get("Target")
                 .and_then(|v| v.as_str())
@@ -309,6 +314,190 @@ pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> 
         .header(&from_hdr, &to_hdr)
         .to_string();
     out.chars().take(20_000).collect()
+}
+
+/// Parse complete leaked `<tool_call>...</tool_call>` blocks (both Qwen/Hermes XML
+/// `<function=name><parameter=k>v</parameter>...</function>` and JSON `{"name": ..., "arguments": ...}`)
+/// when an upstream server's XML parser choked on large/nested arguments and leaked them into `text`.
+/// Returns `(cleaned_text, recovered_openai_tool_calls)`.
+pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
+    if !text.to_ascii_lowercase().contains("<tool_call>") {
+        return (text.to_string(), Vec::new());
+    }
+
+    let mut recovered: Vec<Value> = Vec::new();
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let fn_re = Regex::new(r"(?is)^<function=([^>\s]+)>").unwrap();
+    let param_open_re = Regex::new(r"(?is)^\s*<parameter=([^>\s]+)>").unwrap();
+    let param_close_re = Regex::new(r"(?is)^\s*</parameter>").unwrap();
+    let fn_close_re = Regex::new(r"(?is)^\s*</function>").unwrap();
+    let tc_close_re = Regex::new(r"(?is)^\s*</tool_call>").unwrap();
+    let boundary_close_re =
+        Regex::new(r"(?is)(</parameter>)\s*(?:<parameter=|</function>|</tool_call>|$)").unwrap();
+
+    while let Some(rel_start) = text[cursor..].to_ascii_lowercase().find("<tool_call>") {
+        let blk_start = cursor + rel_start;
+        let after_open = blk_start + "<tool_call>".len();
+        let tail = &text[after_open..];
+        let tail_trim = tail.trim_start();
+        let trim_offset = tail.len() - tail_trim.len();
+
+        // Format B: JSON object <tool_call>{...}</tool_call>
+        if tail_trim.starts_with('{') {
+            if let Some(Ok(val)) = serde_json::Deserializer::from_str(tail_trim)
+                .into_iter::<Value>()
+                .next()
+            {
+                let rest_after_ws = after_open + trim_offset;
+                if let Some(rel_end) = text[rest_after_ws..].to_ascii_lowercase().find("</tool_call>") {
+                    let blk_end = rest_after_ws + rel_end + "</tool_call>".len();
+                    if let Some(name) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        let args_val = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        let args_str = match args_val {
+                            Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        let id = format!("call_rec_{}", recovered.len() + 1);
+                        recovered.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args_str},
+                        }));
+                        remove_ranges.push((blk_start, blk_end));
+                        cursor = blk_end;
+                        continue;
+                    }
+                }
+            }
+            cursor = after_open;
+            continue;
+        }
+
+        // Format A: XML <function=NAME> ... <parameter=KEY>VAL</parameter> ... </function> [</tool_call>]
+        let Some(fn_cap) = fn_re.captures(tail_trim) else {
+            cursor = after_open;
+            continue;
+        };
+        let fn_name = fn_cap.get(1).map(|m| m.as_str().trim()).unwrap_or("").to_string();
+        if fn_name.is_empty() {
+            cursor = after_open;
+            continue;
+        }
+
+        let mut p_cursor = after_open + trim_offset + fn_cap.get(0).unwrap().end();
+        let mut args_map = serde_json::Map::new();
+        let mut parsed_fn_end: Option<usize> = None;
+
+        loop {
+            let rem = &text[p_cursor..];
+            if let Some(fc) = fn_close_re.captures(rem) {
+                parsed_fn_end = Some(p_cursor + fc.get(0).unwrap().end());
+                break;
+            }
+            let Some(po) = param_open_re.captures(rem) else {
+                break;
+            };
+            let key = po.get(1).unwrap().as_str().trim().to_string();
+            let val_start = p_cursor + po.get(0).unwrap().end();
+            let after_key = &text[val_start..];
+            let after_trim = after_key.trim_start();
+            let ws_before = after_key.len() - after_trim.len();
+
+            let is_structured_key = matches!(
+                key.as_str(),
+                "Edits"
+                    | "ReplacementChunks"
+                    | "steps"
+                    | "tasks"
+                    | "Overwrite"
+                    | "Append"
+                    | "StartLine"
+                    | "EndLine"
+                    | "RunPersistent"
+                    | "WaitMsBeforeAsync"
+                    | "ReadOnly"
+                    | "Terminate"
+                    | "WaitDurationSeconds"
+                    | "MatchPerLine"
+                    | "mcp_servers"
+            );
+
+            let mut val_parsed_opt: Option<(Value, usize)> = None;
+            if is_structured_key && (after_trim.starts_with('[') || after_trim.starts_with('{')) {
+                let mut de = serde_json::Deserializer::from_str(after_trim).into_iter::<Value>();
+                if let Some(Ok(v)) = de.next() {
+                    let json_end_rel = val_start + ws_before + de.byte_offset();
+                    if let Some(close_m) = param_close_re.find(&text[json_end_rel..]) {
+                        val_parsed_opt = Some((v, json_end_rel + close_m.end()));
+                    }
+                }
+            }
+            if let Some((v, next_pos)) = val_parsed_opt {
+                args_map.insert(key, v);
+                p_cursor = next_pos;
+                continue;
+            }
+
+            let Some(cm_cap) = boundary_close_re.captures(after_key) else {
+                break;
+            };
+            let close_tag = cm_cap.get(1).unwrap();
+            let raw_slice = &after_key[..close_tag.start()];
+            let clean_str = raw_slice
+                .strip_prefix("\r\n")
+                .or_else(|| raw_slice.strip_prefix('\n'))
+                .unwrap_or(raw_slice);
+            let clean_str = clean_str
+                .strip_suffix("\r\n")
+                .or_else(|| clean_str.strip_suffix('\n'))
+                .unwrap_or(clean_str);
+            let final_val = if is_structured_key {
+                serde_json::from_str::<Value>(clean_str.trim())
+                    .unwrap_or_else(|_| Value::String(clean_str.to_string()))
+            } else {
+                Value::String(clean_str.to_string())
+            };
+            args_map.insert(key, final_val);
+            p_cursor = val_start + close_tag.end();
+        }
+
+        if let Some(mut blk_end) = parsed_fn_end {
+            if let Some(tc_m) = tc_close_re.find(&text[blk_end..]) {
+                blk_end += tc_m.end();
+            }
+            let id = format!("call_rec_{}", recovered.len() + 1);
+            recovered.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": Value::Object(args_map).to_string(),
+                }
+            }));
+            remove_ranges.push((blk_start, blk_end));
+            cursor = blk_end;
+        } else {
+            cursor = after_open;
+        }
+    }
+
+    if recovered.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+
+    let mut cleaned = String::with_capacity(text.len());
+    let mut prev = 0usize;
+    for (s, e) in remove_ranges {
+        if s > prev {
+            cleaned.push_str(&text[prev..s]);
+        }
+        prev = e;
+    }
+    if prev < text.len() {
+        cleaned.push_str(&text[prev..]);
+    }
+    (cleaned.trim().to_string(), recovered)
 }
 
 pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
@@ -999,7 +1188,7 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "edit_file",
-                "Edit an existing file using exact Target -> Replacement text replacement.",
+                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1413,12 +1602,8 @@ pub fn execute_sync_fs_tool(
                     return ("Error: TargetContent not found in file.".to_string(), None);
                 }
                 text = text.replacen(tgt, rep, 1);
-            } else if let Some(edits) = args
-                .get("Edits")
-                .and_then(|v| v.as_array())
-                .or_else(|| args.get("ReplacementChunks").and_then(|v| v.as_array()))
-            {
-                for ch in edits {
+            } else if let Some(edits) = extract_edits_list(args) {
+                for ch in &edits {
                     let tgt = ch
                         .get("Target")
                         .or_else(|| ch.get("TargetContent"))

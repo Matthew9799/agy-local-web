@@ -334,3 +334,42 @@ async fn test_streamed_chat_meta_updates_title_and_summary_live() {
     assert_eq!(conv_after["title"], json!("Install Sportarr Docker Container"));
     assert_eq!(conv_after["summary"], json!(""));
 }
+
+#[test]
+fn test_extract_leaked_tool_calls_recovers_large_xml_and_json_calls() {
+    // 1. Complete multi-kilobyte XML <tool_call> with Edits array containing newlines, quotes, and XML tags inside code
+    let leaked_xml = concat!(
+        "Applying edits now.\n",
+        "<tool_call>\n",
+        "<function=edit_file>\n",
+        "<parameter=Edits>\n",
+        r#"[{"Replacement": "use crate::tools::{\n    detect_leaked_tool_call,\n    merge_steps,\n};\n/// <think>strip</think>\npub fn foo() {}", "Target": "old_line\n}"}]"#,
+        "\n</parameter>\n",
+        "<parameter=path>\n",
+        "/home/matt/agy-local-win/src/agent.rs\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call>"
+    );
+    let (cleaned, calls) = extract_leaked_tool_calls(leaked_xml);
+    assert_eq!(cleaned, "Applying edits now.");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["name"], json!("edit_file"));
+    let parsed_args: serde_json::Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_args["path"], json!("/home/matt/agy-local-win/src/agent.rs"));
+    assert_eq!(parsed_args["Edits"].as_array().unwrap().len(), 1);
+    assert!(parsed_args["Edits"][0]["Replacement"].as_str().unwrap().contains("<think>strip</think>"));
+
+    // 2. JSON-style <tool_call>{"name": ...}</tool_call>
+    let leaked_json = "<tool_call>{\"name\": \"run_command\", \"arguments\": {\"CommandLine\": \"git status\"}}</tool_call>";
+    let (cleaned_j, calls_j) = extract_leaked_tool_calls(leaked_json);
+    assert_eq!(cleaned_j, "");
+    assert_eq!(calls_j.len(), 1);
+    assert_eq!(calls_j[0]["function"]["name"], json!("run_command"));
+
+    // 3. Truly truncated/unclosed <tool_call> returns 0 recovered calls (triggers chunked retry)
+    let trunc = "<tool_call>\n<function=edit_file>\n<parameter=Edits>\n[{\"Target\": \"broken";
+    let (_ct, empty_calls) = extract_leaked_tool_calls(trunc);
+    assert!(empty_calls.is_empty());
+    assert_eq!(detect_leaked_tool_call(trunc), Some("edit_file".to_string()));
+}
