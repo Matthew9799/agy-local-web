@@ -373,3 +373,75 @@ fn test_extract_leaked_tool_calls_recovers_large_xml_and_json_calls() {
     assert!(empty_calls.is_empty());
     assert_eq!(detect_leaked_tool_call(trunc), Some("edit_file".to_string()));
 }
+
+#[tokio::test]
+async fn test_agent_waits_for_background_command_instead_of_ending_early() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_completion = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cc = call_count.clone();
+    let sc = seen_completion.clone();
+
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+            let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let c = json!({
+                    "choices": [{"index": 0, "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_bg_1",
+                            "type": "function",
+                            "function": {
+                                "name": "run_command",
+                                "arguments": "{\"CommandLine\":\"sleep 0.6 && echo TESTS_PASSED_99\",\"WaitMsBeforeAsync\":200}"
+                            }
+                        }]
+                    }}]
+                }).to_string();
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            } else if n == 1 {
+                // Model mistakenly attempts to stop immediately after command went background
+                let c = json!({"choices": [{"index": 0, "delta": {"content": "Started test run."}}]}).to_string();
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            } else {
+                if body.contains("TESTS_PASSED_99") {
+                    sc.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let c = json!({"choices": [{"index": 0, "delta": {"content": " All tests passed (TESTS_PASSED_99)."}}]}).to_string();
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            }
+        } else {
+            (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: Run Cargo Test Suite"}}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_q, handle) = env.manager.start_or_queue(&cid, "run cargo test suite");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    assert!(seen_completion.load(std::sync::atomic::Ordering::SeqCst), "expected backend to wait for background command and feed TESTS_PASSED_99 back to model");
+    assert!(call_count.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    let msgs = env.db.get_messages(&cid);
+    assert!(msgs[1]["content"].as_str().unwrap().contains("TESTS_PASSED_99"));
+}

@@ -788,6 +788,9 @@ impl AgentManager {
         let mut length_retries = 0u8;
         let mut ctx_recoveries = 0u8;
         let mut auto_compactions = 0u8;
+        let mut bg_wait_retries = 0u8;
+        let mut holistic_retries = 0u8;
+        let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
@@ -929,6 +932,117 @@ impl AgentManager {
                         "content": "System notice: Your previous generation was cut short mid-response (`finish_reason=length`/stream truncation). Continue directly from where you stopped and finish any pending edits cleanly without repeating earlier text."
                     }));
                     continue;
+                }
+
+                // Prune already-finished background commands first and wait/resume if any started
+                // in this turn are still running (e.g. long cargo test / build processes).
+                active_bg_cmds.retain(|id, _| {
+                    !self
+                        .shell_pool
+                        .bg_status_snapshot(id)
+                        .map(|(done, _, _)| done)
+                        .unwrap_or(true)
+                });
+                if !active_bg_cmds.is_empty() && bg_wait_retries < 8 {
+                    bg_wait_retries += 1;
+                    let summary_list: Vec<String> = active_bg_cmds
+                        .values()
+                        .map(|c| truncate_chars(c, 48))
+                        .collect();
+                    {
+                        let mut g = turn.lock().unwrap();
+                        let detail = format!("Waiting for running command: {}…", summary_list.join(", "));
+                        let phase = json!({"stage": "waiting_command", "detail": detail});
+                        g.status_phase = Some(phase.clone());
+                        g.emit("status", phase);
+                    }
+                    let cancel_notify = turn.lock().unwrap().cancel_notify.clone();
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                    let mut cancelled_wait = false;
+                    loop {
+                        let any_done = active_bg_cmds.keys().any(|id| {
+                            self.shell_pool
+                                .bg_status_snapshot(id)
+                                .map(|(done, _, _)| done)
+                                .unwrap_or(true)
+                        });
+                        if any_done || tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = cancel_notify.notified() => {
+                                cancelled_wait = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
+                    if cancelled_wait {
+                        for id in active_bg_cmds.keys() {
+                            self.shell_pool.terminate_bg(id);
+                        }
+                        final_status = "cancelled".to_string();
+                        break;
+                    }
+                    let mut updates = Vec::new();
+                    let mut finished_ids = Vec::new();
+                    for (id, cmd) in &active_bg_cmds {
+                        if let Some((done, code, out)) = self.shell_pool.bg_status_snapshot(id) {
+                            let st = if done {
+                                finished_ids.push(id.clone());
+                                format!("finished (ExitCode: {})", code.unwrap_or(-1))
+                            } else {
+                                "still running".to_string()
+                            };
+                            updates.push(format!(
+                                "Command `{}` ({}) — {}:\n{}",
+                                truncate_chars(cmd, 80),
+                                id,
+                                st,
+                                if out.is_empty() { "(no output yet)".to_string() } else { out }
+                            ));
+                        } else {
+                            finished_ids.push(id.clone());
+                        }
+                    }
+                    for id in finished_ids {
+                        active_bg_cmds.remove(&id);
+                    }
+                    if !updates.is_empty() {
+                        messages.push(json!({"role": "assistant", "content": step.text}));
+                        messages.push(json!({
+                            "role": "user",
+                            "content": format!(
+                                "System notice: Do NOT end this conversation while commands/tasks are still pending. Here is the updated status of your background command(s):\n\n{}\n\nInspect the results, wait with `command_status` if anything is still running, fix any failures, and complete the entire task wholistically.",
+                                updates.join("\n\n")
+                            )
+                        }));
+                        continue;
+                    }
+                }
+
+                // Prevent premature turn termination if the plan still has active/pending steps
+                if holistic_retries < 2 {
+                    let incomplete_titles: Vec<String> = {
+                        let g = turn.lock().unwrap();
+                        g.steps
+                            .iter()
+                            .filter(|s| matches!(s["status"].as_str(), Some("in_progress" | "pending")))
+                            .filter_map(|s| s["title"].as_str().map(str::to_string))
+                            .collect()
+                    };
+                    if !incomplete_titles.is_empty() {
+                        holistic_retries += 1;
+                        messages.push(json!({"role": "assistant", "content": step.text}));
+                        messages.push(json!({
+                            "role": "user",
+                            "content": format!(
+                                "System notice: You attempted to conclude while plan steps remain incomplete ({}). Complete and verify every remaining step wholistically, and mark steps `done` via `update_steps` before giving your final response.",
+                                incomplete_titles.join(", ")
+                            )
+                        }));
+                        continue;
+                    }
                 }
                 break;
             }
@@ -1090,6 +1204,45 @@ impl AgentManager {
 
                         if let Some(tid) = used_tid {
                             self.term_lru.lock().unwrap().insert(cid.to_string(), tid);
+                        }
+                        if fn_name.eq_ignore_ascii_case("run_command") {
+                            if let Some(id_rest) = out.strip_prefix("Command still running in background (CommandId: ") {
+                                if let Some(end_paren) = id_rest.find(')') {
+                                    let bg_id = id_rest[..end_paren].trim().to_string();
+                                    let cmd_str = args_val["CommandLine"]
+                                        .as_str()
+                                        .or_else(|| args_val["command"].as_str())
+                                        .unwrap_or("")
+                                        .trim();
+                                    let is_explicit_daemon = cmd_str.ends_with('&')
+                                        || cmd_str.contains("nohup ")
+                                        || cmd_str.contains("setsid ");
+                                    if !bg_id.is_empty() && !is_explicit_daemon {
+                                        active_bg_cmds.insert(bg_id, cmd_str.to_string());
+                                    }
+                                }
+                            }
+                        } else if matches!(
+                            fn_name.to_ascii_lowercase().as_str(),
+                            "command_status" | "send_command_input"
+                        ) {
+                            if let Some(cmd_id) = args_val["CommandId"]
+                                .as_str()
+                                .or_else(|| args_val["command_id"].as_str())
+                                .map(str::trim)
+                            {
+                                let terminated = fn_name.eq_ignore_ascii_case("send_command_input")
+                                    && args_val["Terminate"].as_bool().unwrap_or(false);
+                                if terminated
+                                    || self
+                                        .shell_pool
+                                        .bg_status_snapshot(cmd_id)
+                                        .map(|(done, _, _)| done)
+                                        .unwrap_or(true)
+                                {
+                                    active_bg_cmds.remove(cmd_id);
+                                }
+                            }
                         }
                         if out.starts_with("Error:") {
                             tool_err = out.clone();
@@ -1817,6 +1970,11 @@ impl AgentManager {
             "<epistemic_hygiene>\n\
              Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
              </epistemic_hygiene>\n\n\
+             <task_completion>\n\
+             Never end the conversation until the entire ask is wholistically completed and verified.\n\
+             - If `run_command` returns `Command still running in background (CommandId: ...)`, poll `command_status` until `Status: done`, inspect the exit code and full output, and resolve any errors before finishing.\n\
+             - Ensure every stage in your plan is completed and verified cleanly.\n\
+             </task_completion>\n\n\
              <plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
              Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\

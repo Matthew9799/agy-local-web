@@ -812,8 +812,8 @@ impl ShellPool {
             .get("WaitMsBeforeAsync")
             .or_else(|| args.get("wait_ms"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(10_000)
-            .clamp(200, 60_000);
+            .unwrap_or(45_000)
+            .clamp(200, 180_000);
         let req_tid = args
             .get("RequestedTerminalID")
             .or_else(|| args.get("terminal_id"))
@@ -1049,8 +1049,8 @@ impl ShellPool {
         let wait_secs = args
             .get("WaitDurationSeconds")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            .min(60);
+            .unwrap_or(15)
+            .min(120);
         if wait_secs > 0 {
             let deadline = Instant::now() + Duration::from_secs(wait_secs);
             while Instant::now() < deadline {
@@ -1099,7 +1099,26 @@ impl ShellPool {
             }
             return format!("Sent {} bytes to command {id}.", input.len());
         }
-        format!("Command {id} stdin is closed.")
+        format!(
+            "Command {id} stdin is closed."
+        )
+    }
+
+    pub fn bg_status_snapshot(&self, id: &str) -> Option<(bool, Option<i32>, String)> {
+        let state = self.bg_tasks.lock().unwrap().get(id).cloned()?;
+        let g = state.lock().unwrap();
+        Some((g.done, g.exit_code, truncate_chars(&g.output, 24_000)))
+    }
+
+    pub fn terminate_bg(&self, id: &str) {
+        if let Some(state) = self.bg_tasks.lock().unwrap().get(id).cloned() {
+            let g = state.lock().unwrap();
+            if !g.done {
+                if let Some(pid) = g.pid {
+                    let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+                }
+            }
+        }
     }
 }
 
@@ -1235,14 +1254,14 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "run_command",
-                "Execute a bash shell command in the workspace or host.",
+                "Execute a bash shell command in the workspace or host. Defaults to waiting up to 45s before returning a background CommandId. For long builds/tests, poll `command_status` until Status is `done` before finishing.",
                 json!({
                     "type": "object",
                     "properties": {
                         "CommandLine": {"type": "string"},
                         "Cwd": {"type": "string"},
                         "toolSummary": {"type": "string", "description": "Optional brief 2-5 word summary of this command"},
-                        "WaitMsBeforeAsync": {"type": "integer"},
+                        "WaitMsBeforeAsync": {"type": "integer", "description": "Milliseconds to wait synchronously (200-180000, default 45000)"},
                         "RunPersistent": {"type": "boolean"},
                         "RequestedTerminalID": {"type": "string"}
                     },
@@ -1251,12 +1270,12 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "command_status",
-                "Check status and output of a background run_command by CommandId.",
+                "Check status and wait for output of a background run_command by CommandId. Always wait until Status is `done` for test/build commands.",
                 json!({
                     "type": "object",
                     "properties": {
                         "CommandId": {"type": "string"},
-                        "WaitDurationSeconds": {"type": "integer"}
+                        "WaitDurationSeconds": {"type": "integer", "description": "Seconds to wait for completion (default 15, max 120)"}
                     },
                     "required": ["CommandId"]
                 }),
