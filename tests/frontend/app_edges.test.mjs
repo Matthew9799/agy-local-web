@@ -489,3 +489,31 @@ test("clicking stop immediately halts steps-table loading dots and shows Cancell
     ctx.cleanup();
   }
 });
+
+test("exporting a missing/404 conversation shows toast and removes stale row instead of navigating away", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c-stale",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [{ id: "c-stale", title: "Stale Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c-stale": () => okJson({
+        conversation: { id: "c-stale", title: "Stale Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [{ id: "m1", role: "user", content: "Hi", status: "done" }],
+        running: false,
+      }),
+      "GET /api/conversations/c-stale/export": () => okJson({ detail: "Conversation not found" }, 404),
+    },
+  });
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    doc.querySelector(".conv-act-btn.exp").click();
+    await ctx.flush(15);
+    assert.ok(doc.getElementById("toast").textContent.includes("Conversation not found"), "toast should report 404 cleanly");
+    assert.equal(doc.querySelectorAll(".conv-item").length, 0, "stale 404 conversation should be pruned from sidebar");
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -941,7 +941,10 @@
         renderConversations();
       }
     });
-    item.querySelector(".exp").addEventListener("click", (ev) => { ev.stopPropagation(); window.location.href = `/api/conversations/${c.id}/export`; });
+    item.querySelector(".exp").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      downloadViaFetch(`/api/conversations/${encodeURIComponent(c.id)}/export`, `${(c.title || c.id).replace(/[^a-z0-9_-]+/gi, "_")}.md`, c.id);
+    });
     item.querySelector(".del").addEventListener("click", async (ev) => {
       ev.stopPropagation();
       await api(`/api/conversations/${c.id}`, { method: "DELETE" });
@@ -1209,6 +1212,44 @@
   let _selectConvSeq = 0;
   let _activeParentConvId = null;
 
+  async function downloadViaFetch(url, fallbackFilename = "download", convIdIfMissing = null) {
+    try {
+      const resp = await fetch(url, { credentials: "same-origin" });
+      if (resp.status === 401) { showLogin(); return; }
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          if (j && j.detail) detail = String(j.detail);
+        } catch {}
+        if (resp.status === 404 && convIdIfMissing) {
+          state.conversations = state.conversations.filter((x) => x.id !== convIdIfMissing);
+          if (state.activeConvId === convIdIfMissing) {
+            if (state.conversations.length) await selectConversation(state.conversations[0].id);
+            else clearActiveConversationState();
+          }
+          renderConversations();
+        }
+        showToast(detail, 4000);
+        return;
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get("content-disposition") || "";
+      const m = cd.match(/filename="?([^";]+)"?/i);
+      const fname = (m && m[1]) ? m[1] : fallbackFilename;
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    } catch (e) {
+      showToast(e?.message || "Download failed", 4000);
+    }
+  }
+
   async function selectConversation(cid, prefetchedData = null, parentHint = null) {
     const mySeq = ++_selectConvSeq;
     if (state.abortController) { state.abortController.abort(); state.abortController = null; }
@@ -1216,7 +1257,23 @@
     const dock = $("approval-dock");
     if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
     $("orch-batch-pop")?.classList.add("hidden");
-    const data = prefetchedData || await api(`/api/conversations/${cid}?limit=25`);
+    let data = prefetchedData;
+    if (!data) {
+      try {
+        data = await api(`/api/conversations/${cid}?limit=25`);
+      } catch (e) {
+        if (mySeq !== _selectConvSeq) return;
+        state.conversations = state.conversations.filter((x) => x.id !== cid);
+        renderConversations();
+        if (state.conversations.length > 0) {
+          await selectConversation(state.conversations[0].id);
+        } else {
+          clearActiveConversationState();
+        }
+        showToast(e?.message || "Conversation not found", 4000);
+        return;
+      }
+    }
     if (mySeq !== _selectConvSeq) return; // stale response from superseded click
     const conv = data.conversation;
     state.activeConvId = conv.id;
@@ -4049,7 +4106,7 @@
       { label: "Open PTY Terminal", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("terminal"); } },
       { label: "Open Docker Containers", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("docker"); } },
       { label: "Open Homelab Ops, Fail2Ban & Schedules", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("ops"); } },
-      { label: "Download Full Backup (.zip)", cat: "Settings", run: () => { window.location.href = "/api/backup/export"; } },
+      { label: "Download Full Backup (.zip)", cat: "Settings", run: () => { downloadViaFetch("/api/backup/export", "agy-backup.zip"); } },
       { label: "Open Files Browser", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("files"); } },
       { label: "Open Git Diff", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("diff"); } },
       { label: "Open Live Logs", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("logs"); } },
@@ -5228,7 +5285,7 @@
 
     $("btn-passkey-login").addEventListener("click", loginWithPasskey);
     $("btn-passkey-register").addEventListener("click", registerPasskey);
-    $("btn-download-backup").addEventListener("click", () => { window.location.href = "/api/backup/export"; });
+    $("btn-download-backup").addEventListener("click", () => { downloadViaFetch("/api/backup/export", "agy-backup.zip"); });
     $("toggle-group-ws").checked = state.groupByWorkspace;
     $("toggle-group-ws").addEventListener("change", (ev) => {
       state.groupByWorkspace = ev.target.checked;
