@@ -37,7 +37,7 @@ ENV IN_DOCKER=1 \
     AGY_DEFAULT_WORKSPACE=/workspace \
     AGY_STATIC_DIR=/opt/agy-local-web/app/static \
     MALLOC_ARENA_MAX=2 \
-    MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
+    MALLOC_CONF="dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1" \
     PATH="/opt/mcp-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -180,7 +180,7 @@ impl Database {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA cache_size=-4000;
+             PRAGMA cache_size=-1500;
              PRAGMA mmap_size=0;
              PRAGMA wal_autocheckpoint=100;
              PRAGMA temp_store=MEMORY;

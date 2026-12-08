@@ -48,8 +48,17 @@ fn default_static_dir() -> PathBuf {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime")
+        .block_on(async_main());
+}
+
+async fn async_main() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,hyper_util=warn,reqwest=warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();

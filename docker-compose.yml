@@ -31,7 +31,7 @@ services:
       - AGY_ENABLE_WEB_SEARCH=1
       - AGY_ENABLE_AGENT_NOTES=1
       - MALLOC_ARENA_MAX=2
-      - MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2
+      - MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1
       - TZ=America/New_York
     extra_hosts:
       - "host.docker.internal:host-gateway"
