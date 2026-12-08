@@ -5926,6 +5926,10 @@
     async function setReasoningLevel(level) {
       const clean = ["low", "medium", "high"].includes(level) ? level : "medium";
       state.reasoningLevel = clean;
+      const activeIdx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+      if (activeIdx >= 0) {
+        state.conversations[activeIdx] = { ...state.conversations[activeIdx], reasoning_level: clean };
+      }
       syncComposerModelChip();
       renderModelSheetList();
       if (state.activeConvId) {
@@ -5936,6 +5940,7 @@
           });
           const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
           if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
+          syncComposerModelChip();
         } catch (e) { showToast(e.message); }
       }
     }
