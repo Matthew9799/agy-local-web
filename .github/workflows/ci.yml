@@ -22,6 +22,8 @@ jobs:
           cargo build --release --locked
 
       - name: Run Frontend JS tests
+        env:
+          NODE_OPTIONS: --max-old-space-size=512
         run: |
           npm ci --ignore-scripts --no-audit || npm install --no-audit
           npm test
