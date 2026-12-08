@@ -59,6 +59,9 @@
     templates: [],
     artifacts: [],
     attachments: [],
+    contextConversations: [],
+    drawerMaximized: false,
+    previewChunk: null,
     queue: [],
     turnGen: 0,
     streaming: false,
@@ -920,6 +923,18 @@
         <button class="conv-act-btn del" title="Delete">✕</button>
       </div>
     `;
+    item.draggable = true;
+    item.addEventListener("dragstart", (ev) => {
+      if (!ev.dataTransfer) return;
+      item.classList.add("is-dragging");
+      ev.dataTransfer.effectAllowed = "copy";
+      ev.dataTransfer.setData("application/x-agy-conv", JSON.stringify({ id: c.id, title: c.title || "Untitled" }));
+      ev.dataTransfer.setData("text/plain", c.title || c.id);
+    });
+    item.addEventListener("dragend", () => {
+      item.classList.remove("is-dragging");
+      $("chat-drop-zone")?.classList.remove("is-conv-drop-target");
+    });
     item.addEventListener("click", (ev) => {
       if (ev.target.closest(".conv-actions")) return;
       selectConversation(c.id);
@@ -1511,12 +1526,44 @@
     if (_ctxPollTimer) { clearInterval(_ctxPollTimer); _ctxPollTimer = null; }
   }
 
-  // ------------------------------------------------------------------ Attachments
+  // ------------------------------------------------------------------ Attachments & Dropped Conversations
+  function addContextConversation(convObj) {
+    if (!convObj || !convObj.id) return false;
+    if (convObj.id === state.activeConvId) {
+      showToast("Drop a different conversation to reuse it as context");
+      return false;
+    }
+    if (state.contextConversations.some((c) => c.id === convObj.id)) {
+      showToast("Conversation already attached as context");
+      return false;
+    }
+    if (state.contextConversations.length >= 5) {
+      showToast("Up to 5 conversations can be attached at once");
+      return false;
+    }
+    state.contextConversations.push({ id: convObj.id, title: convObj.title || "Conversation" });
+    renderAttachments();
+    showToast(`Attached context: ${convObj.title || convObj.id}`);
+    return true;
+  }
+
   function renderAttachments() {
     const box = $("attach-chips");
     box.innerHTML = "";
-    if (!state.attachments.length) { box.classList.add("hidden"); return; }
+    const total = state.attachments.length + state.contextConversations.length;
+    if (!total) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
+    state.contextConversations.forEach((c, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "attach-chip conv-ctx-chip";
+      chip.dataset.convContextId = c.id;
+      chip.innerHTML = `<span>${iconSvg("message", "agy-ic-xs")} Context: ${escapeHtml(c.title)}</span><button type="button" title="Remove context">✕</button>`;
+      chip.querySelector("button").addEventListener("click", () => {
+        state.contextConversations.splice(idx, 1);
+        renderAttachments();
+      });
+      box.appendChild(chip);
+    });
     state.attachments.forEach((a, idx) => {
       const chip = document.createElement("span");
       chip.className = "attach-chip";
@@ -2579,6 +2626,39 @@
       updateLiveThoughtPeek("");
     }
     if (bannerText) $("stream-banner-text").textContent = bannerText;
+    syncFloatingPill(bannerText);
+  }
+
+  function syncFloatingPill(bannerText = "") {
+    const pill = $("floating-agent-pill");
+    if (!pill) return;
+    pill.classList.toggle("hidden", !state.drawerMaximized);
+    pill.classList.toggle("is-streaming", Boolean(state.streaming));
+    const txt = $("pill-status-text");
+    if (txt) {
+      if (state.streaming) txt.textContent = bannerText || "Agent working…";
+      else {
+        const active = state.conversations.find((c) => c.id === state.activeConvId);
+        txt.textContent = active?.title ? `Chat: ${active.title}` : "Agent ready";
+      }
+    }
+    $("btn-pill-stop")?.classList.toggle("hidden", !state.streaming);
+  }
+
+  function setDrawerMaximized(flag) {
+    state.drawerMaximized = Boolean(flag);
+    const drawer = $("tools-drawer");
+    if (drawer) {
+      drawer.classList.toggle("is-maximized", state.drawerMaximized);
+      if (state.drawerMaximized) drawer.classList.remove("hidden");
+    }
+    const maxBtn = $("btn-drawer-maximize");
+    if (maxBtn) {
+      maxBtn.title = state.drawerMaximized ? "Restore side panel" : "Maximize side panel";
+      maxBtn.setAttribute("aria-label", maxBtn.title);
+    }
+    syncFloatingPill();
+    if (state.ptyFit) setTimeout(() => { try { state.ptyFit.fit(); } catch {} }, 60);
   }
 
   function formatUnifiedDiffHtml(diffText) {
@@ -3513,7 +3593,7 @@
 
   async function sendPrompt(rawPrompt) {
     let prompt = rawPrompt.trim();
-    if (!prompt && !state.attachments.length) return;
+    if (!prompt && !state.attachments.length && !state.contextConversations.length) return;
     let forceCompact = false;
     if (prompt) {
       const slashRes = await handleSlashCommand(prompt);
@@ -3528,6 +3608,7 @@
       prompt = prompt.slice("[AGY_COMPACT]".length).replace(/^\n+/, "");
     }
 
+    const contextConvIds = state.contextConversations.map((c) => c.id);
     if (state.attachments.length) {
       const blocks = state.attachments.map((a) =>
         a.binary
@@ -3536,15 +3617,22 @@
       );
       prompt = (prompt ? prompt + "\n\n" : "") + blocks.join("\n\n");
       state.attachments = [];
-      renderAttachments();
     }
+    if (contextConvIds.length) {
+      state.contextConversations = [];
+      if (!prompt) prompt = "Continue from the referenced conversation context.";
+    }
+    renderAttachments();
 
     if (!state.activeConvId) await createNewConversation();
     const cid = state.activeConvId;
 
     // If a turn is already running, queue the follow-up message!
     if (state.streaming) {
-      const res = await api(`/api/conversations/${cid}/chat`, { method: "POST", body: JSON.stringify({ prompt, force_compact: forceCompact }) });
+      const res = await api(`/api/conversations/${cid}/chat`, {
+        method: "POST",
+        body: JSON.stringify({ prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }),
+      });
       if (res && res.queued) {
         state.queue = res.queue || [];
         if (res.gen != null) state.turnGen = Number(res.gen);
@@ -3578,7 +3666,7 @@
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, force_compact: forceCompact }),
+        body: JSON.stringify({ prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }),
         signal: ac.signal,
       });
       if (res.status === 401) { showLogin(); return; }
@@ -3746,19 +3834,96 @@
     } catch {}
   }
 
-  // ------------------------------------------------------------------ Docker, Ops, Files, Diff, Logs, Artifacts
+  // ------------------------------------------------------------------ Docker, Ops, Automations, Files, Diff, Logs, Artifacts
   function selectDrawerTab(name) {
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    for (const tab of ["terminal", "docker", "ops", "files", "diff", "logs", "artifacts", "subagents"]) {
+    for (const tab of ["terminal", "docker", "ops", "automations", "files", "diff", "logs", "artifacts", "subagents"]) {
       $(`tab-${tab}`)?.classList.toggle("hidden", tab !== name);
     }
     if (name === "terminal") setTimeout(() => initPtyTerminal(false), 30);
     if (name === "docker") loadDockerContainers();
     if (name === "ops") loadOpsPanel();
+    if (name === "automations") loadAutomationsHub();
     if (name === "files") loadFiles(state.filesPath);
     if (name === "diff") loadGitDiff();
     if (name === "logs") loadLogSources();
     if (name === "artifacts") loadArtifacts();
+  }
+
+  async function loadAutomationsHub() {
+    const sumEl = $("automations-summary");
+    const bodyEl = $("automations-body");
+    if (!bodyEl) return;
+    bodyEl.innerHTML = '<div class="muted small">Loading automations…</div>';
+    try {
+      const data = await api("/api/automations");
+      const s = data.summary || {};
+      if (sumEl) {
+        sumEl.innerHTML = `
+          <span class="auto-stat-pill">${Number(s.total_schedules || 0)} automations</span>
+          <span class="auto-stat-pill">${Number(s.enabled_schedules || 0)} enabled</span>
+          <span class="auto-stat-pill">${Number(s.total_runs || 0)} runs</span>
+          ${s.running_runs ? `<span class="auto-stat-pill">${Number(s.running_runs)} running</span>` : ""}
+        `;
+      }
+      const schedules = data.schedules || [];
+      if (!schedules.length) {
+        bodyEl.innerHTML = '<div class="muted small">No automations configured yet. Create a schedule in the Ops tab or schedule a workflow.</div>';
+        return;
+      }
+      bodyEl.innerHTML = "";
+      for (const sched of schedules) {
+        const card = document.createElement("div");
+        card.className = "auto-card";
+        const runs = sched.runs || [];
+        const runsHtml = runs.length
+          ? runs.slice(0, 12).map((r) => {
+              const when = r.started_at ? new Date(r.started_at * 1000).toLocaleString() : "";
+              const dur = r.started_at && r.finished_at ? ` · ${Math.max(1, Math.round(r.finished_at - r.started_at))}s` : "";
+              return `
+                <div class="auto-run-row">
+                  <div class="auto-run-meta">
+                    <div><span class="badge">${escapeHtml(r.status || "done")}</span> <span class="muted tiny">${escapeHtml(when + dur)}</span></div>
+                    ${r.summary ? `<div class="tiny muted truncate">${escapeHtml(r.summary)}</div>` : ""}
+                  </div>
+                  ${r.conversation_id ? `<button type="button" class="btn btn-ghost btn-xs auto-open-chat" data-cid="${escapeHtml(r.conversation_id)}">Open</button>` : ""}
+                </div>
+              `;
+            }).join("")
+          : '<div class="auto-run-row"><span class="muted tiny">No runs recorded yet.</span></div>';
+
+        card.innerHTML = `
+          <div class="auto-card-head">
+            <div style="min-width:0;flex:1;">
+              <div class="auto-card-title truncate">${escapeHtml(sched.name)}</div>
+              <div class="tiny muted mono">${escapeHtml(sched.cron_expr)} · ${sched.enabled ? "Enabled" : "Paused"} · ${runs.length} run${runs.length === 1 ? "" : "s"}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-xs auto-run-now" data-sid="${escapeHtml(sched.id)}">Run</button>
+          </div>
+          <div class="auto-runs-list">${runsHtml}</div>
+        `;
+        card.querySelector(".auto-run-now")?.addEventListener("click", async () => {
+          showToast(`Running automation: ${sched.name}`);
+          try {
+            await api(`/api/schedules/${encodeURIComponent(sched.id)}/run`, { method: "POST" });
+            await loadAutomationsHub();
+          } catch (e) { showToast(e.message); }
+        });
+        card.querySelectorAll(".auto-open-chat").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const cid = btn.dataset.cid;
+            if (!cid) return;
+            setDrawerMaximized(false);
+            $("tools-drawer")?.classList.add("hidden");
+            await loadConversations();
+            await selectConversation(cid);
+          });
+        });
+        bodyEl.appendChild(card);
+      }
+    } catch (e) {
+      bodyEl.innerHTML = `<div class="muted small">Failed to load automations: ${escapeHtml(e.message)}</div>`;
+    }
   }
 
   async function loadOpsPanel() {
@@ -3969,14 +4134,42 @@
     } catch (e) { showToast(`Save failed: ${e.message}`, 4500); }
   }
 
-  async function openFilePreview(path) {
+  async function openFilePreview(path, offsetLine = 1, append = false) {
     try {
-      const data = await api(`/api/files/read?path=${encodeURIComponent(path)}`);
+      const limit = 400;
+      const data = await api(`/api/files/read?path=${encodeURIComponent(path)}&offset_line=${offsetLine}&limit_lines=${limit}`);
       state.previewPath = data.path;
       state.previewBinary = Boolean(data.binary);
-      state.previewText = data.binary ? "" : data.content;
-      $("preview-name").textContent = data.path + (data.truncated ? " (truncated)" : "");
-      $("preview-content").textContent = data.binary ? "[Binary file — preview unavailable]" : data.content;
+      if (append && !data.binary) {
+        state.previewText = (state.previewText || "") + (data.content || "");
+      } else {
+        state.previewText = data.binary ? "" : (data.content || "");
+      }
+      state.previewChunk = data.binary
+        ? null
+        : {
+            path: data.path,
+            offsetLine: append && state.previewChunk ? state.previewChunk.offsetLine : (data.offset_line || 1),
+            endLine: data.end_line || 0,
+            totalLines: data.total_lines || 0,
+            size: data.size || 0,
+            hasMore: Boolean(data.has_more),
+          };
+      const sizeKb = data.size ? (data.size >= 1048576 ? `${(data.size / 1048576).toFixed(1)} MB` : `${Math.ceil(data.size / 1024)} KB`) : "";
+      $("preview-name").textContent = data.path + (sizeKb ? ` (${sizeKb})` : "");
+      $("preview-content").textContent = data.binary ? "[Binary file — preview unavailable]" : state.previewText;
+      const chunkBar = $("file-chunk-bar");
+      const chunkInfo = $("file-chunk-info");
+      const loadMoreBtn = $("btn-file-load-more");
+      if (chunkBar && state.previewChunk && (state.previewChunk.hasMore || state.previewChunk.totalLines > limit)) {
+        chunkBar.classList.remove("hidden");
+        if (chunkInfo) {
+          chunkInfo.textContent = `Lines ${state.previewChunk.offsetLine}–${state.previewChunk.endLine} of ${state.previewChunk.totalLines}`;
+        }
+        if (loadMoreBtn) loadMoreBtn.classList.toggle("hidden", !state.previewChunk.hasMore);
+      } else if (chunkBar) {
+        chunkBar.classList.add("hidden");
+      }
       setFileEditMode(false);
       $("file-preview").classList.remove("hidden");
     } catch (e) { showToast(e.message); }
@@ -5365,15 +5558,34 @@
     $("btn-load").addEventListener("click", async () => { showToast("Loading Strata…"); try { await api("/api/strata/load", { method: "POST" }); await refreshStatus(); showToast("Strata loaded"); } catch (e) { showToast(e.message, 4500); } });
     $("btn-unload").addEventListener("click", async () => { try { await api("/api/strata/unload", { method: "POST" }); await refreshStatus(); showToast("Strata unloaded"); } catch (e) { showToast(e.message); } });
 
-    // Attachments & Drag/Drop
+    // Attachments & Drag/Drop (Files + Conversations as Context)
     $("btn-attach").addEventListener("click", () => $("file-upload-input").click());
     $("file-upload-input").addEventListener("change", (ev) => { if (ev.target.files?.length) uploadAttachments(ev.target.files); ev.target.value = ""; });
     const dropZone = $("chat-drop-zone");
-    dropZone.addEventListener("dragover", (ev) => { ev.preventDefault(); dropZone.classList.add("drag-over"); });
-    dropZone.addEventListener("dragleave", () => dropZone.classList.remove("drag-over"));
+    dropZone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      const types = Array.from(ev.dataTransfer?.types || []);
+      if (types.includes("application/x-agy-conv")) {
+        dropZone.classList.add("is-conv-drop-target");
+      } else {
+        dropZone.classList.add("drag-over");
+      }
+    });
+    dropZone.addEventListener("dragleave", () => {
+      dropZone.classList.remove("drag-over");
+      dropZone.classList.remove("is-conv-drop-target");
+    });
     dropZone.addEventListener("drop", (ev) => {
       ev.preventDefault();
       dropZone.classList.remove("drag-over");
+      dropZone.classList.remove("is-conv-drop-target");
+      const convPayload = typeof ev.dataTransfer?.getData === "function" ? ev.dataTransfer.getData("application/x-agy-conv") : "";
+      if (convPayload) {
+        try {
+          addContextConversation(JSON.parse(convPayload));
+        } catch {}
+        return;
+      }
       if (ev.dataTransfer?.files?.length) uploadAttachments(ev.dataTransfer.files);
     });
 
@@ -5405,7 +5617,56 @@
         selectDrawerTab(activeTab);
       }
     });
-    $("btn-close-tools").addEventListener("click", () => { $("tools-drawer").classList.add("hidden"); stopLogStream(); });
+    $("btn-close-tools").addEventListener("click", () => {
+      setDrawerMaximized(false);
+      $("tools-drawer").classList.add("hidden");
+      stopLogStream();
+    });
+    $("btn-drawer-maximize")?.addEventListener("click", () => setDrawerMaximized(!state.drawerMaximized));
+    $("btn-refresh-automations")?.addEventListener("click", loadAutomationsHub);
+    $("btn-file-load-more")?.addEventListener("click", () => {
+      if (state.previewChunk && state.previewChunk.hasMore) {
+        openFilePreview(state.previewChunk.path, state.previewChunk.endLine + 1, true);
+      }
+    });
+    $("btn-pill-return-chat")?.addEventListener("click", () => {
+      setDrawerMaximized(false);
+      $("prompt-input")?.focus();
+    });
+    $("btn-pill-stop")?.addEventListener("click", async () => {
+      if (state.activeConvId) {
+        try { await api(`/api/conversations/${state.activeConvId}/cancel`, { method: "POST" }); } catch {}
+      }
+    });
+    // Draggable Floating Pill
+    (() => {
+      const pill = $("floating-agent-pill");
+      if (!pill) return;
+      let dragging = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+      pill.addEventListener("pointerdown", (ev) => {
+        if (ev.target.closest("button")) return;
+        dragging = true;
+        const rect = pill.getBoundingClientRect();
+        startX = ev.clientX;
+        startY = ev.clientY;
+        origLeft = rect.left;
+        origTop = rect.top;
+        pill.setPointerCapture?.(ev.pointerId);
+      });
+      pill.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        const x = Math.max(8, Math.min(window.innerWidth - pill.offsetWidth - 8, origLeft + dx));
+        const y = Math.max(8, Math.min(window.innerHeight - pill.offsetHeight - 8, origTop + dy));
+        pill.style.left = `${x}px`;
+        pill.style.top = `${y}px`;
+        pill.style.right = "auto";
+        pill.style.bottom = "auto";
+      });
+      pill.addEventListener("pointerup", () => { dragging = false; });
+      pill.addEventListener("pointercancel", () => { dragging = false; });
+    })();
     document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => selectDrawerTab(b.dataset.tab)));
     const decodePtySeq = (s) =>
       String(s || "").replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\t|\\r|\\n/g, (m, hx, ux) => {
@@ -5449,7 +5710,96 @@
         switchSettingsTab(btn.dataset.stab);
         if (btn.dataset.stab === "mcp") loadMcpSettings(true);
         if (btn.dataset.stab === "subagents") loadSubagentSettings();
+        if (btn.dataset.stab === "general") {
+          loadAutoResumeSetting();
+          loadSharedSkills();
+        }
       });
+    });
+
+    async function loadAutoResumeSetting() {
+      const toggle = $("toggle-auto-resume");
+      const badge = $("auto-resume-badge");
+      if (!toggle) return;
+      try {
+        const res = await api("/api/settings/auto-resume");
+        toggle.checked = Boolean(res.enabled);
+        if (badge) badge.textContent = toggle.checked ? "On" : "Off";
+      } catch {}
+    }
+
+    $("toggle-auto-resume")?.addEventListener("change", async (ev) => {
+      const enabled = Boolean(ev.target.checked);
+      try {
+        await api("/api/settings/auto-resume", { method: "PATCH", body: JSON.stringify({ enabled }) });
+        const badge = $("auto-resume-badge");
+        if (badge) badge.textContent = enabled ? "On" : "Off";
+        showToast(enabled ? "Auto Resume enabled" : "Auto Resume disabled");
+      } catch (e) { showToast(e.message); }
+    });
+
+    async function loadSharedSkills() {
+      const list = $("shared-skills-list");
+      const dirEl = $("shared-skills-dir");
+      if (!list) return;
+      try {
+        const res = await api("/api/skills");
+        if (dirEl) dirEl.textContent = res.directory || "";
+        const items = res.skills || [];
+        if (!items.length) {
+          list.innerHTML = '<p class="muted small">No shared skills yet. Add one below to reuse it across every project.</p>';
+          return;
+        }
+        list.innerHTML = "";
+        for (const sk of items) {
+          const row = document.createElement("div");
+          row.className = "session-row";
+          row.innerHTML = `
+            <div style="min-width:0;flex:1;">
+              <div class="small"><strong>${escapeHtml(sk.name)}</strong> ${sk.enabled ? '<span class="badge">Active</span>' : '<span class="badge">Off</span>'}</div>
+              <div class="muted tiny truncate">${escapeHtml(sk.description || sk.path)}</div>
+            </div>
+            <div class="inline-row" style="gap:6px;">
+              <button type="button" class="btn btn-ghost btn-xs skill-toggle">${sk.enabled ? "Disable" : "Enable"}</button>
+              <button type="button" class="btn btn-ghost btn-xs skill-del" title="Delete skill">✕</button>
+            </div>
+          `;
+          row.querySelector(".skill-toggle")?.addEventListener("click", async () => {
+            await api(`/api/skills/${encodeURIComponent(sk.name)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ enabled: !sk.enabled }),
+            });
+            await loadSharedSkills();
+          });
+          row.querySelector(".skill-del")?.addEventListener("click", async () => {
+            await api(`/api/skills/${encodeURIComponent(sk.name)}`, { method: "DELETE" });
+            await loadSharedSkills();
+            showToast(`Deleted skill: ${sk.name}`);
+          });
+          list.appendChild(row);
+        }
+      } catch (e) {
+        list.innerHTML = `<p class="muted small">${escapeHtml(e.message)}</p>`;
+      }
+    }
+
+    $("skill-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const name = $("skill-name")?.value.trim() || "";
+      if (!name) return;
+      const description = $("skill-desc")?.value.trim() || "";
+      const content = $("skill-content")?.value || "";
+      try {
+        await api("/api/skills", {
+          method: "POST",
+          body: JSON.stringify({ name, description, content, enabled: true }),
+        });
+        $("skill-name").value = "";
+        $("skill-desc").value = "";
+        $("skill-content").value = "";
+        await loadSharedSkills();
+        showToast(`Saved shared skill: ${name}`);
+      } catch (e) { showToast(e.message); }
     });
     $("mcp-search")?.addEventListener("input", renderMcpTable);
     $("mcp-filter")?.addEventListener("change", renderMcpTable);

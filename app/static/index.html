@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=62" />
+  <link rel="stylesheet" href="/static/styles.css?v=63" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -342,11 +342,13 @@
             <button class="tab-btn active" data-tab="terminal">PTY</button>
             <button class="tab-btn" data-tab="docker">Docker</button>
             <button class="tab-btn" data-tab="ops">Ops</button>
+            <button class="tab-btn" data-tab="automations">Auto</button>
             <button class="tab-btn" data-tab="files">Files</button>
             <button class="tab-btn" data-tab="diff">Diff</button>
             <button class="tab-btn" data-tab="logs">Logs</button>
             <button class="tab-btn" data-tab="artifacts">Art</button>
             <button class="tab-btn" data-tab="subagents">Agents</button>
+            <button id="btn-drawer-maximize" type="button" class="icon-btn" title="Maximize side panel" aria-label="Maximize side panel"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
             <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
           </div>
 
@@ -388,6 +390,16 @@
             </div>
           </div>
 
+          <!-- Automations Hub Tab (All automation runs grouped in one place) -->
+          <div id="tab-automations" class="tab-panel hidden">
+            <div class="files-bar">
+              <span class="small muted">Automations &amp; Run History</span>
+              <button id="btn-refresh-automations" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <div id="automations-summary" class="auto-summary-bar"></div>
+            <div id="automations-body" class="auto-body"></div>
+          </div>
+
           <!-- Files Tab + Inline Preview -->
           <div id="tab-files" class="tab-panel hidden">
             <div class="files-bar">
@@ -405,6 +417,10 @@
                   <button id="btn-preview-ask" class="btn btn-ghost btn-xs">Ask</button>
                   <button id="btn-preview-close" class="icon-btn">✕</button>
                 </div>
+              </div>
+              <div id="file-chunk-bar" class="file-chunk-bar hidden">
+                <span id="file-chunk-info" class="muted tiny mono"></span>
+                <button id="btn-file-load-more" type="button" class="btn btn-ghost btn-xs">Load next 400 lines</button>
               </div>
               <pre id="preview-content" class="preview-content"></pre>
               <textarea id="preview-editor" class="preview-editor hidden" spellcheck="false"></textarea>
@@ -874,6 +890,39 @@
             </form>
           </section>
 
+          <!-- Auto Resume -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Auto Resume</h4>
+              <span id="auto-resume-badge" class="badge">On</span>
+            </div>
+            <p class="muted small">Automatically pick up interrupted tasks where they left off if Antigravity restarts or crashes mid-turn.</p>
+            <label class="toggle-item">
+              <input id="toggle-auto-resume" type="checkbox" checked />
+              <span>Resume interrupted conversations automatically on startup</span>
+            </label>
+          </section>
+
+          <!-- Shared Skills (Global across all projects) -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Shared Skills (All Projects)</h4>
+              <span id="shared-skills-dir" class="muted tiny mono truncate"></span>
+            </div>
+            <p class="muted small">One shared skills folder automatically injected across every workspace and project.</p>
+            <div id="shared-skills-list" class="sessions-list"></div>
+            <form id="skill-form" class="stack-sm" style="margin-top: 8px;">
+              <div class="two-col">
+                <input id="skill-name" class="input-text mono" type="text" placeholder="Skill name (e.g. code-review)" required />
+                <input id="skill-desc" class="input-text" type="text" placeholder="Short description" />
+              </div>
+              <textarea id="skill-content" class="input-text mono" rows="3" placeholder="Skill instructions (Markdown)…"></textarea>
+              <div class="inline-row" style="justify-content: flex-end;">
+                <button id="btn-skill-save" type="submit" class="btn btn-primary btn-sm">Save Shared Skill</button>
+              </div>
+            </form>
+          </section>
+
           <!-- Push Notifications -->
           <section class="sec-block">
             <div class="sec-head">
@@ -974,7 +1023,15 @@
     </div>
   </div>
 
+  <!-- Floating Agent Pill (visible when side panel is maximized) -->
+  <div id="floating-agent-pill" class="floating-pill hidden" role="region" aria-label="Floating agent status">
+    <span id="pill-status-dot" class="pill-dot"></span>
+    <span id="pill-status-text" class="pill-text truncate">Agent ready</span>
+    <button id="btn-pill-stop" type="button" class="btn btn-danger btn-xs hidden" title="Stop current turn">Stop</button>
+    <button id="btn-pill-return-chat" type="button" class="btn btn-primary btn-xs" title="Return to chat">Chat</button>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=62" defer></script>
+  <script src="/static/app.js?v=63" defer></script>
 </body>
 </html>

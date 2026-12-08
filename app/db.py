@@ -276,6 +276,22 @@ def init_db() -> None:
                 updated_at REAL NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS schedule_runs (
+                id TEXT PRIMARY KEY,
+                schedule_id TEXT NOT NULL,
+                schedule_name TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                summary TEXT NOT NULL DEFAULT '',
+                output TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched
+                ON schedule_runs(schedule_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_schedule_runs_started
+                ON schedule_runs(started_at DESC);
+
             CREATE TABLE IF NOT EXISTS subagent_runs (
                 id TEXT PRIMARY KEY,
                 parent_conversation_id TEXT NOT NULL,
@@ -357,11 +373,43 @@ def init_db() -> None:
         conn.commit()
 
 
-def recover_orphaned_state() -> dict[str, int]:
-    """Mark leftover running/streaming rows after an unclean process restart."""
+def recover_orphaned_state() -> dict[str, Any]:
+    """Mark leftover running/streaming rows after an unclean process restart and
+    capture interrupted conversations so Auto Resume can continue them."""
     now = time.time()
+    interrupted: list[dict[str, Any]] = []
     with _LOCK:
         conn = _connect()
+        streaming_rows = conn.execute(
+            """
+            SELECT m.id, m.conversation_id, m.content, m.created_at
+            FROM messages m
+            WHERE m.status = 'streaming'
+            ORDER BY m.created_at ASC
+            """
+        ).fetchall()
+        seen_cids: set[str] = set()
+        for r in streaming_rows:
+            cid = r["conversation_id"]
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+            last_user = conn.execute(
+                """
+                SELECT content FROM messages
+                WHERE conversation_id = ? AND role = 'user' AND created_at <= ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (cid, r["created_at"]),
+            ).fetchone()
+            user_prompt = (last_user["content"] if last_user else "") or ""
+            partial = (r["content"] or "").strip()
+            interrupted.append({
+                "conversation_id": cid,
+                "message_id": r["id"],
+                "user_prompt": user_prompt[:4000],
+                "partial_content": partial[:4000],
+            })
         c_sub = conn.execute(
             "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ? WHERE status = 'running'",
             (now,),
@@ -369,11 +417,34 @@ def recover_orphaned_state() -> dict[str, int]:
         c_sched = conn.execute(
             "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'"
         ).rowcount
+        c_sruns = conn.execute(
+            "UPDATE schedule_runs SET status = 'interrupted', finished_at = ? WHERE status = 'running'",
+            (now,),
+        ).rowcount
         c_msg = conn.execute(
             "UPDATE messages SET status = 'error' WHERE status = 'streaming'"
         ).rowcount
         conn.commit()
-    return {"subagent_runs": c_sub, "schedules": c_sched, "messages": c_msg}
+    for item in interrupted:
+        try:
+            existing = agent_note_get(item["conversation_id"])
+            existing_text = (existing.get("note") if isinstance(existing, dict) else str(existing or "")).strip()
+            checkpoint = (
+                "[Auto-Resume Checkpoint] Previous turn was interrupted by a server restart.\n"
+                f"Interrupted request: {item['user_prompt'][:800]}\n"
+                + (f"Partial output before restart:\n{item['partial_content'][:1200]}\n" if item["partial_content"] else "")
+            )
+            new_note = f"{existing_text}\n\n{checkpoint}".strip() if existing_text else checkpoint
+            agent_note_set(item["conversation_id"], new_note)
+        except Exception:
+            pass
+    return {
+        "subagent_runs": c_sub,
+        "schedules": c_sched,
+        "schedule_runs": c_sruns,
+        "messages": c_msg,
+        "interrupted_conversations": interrupted,
+    }
 
 
 # ------------------------------------------------------------------ Settings / KV
@@ -1343,9 +1414,117 @@ def update_schedule(sid: str, **fields: Any) -> dict[str, Any] | None:
 def delete_schedule(sid: str) -> bool:
     with _LOCK:
         conn = _connect()
+        conn.execute("DELETE FROM schedule_runs WHERE schedule_id = ?", (sid,))
         cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sid,))
         conn.commit()
         return cur.rowcount > 0
+
+
+# ------------------------------------------------------------------ Automation Run History
+def create_schedule_run(
+    *,
+    schedule_id: str,
+    schedule_name: str,
+    conversation_id: str = "",
+    status: str = "running",
+    summary: str = "",
+    output: str = "",
+) -> dict[str, Any]:
+    rid = uuid.uuid4().hex[:12]
+    now = time.time()
+    with _LOCK:
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO schedule_runs (
+                id, schedule_id, schedule_name, conversation_id, status, started_at, finished_at, summary, output
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (rid, schedule_id, schedule_name, conversation_id, status, now, summary[:1000], output[:8000]),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM schedule_runs WHERE id = ?", (rid,)).fetchone()
+    return dict(row) if row else {}
+
+
+def update_schedule_run(run_id: str, **fields: Any) -> dict[str, Any] | None:
+    allowed = {"conversation_id", "status", "finished_at", "summary", "output"}
+    updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not updates:
+        with _LOCK:
+            row = _connect().execute("SELECT * FROM schedule_runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(row) if row else None
+    if "summary" in updates:
+        updates["summary"] = str(updates["summary"])[:1000]
+    if "output" in updates:
+        updates["output"] = str(updates["output"])[:8000]
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    vals = list(updates.values()) + [run_id]
+    with _LOCK:
+        conn = _connect()
+        conn.execute(f"UPDATE schedule_runs SET {set_clause} WHERE id = ?", vals)
+        conn.commit()
+        row = conn.execute("SELECT * FROM schedule_runs WHERE id = ?", (run_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_schedule_runs(schedule_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    lim = max(1, min(int(limit), 500))
+    with _LOCK:
+        conn = _connect()
+        if schedule_id:
+            rows = conn.execute(
+                "SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY started_at DESC LIMIT ?",
+                (schedule_id, lim),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM schedule_runs ORDER BY started_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ------------------------------------------------------------------ Conversation Context Snippet (Drag & Drop)
+def build_conversation_context_snippet(cid: str, max_chars: int = 8000) -> dict[str, Any] | None:
+    conv = get_conversation(cid)
+    if not conv:
+        return None
+    msgs = get_messages(cid)
+    parts: list[str] = [
+        f"Conversation: {conv.get('title') or 'Untitled'} (id={cid})",
+        f"Workspace: {conv.get('workspace') or ''}",
+    ]
+    if conv.get("summary"):
+        parts.append(f"Summary: {conv['summary']}")
+    parts.append("")
+    budget = max(500, max_chars - sum(len(p) + 1 for p in parts))
+    exchanges: list[str] = []
+    used = 0
+    # Include most recent messages first, then reverse back to chronological order
+    for m in reversed(msgs):
+        role = "User" if m.get("role") == "user" else "Assistant"
+        text = (m.get("content") or "").strip()
+        if not text:
+            continue
+        if len(text) > 1600:
+            text = text[:1600] + "…"
+        entry = f"{role}: {text}"
+        if used + len(entry) + 2 > budget and exchanges:
+            break
+        exchanges.append(entry)
+        used += len(entry) + 2
+    exchanges.reverse()
+    parts.extend(exchanges)
+    snippet = "\n".join(parts).strip()
+    return {
+        "id": cid,
+        "title": conv.get("title") or "Untitled",
+        "summary": conv.get("summary") or "",
+        "workspace": conv.get("workspace") or "",
+        "message_count": len(msgs),
+        "snippet": snippet,
+    }
 
 
 def backup_sqlite_to_file(dest_path: Path) -> None:

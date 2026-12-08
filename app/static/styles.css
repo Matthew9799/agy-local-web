@@ -3262,3 +3262,149 @@ body.sidebar-resizing * { pointer-events: none; }
 .dr-tab-pill .agy-ic {
   margin-right: 0;
 }
+
+/* ===== v4.2.0: Maximized Side Panel & Floating Agent Pill ===== */
+.tools-drawer.is-maximized {
+  position: fixed;
+  inset: 0;
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100dvh;
+  z-index: 70;
+  border-left: none;
+  background: var(--bg);
+}
+
+.floating-pill {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 85;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 7px 10px 7px 12px;
+  border-radius: 999px;
+  background: rgba(18, 20, 28, 0.92);
+  border: 1px solid rgba(139, 92, 246, 0.42);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.floating-pill:active { cursor: grabbing; }
+.floating-pill .pill-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3fb950;
+  flex-shrink: 0;
+}
+.floating-pill.is-streaming .pill-dot {
+  background: #8b5cf6;
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.25);
+  animation: pulse 1.4s infinite;
+}
+.floating-pill .pill-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  max-width: 170px;
+}
+
+/* ===== v4.2.0: Automations Hub ===== */
+.auto-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+}
+.auto-stat-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(255, 255, 255, 0.05));
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.auto-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.auto-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.auto-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--border);
+}
+.auto-card-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+.auto-runs-list {
+  display: flex;
+  flex-direction: column;
+}
+.auto-run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  font-size: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+.auto-run-row:last-child { border-bottom: none; }
+.auto-run-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ===== v4.2.0: Large File Chunk Bar ===== */
+.file-chunk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(139, 92, 246, 0.08);
+  border-bottom: 1px solid var(--border);
+}
+
+/* ===== v4.2.0: Drag-and-Drop Conversation Context ===== */
+.conv-item[draggable="true"] {
+  cursor: grab;
+}
+.conv-item.is-dragging {
+  opacity: 0.45;
+}
+.chat-pane.is-conv-drop-target .composer-box,
+.composer.is-conv-drop-target .composer-box {
+  border-color: var(--accent, #8b5cf6);
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.28);
+}
+.attach-chip.conv-ctx-chip {
+  background: rgba(139, 92, 246, 0.14);
+  border-color: rgba(139, 92, 246, 0.4);
+  color: var(--text);
+}

@@ -1,0 +1,218 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mountApp, sseBody } from "./helpers.mjs";
+
+const okJson = (obj, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: () => "application/json" },
+  json: async () => obj,
+  text: async () => JSON.stringify(obj),
+});
+
+test("v4.2: Automations tab renders grouped schedules and run history", async () => {
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/automations": () =>
+        okJson({
+          summary: { total_schedules: 1, enabled_schedules: 1, total_runs: 2, running_runs: 0 },
+          schedules: [
+            {
+              id: "s1",
+              name: "Daily Backup Check",
+              cron_expr: "0 2 * * *",
+              enabled: true,
+              run_count: 2,
+              runs: [
+                { id: "r2", schedule_id: "s1", conversation_id: "c99", status: "done", started_at: 1700000100, finished_at: 1700000110, summary: "Backups healthy" },
+              ],
+            },
+          ],
+          runs: [],
+        }),
+    },
+  });
+  try {
+    await ctx.flush(10);
+    const doc = ctx.document;
+    doc.getElementById("btn-terminal").click();
+    doc.querySelector('.tab-btn[data-tab="automations"]').click();
+    await ctx.flush(10);
+    assert.ok(!doc.getElementById("tab-automations").classList.contains("hidden"));
+    assert.match(doc.getElementById("automations-summary").textContent, /1 automations/);
+    assert.match(doc.getElementById("automations-body").textContent, /Daily Backup Check/);
+    assert.match(doc.getElementById("automations-body").textContent, /Backups healthy/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("v4.2: Floating pill appears when side panel is maximized and returns to chat", async () => {
+  const ctx = mountApp({ authed: true });
+  try {
+    await ctx.flush(10);
+    const doc = ctx.document;
+    const drawer = doc.getElementById("tools-drawer");
+    const pill = doc.getElementById("floating-agent-pill");
+    doc.getElementById("btn-terminal").click();
+    assert.ok(pill.classList.contains("hidden"));
+
+    doc.getElementById("btn-drawer-maximize").click();
+    assert.ok(drawer.classList.contains("is-maximized"));
+    assert.ok(!pill.classList.contains("hidden"));
+
+    doc.getElementById("btn-pill-return-chat").click();
+    assert.ok(!drawer.classList.contains("is-maximized"));
+    assert.ok(pill.classList.contains("hidden"));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("v4.2: Large file preview shows chunk bar and loads next chunk", async () => {
+  let reads = 0;
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/files": () =>
+        okJson({ path: "/workspace", parent: "/", entries: [{ name: "huge.log", path: "/workspace/huge.log", is_dir: false, size: 2_500_000 }] }),
+      "GET /api/files/read": (_opts, u) => {
+        reads += 1;
+        if (u.search.includes("offset_line=401")) {
+          return okJson({
+            path: "/workspace/huge.log",
+            size: 2_500_000,
+            binary: false,
+            truncated: false,
+            content: "LINE-401\nLINE-800\n",
+            offset_line: 401,
+            end_line: 800,
+            total_lines: 800,
+            is_chunked: true,
+            has_more: false,
+          });
+        }
+        return okJson({
+          path: "/workspace/huge.log",
+          size: 2_500_000,
+          binary: false,
+          truncated: true,
+          content: "LINE-1\nLINE-400\n",
+          offset_line: 1,
+          end_line: 400,
+          total_lines: 800,
+          is_chunked: true,
+          has_more: true,
+        });
+      },
+    },
+  });
+  try {
+    await ctx.flush(10);
+    const doc = ctx.document;
+    doc.getElementById("btn-terminal").click();
+    doc.querySelector('.tab-btn[data-tab="files"]').click();
+    await ctx.flush(10);
+    doc.querySelector("#files-list > *").click();
+    await ctx.flush(10);
+    assert.ok(!doc.getElementById("file-chunk-bar").classList.contains("hidden"));
+    assert.match(doc.getElementById("file-chunk-info").textContent, /1–400 of 800/);
+
+    doc.getElementById("btn-file-load-more").click();
+    await ctx.flush(10);
+    assert.equal(reads, 2);
+    assert.match(doc.getElementById("preview-content").textContent, /LINE-401/);
+    assert.ok(doc.getElementById("btn-file-load-more").classList.contains("hidden"));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("v4.2: Drag-and-drop conversation attaches context chip and sends context_conversation_ids", async () => {
+  let sentBody = null;
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/conversations": () =>
+        okJson({
+          conversations: [
+            { id: "c1", title: "Current Chat", workspace: "/workspace", backend: "strata", persona_id: "default", message_count: 0 },
+            { id: "c2", title: "Previous Research", workspace: "/workspace", backend: "strata", persona_id: "default", message_count: 4 },
+          ],
+        }),
+      "POST /api/conversations/c1/chat": (opts) => {
+        sentBody = JSON.parse(opts.body);
+        return sseBody([{ event: "done", data: { message_id: "m1", content: "OK" } }]);
+      },
+    },
+  });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    const dropZone = doc.getElementById("chat-drop-zone");
+    const dropEv = new ctx.window.Event("drop", { bubbles: true, cancelable: true });
+    dropEv.dataTransfer = {
+      getData: (t) => (t === "application/x-agy-conv" ? JSON.stringify({ id: "c2", title: "Previous Research" }) : ""),
+      files: [],
+    };
+    dropZone.dispatchEvent(dropEv);
+    await ctx.flush(6);
+    const chip = doc.querySelector('.attach-chip.conv-ctx-chip[data-conv-context-id="c2"]');
+    assert.ok(chip, "expected dropped conversation context chip");
+    assert.match(chip.textContent, /Previous Research/);
+
+    doc.getElementById("prompt-input").value = "Continue this work";
+    doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { bubbles: true, cancelable: true }));
+    await ctx.flush(12);
+    assert.ok(sentBody, "expected chat POST");
+    assert.deepEqual(sentBody.context_conversation_ids, ["c2"]);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("v4.2: Settings General loads Auto Resume toggle and Shared Skills CRUD", async () => {
+  let autoResumeVal = true;
+  const skillList = [];
+  const ctx = mountApp({
+    authed: true,
+    routes: {
+      "GET /api/settings/auto-resume": () => okJson({ enabled: autoResumeVal }),
+      "PATCH /api/settings/auto-resume": (opts) => {
+        autoResumeVal = JSON.parse(opts.body).enabled;
+        return okJson({ ok: true, enabled: autoResumeVal });
+      },
+      "GET /api/skills": () => okJson({ directory: "/data/shared_skills", skills: skillList }),
+      "POST /api/skills": (opts) => {
+        const b = JSON.parse(opts.body);
+        const item = { name: b.name, description: b.description, content: b.content, enabled: true, path: `/data/shared_skills/${b.name}/SKILL.md` };
+        skillList.push(item);
+        return okJson({ skill: item });
+      },
+    },
+  });
+  try {
+    await ctx.flush(10);
+    const doc = ctx.document;
+    doc.getElementById("btn-security").click();
+    doc.querySelector('.settings-tab[data-stab="general"]').click();
+    await ctx.flush(10);
+
+    const toggle = doc.getElementById("toggle-auto-resume");
+    assert.equal(toggle.checked, true);
+    toggle.checked = false;
+    toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+    await ctx.flush(6);
+    assert.equal(autoResumeVal, false);
+
+    doc.getElementById("skill-name").value = "deploy-checks";
+    doc.getElementById("skill-desc").value = "Verify health after deploy";
+    doc.getElementById("skill-content").value = "Always curl /api/health";
+    doc.getElementById("skill-form").dispatchEvent(new ctx.window.Event("submit", { bubbles: true, cancelable: true }));
+    await ctx.flush(10);
+    assert.match(doc.getElementById("shared-skills-list").textContent, /deploy-checks/);
+  } finally {
+    ctx.cleanup();
+  }
+});

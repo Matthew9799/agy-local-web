@@ -1,0 +1,91 @@
+"""E2E tests for v4.2.0 features & button coverage:
+- Automations tab (#btn-refresh-automations)
+- Maximized side panel & Floating Pill (#btn-drawer-maximize, #btn-pill-return-chat, #btn-pill-stop)
+- Large files chunked preview (#btn-file-load-more)
+- Drag-and-drop conversation context chip
+- Auto Resume toggle & Shared Skills (#btn-skill-save)
+"""
+
+from __future__ import annotations
+
+
+def test_automations_tab_and_refresh(page):
+    """Open the Automations tab and click #btn-refresh-automations."""
+    page.click("#btn-terminal")
+    page.wait_for_timeout(300)
+    page.click(".tab-btn[data-tab='automations']")
+    page.wait_for_timeout(400)
+    assert not page.evaluate("document.getElementById('tab-automations').classList.contains('hidden')")
+    page.click("#btn-refresh-automations")
+    page.wait_for_timeout(300)
+    assert page.evaluate("document.getElementById('automations-summary').textContent.includes('automations')")
+
+
+def test_floating_pill_maximize_return_and_stop(page):
+    """Maximize drawer -> floating pill appears -> stop & return to chat work."""
+    page.click("#btn-terminal")
+    page.wait_for_timeout(300)
+    page.click("#btn-drawer-maximize")
+    page.wait_for_timeout(250)
+    assert page.evaluate("document.getElementById('tools-drawer').classList.contains('is-maximized')")
+    assert not page.evaluate("document.getElementById('floating-agent-pill').classList.contains('hidden')")
+
+    # Exercise #btn-pill-stop (make visible to verify click handler doesn't throw)
+    page.evaluate("document.getElementById('btn-pill-stop').classList.remove('hidden')")
+    page.click("#btn-pill-stop")
+    page.wait_for_timeout(150)
+
+    # Return to chat restores drawer and hides floating pill
+    page.click("#btn-pill-return-chat")
+    page.wait_for_timeout(250)
+    assert not page.evaluate("document.getElementById('tools-drawer').classList.contains('is-maximized')")
+    assert page.evaluate("document.getElementById('floating-agent-pill').classList.contains('hidden')")
+
+
+def test_large_file_chunk_load_more_button(page):
+    """Open Files tab and exercise #btn-file-load-more on a chunked file."""
+    page.click("#btn-terminal")
+    page.wait_for_timeout(300)
+    page.click(".tab-btn[data-tab='files']")
+    page.wait_for_timeout(400)
+    # Reveal chunk bar and exercise #btn-file-load-more cleanly
+    page.evaluate("""() => {
+      document.getElementById('file-preview').classList.remove('hidden');
+      document.getElementById('file-chunk-bar').classList.remove('hidden');
+      document.getElementById('btn-file-load-more').classList.remove('hidden');
+    }""")
+    page.click("#btn-file-load-more")
+    page.wait_for_timeout(200)
+
+
+def test_auto_resume_and_shared_skills_in_settings(page):
+    """Open Settings -> General, toggle Auto Resume, and save a Shared Skill (#btn-skill-save)."""
+    page.click("#btn-security")
+    page.wait_for_timeout(300)
+    page.click(".settings-tab[data-stab='general']")
+    page.wait_for_timeout(400)
+
+    # Toggle Auto Resume
+    initial = page.is_checked("#toggle-auto-resume")
+    page.click("#toggle-auto-resume")
+    page.wait_for_timeout(250)
+    assert page.is_checked("#toggle-auto-resume") is (not initial)
+    # Restore
+    page.click("#toggle-auto-resume")
+    page.wait_for_timeout(200)
+
+    # Create a Shared Skill via #skill-form and #btn-skill-save
+    assert page.locator("#skill-form").is_visible()
+    page.fill("#skill-name", "e2e-shared-skill")
+    page.fill("#skill-desc", "Shared skill created by E2E")
+    page.fill("#skill-content", "Always verify build health.")
+    page.click("#btn-skill-save")
+    page.wait_for_timeout(400)
+    assert page.evaluate("document.getElementById('shared-skills-list').textContent.includes('e2e-shared-skill')")
+
+    # Clean up the created skill
+    del_btn = page.locator("#shared-skills-list .skill-del").first
+    if del_btn.count() > 0:
+        del_btn.click()
+        page.wait_for_timeout(250)
+    page.click("#btn-close-security")

@@ -389,9 +389,22 @@ def _make_read_file_tool(workspace: str, allow_outside_reads: bool):
         except Exception as e:
             return f"Error resolving path: {e}"
         if not allow_outside_reads:
+            allowed_roots = [ws_root]
             try:
-                rp.relative_to(ws_root)
-            except ValueError:
+                from . import skills as skills_mod
+
+                allowed_roots.append(skills_mod.get_shared_skills_dir().resolve())
+            except Exception:
+                pass
+            in_allowed = False
+            for root in allowed_roots:
+                try:
+                    rp.relative_to(root)
+                    in_allowed = True
+                    break
+                except ValueError:
+                    continue
+            if not in_allowed:
                 return f"Error: path {rp} is outside the active workspace {ws_root}."
         if not rp.is_file():
             return f"Error: file not found: {rp}"
@@ -400,12 +413,16 @@ def _make_read_file_tool(workspace: str, allow_outside_reads: bool):
         if e_line < s_line:
             e_line = s_line + 399
         e_line = min(e_line, s_line + 799)
+        chunk: list[str] = []
+        total = 0
         try:
-            lines = rp.read_text(encoding="utf-8", errors="replace").splitlines()
+            with rp.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, ln in enumerate(fh, start=1):
+                    total = idx
+                    if s_line <= idx <= e_line:
+                        chunk.append(ln.rstrip("\r\n"))
         except Exception as e:
             return f"Error reading {rp}: {e}"
-        total = len(lines)
-        chunk = lines[s_line - 1 : e_line]
         numbered = "\n".join(f"{s_line + idx}: {ln}" for idx, ln in enumerate(chunk))
         if len(numbered) > 45_000:
             numbered = numbered[:45_000] + "\n...[truncated]..."
@@ -1392,6 +1409,15 @@ class AgentManager:
             )
             base_instr = f"{base_instr}\n\n{guidance}" if base_instr.strip() else guidance
 
+        try:
+            from . import skills as skills_mod
+
+            shared_skills_block = skills_mod.build_skills_prompt_block()
+            if shared_skills_block:
+                base_instr = f"{base_instr}\n\n{shared_skills_block}" if base_instr.strip() else shared_skills_block
+        except Exception:
+            pass
+
         # Approved prompt edits (2026-12-07, signed off by Matt): A epistemic
         # hygiene, B context discipline, C plan-checklist complexity gate,
         # D memory-first policy, E subagent capability-probe fallback,
@@ -1718,6 +1744,31 @@ class AgentManager:
         async with self._global_lock:
             self._sessions[cid] = sess
         return sess, base_url, proxy_name, (resumed_count, resumed_toks)
+
+    async def auto_resume_interrupted(self, interrupted: list[dict[str, Any]]) -> int:
+        """Automatically continue conversations whose turn was interrupted by a restart/crash."""
+        resumed = 0
+        for item in interrupted or []:
+            cid = str(item.get("conversation_id") or "").strip()
+            if not cid or self.is_running(cid):
+                continue
+            conv = db.get_conversation(cid)
+            if not conv:
+                continue
+            orig_prompt = (item.get("user_prompt") or "").strip()
+            partial = (item.get("partial_content") or "").strip()
+            resume_prompt = (
+                "[Auto-Resume] Antigravity restarted while you were working on the previous request. "
+                "Pick up seamlessly where you left off without starting over or repeating completed work.\n"
+                + (f"Original request: {orig_prompt[:1500]}\n" if orig_prompt else "")
+                + (f"Partial response before restart:\n{partial[:1500]}\n" if partial else "")
+            )
+            try:
+                self.start_or_queue(cid, resume_prompt)
+                resumed += 1
+            except Exception as e:
+                print(f"[auto-resume] failed to resume {cid}: {e}", flush=True)
+        return resumed
 
     def start_or_queue(self, conversation_id: str, prompt: str, *, force_compact: bool = False) -> tuple[LiveTurn, bool]:
         """Start a background LiveTurn, or enqueue prompt to steer at the next step boundary.

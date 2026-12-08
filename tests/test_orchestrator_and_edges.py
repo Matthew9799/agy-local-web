@@ -442,10 +442,24 @@ def test_security_headers_csp_and_extra_header_redaction_and_upload_413():
     assert redacted["X-API-Key"] == "***"
     assert redacted["X-Region"] == "us-east"
 
-    # 3. Upload > 8 MB returns 413 instead of silent truncation
+    # 3. Large files (> 8 MB) now stream cleanly; exceeding AGY_MAX_UPLOAD_BYTES returns 413
     big = b"a" * 8_000_005
     r_big = client.post("/api/uploads", files={"file": ("huge.txt", big, "text/plain")})
-    assert r_big.status_code == 413
+    assert r_big.status_code == 200
+    assert r_big.json()["truncated_preview"] is True
+    assert r_big.json()["size"] == len(big)
+
+    import os as _os
+    old_cap = _os.environ.get("AGY_MAX_UPLOAD_BYTES")
+    _os.environ["AGY_MAX_UPLOAD_BYTES"] = "1024"
+    try:
+        r_over = client.post("/api/uploads", files={"file": ("over.txt", b"x" * 2048, "text/plain")})
+        assert r_over.status_code == 413
+    finally:
+        if old_cap is None:
+            _os.environ.pop("AGY_MAX_UPLOAD_BYTES", None)
+        else:
+            _os.environ["AGY_MAX_UPLOAD_BYTES"] = old_cap
 
 
 def test_totp_replay_protection_and_session_revocation_on_password_change():

@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 
 import httpx
 
-from . import auth, cache, db, mcp_registry, providers, push, strata
+from . import auth, cache, db, mcp_registry, providers, push, skills, strata
 from .agent_manager import available_mcp_servers, get_gemini_api_key, manager, refresh_conversation_summary
 from .config import (
     PROVIDER_PRESETS,
@@ -73,6 +73,12 @@ async def _execute_schedule(sched: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         next_run = None
     db.update_schedule(sid, last_run_at=now, last_status="running", next_run_at=next_run)
+    run_row = db.create_schedule_run(
+        schedule_id=sid,
+        schedule_name=sched.get("name") or sid,
+        status="running",
+    )
+    run_id = run_row.get("id", "")
     # Workflow schedule: the row carries a step plan; launch a fresh workflow
     # per firing instead of a single conversation turn.
     steps: list[Any] = []
@@ -94,9 +100,13 @@ async def _execute_schedule(sched: dict[str, Any]) -> dict[str, Any]:
             db.update_schedule(sid, last_conversation_id=conv["id"])
             summary = f"Workflow launched ({len(steps)} steps) — {out['workflow']['id']}"
             db.update_schedule(sid, last_status="running", last_output=summary[:8000])
+            if run_id:
+                db.update_schedule_run(run_id, conversation_id=conv["id"], status="running", summary=summary, output=summary)
             return db.get_schedule(sid) or sched
         except Exception as e:  # noqa: BLE001 — surfaced as schedule error
             db.update_schedule(sid, last_status="error", last_output=str(e)[:4000])
+            if run_id:
+                db.update_schedule_run(run_id, status="error", finished_at=time.time(), summary=str(e)[:400], output=str(e)[:4000])
             return db.get_schedule(sid) or sched
     sched_allow_all = os.environ.get("AGY_SCHEDULE_ALLOW_ALL_TOOLS", "0") == "1"
     conv = db.create_conversation(
@@ -108,18 +118,32 @@ async def _execute_schedule(sched: dict[str, Any]) -> dict[str, Any]:
         review_file_edits=True,
     )
     db.update_schedule(sid, last_conversation_id=conv["id"])
+    if run_id:
+        db.update_schedule_run(run_id, conversation_id=conv["id"])
     turn, _ = manager.start_or_queue(conv["id"], sched["prompt"])
     if turn.task:
         try:
             await turn.task
         except Exception as e:
             db.update_schedule(sid, last_status="error", last_output=str(e)[:4000])
+            if run_id:
+                db.update_schedule_run(run_id, status="error", finished_at=time.time(), summary=str(e)[:400], output=str(e)[:4000])
             return db.get_schedule(sid) or sched
     msgs = await asyncio.to_thread(db.get_messages, conv["id"])
     last_asst = next((m for m in reversed(msgs) if m["role"] == "assistant"), None)
     out_text = (last_asst.get("content") if last_asst else "") or ""
     st = (last_asst.get("status") if last_asst else "done") or "done"
     db.update_schedule(sid, last_status=st, last_output=out_text[:8000])
+    if run_id:
+        first_line = next((ln.strip() for ln in out_text.splitlines() if ln.strip()), "")
+        db.update_schedule_run(
+            run_id,
+            conversation_id=conv["id"],
+            status=st,
+            finished_at=time.time(),
+            summary=first_line[:300] or f"Completed ({st})",
+            output=out_text[:8000],
+        )
     return db.get_schedule(sid) or sched
 
 
@@ -177,11 +201,13 @@ _LLM_PROXY_CLIENT: httpx.AsyncClient | None = None
 async def lifespan(_: FastAPI):
     global _IDLE_TASK, _SCHED_TASK, _LLM_PROXY_CLIENT
     db.init_db()
-    db.recover_orphaned_state()
+    recovery = db.recover_orphaned_state()
     auth.ensure_initial_credentials()
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     if db.get_setting("idle_unload_minutes") is None:
         db.set_setting("idle_unload_minutes", 30)
+    if db.get_setting("auto_resume_enabled") is None:
+        db.set_setting("auto_resume_enabled", True)
     _LLM_PROXY_CLIENT = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0),
         follow_redirects=True,
@@ -195,6 +221,19 @@ async def lifespan(_: FastAPI):
         resumed = await wf_mod.resume_workflows(manager)
         if resumed:
             print(f"[workflows] resumed {resumed} interrupted workflow(s)", flush=True)
+        interrupted = recovery.get("interrupted_conversations") or []
+        if (
+            interrupted
+            and bool(db.get_setting("auto_resume_enabled", True))
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            async def _delayed_auto_resume() -> None:
+                await asyncio.sleep(2.0)
+                cnt = await manager.auto_resume_interrupted(interrupted)
+                if cnt:
+                    print(f"[auto-resume] resumed {cnt} interrupted conversation(s)", flush=True)
+
+            asyncio.create_task(_delayed_auto_resume())
         yield
     finally:
         for t in (_IDLE_TASK, _SCHED_TASK):
@@ -213,7 +252,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.1.40", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="4.2.0", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -405,6 +444,24 @@ class ChatRequest(BaseModel):
     # M2: explicit manual-compaction signal (the web UI's /compact command).
     # Replaces substring matching on the snapshot sentence anywhere in text.
     force_compact: bool = False
+    context_conversation_ids: list[str] = Field(default_factory=list)
+
+
+class AutoResumeSettingRequest(BaseModel):
+    enabled: bool = True
+
+
+class SkillUpsertRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(default="", max_length=400)
+    content: str = Field(default="", max_length=200_000)
+    enabled: bool = True
+
+
+class SkillToggleRequest(BaseModel):
+    enabled: bool | None = None
+    description: str | None = Field(default=None, max_length=400)
+    content: str | None = Field(default=None, max_length=200_000)
 
 
 class SubagentRequest(BaseModel):
@@ -1446,28 +1503,73 @@ async def delete_artifact(aid: str, _: dict[str, Any] = Depends(auth.require_ses
     return {"ok": True}
 
 
-# ------------------------------------------------------------------ Uploads / Attachments
+# ------------------------------------------------------------------ Uploads / Attachments (Streaming Large Files)
 @app.post("/api/uploads")
 async def upload_file(file: UploadFile = File(...), _: dict[str, Any] = Depends(auth.require_session)):
-    max_bytes = 8_000_000
-    raw = await file.read(max_bytes + 1)  # 8 MB cap (supports screenshots & photos)
-    if len(raw) > max_bytes:
-        raise HTTPException(status_code=413, detail="Upload exceeds 8 MB limit")
+    max_bytes = int(os.environ.get("AGY_MAX_UPLOAD_BYTES", "52428800"))  # 50 MB default
     safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", file.filename or "upload.txt").strip("_") or "upload.txt"
     stored_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     dest = UPLOAD_DIR / stored_name
-    dest.write_bytes(raw)
+    total_bytes = 0
+    first_chunk = b""
+    tail_buf = bytearray()
+    head_buf = bytearray()
+    head_cap = 22_000
+    tail_cap = 8_000
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = await file.read(65_536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Upload exceeds {round(max_bytes / (1024 * 1024), 1)} MB limit",
+                    )
+                if not first_chunk:
+                    first_chunk = chunk[:4096]
+                if len(head_buf) < head_cap:
+                    need = head_cap - len(head_buf)
+                    head_buf.extend(chunk[:need])
+                tail_buf.extend(chunk)
+                if len(tail_buf) > tail_cap:
+                    del tail_buf[: len(tail_buf) - tail_cap]
+                out.write(chunk)
+    except HTTPException:
+        raise
+    except Exception as e:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Upload failed: {e}") from e
+
     ctype = (file.content_type or "").lower()
     is_image = ctype.startswith("image/") or safe_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
-    is_binary = is_image or (b"\x00" in raw[:4096])
-    text_preview = "" if is_binary else raw.decode("utf-8", errors="replace")[:30000]
+    is_binary = is_image or (b"\x00" in first_chunk)
+    truncated_preview = False
+    if is_binary:
+        text_preview = ""
+    elif total_bytes <= head_cap:
+        text_preview = bytes(head_buf).decode("utf-8", errors="replace")
+    else:
+        truncated_preview = True
+        head_txt = bytes(head_buf).decode("utf-8", errors="replace")
+        tail_txt = bytes(tail_buf).decode("utf-8", errors="replace")
+        text_preview = (
+            f"{head_txt}\n\n"
+            f"... [Large file: {total_bytes:,} bytes saved at {dest} — use read_file with start_line/end_line to inspect any section] ...\n\n"
+            f"{tail_txt}"
+        )
     return {
         "name": file.filename or safe_name,
         "path": str(dest),
-        "size": len(raw),
+        "size": total_bytes,
         "binary": is_binary,
         "is_image": is_image,
+        "truncated_preview": truncated_preview,
         "mime_type": ctype or "application/octet-stream",
         "preview_url": f"/api/uploads/{stored_name}" if is_image else "",
         "text": text_preview,
@@ -1642,11 +1744,37 @@ async def regenerate_prepare(cid: str, _: dict[str, Any] = Depends(auth.require_
     return {"prompt": prompt, "messages": await asyncio.to_thread(db.get_messages, cid)}
 
 
+@app.get("/api/conversations/{cid}/context-snippet")
+async def conversation_context_snippet(
+    cid: str,
+    max_chars: int = Query(default=8000, ge=500, le=32000),
+    _: dict[str, Any] = Depends(auth.require_session),
+):
+    snippet = await asyncio.to_thread(db.build_conversation_context_snippet, cid, max_chars)
+    if not snippet:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return snippet
+
+
 @app.post("/api/conversations/{cid}/chat")
 async def chat_stream(cid: str, body: ChatRequest, _: dict[str, Any] = Depends(auth.require_session)):
     if not db.get_conversation(cid):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    _, queued = manager.start_or_queue(cid, body.prompt, force_compact=body.force_compact)
+    prompt_text = body.prompt
+    if body.context_conversation_ids:
+        seen_ctx: set[str] = set()
+        ctx_blocks: list[str] = []
+        for ref_cid in body.context_conversation_ids[:5]:
+            rc = str(ref_cid or "").strip()
+            if not rc or rc == cid or rc in seen_ctx:
+                continue
+            seen_ctx.add(rc)
+            snip = await asyncio.to_thread(db.build_conversation_context_snippet, rc, 6000)
+            if snip and snip.get("snippet"):
+                ctx_blocks.append(f"[REFERENCED CONVERSATION: {snip['title']}]\n{snip['snippet']}\n[/REFERENCED CONVERSATION]")
+        if ctx_blocks:
+            prompt_text = "\n\n".join(ctx_blocks) + "\n\n" + prompt_text
+    _, queued = manager.start_or_queue(cid, prompt_text, force_compact=body.force_compact)
     if queued:
         return JSONResponse({"queued": True, "queue": manager.get_queue(cid), "gen": manager.get_turn_gen(cid)})
     return StreamingResponse(
@@ -2268,17 +2396,70 @@ async def list_files(path: str = "", _: dict[str, Any] = Depends(auth.require_se
 
 
 @app.get("/api/files/read")
-async def read_file_preview(path: str = Query(...), _: dict[str, Any] = Depends(auth.require_session)):
+async def read_file_preview(
+    path: str = Query(...),
+    offset_line: int = Query(default=1, ge=1),
+    limit_lines: int = Query(default=400, ge=1, le=5000),
+    _: dict[str, Any] = Depends(auth.require_session),
+):
     p = Path(path)
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {path}")
     size = p.stat().st_size
-    max_bytes = 200_000
-    with p.open("rb") as f:
-        raw = f.read(max_bytes)
-    if b"\x00" in raw[:4096]:
-        return {"path": str(p), "size": size, "binary": True, "truncated": size > max_bytes, "content": ""}
-    return {"path": str(p), "size": size, "binary": False, "truncated": size > max_bytes, "content": raw.decode("utf-8", errors="replace")}
+    with p.open("rb") as fb:
+        head = fb.read(4096)
+    if b"\x00" in head:
+        return {
+            "path": str(p),
+            "size": size,
+            "binary": True,
+            "truncated": False,
+            "content": "",
+            "offset_line": 1,
+            "end_line": 0,
+            "total_lines": 0,
+            "is_chunked": False,
+            "has_more": False,
+        }
+
+    def _read_window() -> dict[str, Any]:
+        start = offset_line
+        end = offset_line + limit_lines - 1
+        lines: list[str] = []
+        total_lines = 0
+        byte_budget = 200_000
+        used_bytes = 0
+        hit_byte_budget = False
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, ln in enumerate(fh, start=1):
+                total_lines = idx
+                if idx < start:
+                    continue
+                if idx <= end and not hit_byte_budget:
+                    if used_bytes + len(ln) > byte_budget:
+                        if not lines:
+                            lines.append(ln[:byte_budget])
+                        hit_byte_budget = True
+                        continue
+                    lines.append(ln)
+                    used_bytes += len(ln)
+        actual_end = start + len(lines) - 1 if lines else min(start - 1, total_lines)
+        has_more = actual_end < total_lines or hit_byte_budget
+        is_chunked = start > 1 or has_more
+        return {
+            "path": str(p),
+            "size": size,
+            "binary": False,
+            "truncated": has_more,
+            "content": "".join(lines),
+            "offset_line": start,
+            "end_line": actual_end,
+            "total_lines": total_lines,
+            "is_chunked": is_chunked,
+            "has_more": has_more,
+        }
+
+    return await asyncio.to_thread(_read_window)
 
 
 @app.put("/api/files/write")
@@ -2452,6 +2633,107 @@ async def self_update(_: dict[str, Any] = Depends(auth.require_session)):
 @app.get("/api/schedules")
 async def get_schedules(_: dict[str, Any] = Depends(auth.require_session)):
     return {"schedules": db.list_schedules()}
+
+
+# ------------------------------------------------------------------ Automations Hub
+@app.get("/api/automations")
+async def get_automations(limit: int = Query(default=100, ge=1, le=500), _: dict[str, Any] = Depends(auth.require_session)):
+    schedules = await asyncio.to_thread(db.list_schedules)
+    runs = await asyncio.to_thread(db.list_schedule_runs, None, limit)
+    runs_by_sched: dict[str, list[dict[str, Any]]] = {}
+    for r in runs:
+        runs_by_sched.setdefault(r["schedule_id"], []).append(r)
+    enriched: list[dict[str, Any]] = []
+    for s in schedules:
+        s_runs = runs_by_sched.get(s["id"], [])
+        item = dict(s)
+        item["runs"] = s_runs
+        item["run_count"] = len(s_runs)
+        enriched.append(item)
+    return {
+        "schedules": enriched,
+        "runs": runs,
+        "summary": {
+            "total_schedules": len(schedules),
+            "enabled_schedules": sum(1 for s in schedules if s.get("enabled")),
+            "total_runs": len(runs),
+            "running_runs": sum(1 for r in runs if r.get("status") == "running"),
+        },
+    }
+
+
+@app.get("/api/automations/runs")
+async def get_automation_runs(
+    schedule_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    _: dict[str, Any] = Depends(auth.require_session),
+):
+    runs = await asyncio.to_thread(db.list_schedule_runs, schedule_id, limit)
+    return {"runs": runs}
+
+
+# ------------------------------------------------------------------ Auto Resume Settings
+@app.get("/api/settings/auto-resume")
+async def get_auto_resume_setting(_: dict[str, Any] = Depends(auth.require_session)):
+    return {"enabled": bool(db.get_setting("auto_resume_enabled", True))}
+
+
+@app.patch("/api/settings/auto-resume")
+async def set_auto_resume_setting(body: AutoResumeSettingRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    db.set_setting("auto_resume_enabled", bool(body.enabled))
+    return {"ok": True, "enabled": bool(body.enabled)}
+
+
+# ------------------------------------------------------------------ Shared Skills (Global across all projects)
+@app.get("/api/skills")
+async def list_shared_skills(_: dict[str, Any] = Depends(auth.require_session)):
+    items = await asyncio.to_thread(skills.list_skills)
+    return {
+        "directory": str(skills.get_shared_skills_dir()),
+        "skills": items,
+    }
+
+
+@app.post("/api/skills")
+async def upsert_shared_skill(body: SkillUpsertRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    try:
+        item = await asyncio.to_thread(
+            skills.save_skill,
+            body.name,
+            description=body.description,
+            content=body.content,
+            enabled=body.enabled,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"skill": item}
+
+
+@app.patch("/api/skills/{name}")
+async def patch_shared_skill(name: str, body: SkillToggleRequest, _: dict[str, Any] = Depends(auth.require_session)):
+    existing = await asyncio.to_thread(skills.get_skill, name)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    if body.description is not None or body.content is not None:
+        item = await asyncio.to_thread(
+            skills.save_skill,
+            existing["name"],
+            description=body.description if body.description is not None else existing["description"],
+            content=body.content if body.content is not None else existing["content"],
+            enabled=body.enabled if body.enabled is not None else existing["enabled"],
+        )
+    elif body.enabled is not None:
+        item = await asyncio.to_thread(skills.set_skill_enabled, existing["name"], body.enabled)
+    else:
+        item = existing
+    return {"skill": item}
+
+
+@app.delete("/api/skills/{name}")
+async def delete_shared_skill(name: str, _: dict[str, Any] = Depends(auth.require_session)):
+    if not await asyncio.to_thread(skills.delete_skill, name):
+        raise HTTPException(status_code=404, detail="Skill not found")
+    return {"ok": True}
 
 
 @app.post("/api/schedules")
