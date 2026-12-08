@@ -1681,10 +1681,12 @@ impl AgentManager {
             .unwrap_or("")
             .trim_end_matches('/');
         if base_url.is_empty() {
+            tracing::warn!("one_shot_completion skipped: empty base_url");
             return None;
         }
         let api_key = upstream["api_key"].as_str().unwrap_or("");
         let model = upstream["model"].as_str().unwrap_or("default");
+        let budget = max_tokens.max(512);
         if upstream["type"].as_str() == Some("gemini") {
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
@@ -1692,35 +1694,92 @@ impl AgentManager {
             let resp = self
                 .http
                 .post(&url)
-                .json(&json!({"contents": [{"parts": [{"text": prompt}]}]}))
-                .timeout(Duration::from_secs(20))
+                .json(&json!({
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"maxOutputTokens": budget, "temperature": 0.2},
+                }))
+                .timeout(Duration::from_secs(30))
                 .send()
                 .await
                 .ok()?;
+            if !resp.status().is_success() {
+                tracing::warn!("one_shot_completion Gemini HTTP {}", resp.status());
+                return None;
+            }
             let v: Value = resp.json().await.ok()?;
-            return v["candidates"][0]["content"]["parts"][0]["text"]
-                .as_str()
-                .map(|s| s.trim().to_string());
+            let parts = v["candidates"][0]["content"]["parts"].as_array()?;
+            let out: String = parts
+                .iter()
+                .filter(|p| !p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false))
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cleaned = strip_thinking_blocks(&out);
+            return if cleaned.is_empty() { None } else { Some(cleaned) };
         }
+
         let url = format!("{base_url}/chat/completions");
-        let mut req = self.http.post(&url).json(&json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.2,
-            "stream": false,
-        }));
-        if !api_key.is_empty() && api_key != "none" {
-            req = req.bearer_auth(api_key);
+        let messages = json!([{"role": "user", "content": prompt}]);
+        let send_chat = |with_no_think: bool| {
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+                "max_tokens": budget,
+                "temperature": 0.2,
+                "stream": false,
+            });
+            if with_no_think {
+                body["reasoning_effort"] = json!("none");
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            }
+            let mut req = self.http.post(&url).json(&body);
+            if !api_key.is_empty() && api_key != "none" {
+                req = req.bearer_auth(api_key);
+            }
+            req.timeout(Duration::from_secs(30)).send()
+        };
+
+        let mut resp = match send_chat(true).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("one_shot_completion request failed: {e}");
+                return None;
+            }
+        };
+        if resp.status().as_u16() == 400 || resp.status().as_u16() == 422 {
+            resp = match send_chat(false).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("one_shot_completion retry failed: {e}");
+                    return None;
+                }
+            };
         }
-        let resp = req.timeout(Duration::from_secs(20)).send().await.ok()?;
         if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                "one_shot_completion HTTP {} from {}: {}",
+                st,
+                url,
+                truncate_chars(&err_txt, 200)
+            );
             return None;
         }
         let v: Value = resp.json().await.ok()?;
-        v["choices"][0]["message"]["content"]
+        let raw = v["choices"][0]["message"]["content"]
             .as_str()
-            .map(|s| s.trim().to_string())
+            .unwrap_or("");
+        let cleaned = strip_thinking_blocks(raw);
+        if cleaned.is_empty() {
+            tracing::warn!(
+                "one_shot_completion returned empty visible content (model={})",
+                model
+            );
+            None
+        } else {
+            Some(cleaned)
+        }
     }
 
     pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
@@ -1842,12 +1901,22 @@ impl AgentManager {
              Assistant reply:\n{}",
             truncate_chars(reply_text, 1500)
         );
-        let summary = self
-            .one_shot_completion(upstream, &prompt, 60)
-            .await
-            .map(|s| clean_push_text(&s, 140))
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback);
+        let summary = match self.one_shot_completion(upstream, &prompt, 128).await {
+            Some(raw) => {
+                let s = clean_push_text(&raw, 140);
+                if s.is_empty() {
+                    tracing::warn!("send_turn_push empty after clean; using fallback");
+                    fallback
+                } else {
+                    tracing::info!("send_turn_push LLM summary: {}", s);
+                    s
+                }
+            }
+            None => {
+                tracing::warn!("send_turn_push fell back to snippet summary");
+                fallback
+            }
+        };
         let _ = send_push(
             &self.db,
             &self.http,
@@ -2742,8 +2811,26 @@ pub fn build_resume_history(
     (full, count, est_toks)
 }
 
+pub fn strip_thinking_blocks(raw: &str) -> String {
+    let mut s = raw.to_string();
+    loop {
+        let low = s.to_ascii_lowercase();
+        let Some(start) = low.find("<think>") else {
+            break;
+        };
+        if let Some(rel_end) = low[start..].find("</think>") {
+            s.replace_range(start..start + rel_end + 8, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
 pub fn clean_push_text(raw: &str, max_len: usize) -> String {
-    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = strip_thinking_blocks(raw);
+    let joined = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = joined.trim_matches(|c| c == '"' || c == '\'' || c == '`');
     if trimmed.chars().count() <= max_len {
         return trimmed.to_string();
@@ -2754,7 +2841,19 @@ pub fn clean_push_text(raw: &str, max_len: usize) -> String {
 }
 
 pub fn fallback_push_summary(reply_text: &str) -> String {
-    let cleaned = clean_push_text(reply_text, 130);
+    let stripped = strip_thinking_blocks(reply_text);
+    // Pick the first clean non-heading prose line when LLM summary is unavailable
+    let plain_lines: Vec<String> = stripped
+        .lines()
+        .map(|l| {
+            l.trim()
+                .trim_start_matches(['#', '*', '-', '>', ' '])
+                .replace("**", "")
+                .replace('`', "")
+        })
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect();
+    let cleaned = clean_push_text(&plain_lines.join(" "), 130);
     if cleaned.is_empty() {
         "Task completed.".to_string()
     } else {
