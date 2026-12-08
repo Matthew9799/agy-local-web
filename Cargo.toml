@@ -1,0 +1,73 @@
+[package]
+name = "agy-local-web"
+version = "5.0.0"
+edition = "2021"
+description = "Memory-efficient Rust backend for Antigravity Local Web Console (llama.cpp, Ollama, LM Studio, OpenAI-compatible, Strata, Gemini)."
+license = "LicenseRef-Proprietary"
+publish = false
+
+[lib]
+name = "agy_local_web"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-local-web"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-stream = "0.3"
+axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
+base64 = "0.22"
+bytes = "1.7"
+chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
+cron = "0.13"
+data-encoding = "2.6"
+aes-gcm = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+flate2 = "1.1"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+lopdf = "0.34"
+mime_guess = "2.0"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+pbkdf2 = "0.12"
+qrcode = "0.14"
+quick-xml = "0.37"
+rand_core = { version = "0.6", features = ["getrandom"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rust-embed = "8.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+similar = "2.6"
+tokio = { version = "1.40", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.10", features = ["v4"] }
+walkdir = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.6"
+
+[dev-dependencies]
+tempfile = "3.13"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

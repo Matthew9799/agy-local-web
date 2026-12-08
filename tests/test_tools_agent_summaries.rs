@@ -1,0 +1,235 @@
+//! Migrated from test_agent_manager.py, test_edge_agent_manager.py, test_regression.py,
+//! test_conversation_summaries.py, test_subagents.py, and test_v42_features.py.
+
+mod common;
+
+use std::collections::HashSet;
+
+use agy_local_web::agent::*;
+use agy_local_web::skills::*;
+use agy_local_web::tools::*;
+use serde_json::json;
+
+#[test]
+fn test_skills_extract_diffs_steps_and_compaction_history() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+
+    // Shared skills CRUD & prompt block
+    let sk = save_skill(&env.db, "Code Reviewer", "Audit diffs cleanly", "Always inspect edge cases.", true).unwrap();
+    assert_eq!(sk.name, "code-reviewer");
+    assert_eq!(list_skills(&env.db).len(), 1);
+    let block = build_skills_prompt_block(&env.db, 8000);
+    assert!(block.contains("<shared_skills>") && block.contains("code-reviewer"));
+    assert!(set_skill_enabled(&env.db, &sk.name, false).is_some());
+    assert!(build_skills_prompt_block(&env.db, 8000).is_empty());
+    assert!(delete_skill(&env.db, &sk.name));
+
+    // Diff & approval helpers
+    let p = env.dir.path().join("workspace").join("demo.rs");
+    std::fs::write(&p, "fn main() {\n    println!(\"v2\");\n}\n").unwrap();
+    let diff = build_file_diff_entry(
+        &p,
+        env.dir.path().join("workspace").to_str().unwrap(),
+        Some("fn main() {\n    println!(\"v1\");\n}\n"),
+        Some("fn main() {\n    println!(\"v2\");\n}\n"),
+    )
+    .unwrap();
+    assert_eq!(diff["added"], json!(1));
+    assert_eq!(diff["removed"], json!(1));
+
+    let ap_diff = compute_approval_diff(
+        "edit_file",
+        &json!({"path": "demo.rs", "Target": "v2", "Replacement": "v3"}),
+        env.dir.path().join("workspace").to_str().unwrap(),
+    );
+    assert!(ap_diff.contains("-    println!(\"v2\")") && ap_diff.contains("+    println!(\"v3\")"));
+
+    // Leaked <tool_call> detection
+    assert_eq!(
+        detect_leaked_tool_call("I'll check\n<tool_call>\n<function=read_file>"),
+        Some("read_file".to_string())
+    );
+    assert_eq!(detect_leaked_tool_call("Normal reply."), None);
+
+    // Step checklist normalization (only 1 in_progress)
+    let norm = normalize_steps(
+        &json!([
+            {"title": "Read code", "status": "completed"},
+            {"title": "Edit bug", "status": "running"},
+            {"title": "Run tests", "status": "in_progress"}
+        ]),
+        1,
+    );
+    assert_eq!(norm[0]["status"], json!("done"));
+    assert_eq!(norm[1]["status"], json!("in_progress"));
+    assert_eq!(norm[2]["status"], json!("pending"));
+    let fin = finalize_steps(&norm, "done");
+    assert_eq!(fin[1]["status"], json!("done"));
+
+    // Resume history + cold /compact compaction_anchor slicing
+    let conv = env
+        .db
+        .create_conversation("Compact", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    let m1 = env.db.add_message(cid, "user", "first prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let m2 = env.db.add_message(cid, "assistant", "first reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+
+    env.db
+        .set_setting(
+            &format!("compaction_anchor:{cid}"),
+            &json!({"after_msg_id": m2["id"], "summary": "STATE=v1"}),
+        )
+        .unwrap();
+    let (hist, count, _) = build_resume_history(&env.db, cid, &HashSet::new(), 8000, true);
+    assert!(hist.contains("STATE=v1"));
+    assert!(!hist.contains(m1["content"].as_str().unwrap()));
+    assert!(hist.contains("after compact"));
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn test_tools_workspace_isolation_and_run_command() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let ws = env.dir.path().join("workspace");
+    let ws_str = ws.to_str().unwrap();
+    let pool = ShellPool::new();
+
+    let (out, _) = execute_sync_fs_tool(
+        "create_file",
+        &json!({"path": "hello.txt", "Content": "line1\nline2\n"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(out.contains("Wrote"));
+
+    let (read_out, _) = execute_sync_fs_tool(
+        "read_file",
+        &json!({"path": "hello.txt"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(read_out.contains("line1") && read_out.contains("line2"));
+
+    // Outside read blocked when allow_outside_reads=false
+    let (denied, _) = execute_sync_fs_tool(
+        "read_file",
+        &json!({"path": "/etc/passwd"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(denied.contains("outside the active workspace"));
+
+    // Read-only blocks edits & commands
+    let (ro_err, _) = execute_sync_fs_tool(
+        "run_command",
+        &json!({"CommandLine": "echo hi"}),
+        ws_str,
+        false,
+        true,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(ro_err.contains("read-only"));
+
+    let (cmd_out, tid) = execute_sync_fs_tool(
+        "run_command",
+        &json!({"CommandLine": "export FOO=bar123 && echo $FOO", "RunPersistent": true}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(cmd_out.contains("bar123") && tid.is_some());
+    pool.kill_term(tid.as_deref().unwrap());
+}
+
+#[tokio::test]
+async fn test_mock_openai_turn_summaries_and_subagents() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let mock_llm = common::start_mock_http(|path, body| {
+        if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+            let chunk1 = json!({
+                "choices": [{"index": 0, "delta": {"content": "Hello from Rust LLM!"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+            });
+            let sse = format!("data: {chunk1}\n\ndata: [DONE]\n\n");
+            (200, "text/event-stream", sse)
+        } else if path.ends_with("/chat/completions") {
+            (
+                200,
+                "application/json",
+                json!({
+                    "choices": [{"message": {"content": "TITLE: Rust Backend Test\nSUMMARY: Verified mocked OpenAI streaming turn."}}]
+                })
+                .to_string(),
+            )
+        } else {
+            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_, handle) = env.manager.start_or_queue(&cid, "Say hello");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+    let msgs = env.db.get_messages(&cid);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1]["content"], json!("Hello from Rust LLM!"));
+
+    let sum_res = env.manager.refresh_conversation_summary(&cid, true).await;
+    assert_eq!(sum_res["ok"], json!(true));
+    let conv_after = env.db.get_conversation(&cid).unwrap();
+    assert_eq!(conv_after["title"], json!("Rust Backend Test"));
+
+    // Launch a subagent run
+    let run = env
+        .manager
+        .launch_subagent(&cid, "Audit readme", "Audit", "", "Reviewer", "mock-model", "", true)
+        .unwrap();
+    let rid = run["id"].as_str().unwrap().to_string();
+    for _ in 0..40 {
+        if env.db.subagent_run_get(&rid).unwrap()["status"] == "done" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let final_run = env.db.subagent_run_get(&rid).unwrap();
+    assert_eq!(final_run["status"], json!("done"));
+    assert_eq!(final_run["result"], json!("Hello from Rust LLM!"));
+}

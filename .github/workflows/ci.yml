@@ -9,105 +9,47 @@ permissions:
   checks: write
 
 jobs:
-  test-suite:
+  rust-and-frontend:
     runs-on: self-hosted
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python environment & run all test suites
+      - name: Run Rust integration tests & build release binary
         run: |
-          mkdir -p reports
-          python3 -m venv .venv
-          .venv/bin/pip install --upgrade pip -q
-          .venv/bin/pip install -r requirements.txt pytest pytest-asyncio pytest-cov -q
-          .venv/bin/pytest -v --tb=short --ignore=tests/e2e --cov=app --cov-report=term-missing --junitxml=reports/junit.xml
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --locked -- --test-threads=1
+          cargo build --release --locked
 
-      - name: Publish granular test summary to GitHub Step Summary
-        if: always()
+      - name: Run Frontend JS tests
         run: |
-          python3 - << 'EOF'
-          import os, xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          junit = Path("reports/junit.xml")
-          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
-          if not junit.exists():
-              summary_path.write_text("### ❌ Test suite did not produce `reports/junit.xml`\n")
-              raise SystemExit(0)
-
-          root = ET.parse(junit).getroot()
-          cases = list(root.iter("testcase"))
-          passed = sum(1 for c in cases if c.find("failure") is None and c.find("error") is None and c.find("skipped") is None)
-          failed = sum(1 for c in cases if c.find("failure") is not None or c.find("error") is not None)
-          skipped = sum(1 for c in cases if c.find("skipped") is not None)
-
-          lines = [
-              f"## AGY Local Web Test Results — **{passed} passed**, **{failed} failed**, **{skipped} skipped** ({len(cases)} total)\n",
-              "| Suite | Test Case | Status | Time (s) |",
-              "|---|---|---|---|",
-          ]
-          failures = []
-          for c in cases:
-              suite = c.attrib.get("classname", "")
-              name = c.attrib.get("name", "")
-              t = c.attrib.get("time", "0")
-              fail = c.find("failure")
-              err = c.find("error")
-              skip = c.find("skipped")
-              if fail is not None or err is not None:
-                  node = fail if fail is not None else err
-                  status = "❌ FAIL"
-                  failures.append((f"{suite}::{name}", node.attrib.get("message", ""), (node.text or "")[:1500]))
-              elif skip is not None:
-                  status = "⏭️ SKIP"
-              else:
-                  status = "✅ PASS"
-              lines.append(f"| `{suite}` | `{name}` | {status} | {t} |")
-
-          if failures:
-              lines.append("\n### Failure Details\n")
-              for full_name, msg, tb in failures:
-                  lines.append(f"<details><summary>❌ <code>{full_name}</code> — {msg}</summary>\n\n```\n{tb}\n```\n</details>\n")
-
-          summary_path.write_text("\n".join(lines) + "\n")
-          EOF
-
-      - name: Publish granular JUnit Check Run
-        uses: dorny/test-reporter@v1
-        if: always()
-        with:
-          name: AGY Local Web Test Results
-          path: reports/junit.xml
-          reporter: java-junit
-          fail-on-error: true
-
-      - name: Upload JUnit XML artifact
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: junit-report
-          path: reports/junit.xml
+          npm ci --ignore-scripts --no-audit || npm install --no-audit
+          npm test
 
   e2e-ux:
+    needs: rust-and-frontend
     runs-on: self-hosted
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python env + Playwright browser
+      - name: Build Rust release binary
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release --locked
+
+      - name: Setup Python E2E harness + Playwright browser
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --upgrade pip -q
-          .venv/bin/pip install -r requirements.txt pytest pytest-asyncio -q
+          .venv/bin/pip install -r requirements.txt pytest pytest-asyncio httpx -q
           .venv/bin/pip install -r requirements-dev-e2e.txt -q
           .venv/bin/playwright install chromium || .venv/bin/python -m playwright install chromium
-          .venv/bin/pytest --version
 
-      - name: Run E2E UX suite (mocked model, no ML traffic)
+      - name: Run Playwright E2E UX suite against Rust binary
         run: |
           mkdir -p reports
-          .venv/bin/pytest tests/e2e -v --tb=short --junitxml=reports/junit-e2e.xml || .venv/bin/python -m pytest tests/e2e -v --tb=short --junitxml=reports/junit-e2e.xml
+          .venv/bin/pytest tests/e2e --no-cov -v --tb=short --junitxml=reports/junit-e2e.xml || .venv/bin/python -m pytest tests/e2e --no-cov -v --tb=short --junitxml=reports/junit-e2e.xml
 
       - name: Publish E2E test results
         uses: dorny/test-reporter@v1

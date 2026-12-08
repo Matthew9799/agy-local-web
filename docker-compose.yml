@@ -6,6 +6,9 @@ services:
     image: agy-local-web:latest
     container_name: agy-local-web
     restart: unless-stopped
+    init: true
+    mem_limit: 256m
+    mem_reservation: 32m
     pid: host
     privileged: true
     env_file:
@@ -14,7 +17,7 @@ services:
       - IN_DOCKER=1
       - AGY_LOCAL_CONFIG=/home/matt/.config/agy-local/config.json
       - AGY_WEB_DB_PATH=/data/agy_local.db
-      - AGY_WEB_SDK_DIR=/data/sdk_sessions
+      - AGY_WEB_UPLOAD_DIR=/data/uploads
       - AGY_DEFAULT_WORKSPACE=/home/matt
       - AGY_WORKSPACES=/home/matt,/opt/mcp-agents,/mediaserver,/home/matt/agy-local-web
       - AGY_HOST_EXEC=auto
@@ -22,10 +25,13 @@ services:
       - AGY_LOG_DIR=/var/log/mcp-agents
       - AGY_SCRIPTS_DIR=/opt/mcp-agents
       - AGY_DISK_PATHS=/,/mediaserver
+      - AGY_STATIC_DIR=/opt/agy-local-web/app/static
       - AGY_ENABLE_OVERSEERR=1
       - AGY_ENABLE_EMAILER=1
       - AGY_ENABLE_WEB_SEARCH=1
       - AGY_ENABLE_AGENT_NOTES=1
+      - MALLOC_ARENA_MAX=2
+      - MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2
       - TZ=America/New_York
     extra_hosts:
       - "host.docker.internal:host-gateway"

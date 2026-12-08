@@ -1,0 +1,29 @@
+//! Antigravity Local Web Console — Rust backend library.
+
+pub mod agent;
+pub mod auth;
+pub mod cache;
+pub mod config;
+pub mod db;
+pub mod extract;
+pub mod mcp;
+pub mod providers;
+pub mod pty;
+pub mod push;
+pub mod server;
+pub mod skills;
+pub mod strata;
+pub mod tools;
+pub mod workflows;
+
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<db::Database>,
+    pub manager: Arc<agent::AgentManager>,
+    pub http: reqwest::Client,
+    pub static_dir: std::path::PathBuf,
+    pub version: &'static str,
+    pub build_id: String,
+}

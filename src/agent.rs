@@ -1,0 +1,2341 @@
+//! Agent runtime, LiveTurn SSE pubsub, native OpenAI & Gemini tool-calling loops, approvals, subagents, compaction, and summaries.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, oneshot, Notify, Semaphore};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::config::{get_default_workspace, load_config_cached};
+use crate::db::Database;
+use crate::mcp::{call_mcp_tool, discover_enabled_mcp_tools, McpToolSpec};
+use crate::providers::{
+    clean_model_display_name, get_internal_proxy_base_url, get_provider_upstream, get_unified_status,
+};
+use crate::push::send_push;
+use crate::skills::build_skills_prompt_block;
+use crate::strata::{ensure_loaded, get_full_status_cached, get_live_context};
+use crate::tools::{
+    build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
+    execute_sync_fs_tool, extract_file_path_from_args, finalize_steps, is_file_modify_tool,
+    needs_approval, normalize_steps, read_text_snapshot, truncate_chars, ShellPool,
+};
+
+pub fn get_gemini_api_key(db: &Database) -> String {
+    if let Some(cfg) = db.get_setting("llm_connection") {
+        if cfg["type"].as_str() == Some("gemini") {
+            if let Some(k) = cfg["api_key"].as_str() {
+                if !k.trim().is_empty() {
+                    return k.trim().to_string();
+                }
+            }
+        }
+    }
+    if let Some(v) = db.get_setting("gemini_api_key").and_then(|v| v.as_str().map(str::to_string)) {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    std::env::var("GEMINI_API_KEY").unwrap_or_default().trim().to_string()
+}
+
+pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
+
+fn usage_log_path() -> std::path::PathBuf {
+    std::env::var("AGY_USAGE_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/log/mcp-agents/usage.jsonl"))
+}
+
+fn now_ts() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[derive(Clone)]
+pub struct PendingApproval {
+    pub id: String,
+    pub conversation_id: String,
+    pub tool_name: String,
+    pub args: Value,
+    pub diff: String,
+    pub created_at: f64,
+    tx: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+}
+
+impl PendingApproval {
+    pub fn resolve(&self, approved: bool) -> bool {
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(approved);
+            return true;
+        }
+        false
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "approval_id": self.id,
+            "conversation_id": self.conversation_id,
+            "name": self.tool_name,
+            "tool_name": self.tool_name,
+            "args": self.args,
+            "diff": self.diff,
+            "created_at": self.created_at,
+        })
+    }
+}
+
+pub struct LiveTurn {
+    pub turn_id: String,
+    pub conversation_id: String,
+    pub gen: u64,
+    pub prompt: String,
+    pub force_compact: bool,
+    pub model_label: String,
+    pub provider_label: String,
+    pub assistant_msg_id: String,
+    pub content: String,
+    pub thinking: String,
+    pub tools: Vec<Value>,
+    pub steps: Vec<Value>,
+    pub edited_file_order: Vec<String>,
+    pub file_snapshots: HashMap<String, Option<String>>,
+    pub file_changes: Vec<Value>,
+    pub history: Vec<(String, Value)>,
+    pub tx: broadcast::Sender<(String, Value)>,
+    pub done: bool,
+    pub cancelled: bool,
+    pub interrupt_for_queue: bool,
+    pub interrupted_for_queue: bool,
+    pub running_tools: usize,
+    pub status_phase: Option<Value>,
+    pub cancel_notify: Arc<Notify>,
+}
+
+impl LiveTurn {
+    fn new(cid: &str, gen: u64, prompt: &str, force_compact: bool) -> Self {
+        let (tx, _) = broadcast::channel(512);
+        Self {
+            turn_id: Uuid::new_v4().simple().to_string()[..12].to_string(),
+            conversation_id: cid.to_string(),
+            gen,
+            prompt: prompt.to_string(),
+            force_compact,
+            model_label: String::new(),
+            provider_label: String::new(),
+            assistant_msg_id: String::new(),
+            content: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            steps: Vec::new(),
+            edited_file_order: Vec::new(),
+            file_snapshots: HashMap::new(),
+            file_changes: Vec::new(),
+            history: Vec::new(),
+            tx,
+            done: false,
+            cancelled: false,
+            interrupt_for_queue: false,
+            interrupted_for_queue: false,
+            running_tools: 0,
+            status_phase: None,
+            cancel_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn emit(&mut self, event: &str, mut data: Value) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.entry("gen").or_insert_with(|| json!(self.gen));
+        }
+        self.history.push((event.to_string(), data.clone()));
+        if self.history.len() > 250 {
+            self.history.drain(..self.history.len() - 250);
+        }
+        let _ = self.tx.send((event.to_string(), data));
+    }
+
+    pub fn snapshot(&self, pending: Vec<Value>) -> Value {
+        json!({
+            "turn_id": self.turn_id,
+            "gen": self.gen,
+            "assistant_msg_id": self.assistant_msg_id,
+            "model": self.model_label,
+            "provider": self.provider_label,
+            "content": self.content,
+            "thinking": self.thinking,
+            "tools": self.tools,
+            "steps": self.steps,
+            "file_changes": self.file_changes,
+            "done": self.done,
+            "running_tools": self.running_tools,
+            "status_phase": self.status_phase,
+            "pending_approvals": pending,
+        })
+    }
+}
+
+pub struct AgentManager {
+    pub db: Arc<Database>,
+    pub http: reqwest::Client,
+    pub shell_pool: ShellPool,
+    turns: Mutex<HashMap<String, Arc<Mutex<LiveTurn>>>>,
+    turn_gens: Mutex<HashMap<String, u64>>,
+    queues: Mutex<HashMap<String, VecDeque<(String, bool)>>>,
+    approvals: Mutex<HashMap<String, PendingApproval>>,
+    subagent_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    subagent_cancels: Mutex<HashMap<String, Arc<Notify>>>,
+    single_slot_subagent_lock: Arc<tokio::sync::Mutex<()>>,
+    held_subagent_locks: Mutex<HashSet<String>>,
+    workflows_running: Mutex<HashSet<String>>,
+    workflows_cancelled: Mutex<HashSet<String>>,
+    term_lru: Mutex<HashMap<String, String>>,
+    summary_inflight: Mutex<HashSet<String>>,
+    last_activity_ts: Mutex<f64>,
+    active_turns: Mutex<usize>,
+}
+
+impl AgentManager {
+    pub fn new(db: Arc<Database>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            db,
+            http,
+            shell_pool: ShellPool::new(),
+            turns: Mutex::new(HashMap::new()),
+            turn_gens: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(HashMap::new()),
+            subagent_tasks: Mutex::new(HashMap::new()),
+            subagent_cancels: Mutex::new(HashMap::new()),
+            single_slot_subagent_lock: Arc::new(tokio::sync::Mutex::new(())),
+            held_subagent_locks: Mutex::new(HashSet::new()),
+            workflows_running: Mutex::new(HashSet::new()),
+            workflows_cancelled: Mutex::new(HashSet::new()),
+            term_lru: Mutex::new(HashMap::new()),
+            summary_inflight: Mutex::new(HashSet::new()),
+            last_activity_ts: Mutex::new(now_ts()),
+            active_turns: Mutex::new(0),
+        }
+    }
+
+    pub fn touch_activity(&self) {
+        *self.last_activity_ts.lock().unwrap() = now_ts();
+    }
+
+    pub fn last_activity_ts(&self) -> f64 {
+        *self.last_activity_ts.lock().unwrap()
+    }
+
+    pub fn active_turns_count(&self) -> usize {
+        *self.active_turns.lock().unwrap()
+    }
+
+    pub fn held_subagent_locks_count(&self) -> usize {
+        self.held_subagent_locks.lock().unwrap().len()
+    }
+
+    pub fn is_running(&self, cid: &str) -> bool {
+        if let Some(t) = self.turns.lock().unwrap().get(cid).cloned() {
+            return !t.lock().unwrap().done;
+        }
+        false
+    }
+
+    pub fn get_live_turn(&self, cid: &str) -> Option<Arc<Mutex<LiveTurn>>> {
+        self.turns.lock().unwrap().get(cid).cloned()
+    }
+
+    pub fn get_queue(&self, cid: &str) -> Vec<String> {
+        self.queues
+            .lock()
+            .unwrap()
+            .get(cid)
+            .map(|q| q.iter().map(|(p, _)| p.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_queue(&self, cid: &str) {
+        self.queues.lock().unwrap().remove(cid);
+        if let Some(t) = self.turns.lock().unwrap().get(cid).cloned() {
+            let mut g = t.lock().unwrap();
+            if !g.done {
+                g.interrupt_for_queue = false;
+                g.emit("queue_update", json!({"queue": []}));
+            }
+        }
+    }
+
+    pub fn list_pending_approvals(&self, cid: &str) -> Vec<Value> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| a.conversation_id == cid)
+            .map(|a| a.to_public_json())
+            .collect()
+    }
+
+    pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {
+        let item = self.approvals.lock().unwrap().remove(approval_id);
+        let Some(ap) = item else {
+            return false;
+        };
+        let ok = ap.resolve(approved);
+        if let Some(t) = self.turns.lock().unwrap().get(&ap.conversation_id).cloned() {
+            t.lock().unwrap().emit(
+                "approval_resolved",
+                json!({"approval_id": approval_id, "approved": approved}),
+            );
+        }
+        ok
+    }
+
+    pub fn mark_workflow_running(&self, wf_id: &str) -> bool {
+        let mut g = self.workflows_running.lock().unwrap();
+        if g.contains(wf_id) {
+            return false;
+        }
+        self.workflows_cancelled.lock().unwrap().remove(wf_id);
+        g.insert(wf_id.to_string());
+        true
+    }
+
+    pub fn unmark_workflow_running(&self, wf_id: &str) {
+        self.workflows_running.lock().unwrap().remove(wf_id);
+    }
+
+    pub fn is_workflow_running(&self, wf_id: &str) -> bool {
+        self.workflows_running.lock().unwrap().contains(wf_id)
+    }
+
+    pub fn is_workflow_cancelled(&self, wf_id: &str) -> bool {
+        self.workflows_cancelled.lock().unwrap().contains(wf_id)
+    }
+
+    pub fn emit_workflow_event(&self, parent_cid: &str, payload: Value) {
+        if parent_cid.is_empty() {
+            return;
+        }
+        if let Some(t) = self.turns.lock().unwrap().get(parent_cid).cloned() {
+            let mut g = t.lock().unwrap();
+            if !g.done {
+                g.emit("workflow_update", payload);
+            }
+        }
+    }
+
+    pub fn subagents_enabled(&self) -> bool {
+        self.db
+            .get_setting("subagents_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn native_subagents_enabled(&self) -> bool {
+        if self.subagents_max_parallel() == 0 {
+            return false;
+        }
+        self.db
+            .get_setting("native_subagents_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn orchestrator_only_enabled(&self) -> bool {
+        self.db
+            .get_setting("subagents_orchestrator_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn subagents_max_parallel(&self) -> usize {
+        self.db
+            .get_setting("subagents_max_parallel")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2)
+            .clamp(0, 8) as usize
+    }
+
+    pub fn start_or_queue(
+        self: &Arc<Self>,
+        cid: &str,
+        raw_prompt: &str,
+    ) -> (bool, Option<JoinHandle<()>>) {
+        self.touch_activity();
+        let force_compact = raw_prompt.starts_with(COMPACT_MARKER);
+        let prompt = if force_compact {
+            raw_prompt[COMPACT_MARKER.len()..].trim_start().to_string()
+        } else {
+            raw_prompt.to_string()
+        };
+
+        if let Some(existing) = self.turns.lock().unwrap().get(cid).cloned() {
+            let mut g = existing.lock().unwrap();
+            if !g.done {
+                let mut qs = self.queues.lock().unwrap();
+                let q = qs.entry(cid.to_string()).or_default();
+                q.push_back((prompt.clone(), force_compact));
+                let queue_view: Vec<String> = q.iter().map(|(p, _)| p.clone()).collect();
+                drop(qs);
+                g.interrupt_for_queue = true;
+                g.emit("queue_update", json!({"queue": queue_view}));
+                if g.running_tools == 0 {
+                    g.interrupted_for_queue = true;
+                    g.cancel_notify.notify_waiters();
+                }
+                return (true, None);
+            }
+        }
+
+        let gen = {
+            let mut gens = self.turn_gens.lock().unwrap();
+            let next = gens.get(cid).copied().unwrap_or(0) + 1;
+            gens.insert(cid.to_string(), next);
+            next
+        };
+
+        let turn = Arc::new(Mutex::new(LiveTurn::new(cid, gen, &prompt, force_compact)));
+        self.turns.lock().unwrap().insert(cid.to_string(), turn.clone());
+
+        let this = self.clone();
+        let cid_s = cid.to_string();
+        let handle = tokio::spawn(async move {
+            this.drive_conversation_turns(cid_s, turn).await;
+        });
+        (false, Some(handle))
+    }
+
+    pub fn cancel_turn(&self, cid: &str) -> bool {
+        self.queues.lock().unwrap().remove(cid);
+        let mut canceled_any = false;
+        if let Some(t) = self.turns.lock().unwrap().get(cid).cloned() {
+            let mut g = t.lock().unwrap();
+            if !g.done {
+                g.cancelled = true;
+                g.cancel_notify.notify_waiters();
+                canceled_any = true;
+            }
+        }
+        // Reject pending approvals for this conversation
+        let ids: Vec<String> = self
+            .approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, a)| a.conversation_id == cid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for aid in ids {
+            self.resolve_approval(&aid, false);
+        }
+        canceled_any
+    }
+
+    pub fn reset_conversation(&self, cid: &str) {
+        self.cancel_turn(cid);
+        if let Some(tid) = self.term_lru.lock().unwrap().remove(cid) {
+            self.shell_pool.kill_term(&tid);
+        }
+    }
+
+    async fn drive_conversation_turns(
+        self: Arc<Self>,
+        cid: String,
+        mut current_turn: Arc<Mutex<LiveTurn>>,
+    ) {
+        loop {
+            {
+                let mut cnt = self.active_turns.lock().unwrap();
+                *cnt += 1;
+            }
+            let (prompt, force_compact, gen) = {
+                let g = current_turn.lock().unwrap();
+                (g.prompt.clone(), g.force_compact, g.gen)
+            };
+
+            self.execute_single_turn(&cid, &current_turn, &prompt, force_compact, None, false, "", "")
+                .await;
+
+            {
+                let mut cnt = self.active_turns.lock().unwrap();
+                *cnt = cnt.saturating_sub(1);
+            }
+            self.touch_activity();
+
+            // Check if next queued prompt waits
+            let next_item = {
+                let mut qs = self.queues.lock().unwrap();
+                let item = qs.get_mut(&cid).and_then(|q| q.pop_front());
+                if qs.get(&cid).map(|q| q.is_empty()).unwrap_or(false) {
+                    qs.remove(&cid);
+                }
+                item
+            };
+
+            let Some((next_prompt, next_compact)) = next_item else {
+                break;
+            };
+            if current_turn.lock().unwrap().cancelled {
+                break;
+            }
+            let next_gen = {
+                let mut gens = self.turn_gens.lock().unwrap();
+                let n = gens.get(&cid).copied().unwrap_or(gen) + 1;
+                gens.insert(cid.clone(), n);
+                n
+            };
+            let new_turn = Arc::new(Mutex::new(LiveTurn::new(
+                &cid,
+                next_gen,
+                &next_prompt,
+                next_compact,
+            )));
+            self.turns.lock().unwrap().insert(cid.clone(), new_turn.clone());
+            current_turn = new_turn;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_turn(
+        self: &Arc<Self>,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        prompt: &str,
+        force_compact: bool,
+        model_override: Option<&str>,
+        read_only: bool,
+        subagent_role: &str,
+        subagent_run_id: &str,
+    ) {
+        let Some(conv) = self.db.get_conversation(cid) else {
+            let mut g = turn.lock().unwrap();
+            g.emit("error", json!({"message": "Conversation not found"}));
+            g.done = true;
+            g.emit("turn_end", json!({"status": "error"}));
+            return;
+        };
+
+        let workspace = conv["workspace"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(get_default_workspace);
+        let mut approval_mode = if read_only {
+            "yolo".to_string()
+        } else if conv["allow_all_tools"].as_bool().unwrap_or(false) {
+            "yolo".to_string()
+        } else {
+            "standard".to_string()
+        };
+        let _ = &mut approval_mode;
+        let selected_model = model_override
+            .filter(|s| !s.is_empty())
+            .or_else(|| conv["model"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("");
+        let mut cfg = load_config_cached(&self.db);
+        if !selected_model.is_empty() {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("model".to_string(), json!(selected_model));
+            }
+        }
+        let mut upstream = get_provider_upstream(&cfg);
+
+        let conn_type = upstream["type"].as_str().unwrap_or("openai").to_string();
+        let active_model = upstream["model"].as_str().unwrap_or("default").to_string();
+        let display_model = clean_model_display_name(&active_model);
+        let provider_label = upstream["label"]
+            .as_str()
+            .unwrap_or("Local")
+            .to_string();
+
+        // Persist user message
+        let mut user_msg_id = String::new();
+        if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
+            if let Ok(um) = self.db.add_message(
+                cid,
+                "user",
+                prompt,
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            ) {
+                user_msg_id = um["id"].as_str().unwrap_or("").to_string();
+            }
+            // Auto-title generic conversations immediately on first prompt
+            let cur_title = conv["title"].as_str().unwrap_or("").trim();
+            if cur_title.is_empty() || cur_title == "New Chat" || cur_title.starts_with("Chat ") {
+                let first_line = prompt.lines().next().unwrap_or(prompt).trim();
+                let auto_title = clean_push_text(first_line, 56);
+                if !auto_title.is_empty() {
+                    let mut upd = serde_json::Map::new();
+                    upd.insert("title".to_string(), json!(auto_title));
+                    let _ = self.db.update_conversation_fields(cid, &upd);
+                    let mut g = turn.lock().unwrap();
+                    g.emit("title", json!({"title": auto_title}));
+                }
+            }
+        }
+        let assistant_msg_id = self
+            .db
+            .add_message(
+                cid,
+                "assistant",
+                "",
+                "",
+                &json!([]),
+                &json!({"model": display_model, "provider": provider_label}),
+                &json!([]),
+                "streaming",
+            )
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            .unwrap_or_default();
+
+        {
+            let mut g = turn.lock().unwrap();
+            g.assistant_msg_id = assistant_msg_id.clone();
+            g.model_label = display_model.clone();
+            g.provider_label = provider_label.clone();
+            g.emit(
+                "start",
+                json!({
+                    "conversation_id": cid,
+                    "user_message_id": user_msg_id,
+                    "assistant_message_id": assistant_msg_id,
+                    "model": display_model,
+                    "provider": provider_label,
+                    "prompt": prompt,
+                }),
+            );
+        }
+
+        // If connection type is Strata, ensure target model is loaded (handles WoL + swap + warmup)
+        if conn_type == "strata" {
+            let mut load_cfg = cfg.clone();
+            if !selected_model.is_empty() && load_cfg.get("strata").and_then(|v| v.as_object()).is_some() {
+                load_cfg["strata"]["model"] = json!(selected_model);
+            }
+            {
+                let mut g = turn.lock().unwrap();
+                let phase = json!({"stage": "loading", "detail": format!("Loading {display_model} on Strata…")});
+                g.status_phase = Some(phase.clone());
+                g.emit("status", phase);
+            }
+            if let Err(e) = ensure_loaded(&self.http, &load_cfg).await {
+                let mut g = turn.lock().unwrap();
+                g.emit("status", json!({"stage": "warn", "detail": format!("Strata notice: {e}")}));
+            } else {
+                upstream = get_provider_upstream(&load_cfg);
+            }
+        }
+
+        // Handle manual /compact compaction snapshot before turn if requested
+        if force_compact {
+            {
+                let mut g = turn.lock().unwrap();
+                g.emit("compaction", json!({"active": true, "mode": "manual", "detail": "Compacting conversation state…"}));
+            }
+            self.perform_compaction(cid, &upstream).await;
+            {
+                let mut g = turn.lock().unwrap();
+                g.emit("compaction", json!({"active": false, "mode": "manual"}));
+            }
+        }
+
+        // Build system prompt & prior conversation history
+        let system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
+        let history_ctx = build_resume_history(&self.db, cid, &HashSet::from([assistant_msg_id.clone()]), 64_000, false);
+
+        let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mcp_tools = discover_enabled_mcp_tools(
+            &self.http,
+            &self.db,
+            &selected_mcp_ids,
+        )
+        .await;
+        let mcp_map: HashMap<String, McpToolSpec> = mcp_tools
+            .iter()
+            .map(|t| (t.exposed_name.clone(), t.clone()))
+            .collect();
+
+        let allow_subagents =
+            subagent_run_id.is_empty() && self.subagents_enabled() && self.native_subagents_enabled();
+        let tool_schemas = builtin_tool_schemas(read_only, allow_subagents, &mcp_tools);
+
+        // Construct OpenAI message array
+        let mut messages = vec![json!({"role": "system", "content": system_prompt})];
+        if !history_ctx.0.is_empty() {
+            messages.push(json!({"role": "user", "content": history_ctx.0}));
+            messages.push(json!({"role": "assistant", "content": "Understood. I have reviewed the prior conversation context and will continue from here."}));
+        }
+        messages.push(json!({"role": "user", "content": prompt}));
+
+        let is_gemini = upstream["type"].as_str() == Some("gemini");
+        let base_url = upstream["base_url"]
+            .as_str()
+            .unwrap_or("http://127.0.0.1:8080/v1")
+            .trim_end_matches('/')
+            .to_string();
+        let api_key = upstream["api_key"].as_str().unwrap_or("none").to_string();
+        let model_id = upstream["model"].as_str().unwrap_or("default").to_string();
+        let allow_outside_reads = conv["allow_outside_reads"].as_bool().unwrap_or(false);
+
+        let mut total_prompt_tokens = 0i64;
+        let mut total_completion_tokens = 0i64;
+        let mut final_status = "done".to_string();
+        let mut loop_error = String::new();
+        let mut leaked_retries = 0u8;
+
+        for _step_iter in 0..48 {
+            {
+                let g = turn.lock().unwrap();
+                if g.cancelled || g.interrupted_for_queue {
+                    final_status = if g.cancelled { "cancelled".to_string() } else { "done".to_string() };
+                    break;
+                }
+            }
+
+            let step_out = if is_gemini {
+                self.stream_gemini_step(&model_id, &api_key, &messages, &tool_schemas, turn)
+                    .await
+            } else {
+                self.stream_openai_step(&base_url, &api_key, &model_id, &messages, &tool_schemas, turn)
+                    .await
+            };
+
+            let step = match step_out {
+                Ok(s) => s,
+                Err(e) => {
+                    final_status = "error".to_string();
+                    loop_error = e;
+                    break;
+                }
+            };
+
+            total_prompt_tokens += step.prompt_tokens;
+            total_completion_tokens += step.completion_tokens;
+            if step.prompt_tokens > 0 || step.completion_tokens > 0 {
+                let mut cu = serde_json::Map::new();
+                cu.insert("context_used".to_string(), json!(step.prompt_tokens + step.completion_tokens));
+                let _ = self.db.update_conversation_fields(cid, &cu);
+                let mut g = turn.lock().unwrap();
+                g.emit(
+                    "usage",
+                    json!({
+                        "prompt_tokens": step.prompt_tokens,
+                        "completion_tokens": step.completion_tokens,
+                        "total_tokens": step.prompt_tokens + step.completion_tokens,
+                    }),
+                );
+            }
+
+            // Detect raw leaked <tool_call> XML when model forgot structured tool calling
+            if step.tool_calls.is_empty() {
+                if let Some(leaked) = detect_leaked_tool_call(&step.text) {
+                    if leaked_retries < 2 {
+                        leaked_retries += 1;
+                        messages.push(json!({"role": "assistant", "content": step.text}));
+                        messages.push(json!({
+                            "role": "user",
+                            "content": format!("System notice: You emitted raw `<tool_call>` XML for `{leaked}` instead of invoking the native tool function. Call the tool natively using structured function calling.")
+                        }));
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            // Append assistant message with tool_calls
+            messages.push(json!({
+                "role": "assistant",
+                "content": if step.text.is_empty() { Value::Null } else { json!(step.text) },
+                "tool_calls": step.tool_calls,
+            }));
+
+            for tc in &step.tool_calls {
+                let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+                let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
+                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+
+                let tool_entry_idx = {
+                    let mut g = turn.lock().unwrap();
+                    g.running_tools += 1;
+                    g.tools.push(json!({
+                        "id": tc_id,
+                        "name": fn_name,
+                        "args": args_val,
+                        "status": "running",
+                        "result": "",
+                        "error": "",
+                    }));
+                    let idx = g.tools.len() - 1;
+                    let ev_entry = g.tools[idx].clone();
+                    g.emit("tool_call", ev_entry);
+                    idx
+                };
+
+                // Approval check when standard mode
+                let approved = if needs_approval(&approval_mode, &fn_name) {
+                    let diff = compute_approval_diff(&fn_name, &args_val, &workspace);
+                    self.request_approval(cid, turn, &fn_name, &args_val, &diff).await
+                } else {
+                    true
+                };
+
+                let mut tool_err = String::new();
+                let tool_result = if !approved {
+                    tool_err = "Tool execution denied by user.".to_string();
+                    "Denied by user.".to_string()
+                } else {
+                    // Snapshot pre-edit state on first modify of path
+                    if is_file_modify_tool(&fn_name) {
+                        if let Some(target_path) = extract_file_path_from_args(&args_val, &workspace) {
+                            let key = target_path.display().to_string();
+                            let mut g = turn.lock().unwrap();
+                            if !g.file_snapshots.contains_key(&key) {
+                                let snap = read_text_snapshot(&target_path, 512_000);
+                                g.file_snapshots.insert(key.clone(), snap);
+                                g.edited_file_order.push(key);
+                            }
+                        }
+                    }
+
+                    if fn_name.eq_ignore_ascii_case("update_steps") {
+                        let norm = normalize_steps(&args_val["steps"], 1);
+                        let mut g = turn.lock().unwrap();
+                        g.steps = norm.clone();
+                        g.emit("steps", json!({"steps": norm}));
+                        "Steps updated.".to_string()
+                    } else if fn_name.eq_ignore_ascii_case("invoke_subagent") && allow_subagents {
+                        let sub_prompt = args_val["Prompt"]
+                            .as_str()
+                            .or_else(|| args_val["prompt"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let sub_role = args_val["Role"]
+                            .as_str()
+                            .or_else(|| args_val["role"].as_str())
+                            .unwrap_or("Researcher")
+                            .to_string();
+                        let sub_model = args_val["Model"].as_str().unwrap_or("").to_string();
+                        let sub_ws = args_val["Workspace"]
+                            .as_str()
+                            .unwrap_or(&workspace)
+                            .to_string();
+                        let sub_ro = args_val["ReadOnly"].as_bool().unwrap_or(false);
+                        match self.launch_subagent(
+                            cid,
+                            &sub_prompt,
+                            &sub_role,
+                            "",
+                            &sub_role,
+                            &sub_model,
+                            &sub_ws,
+                            sub_ro,
+                        ) {
+                            Ok(run) => {
+                                let rid = run["id"].as_str().unwrap_or("").to_string();
+                                loop {
+                                    if turn.lock().unwrap().cancelled {
+                                        self.cancel_subagent(&rid);
+                                        tool_err = "Cancelled".to_string();
+                                        break "Subagent cancelled.".to_string();
+                                    }
+                                    if let Some(cur) = self.db.subagent_run_get(&rid) {
+                                        match cur["status"].as_str().unwrap_or("") {
+                                            "done" => break cur["result"].as_str().unwrap_or("").to_string(),
+                                            "error" | "cancelled" => {
+                                                tool_err = cur["error"].as_str().unwrap_or("Subagent failed").to_string();
+                                                break tool_err.clone();
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                            Err(e) => {
+                                tool_err = e.clone();
+                                format!("Subagent error: {e}")
+                            }
+                        }
+                    } else if let Some(mcp_spec) = mcp_map.get(&fn_name) {
+                        call_mcp_tool(&self.http, mcp_spec, args_val.clone()).await
+                    } else {
+                        let def_tid = self.term_lru.lock().unwrap().get(cid).cloned();
+                        let ws_clone = workspace.clone();
+                        let pool = self.shell_pool.clone();
+                        let fn_clone = fn_name.clone();
+                        let args_clone = args_val.clone();
+                        let db_dir_clone = self.db.db_dir().to_path_buf();
+                        let (out, used_tid) = tokio::task::spawn_blocking(move || {
+                            execute_sync_fs_tool(
+                                &fn_clone,
+                                &args_clone,
+                                &ws_clone,
+                                allow_outside_reads,
+                                read_only,
+                                &pool,
+                                def_tid.as_deref(),
+                                Some(&db_dir_clone),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None));
+
+                        if let Some(tid) = used_tid {
+                            self.term_lru.lock().unwrap().insert(cid.to_string(), tid);
+                        }
+                        if out.starts_with("Error:") {
+                            tool_err = out.clone();
+                        }
+                        out
+                    }
+                };
+
+                {
+                    let mut g = turn.lock().unwrap();
+                    g.running_tools = g.running_tools.saturating_sub(1);
+                    let entry = json!({
+                        "id": tc_id,
+                        "name": fn_name,
+                        "args": args_val,
+                        "status": if tool_err.is_empty() { "done" } else { "error" },
+                        "result": truncate_chars(&tool_result, 30_000),
+                        "error": truncate_chars(&tool_err, 4_000),
+                    });
+                    if tool_entry_idx < g.tools.len() {
+                        g.tools[tool_entry_idx] = entry.clone();
+                    }
+                    g.emit("tool_result", entry);
+
+                    if is_file_modify_tool(&fn_name) && !g.edited_file_order.is_empty() {
+                        let mut fc = Vec::new();
+                        for p_str in g.edited_file_order.clone() {
+                            let before = g.file_snapshots.get(&p_str).cloned().flatten();
+                            let after = read_text_snapshot(Path::new(&p_str), 512_000);
+                            if let Some(d) = build_file_diff_entry(
+                                Path::new(&p_str),
+                                &workspace,
+                                before.as_deref(),
+                                after.as_deref(),
+                            ) {
+                                fc.push(d);
+                            }
+                        }
+                        g.file_changes = fc.clone();
+                        let ta: i64 = fc.iter().filter_map(|f| f["added"].as_i64()).sum();
+                        let tr: i64 = fc.iter().filter_map(|f| f["removed"].as_i64()).sum();
+                        g.emit("file_changes", json!({"files": fc, "total_added": ta, "total_removed": tr, "prompt": truncate_chars(prompt, 140)}));
+                    }
+
+                    if g.interrupt_for_queue && !g.interrupted_for_queue {
+                        g.interrupted_for_queue = true;
+                        g.cancel_notify.notify_waiters();
+                    }
+                }
+
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": truncate_chars(&tool_result, 30_000),
+                }));
+            }
+        }
+
+        // Persist finalized assistant message & segments
+        let (final_content, final_thinking, final_tools, final_steps, final_changes) = {
+            let mut g = turn.lock().unwrap();
+            let fin_steps = finalize_steps(&g.steps, &final_status);
+            if !fin_steps.is_empty() {
+                g.steps = fin_steps.clone();
+                g.emit("steps", json!({"steps": fin_steps}));
+            }
+            if !loop_error.is_empty() && g.content.is_empty() {
+                g.content = format!("Error: {loop_error}");
+            }
+            let fc_seg = if !g.file_changes.is_empty() {
+                Some(json!({
+                    "type": "file_changes",
+                    "files": g.file_changes,
+                    "total_added": g.file_changes.iter().filter_map(|f| f["added"].as_i64()).sum::<i64>(),
+                    "total_removed": g.file_changes.iter().filter_map(|f| f["removed"].as_i64()).sum::<i64>(),
+                    "prompt": truncate_chars(prompt, 140),
+                }))
+            } else {
+                None
+            };
+            let mut segments = Vec::new();
+            if !g.thinking.is_empty() {
+                segments.push(json!({"type": "thinking", "text": g.thinking}));
+            }
+            if !g.tools.is_empty() {
+                segments.push(json!({"type": "tools", "items": g.tools}));
+            }
+            if !fin_steps.is_empty() {
+                segments.push(json!({"type": "steps", "steps": fin_steps}));
+            }
+            if let Some(fc) = fc_seg {
+                segments.push(fc);
+            }
+            if !g.content.is_empty() {
+                segments.push(json!({"type": "text", "text": g.content}));
+            }
+            (
+                g.content.clone(),
+                g.thinking.clone(),
+                g.tools.clone(),
+                segments,
+                g.file_changes.clone(),
+            )
+        };
+
+        let _ = self.db.update_message(
+            &assistant_msg_id,
+            Some(&final_content),
+            Some(&final_thinking),
+            Some(&json!(final_tools)),
+            Some(&json!({
+                "prompt_tokens": total_prompt_tokens,
+                "completion_tokens": total_completion_tokens,
+                "total_tokens": total_prompt_tokens + total_completion_tokens,
+            })),
+            Some(&json!(final_steps)),
+            Some(&final_status),
+        );
+
+        let _ = final_changes;
+
+        {
+            let mut g = turn.lock().unwrap();
+            g.done = true;
+            let stop_reason = if g.interrupted_for_queue { "steered" } else { "end_turn" };
+            match final_status.as_str() {
+                "error" => g.emit(
+                    "error",
+                    json!({
+                        "status": "error",
+                        "message": if loop_error.is_empty() { "Unknown error" } else { &loop_error },
+                        "assistant_msg_id": assistant_msg_id,
+                    }),
+                ),
+                "cancelled" => g.emit(
+                    "cancelled",
+                    json!({
+                        "status": "cancelled",
+                        "assistant_msg_id": assistant_msg_id,
+                    }),
+                ),
+                _ => g.emit(
+                    "done",
+                    json!({
+                        "status": "done",
+                        "assistant_msg_id": assistant_msg_id,
+                        "stop_reason": stop_reason,
+                    }),
+                ),
+            }
+        }
+
+        // Background post-turn tasks: sidebar summary + web push notification
+        if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty() {
+            self.schedule_conversation_summary(cid);
+            self.send_turn_push(cid, &final_content, &upstream).await;
+        }
+    }
+
+    async fn stream_openai_step(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        messages: &[Value],
+        tools: &[Value],
+        turn: &Arc<Mutex<LiveTurn>>,
+    ) -> Result<StepOutcome, String> {
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
+
+        let mut req = self.http.post(&url).json(&body);
+        if !api_key.is_empty() && api_key != "none" {
+            req = req.bearer_auth(api_key);
+        }
+
+        let resp = req.send().await.map_err(|e| format!("LLM request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("LLM HTTP {status}: {}", truncate_chars(&err_txt, 500)));
+        }
+
+        let cancel_notify = turn.lock().unwrap().cancel_notify.clone();
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut text = String::new();
+        let mut prompt_tokens = 0i64;
+        let mut completion_tokens = 0i64;
+        let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
+
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens });
+                }
+                c = stream.next() => c,
+            };
+            let Some(item) = chunk else {
+                break;
+            };
+            let bytes = item.map_err(|e| format!("Stream read error: {e}"))?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if !line.starts_with("data:") {
+                    continue;
+                }
+                let payload = line[5..].trim();
+                if payload == "[DONE]" {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                    continue;
+                };
+                if let Some(usage) = v.get("usage") {
+                    prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
+                    completion_tokens = usage["completion_tokens"].as_i64().unwrap_or(completion_tokens);
+                }
+                let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+                    continue;
+                };
+                let delta = &choice["delta"];
+                if let Some(rc) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|x| x.as_str())
+                {
+                    if !rc.is_empty() {
+                        let mut g = turn.lock().unwrap();
+                        g.thinking.push_str(rc);
+                        g.emit("thought", json!({"delta": rc}));
+                    }
+                }
+                if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                    if !c.is_empty() {
+                        text.push_str(c);
+                        let mut g = turn.lock().unwrap();
+                        g.content.push_str(c);
+                        g.emit("text", json!({"delta": c}));
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let entry = tool_acc.entry(idx).or_insert_with(|| {
+                            (
+                                format!("call_{}", idx + 1),
+                                String::new(),
+                                String::new(),
+                            )
+                        });
+                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                            if !id.is_empty() {
+                                entry.0 = id.to_string();
+                            }
+                        }
+                        if let Some(n) = tc["function"]["name"].as_str() {
+                            entry.1.push_str(n);
+                        }
+                        if let Some(a) = tc["function"]["arguments"].as_str() {
+                            entry.2.push_str(a);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
+        indices.sort_unstable();
+        let tool_calls = indices
+            .into_iter()
+            .map(|idx| {
+                let (id, name, args) = tool_acc.remove(&idx).unwrap();
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": if args.is_empty() { "{}".to_string() } else { args }},
+                })
+            })
+            .collect();
+
+        Ok(StepOutcome {
+            text,
+            tool_calls,
+            prompt_tokens,
+            completion_tokens,
+        })
+    }
+
+    async fn stream_gemini_step(
+        &self,
+        model: &str,
+        api_key: &str,
+        messages: &[Value],
+        tools: &[Value],
+        turn: &Arc<Mutex<LiveTurn>>,
+    ) -> Result<StepOutcome, String> {
+        let mut system_parts = Vec::new();
+        let mut contents = Vec::new();
+        for m in messages {
+            let role = m["role"].as_str().unwrap_or("user");
+            if role == "system" {
+                if let Some(s) = m["content"].as_str() {
+                    system_parts.push(json!({"text": s}));
+                }
+                continue;
+            }
+            if role == "tool" {
+                let name = m["tool_call_id"].as_str().unwrap_or("tool");
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{"functionResponse": {"name": name, "response": {"output": m["content"]}}}]
+                }));
+                continue;
+            }
+            let gem_role = if role == "assistant" { "model" } else { "user" };
+            let mut parts = Vec::new();
+            if let Some(s) = m["content"].as_str() {
+                if !s.is_empty() {
+                    parts.push(json!({"text": s}));
+                }
+            }
+            if let Some(tcs) = m["tool_calls"].as_array() {
+                for tc in tcs {
+                    let fname = tc["function"]["name"].as_str().unwrap_or("tool");
+                    let fargs: Value = serde_json::from_str(
+                        tc["function"]["arguments"].as_str().unwrap_or("{}"),
+                    )
+                    .unwrap_or_else(|_| json!({}));
+                    parts.push(json!({"functionCall": {"name": fname, "args": fargs}}));
+                }
+            }
+            if !parts.is_empty() {
+                contents.push(json!({"role": gem_role, "parts": parts}));
+            }
+        }
+
+        let mut payload = json!({"contents": contents});
+        if !system_parts.is_empty() {
+            payload["systemInstruction"] = json!({"parts": system_parts});
+        }
+        if !tools.is_empty() {
+            let decls: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t["function"]["name"],
+                        "description": t["function"]["description"],
+                        "parameters": t["function"]["parameters"],
+                    })
+                })
+                .collect();
+            payload["tools"] = json!([{"functionDeclarations": decls}]);
+        }
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Gemini request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err = resp.text().await.unwrap_or_default();
+            return Err(format!("Gemini HTTP {st}: {}", truncate_chars(&err, 500)));
+        }
+
+        let cancel_notify = turn.lock().unwrap().cancel_notify.clone();
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut text = String::new();
+        let mut tool_calls = Vec::new();
+        let mut prompt_tokens = 0i64;
+        let mut completion_tokens = 0i64;
+
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    return Ok(StepOutcome { text, tool_calls: Vec::new(), prompt_tokens, completion_tokens });
+                }
+                c = stream.next() => c,
+            };
+            let Some(item) = chunk else {
+                break;
+            };
+            let bytes = item.map_err(|e| format!("Gemini stream error: {e}"))?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if !line.starts_with("data:") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line[5..].trim()) else {
+                    continue;
+                };
+                if let Some(um) = v.get("usageMetadata") {
+                    prompt_tokens = um["promptTokenCount"].as_i64().unwrap_or(prompt_tokens);
+                    completion_tokens = um["candidatesTokenCount"]
+                        .as_i64()
+                        .unwrap_or(completion_tokens);
+                }
+                if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+                    for p in parts {
+                        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                            if !t.is_empty() {
+                                text.push_str(t);
+                                let mut g = turn.lock().unwrap();
+                                g.content.push_str(t);
+                                g.emit("text", json!({"delta": t}));
+                            }
+                        }
+                        if let Some(fc) = p.get("functionCall") {
+                            let fname = fc["name"].as_str().unwrap_or("tool");
+                            let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            tool_calls.push(json!({
+                                "id": fname,
+                                "type": "function",
+                                "function": {"name": fname, "arguments": fargs.to_string()},
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(StepOutcome {
+            text,
+            tool_calls,
+            prompt_tokens,
+            completion_tokens,
+        })
+    }
+
+    async fn request_approval(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        tool_name: &str,
+        args: &Value,
+        diff: &str,
+    ) -> bool {
+        let aid = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let (tx, rx) = oneshot::channel();
+        let ap = PendingApproval {
+            id: aid.clone(),
+            conversation_id: cid.to_string(),
+            tool_name: tool_name.to_string(),
+            args: args.clone(),
+            diff: diff.to_string(),
+            created_at: now_ts(),
+            tx: Arc::new(Mutex::new(Some(tx))),
+        };
+        let pub_json = ap.to_public_json();
+        self.approvals.lock().unwrap().insert(aid.clone(), ap);
+        turn.lock().unwrap().emit("approval_required", pub_json);
+
+        let db_c = self.db.clone();
+        let client_c = self.http.clone();
+        let title = format!("Approval needed: {tool_name}");
+        let body = format!("Tap to review pending {tool_name} action");
+        let url = format!("/?cid={cid}");
+        let tag = format!("approval-{aid}");
+        tokio::spawn(async move {
+            let _ = send_push(&db_c, &client_c, &title, &body, &url, &tag, "").await;
+        });
+
+        let cancel_notify = turn.lock().unwrap().cancel_notify.clone();
+        let res = tokio::select! {
+            _ = cancel_notify.notified() => false,
+            _ = tokio::time::sleep(Duration::from_secs(300)) => false,
+            r = rx => r.unwrap_or(false),
+        };
+        self.approvals.lock().unwrap().remove(&aid);
+        res
+    }
+
+    fn build_system_prompt(
+        &self,
+        cid: &str,
+        conv: &Value,
+        workspace: &str,
+        read_only: bool,
+        subagent_role: &str,
+    ) -> String {
+        let mut sections = vec![format!(
+            "You are Antigravity, an autonomous coding and operations agent.\nActive workspace: {workspace}"
+        )];
+
+        if !subagent_role.is_empty() {
+            sections.push(format!("Your assigned subagent role: {subagent_role}"));
+        }
+        if read_only {
+            sections.push("READ-ONLY MODE: You must not modify files or execute destructive shell commands.".to_string());
+        }
+
+        let pid = conv["persona_id"].as_str().unwrap_or("");
+        if !pid.is_empty() {
+            if let Some(p) = self.db.get_persona(pid) {
+                let sp = p["system_prompt"].as_str().unwrap_or("").trim();
+                if !sp.is_empty() {
+                    sections.push(sp.to_string());
+                }
+            }
+        }
+
+        if let Some(note) = self.db.agent_note_get(cid) {
+            let txt = note["note"].as_str().unwrap_or("").trim();
+            if !txt.is_empty() {
+                sections.push(format!("<resume_note>\n{txt}\n</resume_note>"));
+            }
+        }
+
+        let skills_block = build_skills_prompt_block(&self.db, 16_000);
+        if !skills_block.is_empty() {
+            sections.push(skills_block);
+        }
+
+        let r_level = conv["reasoning_level"]
+            .as_str()
+            .unwrap_or("medium")
+            .to_ascii_lowercase();
+        match r_level.as_str() {
+            "off" | "none" => sections.push("<reasoning_effort>off: Respond directly and concisely with minimal internal deliberation.</reasoning_effort>".to_string()),
+            "low" | "minimal" => sections.push("<reasoning_effort>low: Be direct, concise, and fast; minimize intermediate reasoning.</reasoning_effort>".to_string()),
+            "high" | "xhigh" | "max" => sections.push(format!("<reasoning_effort>{r_level}: Think deeply and verify edge cases carefully.</reasoning_effort>")),
+            _ => {}
+        }
+
+        sections.push(
+            "<epistemic_hygiene>\n\
+             Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
+             </epistemic_hygiene>\n\n\
+             <plan_guidance>\n\
+             For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
+             </plan_guidance>"
+                .to_string(),
+        );
+
+        let _ = self;
+        let _ = conv;
+        sections.join("\n\n")
+    }
+
+    async fn perform_compaction(&self, cid: &str, upstream: &Value) {
+        let msgs = self.db.get_messages(cid);
+        let Some(last_id) = msgs.last().and_then(|m| m["id"].as_str()).map(str::to_string) else {
+            return;
+        };
+        let (digest, _, _) = build_resume_history(&self.db, cid, &HashSet::new(), 12_000, true);
+        if digest.is_empty() {
+            return;
+        }
+        let prompt = format!(
+            "Produce a dense technical handoff snapshot (decisions, modified files, open bugs, verified outputs) for continuing this conversation:\n\n{digest}"
+        );
+        let summary = self
+            .one_shot_completion(upstream, &prompt, 900)
+            .await
+            .unwrap_or_else(|| truncate_chars(&digest, 4000));
+        self.db.set_setting(
+            &format!("compaction_anchor:{cid}"),
+            &json!({"after_msg_id": last_id, "summary": summary, "ts": now_ts()}),
+        );
+    }
+
+    pub async fn one_shot_completion(
+        &self,
+        upstream: &Value,
+        prompt: &str,
+        max_tokens: i64,
+    ) -> Option<String> {
+        let base_url = upstream["base_url"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if base_url.is_empty() {
+            return None;
+        }
+        let api_key = upstream["api_key"].as_str().unwrap_or("");
+        let model = upstream["model"].as_str().unwrap_or("default");
+        if upstream["type"].as_str() == Some("gemini") {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            );
+            let resp = self
+                .http
+                .post(&url)
+                .json(&json!({"contents": [{"parts": [{"text": prompt}]}]}))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .ok()?;
+            let v: Value = resp.json().await.ok()?;
+            return v["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .map(|s| s.trim().to_string());
+        }
+        let url = format!("{base_url}/chat/completions");
+        let mut req = self.http.post(&url).json(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+            "stream": false,
+        }));
+        if !api_key.is_empty() && api_key != "none" {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = req.timeout(Duration::from_secs(20)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+    }
+
+    pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
+        {
+            let mut inflight = self.summary_inflight.lock().unwrap();
+            if !inflight.insert(cid.to_string()) {
+                return;
+            }
+        }
+        let this = self.clone();
+        let cid_s = cid.to_string();
+        tokio::spawn(async move {
+            let _ = this.refresh_conversation_summary(&cid_s, false).await;
+            this.summary_inflight.lock().unwrap().remove(&cid_s);
+        });
+    }
+
+    pub async fn refresh_conversation_summary(&self, cid: &str, force: bool) -> Value {
+        let Some(conv) = self.db.get_conversation(cid) else {
+            return json!({"ok": false, "error": "Conversation not found"});
+        };
+        let msgs = self.db.get_messages(cid);
+        if msgs.is_empty() {
+            return json!({"ok": true, "summary": "", "conversation": conv});
+        }
+        let transcript = conversation_summary_transcript(&msgs, 8, 700);
+        let mut cfg = load_config_cached(&self.db);
+        if let Some(m) = conv["model"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("model".to_string(), json!(m));
+            }
+        }
+        let upstream = get_provider_upstream(&cfg);
+        let existing_title = conv["title"].as_str().unwrap_or("");
+        let is_generic = existing_title.is_empty()
+            || existing_title == "New Chat"
+            || existing_title.starts_with("Chat ");
+
+        let prompt = format!(
+            "Summarize this conversation for a sidebar label.\nReply with TWO lines:\nTITLE: <3-6 word concise title>\nSUMMARY: <one concise sentence <=18 words>\n\n{transcript}"
+        );
+        let raw = self.one_shot_completion(&upstream, &prompt, 120).await;
+        let (mut new_title, mut summary) = raw
+            .as_deref()
+            .map(parse_title_and_summary)
+            .unwrap_or_default();
+
+        if summary.is_empty() {
+            summary = fallback_conversation_summary(&conv, &msgs);
+        }
+        if !is_generic && !force {
+            new_title.clear();
+        }
+        let mut updates = serde_json::Map::new();
+        if !new_title.is_empty() {
+            updates.insert("title".to_string(), json!(new_title));
+        }
+        updates.insert("summary".to_string(), json!(summary));
+        let updated = self.db.update_conversation_fields(cid, &updates);
+        json!({"ok": true, "summary": summary, "conversation": updated})
+    }
+
+    async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value) {
+        let conv_title = self
+            .db
+            .get_conversation(cid)
+            .and_then(|c| c["title"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "Antigravity".to_string());
+        let fallback = fallback_push_summary(reply_text);
+        let prompt = format!(
+            "Summarize this AI assistant reply into one concise push notification sentence (<=120 chars, plain text):\n\n{}",
+            truncate_chars(reply_text, 1500)
+        );
+        let summary = self
+            .one_shot_completion(upstream, &prompt, 60)
+            .await
+            .map(|s| clean_push_text(&s, 140))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        let _ = send_push(
+            &self.db,
+            &self.http,
+            &format!("{conv_title} — done"),
+            &summary,
+            &format!("/?cid={cid}"),
+            &format!("turn-{cid}"),
+            "",
+        )
+        .await;
+    }
+
+    // --------------------------------------------------------- Subagents
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_subagent(
+        self: &Arc<Self>,
+        parent_cid: &str,
+        prompt: &str,
+        title: &str,
+        batch_id: &str,
+        role: &str,
+        model: &str,
+        workspace: &str,
+        read_only: bool,
+    ) -> Result<Value, String> {
+        if !self.subagents_enabled() {
+            return Err("Subagents are disabled in settings".to_string());
+        }
+        let parent = self
+            .db
+            .get_conversation(parent_cid)
+            .ok_or_else(|| "Parent conversation not found".to_string())?;
+        let ws = if !workspace.is_empty() {
+            workspace.to_string()
+        } else {
+            parent["workspace"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(get_default_workspace)
+        };
+        let eff_title = if !title.is_empty() {
+            title.to_string()
+        } else if !role.is_empty() {
+            role.to_string()
+        } else {
+            truncate_chars(prompt, 48)
+        };
+        let child_model = if !model.is_empty() {
+            model
+        } else {
+            parent["model"].as_str().unwrap_or("")
+        };
+        let child_conv = self
+            .db
+            .create_conversation(
+                &format!("[Subagent] {eff_title}"),
+                &ws,
+                parent["proxy_mode"].as_str().unwrap_or("auto"),
+                parent["backend"].as_str().unwrap_or("auto"),
+                child_model,
+                parent["persona_id"].as_str().unwrap_or(""),
+                true,
+                true,
+                true,
+                false,
+                &[],
+                "medium",
+            )
+            .map_err(|e| e.to_string())?;
+        let child_cid = child_conv["id"].as_str().unwrap_or("").to_string();
+        let run = self
+            .db
+            .subagent_run_create(
+                parent_cid,
+                &eff_title,
+                prompt,
+                &child_cid,
+                batch_id,
+                role,
+                model,
+                &ws,
+                "subagent",
+            )
+            .map_err(|e| e.to_string())?;
+        let rid = run["id"].as_str().unwrap_or("").to_string();
+
+        let notify = Arc::new(Notify::new());
+        self.subagent_cancels
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), notify.clone());
+
+        let this = self.clone();
+        let rid_c = rid.clone();
+        let parent_c = parent_cid.to_string();
+        let child_c = child_cid.clone();
+        let prompt_c = prompt.to_string();
+        let role_c = role.to_string();
+        let model_c = model.to_string();
+
+        let handle = tokio::spawn(async move {
+            this.run_subagent_task(
+                rid_c,
+                parent_c,
+                child_c,
+                prompt_c,
+                role_c,
+                model_c,
+                read_only,
+                notify,
+            )
+            .await;
+        });
+        self.subagent_tasks.lock().unwrap().insert(rid.clone(), handle);
+
+        Ok(self.db.subagent_run_get(&rid).unwrap_or_else(|| json!({"id": rid})))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_subagent_task(
+        self: Arc<Self>,
+        rid: String,
+        parent_cid: String,
+        child_cid: String,
+        prompt: String,
+        role: String,
+        model: String,
+        read_only: bool,
+        notify: Arc<Notify>,
+    ) {
+        let cfg = load_config_cached(&self.db);
+        let single_slot = get_full_status_cached(&self.http, &cfg)
+            .await
+            .get("concurrency_serving")
+            .and_then(|v| v.as_i64())
+            == Some(1);
+
+        let _slot_guard = if single_slot {
+            self.held_subagent_locks.lock().unwrap().insert(rid.clone());
+            Some(self.single_slot_subagent_lock.lock().await)
+        } else {
+            None
+        };
+
+        self.db
+            .subagent_run_update(&rid, Some("running"), None, None, Some("running"), None);
+
+        let gen = {
+            let mut gens = self.turn_gens.lock().unwrap();
+            let n = gens.get(&child_cid).copied().unwrap_or(0) + 1;
+            gens.insert(child_cid.clone(), n);
+            n
+        };
+        let turn = Arc::new(Mutex::new(LiveTurn::new(&child_cid, gen, &prompt, false)));
+        self.turns
+            .lock()
+            .unwrap()
+            .insert(child_cid.clone(), turn.clone());
+
+        let turn_cancel = turn.lock().unwrap().cancel_notify.clone();
+        let relay = tokio::spawn(async move {
+            notify.notified().await;
+            turn_cancel.notify_waiters();
+        });
+
+        Box::pin(self.execute_single_turn(
+            &child_cid,
+            &turn,
+            &prompt,
+            false,
+            if model.is_empty() { None } else { Some(model.as_str()) },
+            read_only,
+            &role,
+            &rid,
+        ))
+        .await;
+        relay.abort();
+
+        let cancelled = turn.lock().unwrap().cancelled;
+        let out_text = turn.lock().unwrap().content.clone();
+        let status = if cancelled {
+            "cancelled"
+        } else if out_text.starts_with("Error:") {
+            "error"
+        } else {
+            "done"
+        };
+        self.db.subagent_run_update(
+            &rid,
+            Some(status),
+            if status == "done" { Some(&out_text) } else { None },
+            if status == "error" { Some(&out_text) } else { None },
+            Some(status),
+            None,
+        );
+
+        self.held_subagent_locks.lock().unwrap().remove(&rid);
+        self.subagent_tasks.lock().unwrap().remove(&rid);
+        self.subagent_cancels.lock().unwrap().remove(&rid);
+
+        if let Some(parent_turn) = self.turns.lock().unwrap().get(&parent_cid).cloned() {
+            if let Some(run) = self.db.subagent_run_get(&rid) {
+                parent_turn
+                    .lock()
+                    .unwrap()
+                    .emit("subagent_update", json!({"run": run}));
+            }
+        }
+    }
+
+    pub async fn launch_subagent_batch(
+        self: &Arc<Self>,
+        parent_cid: &str,
+        items: &[Value],
+        max_parallel: usize,
+    ) -> Result<Value, String> {
+        if !self.subagents_enabled() {
+            return Err("Subagents are disabled in settings".to_string());
+        }
+        let batch_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let sem = Arc::new(Semaphore::new(max_parallel.max(1)));
+        let mut runs = Vec::new();
+        for item in items {
+            let prompt = item["prompt"].as_str().unwrap_or("").trim();
+            if prompt.is_empty() {
+                continue;
+            }
+            let _p = sem.acquire().await.ok();
+            let r = self.launch_subagent(
+                parent_cid,
+                prompt,
+                item["title"].as_str().unwrap_or(""),
+                &batch_id,
+                item["role"].as_str().unwrap_or(""),
+                item["model"].as_str().unwrap_or(""),
+                item["workspace"].as_str().unwrap_or(""),
+                item["read_only"].as_bool().unwrap_or(false),
+            )?;
+            runs.push(r);
+        }
+        Ok(json!({
+            "batch_id": batch_id,
+            "runs": runs,
+            "stats": self.db.subagent_batch_stats(&batch_id),
+        }))
+    }
+
+    pub fn cancel_subagent(&self, rid: &str) -> bool {
+        if let Some(n) = self.subagent_cancels.lock().unwrap().get(rid).cloned() {
+            n.notify_waiters();
+        }
+        if let Some(run) = self.db.subagent_run_get(rid) {
+            if let Some(cid) = run["child_conversation_id"].as_str() {
+                self.cancel_turn(cid);
+            }
+            self.db.subagent_run_update(
+                rid,
+                Some("cancelled"),
+                None,
+                Some("Cancelled by user"),
+                Some("cancelled"),
+                None,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub fn steer_subagent(self: &Arc<Self>, rid: &str, text: &str) -> Result<Value, String> {
+        let run = self
+            .db
+            .subagent_run_get(rid)
+            .ok_or_else(|| "Subagent run not found".to_string())?;
+        let cid = run["child_conversation_id"].as_str().unwrap_or("");
+        if cid.is_empty() {
+            return Err("Subagent has no conversation".to_string());
+        }
+        let (queued, _) = self.start_or_queue(cid, text);
+        Ok(json!({"ok": true, "queued": queued, "run": run}))
+    }
+
+    pub async fn retry_subagent(self: &Arc<Self>, rid: &str) -> Result<Value, String> {
+        let run = self
+            .db
+            .subagent_run_get(rid)
+            .ok_or_else(|| "Subagent run not found".to_string())?;
+        if run["status"].as_str() == Some("running") {
+            return Err("Subagent is still running".to_string());
+        }
+        self.launch_subagent(
+            run["parent_conversation_id"].as_str().unwrap_or(""),
+            run["prompt"].as_str().unwrap_or(""),
+            run["title"].as_str().unwrap_or(""),
+            run["batch_id"].as_str().unwrap_or(""),
+            run["role"].as_str().unwrap_or(""),
+            run["model"].as_str().unwrap_or(""),
+            run["workspace"].as_str().unwrap_or(""),
+            run["read_only"].as_bool().unwrap_or(false),
+        )
+    }
+
+    pub fn cancel_batch(&self, batch_id: &str) -> usize {
+        let runs = self.db.subagent_runs_list(None, 200, batch_id);
+        let mut count = 0;
+        for r in runs {
+            if matches!(r["status"].as_str(), Some("queued" | "running")) {
+                if let Some(id) = r["id"].as_str() {
+                    if self.cancel_subagent(id) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    pub async fn retry_failed_batch(self: &Arc<Self>, batch_id: &str) -> Vec<Value> {
+        let runs = self.db.subagent_runs_list(None, 200, batch_id);
+        let mut launched = Vec::new();
+        for r in runs {
+            if matches!(r["status"].as_str(), Some("error" | "cancelled")) {
+                if let Some(id) = r["id"].as_str() {
+                    if let Ok(new_run) = self.retry_subagent(id).await {
+                        launched.push(new_run);
+                    }
+                }
+            }
+        }
+        launched
+    }
+
+    pub async fn steer_workflow_step(
+        self: &Arc<Self>,
+        wf_id: &str,
+        step_no: i64,
+        text: &str,
+    ) -> Result<Value, String> {
+        let st = self
+            .db
+            .workflow_step_get(wf_id, step_no)
+            .ok_or_else(|| format!("Step {step_no} not found"))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Steer text is required".to_string());
+        }
+        let rid = st["run_id"].as_str().unwrap_or("");
+        if !rid.is_empty() {
+            if let Some(run) = self.db.subagent_run_get(rid) {
+                if run["status"].as_str() == Some("running") {
+                    let _ = self.steer_subagent(rid, trimmed);
+                    let clip: String = trimmed.chars().take(2000).collect();
+                    self.db.workflow_step_update(
+                        wf_id, step_no, None, None, None, None, None, None, None, None, Some(&clip),
+                    );
+                    return Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})));
+                }
+            }
+        }
+        let cid = st["child_conversation_id"].as_str().unwrap_or("");
+        if !cid.is_empty() && self.is_running(cid) {
+            self.start_or_queue(cid, trimmed);
+            let clip: String = trimmed.chars().take(2000).collect();
+            self.db.workflow_step_update(
+                wf_id, step_no, None, None, None, None, None, None, None, None, Some(&clip),
+            );
+            return Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})));
+        }
+        Err("Step is not running (nothing to steer)".to_string())
+    }
+
+    pub async fn retry_workflow_step(
+        self: &Arc<Self>,
+        wf_id: &str,
+        step_no: i64,
+    ) -> Result<Value, String> {
+        let st = self
+            .db
+            .workflow_step_get(wf_id, step_no)
+            .ok_or_else(|| format!("Step {step_no} not found"))?;
+        if st["status"].as_str() == Some("running") {
+            return Err("Step is still running".to_string());
+        }
+        self.db.workflow_step_update(
+            wf_id,
+            step_no,
+            Some("pending"),
+            Some(""),
+            Some(""),
+            None,
+            None,
+            Some(0),
+            None,
+            None,
+            None,
+        );
+        if let Some(wf) = self.db.workflow_get(wf_id) {
+            if !self.is_workflow_running(wf_id) {
+                if matches!(
+                    wf["status"].as_str(),
+                    Some("done" | "error" | "cancelled" | "running")
+                ) {
+                    self.db.workflow_update(wf_id, Some("running"), None, None);
+                    let mgr_c = self.clone();
+                    let db_c = self.db.clone();
+                    let wid_c = wf_id.to_string();
+                    tokio::spawn(async move {
+                        crate::workflows::run_workflow(mgr_c, db_c, wid_c, true).await;
+                    });
+                }
+            }
+        }
+        Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})))
+    }
+
+    pub async fn cancel_workflow(&self, wf_id: &str) -> Value {
+        self.workflows_cancelled
+            .lock()
+            .unwrap()
+            .insert(wf_id.to_string());
+        self.db
+            .workflow_update(wf_id, Some("cancelled"), None, Some(now_ts()));
+        for s in self.db.workflow_steps_list(wf_id) {
+            if matches!(s["status"].as_str(), Some("pending" | "running")) {
+                if let Some(no) = s["step_no"].as_i64() {
+                    self.db.workflow_step_update(
+                        wf_id,
+                        no,
+                        Some("cancelled"),
+                        None,
+                        Some("Workflow cancelled"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                if let Some(rid) = s["run_id"].as_str() {
+                    if !rid.is_empty() {
+                        self.cancel_subagent(rid);
+                    }
+                }
+            }
+        }
+        json!({"workflow": self.db.workflow_get(wf_id)})
+    }
+
+    pub async fn launch_workflow_template(
+        self: &Arc<Self>,
+        tid: &str,
+        cid: &str,
+    ) -> Result<Value, String> {
+        let tpl = self
+            .db
+            .wf_template_get(tid)
+            .ok_or_else(|| "Template not found".to_string())?;
+        let steps_raw = tpl["steps"].as_array().cloned().unwrap_or_default();
+        let normalized = crate::workflows::normalize_spec(&steps_raw)?;
+        let title = tpl["name"].as_str().unwrap_or("Workflow");
+        let wf = self
+            .db
+            .workflow_create(cid, title, &normalized)
+            .map_err(|e| e.to_string())?;
+        let wid = wf["id"].as_str().unwrap_or("").to_string();
+        let mgr_c = self.clone();
+        let db_c = self.db.clone();
+        let wid_c = wid.clone();
+        tokio::spawn(async move {
+            crate::workflows::run_workflow(mgr_c, db_c, wid_c, true).await;
+        });
+        Ok(json!({
+            "workflow": self.db.workflow_get(&wid),
+            "steps": self.db.workflow_steps_list(&wid),
+        }))
+    }
+
+    pub async fn context_usage(&self, cid: &str) -> Value {
+        let cfg = load_config_cached(&self.db);
+        let conv = self.db.get_conversation(cid);
+        let saved_ctx_used = conv
+            .as_ref()
+            .and_then(|c| c["context_used"].as_i64())
+            .unwrap_or(0);
+        let gkey = get_gemini_api_key(&self.db);
+        let status = get_unified_status(&self.http, &cfg, &gkey).await;
+        let native_max = status["context_size"]
+            .as_i64()
+            .or_else(|| status["strata"]["context_size"].as_i64())
+            .unwrap_or(131072);
+
+        let mut tokens_used = saved_ctx_used;
+        let live_ctx = get_live_context(&self.http, &cfg).await;
+        if let Some(used) = live_ctx.get("tokens_used").and_then(|v| v.as_i64()) {
+            if used > 0 {
+                tokens_used = used;
+            }
+        } else if let Some((_, row)) = read_last_usage() {
+            let pn = row["prompt_n"].as_i64().unwrap_or(0);
+            let pred = row["predicted_n"].as_i64().unwrap_or(0);
+            if pn + pred > tokens_used {
+                tokens_used = pn + pred;
+            }
+        }
+        let max_ctx = native_max.max(4096);
+        let pct = ((tokens_used as f64 / max_ctx as f64) * 100.0).min(100.0);
+        json!({
+            "tokens_used": tokens_used,
+            "context_size": max_ctx,
+            "percent": (pct * 10.0).round() / 10.0,
+            "live": live_ctx,
+        })
+    }
+
+    pub fn get_internal_proxy_info(&self) -> String {
+        get_internal_proxy_base_url()
+    }
+}
+
+struct StepOutcome {
+    text: String,
+    tool_calls: Vec<Value>,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
+
+pub fn read_last_usage() -> Option<(u64, Value)> {
+    let path = usage_log_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let start = bytes.len().saturating_sub(8192);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let last_line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    let val = serde_json::from_str::<Value>(last_line).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((mtime, val))
+}
+
+pub fn build_resume_history(
+    db: &Database,
+    cid: &str,
+    exclude_ids: &HashSet<String>,
+    token_budget: usize,
+    compact_digest: bool,
+) -> (String, usize, usize) {
+    let mut msgs: Vec<Value> = db
+        .get_messages(cid)
+        .into_iter()
+        .filter(|m| {
+            let mid = m["id"].as_str().unwrap_or("");
+            !exclude_ids.contains(mid) && m["status"].as_str() != Some("streaming")
+        })
+        .collect();
+
+    if let Some(anchor) = db.get_setting(&format!("compaction_anchor:{cid}")) {
+        if let (Some(aid), Some(sum)) = (
+            anchor.get("after_msg_id").and_then(|v| v.as_str()),
+            anchor.get("summary").and_then(|v| v.as_str()),
+        ) {
+            if let Some(pos) = msgs.iter().position(|m| m["id"].as_str() == Some(aid)) {
+                let mut sliced = vec![json!({
+                    "role": "assistant",
+                    "content": format!("[COMPACTED STATE SNAPSHOT]\n{sum}"),
+                    "tools": [],
+                })];
+                sliced.extend(msgs.into_iter().skip(pos + 1));
+                msgs = sliced;
+            }
+        }
+    }
+
+    if msgs.is_empty() {
+        return (String::new(), 0, 0);
+    }
+
+    let chars_per_tok = 3.3f64;
+    let max_chars = ((token_budget as f64) * chars_per_tok).round().max(4000.0) as usize;
+    let mut selected_rev = Vec::new();
+    let mut used_chars = 0usize;
+
+    for m in msgs.iter().rev() {
+        let role = if m["role"].as_str() == Some("user") {
+            "USER"
+        } else {
+            "ASSISTANT"
+        };
+        let mut parts = vec![format!("### {role}")];
+        if let Some(tools) = m["tools"].as_array() {
+            for t in tools {
+                let tname = t["name"].as_str().unwrap_or("tool");
+                if compact_digest {
+                    let targs = truncate_chars(&t["args"].to_string(), 180);
+                    let terr = truncate_chars(t["error"].as_str().unwrap_or(""), 160);
+                    let tail = if terr.is_empty() {
+                        " -> ok".to_string()
+                    } else {
+                        format!(" ERROR={terr}")
+                    };
+                    parts.push(format!("[Tool `{tname}` args={targs}{tail}]"));
+                } else {
+                    let targs = truncate_chars(&t["args"].to_string(), 600);
+                    let tres = truncate_chars(t["result"].as_str().unwrap_or(""), 1500);
+                    let terr = truncate_chars(t["error"].as_str().unwrap_or(""), 400);
+                    let mut line = format!("[Tool `{tname}` args={targs}");
+                    if !tres.is_empty() {
+                        line.push_str(&format!(" -> {tres}"));
+                    }
+                    if !terr.is_empty() {
+                        line.push_str(&format!(" ERROR={terr}"));
+                    }
+                    line.push(']');
+                    parts.push(line);
+                }
+            }
+        }
+        let content = m["content"].as_str().unwrap_or("").trim();
+        if !content.is_empty() {
+            parts.push(content.to_string());
+        }
+        let block = parts.join("\n");
+        if used_chars + block.len() + 4 > max_chars {
+            if selected_rev.is_empty() {
+                let clipped = truncate_chars(&block, max_chars);
+                used_chars = clipped.len();
+                selected_rev.push(clipped);
+            }
+            break;
+        }
+        used_chars += block.len() + 4;
+        selected_rev.push(block);
+    }
+
+    let selected: Vec<String> = selected_rev.into_iter().rev().collect();
+    let count = selected.len();
+    let omitted = msgs.len().saturating_sub(count);
+    let omit_note = if omitted > 0 {
+        format!(", {omitted} older message(s) omitted to stay under the compaction limit")
+    } else {
+        String::new()
+    };
+    let full = format!(
+        "The user is resuming an existing conversation. Below is the prior conversation history ({count} message(s){omit_note}). Continue naturally from this context without repeating prior answers.\n\n<prior_conversation_history>\n{}\n</prior_conversation_history>",
+        selected.join("\n\n")
+    );
+    let est_toks = ((full.len() as f64) / chars_per_tok) as usize;
+    (full, count, est_toks)
+}
+
+pub fn clean_push_text(raw: &str, max_len: usize) -> String {
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = joined.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if trimmed.chars().count() <= max_len {
+        return trimmed.to_string();
+    }
+    let mut s = truncate_chars(trimmed, max_len.saturating_sub(1));
+    s.push('…');
+    s
+}
+
+pub fn fallback_push_summary(reply_text: &str) -> String {
+    let cleaned = clean_push_text(reply_text, 130);
+    if cleaned.is_empty() {
+        "Task completed.".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn conversation_summary_transcript(
+    messages: &[Value],
+    max_msgs: usize,
+    per_msg: usize,
+) -> String {
+    let start = messages.len().saturating_sub(max_msgs);
+    messages[start..]
+        .iter()
+        .filter_map(|m| {
+            let role = m["role"].as_str().unwrap_or("user").to_ascii_uppercase();
+            let text = m["content"].as_str().unwrap_or("").trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(format!("{role}: {}", truncate_chars(text, per_msg)))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_title_and_summary(raw: &str) -> (String, String) {
+    let mut title = String::new();
+    let mut summary = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("title:") {
+            title = clean_push_text(&t[6..], 56);
+        } else if low.starts_with("summary:") {
+            summary = clean_push_text(&t[8..], 140);
+        }
+    }
+    if summary.is_empty() && !raw.trim().is_empty() {
+        summary = clean_push_text(raw, 140);
+    }
+    (title, summary)
+}
+
+pub fn fallback_conversation_summary(conv: &Value, messages: &[Value]) -> String {
+    for m in messages.iter().rev() {
+        let c = m["content"].as_str().unwrap_or("").trim();
+        if !c.is_empty() {
+            return clean_push_text(c, 120);
+        }
+    }
+    clean_push_text(conv["title"].as_str().unwrap_or("Conversation"), 120)
+}
+
+pub fn format_sse(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {}\n\n", data)
+}

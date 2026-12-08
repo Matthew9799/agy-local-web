@@ -1,0 +1,11 @@
+.git
+.github
+.pytest_cache
+.venv
+target
+node_modules
+coverage
+reports
+data
+*.log
+tests

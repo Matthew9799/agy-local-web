@@ -1,0 +1,255 @@
+use crate::db::Database;
+use anyhow::Result;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedSkill {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub content: String,
+    pub raw: String,
+    pub path: String,
+    pub enabled: bool,
+    pub size: u64,
+    pub updated_at: f64,
+}
+
+pub fn get_shared_skills_dir(db_dir: &Path) -> PathBuf {
+    let raw = std::env::var("AGY_SHARED_SKILLS_DIR").unwrap_or_default();
+    let dir = if !raw.trim().is_empty() {
+        PathBuf::from(raw.trim())
+    } else {
+        db_dir.join("shared_skills")
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn slugify_skill(name: &str) -> Result<String> {
+    let re = Regex::new(r"[^a-zA-Z0-9._-]+").unwrap();
+    let lower = name.trim().to_lowercase();
+    let cleaned = re.replace_all(&lower, "-");
+    let slug = cleaned.trim_matches(|c| c == '-' || c == '.').to_string();
+    if slug.is_empty() || slug == "." || slug == ".." {
+        anyhow::bail!("Invalid skill name");
+    }
+    Ok(slug.chars().take(64).collect())
+}
+
+fn parse_frontmatter(raw: &str) -> (BTreeMap<String, String>, String) {
+    let re = Regex::new(r"(?s)\A---\s*\n(.*?)\n---\s*\n?").unwrap();
+    let Some(cap) = re.captures(raw) else {
+        return (BTreeMap::new(), raw.to_string());
+    };
+    let mut meta = BTreeMap::new();
+    for line in cap[1].lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_lowercase();
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !key.is_empty() {
+                meta.insert(key, val);
+            }
+        }
+    }
+    let body = raw[cap.get(0).unwrap().end()..].to_string();
+    (meta, body)
+}
+
+fn disabled_set(db: &Database) -> HashSet<String> {
+    db.get_setting("disabled_shared_skills")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn save_disabled_set(db: &Database, names: &HashSet<String>) {
+    let mut sorted: Vec<String> = names.iter().cloned().collect();
+    sorted.sort();
+    let _ = db.set_setting("disabled_shared_skills", &serde_json::json!(sorted));
+}
+
+fn skill_file_for_slug(root: &Path, slug: &str) -> Option<PathBuf> {
+    let dir_md = root.join(slug).join("SKILL.md");
+    if dir_md.is_file() {
+        return Some(dir_md);
+    }
+    let flat_md = root.join(format!("{}.md", slug));
+    if flat_md.is_file() {
+        return Some(flat_md);
+    }
+    None
+}
+
+fn read_skill_entry(slug: &str, path: &Path, disabled: &HashSet<String>) -> Option<SharedSkill> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (meta, body) = parse_frontmatter(&raw);
+    let display_name = meta.get("name").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| slug.to_string());
+    let mut desc = meta.get("description").cloned().unwrap_or_default();
+    if desc.is_empty() {
+        for ln in body.lines() {
+            let s = ln.trim().trim_start_matches('#').trim();
+            if !s.is_empty() {
+                desc = s.chars().take(180).collect();
+                break;
+            }
+        }
+    }
+    let st = std::fs::metadata(path).ok()?;
+    let updated_at = st
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    Some(SharedSkill {
+        name: slug.to_string(),
+        display_name,
+        description: desc,
+        content: body.trim().to_string(),
+        raw,
+        path: path.to_string_lossy().to_string(),
+        enabled: !disabled.contains(&slug.to_lowercase()),
+        size: st.len(),
+        updated_at,
+    })
+}
+
+pub fn list_skills(db: &Database) -> Vec<SharedSkill> {
+    let root = get_shared_skills_dir(db.db_dir());
+    let disabled = disabled_set(db);
+    let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            let md = p.join("SKILL.md");
+            if md.is_file() {
+                seen.insert(fname, md);
+            }
+        } else if p.is_file() && p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("md")).unwrap_or(false) {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                seen.entry(stem.to_string()).or_insert(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (slug, path) in seen {
+        if let Some(item) = read_skill_entry(&slug, &path, &disabled) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+pub fn get_skill(db: &Database, name: &str) -> Option<SharedSkill> {
+    let slug = slugify_skill(name).ok()?;
+    let root = get_shared_skills_dir(db.db_dir());
+    let path = skill_file_for_slug(&root, &slug)?;
+    read_skill_entry(&slug, &path, &disabled_set(db))
+}
+
+pub fn save_skill(db: &Database, name: &str, description: &str, content: &str, enabled: bool) -> Result<SharedSkill> {
+    let slug = slugify_skill(name)?;
+    let root = get_shared_skills_dir(db.db_dir());
+    let skill_dir = root.join(&slug);
+    std::fs::create_dir_all(&skill_dir)?;
+    let skill_file = skill_dir.join("SKILL.md");
+    let clean_desc = description.replace('\n', " ").trim().to_string();
+    let clean_body = content.trim();
+    let raw = if clean_body.starts_with("---\n") {
+        format!("{}\n", clean_body)
+    } else {
+        let eff_desc = if clean_desc.is_empty() { slug.as_str() } else { clean_desc.as_str() };
+        format!("---\nname: {}\ndescription: {}\n---\n\n{}\n", slug, eff_desc, clean_body)
+    };
+    std::fs::write(&skill_file, raw)?;
+    let flat = root.join(format!("{}.md", slug));
+    if flat.is_file() {
+        let _ = std::fs::remove_file(&flat);
+    }
+    set_skill_enabled(db, &slug, enabled);
+    read_skill_entry(&slug, &skill_file, &disabled_set(db)).ok_or_else(|| anyhow::anyhow!("Failed to read saved skill"))
+}
+
+pub fn set_skill_enabled(db: &Database, name: &str, enabled: bool) -> Option<SharedSkill> {
+    let slug = slugify_skill(name).ok()?;
+    let root = get_shared_skills_dir(db.db_dir());
+    let path = skill_file_for_slug(&root, &slug)?;
+    let mut disabled = disabled_set(db);
+    if enabled {
+        disabled.remove(&slug.to_lowercase());
+    } else {
+        disabled.insert(slug.to_lowercase());
+    }
+    save_disabled_set(db, &disabled);
+    read_skill_entry(&slug, &path, &disabled)
+}
+
+pub fn delete_skill(db: &Database, name: &str) -> bool {
+    let Ok(slug) = slugify_skill(name) else {
+        return false;
+    };
+    let root = get_shared_skills_dir(db.db_dir());
+    let mut deleted = false;
+    let skill_dir = root.join(&slug);
+    if skill_dir.is_dir() && std::fs::remove_dir_all(&skill_dir).is_ok() {
+        deleted = true;
+    }
+    let flat = root.join(format!("{}.md", slug));
+    if flat.is_file() && std::fs::remove_file(&flat).is_ok() {
+        deleted = true;
+    }
+    if deleted {
+        let mut disabled = disabled_set(db);
+        disabled.remove(&slug.to_lowercase());
+        save_disabled_set(db, &disabled);
+    }
+    deleted
+}
+
+pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
+    let skills: Vec<SharedSkill> = list_skills(db).into_iter().filter(|s| s.enabled).collect();
+    if skills.is_empty() {
+        return String::new();
+    }
+    let root = get_shared_skills_dir(db.db_dir());
+    let mut lines = vec![
+        "<shared_skills>".to_string(),
+        format!("Shared skills folder: {}", root.display()),
+        "The following user-defined shared skills apply across all projects and workspaces:".to_string(),
+    ];
+    let mut used: usize = lines.iter().map(|s| s.len()).sum();
+    for sk in skills {
+        let header = format!("\n## Skill: {} — {} ({})", sk.name, sk.description, sk.path);
+        let body = if sk.content.len() > 2500 {
+            let clip: String = sk.content.chars().take(2500).collect();
+            format!("{}\n...[truncated; read full SKILL.md if needed]...", clip)
+        } else {
+            sk.content.clone()
+        };
+        let block = if body.is_empty() { header } else { format!("{}\n{}", header, body) };
+        if used + block.len() > max_chars {
+            lines.push(format!("\n- {} ({}): {}", sk.name, sk.path, sk.description));
+            continue;
+        }
+        used += block.len();
+        lines.push(block);
+    }
+    lines.push("</shared_skills>".to_string());
+    lines.join("\n")
+}

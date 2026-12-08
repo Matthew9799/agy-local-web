@@ -1,0 +1,193 @@
+//! Shared integration test harness for agy-local-web Rust suites.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, Response, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+use agy_local_web::agent::AgentManager;
+use agy_local_web::auth::ensure_initial_credentials;
+use agy_local_web::db::Database;
+use agy_local_web::server::build_router;
+use agy_local_web::AppState;
+
+pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub struct TestEnv {
+    pub dir: TempDir,
+    pub db: Arc<Database>,
+    pub manager: Arc<AgentManager>,
+    pub router: Router,
+    pub username: String,
+    pub password: String,
+    pub cookie: Mutex<Option<String>>,
+}
+
+impl TestEnv {
+    pub fn new() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let ws_path = dir.path().join("workspace");
+        let up_path = dir.path().join("uploads");
+        let skills_path = dir.path().join("shared_skills");
+        std::fs::create_dir_all(&ws_path).unwrap();
+        std::fs::create_dir_all(&up_path).unwrap();
+        std::fs::create_dir_all(&skills_path).unwrap();
+
+        std::env::set_var("AGY_WEB_USERNAME", "testuser");
+        std::env::set_var("AGY_WEB_PASSWORD", "testpass-12345");
+        std::env::set_var("AGY_WEB_SECRET", "test-secret-key-0123456789abcdef");
+        std::env::set_var("AGY_DEFAULT_WORKSPACE", ws_path.to_str().unwrap());
+        std::env::set_var("AGY_WEB_UPLOAD_DIR", up_path.to_str().unwrap());
+        std::env::set_var("AGY_SHARED_SKILLS_DIR", skills_path.to_str().unwrap());
+        agy_local_web::config::invalidate_config_cache();
+        agy_local_web::auth::reset_rate_limits_and_caches();
+
+        let db = Arc::new(Database::open(&db_path).expect("open db"));
+        db.recover_orphaned_state();
+        ensure_initial_credentials(&db);
+
+        let manager = Arc::new(AgentManager::new(db.clone()));
+        let state = AppState {
+            db: db.clone(),
+            manager: manager.clone(),
+            http: reqwest::Client::new(),
+            static_dir: std::path::PathBuf::from("app/static"),
+            version: env!("CARGO_PKG_VERSION"),
+            build_id: "test-build".to_string(),
+        };
+        let router = build_router(state);
+
+        Self {
+            dir,
+            db,
+            manager,
+            router,
+            username: "testuser".to_string(),
+            password: "testpass-12345".to_string(),
+            cookie: Mutex::new(None),
+        }
+    }
+
+    pub async fn request(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        with_auth: bool,
+    ) -> (StatusCode, Value, String) {
+        let (st, hdrs, bytes) = self
+            .request_raw(
+                method,
+                uri,
+                body.map(|v| ("application/json".to_string(), v.to_string().into_bytes())),
+                with_auth,
+            )
+            .await;
+        if let Some(sc) = hdrs.get(header::SET_COOKIE).and_then(|v| v.to_str().ok()) {
+            if let Some(kv) = sc.split(';').next() {
+                if !kv.ends_with('=') {
+                    *self.cookie.lock().unwrap() = Some(kv.to_string());
+                } else {
+                    *self.cookie.lock().unwrap() = None;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let val = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        (st, val, text)
+    }
+
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        uri: &str,
+        payload: Option<(String, Vec<u8>)>,
+        with_auth: bool,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if with_auth {
+            if let Some(c) = self.cookie.lock().unwrap().clone() {
+                builder = builder.header(header::COOKIE, c);
+            }
+        }
+        let req = match payload {
+            Some((ct, data)) => builder
+                .header(header::CONTENT_TYPE, ct)
+                .body(Body::from(data))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let req = with_connect_info(req);
+        let resp: Response<Body> = self.router.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let hdrs = resp.headers().clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        (status, hdrs, body)
+    }
+
+    pub async fn login(&self) {
+        let (st, val, _) = self
+            .request(
+                Method::POST,
+                "/api/auth/login",
+                Some(json!({"username": self.username, "password": self.password})),
+                false,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "login failed: {val}");
+    }
+}
+
+fn with_connect_info<T>(mut req: Request<T>) -> Request<T> {
+    let addr: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+    req
+}
+
+/// Lightweight local mock HTTP server answering OpenAI/Strata/Push requests deterministically.
+pub async fn start_mock_http<F>(handler: F) -> String
+where
+    F: Fn(&str, &str) -> (u16, &'static str, String) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32_768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut parts = raw.splitn(2, "\r\n\r\n");
+                let head = parts.next().unwrap_or("");
+                let body = parts.next().unwrap_or("");
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (code, ct, resp_body) = h(path, body);
+                let reason = match code {
+                    200 => "OK",
+                    201 => "Created",
+                    404 => "Not Found",
+                    410 => "Gone",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}

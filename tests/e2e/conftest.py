@@ -51,12 +51,7 @@ _E2E_ENV_KEYS = (
 
 
 def _start_fake_llm(port: int):
-    """Minimal OpenAI-compatible stub: /v1/models + streaming /v1/chat/completions.
-
-    This exists ONLY so provider reachability probes succeed. Real model
-    traffic never happens because the SDK Agent itself is mocked; if some
-    code path did hit this endpoint it would return a canned completion.
-    """
+    """Scriptable OpenAI-compatible stub: /v1/models + streaming /v1/chat/completions."""
     import json as _json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -82,15 +77,76 @@ def _start_fake_llm(port: int):
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(length)
-            if self.path.rstrip("/").endswith("/chat/completions"):
-                chunk = (
-                    b'data: {"id":"x","object":"chat.completion.chunk",'
-                    b'"choices":[{"delta":{"content":"stub"},"index":0}]}\n\n'
-                )
-                self._send(200, chunk + b"data: [DONE]\n\n", "text/event-stream")
-            else:
+            raw = self.rfile.read(length)
+            if not self.path.rstrip("/").endswith("/chat/completions"):
                 self._send(404, b"{}")
+                return
+            try:
+                req = _json.loads(raw.decode("utf-8"))
+            except Exception:
+                req = {}
+            msgs = req.get("messages") or []
+            if req.get("stream") is False:
+                body = _json.dumps({
+                    "choices": [{"message": {"content": "TITLE: Mock Conversation\nSUMMARY: Mock summary for sidebar."}}]
+                }).encode()
+                self._send(200, body)
+                return
+
+            last_role = msgs[-1].get("role") if msgs else ""
+            if last_role == "tool":
+                chunks = [type("T", (), {"text": "done after tool"})()]
+                delay = 0.0
+            else:
+                prompt = str((msgs[-1].get("content") if msgs else "") or "")
+                chunks, delay = MockAgent.consume_for_prompt(prompt)
+
+            if isinstance(chunks, dict) and "__raise__" in chunks:
+                err_body = _json.dumps({"error": {"message": chunks["__raise__"]}}).encode()
+                self._send(500, err_body)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            try:
+                for ch in chunks:
+                    cname = type(ch).__name__
+                    if cname == "Thought":
+                        payload = {"choices": [{"index": 0, "delta": {"reasoning_content": ch.text}}]}
+                    elif cname == "ToolCall":
+                        payload = {
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": ch.id,
+                                        "type": "function",
+                                        "function": {"name": ch.name, "arguments": _json.dumps(ch.args)},
+                                    }]
+                                },
+                            }]
+                        }
+                    elif cname in ("Text", "T"):
+                        payload = {"choices": [{"index": 0, "delta": {"content": ch.text}}]}
+                    else:
+                        continue
+                    self.wfile.write(f"data: {_json.dumps(payload)}\n\n".encode())
+                    self.wfile.flush()
+                    if delay:
+                        time.sleep(delay)
+                    if cname == "ToolCall":
+                        break
+                usage_ev = {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 8}}
+                self.wfile.write(f"data: {_json.dumps(usage_ev)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -99,17 +155,21 @@ def _start_fake_llm(port: int):
 
 @pytest.fixture(scope="session")
 def e2e_env(tmp_path_factory):
-    """Boot a real uvicorn server with the Agent constructor patched out."""
-    from unittest.mock import patch
+    """Boot the compiled Rust agy-local-web binary against the fake OpenAI LLM server."""
+    import subprocess
 
-    # Snapshot & apply ALL env isolation BEFORE importing app modules (they
-    # read env at import time for defaults like DB_PATH / SDK_SAVE_DIR).
     orig_env = {k: os.environ.get(k) for k in _E2E_ENV_KEYS}
     tmp_root = tmp_path_factory.mktemp("agy_e2e_root")
     e2e_tmp = Path(tempfile.mkdtemp(prefix="agy_e2e_"))
     db_path = tmp_root / "agy_local.db"
     (e2e_tmp / "workspace").mkdir(parents=True, exist_ok=True)
+    port = _free_port()
+    fake_llm_port = _free_port()
+    fake_llm = _start_fake_llm(fake_llm_port)
+
     env_updates = {
+        "HOST": "127.0.0.1",
+        "PORT": str(port),
         "AGY_DATA_DIR": str(e2e_tmp),
         "AGY_WEB_DB_PATH": str(db_path),
         "AGY_WEB_UPLOAD_DIR": str(e2e_tmp / "uploads"),
@@ -120,12 +180,15 @@ def e2e_env(tmp_path_factory):
         "AGY_WORKSPACES": str(e2e_tmp / "workspace"),
         "AGY_LOG_DIR": str(e2e_tmp / "logs"),
         "AGY_DISK_PATHS": str(e2e_tmp),
+        "AGY_SHARED_SKILLS_DIR": str(e2e_tmp / "shared_skills"),
+        "AGY_STATIC_DIR": str(Path(__file__).resolve().parents[2] / "app" / "static"),
         "AGY_HOST_EXEC": "0",
         "AGY_WEB_USERNAME": "e2eadmin",
         "AGY_WEB_PASSWORD": "E2E-Password-123!",
         "AGY_SESSION_SECRET": "e2e-session-secret-not-for-production",
         "AGY_WEB_SECRET": "e2e-web-secret",
         "LLM_PROVIDER": "llama_cpp",
+        "LLM_BASE_URL": f"http://127.0.0.1:{fake_llm_port}/v1",
         "LLM_MODEL": "mock-llm",
     }
     for k, v in env_updates.items():
@@ -135,31 +198,11 @@ def e2e_env(tmp_path_factory):
               "STRATA_MAC", "UPSTREAM_API_KEY"):
         os.environ.pop(k, None)
 
-    import uvicorn
-
     from app import auth, db as db_mod
-    from app.main import app
 
     db_mod.DB_PATH = db_path
     db_mod.init_db()
     db_mod.set_setting("password_hash", auth.hash_password("E2E-Password-123!"))
-
-    from app import agent_manager as _am
-
-    _am.SDK_SAVE_DIR = e2e_tmp / "sdk_sessions"
-    _am.SDK_SAVE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Patch the SDK Agent BEFORE any request can create a session
-    agent_patch = patch("app.agent_manager.Agent", MockAgent)
-    agent_patch.start()
-    MockAgent.reset()
-
-    port = _free_port()
-    fake_llm_port = _free_port()
-    fake_llm = _start_fake_llm(fake_llm_port)
-    os.environ["LLM_BASE_URL"] = f"http://127.0.0.1:{fake_llm_port}/v1"
-    # SQLite overlay has highest precedence in load_config() — seed it so the
-    # provider probe always hits the local stub regardless of host env drift.
     db_mod.set_setting(
         "llm_connection",
         {
@@ -170,10 +213,19 @@ def e2e_env(tmp_path_factory):
             "compaction_token_threshold": 96000,
         },
     )
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
+    MockAgent.reset()
+
+    repo_root = Path(__file__).resolve().parents[2]
+    rust_bin = repo_root / "target" / "release" / "agy-local-web"
+    assert rust_bin.is_file(), f"Missing Rust release binary at {rust_bin}"
+
+    proc = subprocess.Popen(
+        [str(rust_bin)],
+        cwd=str(repo_root),
+        env=os.environ.copy(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
     # Wait for health
     import httpx
@@ -188,13 +240,17 @@ def e2e_env(tmp_path_factory):
         except Exception:
             time.sleep(0.1)
     else:
-        raise RuntimeError("E2E server never became healthy")
+        proc.kill()
+        raise RuntimeError("Rust E2E server never became healthy")
 
     yield {"base_url": base, "db_path": db_path, "tmp_root": tmp_root, "e2e_tmp": e2e_tmp}
 
-    server.should_exit = True
-    thread.join(timeout=5)
-    agent_patch.stop()
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    fake_llm.shutdown()
     shutil.rmtree(e2e_tmp, ignore_errors=True)
     # Restore DB pointers + env so sibling test modules see pristine state.
     # If the parent unit-suite conftest already loaded, hand its snapshot DB
@@ -239,6 +295,7 @@ def _isolated_db(e2e_env):
     everything under tests/e2e/: the e2e session uses ONE shared DB + server,
     so the parent's per-test tmp DB swap and password_hash deletion must not
     run here."""
+    MockAgent.reset()
     from app import db as _db, main as web_main
 
     _db.DB_PATH = e2e_env["db_path"]

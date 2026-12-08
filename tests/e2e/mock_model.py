@@ -102,6 +102,8 @@ class MockAgent:
     """Drop-in stand-in for google.antigravity Agent with scriptable streams."""
 
     instances: list["MockAgent"] = []
+    _global_script: ScriptFn | None = None
+    _global_call_idx: int = 0
 
     def __init__(self, config: Any = None) -> None:
         self.config = config
@@ -117,9 +119,27 @@ class MockAgent:
     @classmethod
     def reset(cls) -> None:
         cls.instances.clear()
+        cls._global_script = None
+        cls._global_call_idx = 0
+        # Seed a default handle so tests using MockAgent.instances[-1].set_script work against the Rust server.
+        cls.instances.append(cls())
 
     def set_script(self, fn: ScriptFn) -> None:
         self._script = fn
+        MockAgent._global_script = fn
+        MockAgent._global_call_idx = 0
+
+    @classmethod
+    def consume_for_prompt(cls, prompt: str) -> tuple[Any, float]:
+        idx = cls._global_call_idx
+        cls._global_call_idx += 1
+        fn = cls._global_script or DEFAULT_SCRIPT
+        spec = fn(prompt, idx)
+        if isinstance(spec, dict) and "__raise__" in spec:
+            return spec, 0.0
+        if isinstance(spec, dict) and "__slow__" in spec:
+            return spec["__slow__"], float(spec.get("delay", 0.05))
+        return list(spec or []), 0.0
 
     # -- SDK surface -------------------------------------------------------
     async def __aenter__(self) -> "MockAgent":

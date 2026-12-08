@@ -1,0 +1,439 @@
+use crate::cache::{cache_delete, cache_get, cache_set};
+use anyhow::Result;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const REASONING_ORDER: &[&str] = &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const PROBE_CACHE_TTL: f64 = 3.0;
+
+pub fn strata_base_url(cfg: &Value) -> String {
+    let host = cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal");
+    let port = cfg["desktop"]["port"].as_u64().unwrap_or(1234);
+    format!("http://{}:{}", host, port)
+}
+
+fn probe_key(cfg: &Value, kind: &str) -> String {
+    format!(
+        "strata_probe:{}|{}:{}|{}",
+        kind,
+        cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+        cfg["desktop"]["port"].as_u64().unwrap_or(1234),
+        cfg["proxy"]["mode"].as_str().unwrap_or("auto")
+    )
+}
+
+pub fn probe_clear() {
+    cache_delete("strata_probe:");
+}
+
+pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>, String) {
+    if chat_template.trim().is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let mut found = Vec::new();
+    let re_in = Regex::new(r"(?i)reasoning_effort\s+(?:not\s+)?in\s*[\(\[]\s*([^\)\]]+)[\)\]]").unwrap();
+    let re_tok = Regex::new(r#"['"]([a-zA-Z0-9_-]+)['"]"#).unwrap();
+    for cap in re_in.captures_iter(chat_template) {
+        for tok in re_tok.captures_iter(&cap[1]) {
+            let low = tok[1].trim().to_lowercase();
+            if !low.is_empty() && !found.contains(&low) {
+                found.push(low);
+            }
+        }
+    }
+    if found.is_empty() {
+        let re_sup = Regex::new(r#"(?i)supported\s+efforts?\s+(?:are|include)\s+([a-zA-Z0-9_,\s-]+?)(?:\.|'|")"#).unwrap();
+        if let Some(cap) = re_sup.captures(chat_template) {
+            for raw in cap[1].split(|c: char| c == ',' || c == '/' || c.is_whitespace()) {
+                let low = raw.trim().to_lowercase();
+                if REASONING_ORDER.contains(&low.as_str()) && !found.contains(&low) {
+                    found.push(low);
+                }
+            }
+        }
+    }
+
+    let mut ordered = found.clone();
+    ordered.sort_by_key(|x| {
+        REASONING_ORDER
+            .iter()
+            .position(|&r| r == x.as_str())
+            .unwrap_or(999)
+    });
+
+    let mut default_lvl = String::new();
+    let re_def1 = Regex::new(r#"(?i)reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['"]([a-zA-Z0-9_-]+)['"]"#).unwrap();
+    let re_def2 = Regex::new(r#"(?i)reasoning_effort\s*\|\s*default\(\s*['"]([a-zA-Z0-9_-]+)['"]"#).unwrap();
+    if let Some(cap) = re_def1.captures(chat_template).or_else(|| re_def2.captures(chat_template)) {
+        let cand = cap[1].trim().to_lowercase();
+        if ordered.is_empty() || ordered.contains(&cand) {
+            default_lvl = cand;
+        }
+    }
+    if default_lvl.is_empty() && !ordered.is_empty() {
+        default_lvl = if ordered.iter().any(|x| x == "medium") {
+            "medium".to_string()
+        } else if ordered.iter().any(|x| x == "high") {
+            "high".to_string()
+        } else {
+            ordered[0].clone()
+        };
+    }
+    (ordered, default_lvl)
+}
+
+pub async fn http_json(
+    client: &reqwest::Client,
+    url: &str,
+    method: reqwest::Method,
+    api_key: Option<&str>,
+    payload: Option<&Value>,
+    timeout_secs: f64,
+) -> (u16, Option<Value>, String) {
+    let mut req = client
+        .request(method, url)
+        .timeout(Duration::from_secs_f64(timeout_secs.max(0.5)))
+        .header("Accept", "application/json");
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(k);
+    }
+    if let Some(body) = payload {
+        req = req.json(body);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&raw).ok();
+            (status, parsed, raw)
+        }
+        Err(e) => (0, None, e.to_string()),
+    }
+}
+
+pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
+    let url_own = url.to_string();
+    tokio::task::spawn_blocking(move || {
+        let trimmed = url_own
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let is_https = url_own.trim().starts_with("https://");
+        let host_port = trimmed.split('/').next().unwrap_or("127.0.0.1");
+        let addr_str = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{}:{}", host_port, if is_https { 443 } else { 80 })
+        };
+        if let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&addr_str) {
+            if let Some(sa) = addrs.next() {
+                return TcpStream::connect_timeout(&sa, Duration::from_millis(timeout_ms)).is_ok();
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
+    let clean: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() != 12 {
+        anyhow::bail!("Invalid MAC address: {:?}", mac);
+    }
+    let mac_bytes = hex::decode(&clean)?;
+    let mut pkt = vec![0xffu8; 6];
+    for _ in 0..16 {
+        pkt.extend_from_slice(&mac_bytes);
+    }
+    let mut sent_to = Vec::new();
+    let mut errors = Vec::new();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = sock.set_broadcast(true);
+        for target in broadcasts {
+            let dest = format!("{}:9", target.trim());
+            match dest.parse::<SocketAddr>().ok().map(|sa| sock.send_to(&pkt, sa)) {
+                Some(Ok(_)) => sent_to.push(dest),
+                Some(Err(e)) => errors.push(format!("{}: {}", target, e)),
+                None => match sock.send_to(&pkt, &dest) {
+                    Ok(_) => sent_to.push(dest),
+                    Err(e) => errors.push(format!("{}: {}", target, e)),
+                },
+            }
+        }
+    }
+    if let Ok(st) = Command::new("wakeonlan")
+        .arg(mac)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        if st.success() {
+            sent_to.push("wakeonlan-cli".to_string());
+        }
+    }
+    Ok(json!({"mac": mac, "sent_to": sent_to, "errors": errors}))
+}
+
+pub async fn send_wol(cfg: &Value) -> Result<Value> {
+    probe_clear();
+    let mac = cfg["desktop"]["mac"].as_str().unwrap_or("").to_string();
+    let broadcasts: Vec<String> = cfg["desktop"]["wol_broadcasts"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["255.255.255.255".to_string(), "192.168.2.255".to_string()]);
+    tokio::task::spawn_blocking(move || send_wol_sync(&mac, &broadcasts)).await?
+}
+
+pub async fn probe_reasoning_capabilities(client: &reqwest::Client, base_url: &str, api_key: Option<&str>) -> Value {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    if root.is_empty() {
+        return json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false});
+    }
+    let ckey = format!("reasoning_caps|{}", root);
+    if let Some(hit) = cache_get(&ckey) {
+        return hit;
+    }
+    let (code, props_opt, _) = http_json(client, &format!("{}/props", root), reqwest::Method::GET, api_key, None, 2.5).await;
+    let mut levels: Vec<String> = Vec::new();
+    let mut default_lvl = String::new();
+    if code == 200 {
+        if let Some(props) = props_opt.as_ref() {
+            if let Some(arr) = props.get("reasoning_levels").or_else(|| props.get("reasoning_efforts")).and_then(|v| v.as_array()) {
+                levels = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                default_lvl = props["default_reasoning_level"].as_str().unwrap_or("").trim().to_lowercase();
+            } else {
+                let tmpl = props["chat_template"].as_str().unwrap_or("");
+                let (lvls, dl) = parse_reasoning_levels_from_template(tmpl);
+                levels = lvls;
+                default_lvl = dl;
+            }
+        }
+    }
+    let res = json!({
+        "reasoning_levels": levels,
+        "default_reasoning_level": default_lvl,
+        "native_reasoning_effort": !levels.is_empty(),
+    });
+    if code == 200 {
+        cache_set(&ckey, res.clone(), 30.0);
+    }
+    res
+}
+
+pub async fn get_full_status(client: &reqwest::Client, cfg: &Value, skip_proxy_probes: bool) -> Value {
+    let base = strata_base_url(cfg);
+    let api_key = cfg["strata"]["api_key"].as_str();
+    let lms2_url = cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or("");
+    let lms_url = cfg["proxy"]["lms_proxy_url"].as_str().unwrap_or("");
+
+    let status_url = format!("{}/v1/status", base);
+    let ((code, st_opt, raw), lms2_ok, lms_ok) = if skip_proxy_probes {
+        (http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0).await, false, false)
+    } else {
+        tokio::join!(
+            http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0),
+            tcp_reachable(lms2_url, 1500),
+            tcp_reachable(lms_url, 1500)
+        )
+    };
+
+    let reachable = code == 200 && st_opt.as_ref().map(|v| v.is_object()).unwrap_or(false);
+    let caps = if reachable {
+        probe_reasoning_capabilities(client, &base, api_key).await
+    } else {
+        json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false})
+    };
+    let st = st_opt.unwrap_or(Value::Null);
+    let gpu = st.get("machine").and_then(|m| m.get("gpu")).cloned().unwrap_or(Value::Null);
+    let model = if reachable {
+        st.get("model").cloned().unwrap_or(Value::Null)
+    } else {
+        cfg["strata"]["fallback_model"].clone()
+    };
+
+    json!({
+        "desktop_reachable": reachable,
+        "auth_error": code == 401 || code == 403,
+        "http_status": code,
+        "error": if code == 200 { Value::Null } else { json!(raw.chars().take(200).collect::<String>()) },
+        "host": cfg["desktop"]["host"],
+        "port": cfg["desktop"]["port"],
+        "mac": cfg["desktop"]["mac"],
+        "engine": if reachable { st["engine"].clone() } else { Value::Null },
+        "model": model,
+        "loaded": if reachable { st["loaded"].as_bool().unwrap_or(false) } else { false },
+        "context_native": if reachable { st["context"]["native"].clone() } else { Value::Null },
+        "concurrency_serving": if reachable { st["concurrency"]["serving"].as_u64().unwrap_or(1) } else { 1 },
+        "gpu": gpu,
+        "reasoning_levels": caps["reasoning_levels"],
+        "default_reasoning_level": caps["default_reasoning_level"],
+        "native_reasoning_effort": caps["native_reasoning_effort"],
+        "proxies": {
+            "lms2-proxy": {"url": lms2_url, "reachable": lms2_ok},
+            "lms-proxy": {"url": lms_url, "reachable": lms_ok},
+        }
+    })
+}
+
+pub async fn get_full_status_cached(client: &reqwest::Client, cfg: &Value) -> Value {
+    let key = probe_key(cfg, "full");
+    if let Some(hit) = cache_get(&key) {
+        return hit;
+    }
+    let st = get_full_status(client, cfg, false).await;
+    if st["desktop_reachable"].as_bool().unwrap_or(false) {
+        cache_set(&key, st.clone(), PROBE_CACHE_TTL);
+    }
+    st
+}
+
+pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
+    let key = format!(
+        "strata_live_ctx|{}:{}",
+        cfg["desktop"]["host"].as_str().unwrap_or(""),
+        cfg["desktop"]["port"].as_u64().unwrap_or(1234)
+    );
+    if let Some(hit) = cache_get(&key) {
+        return hit;
+    }
+    let base = strata_base_url(cfg);
+    let api_key = cfg["strata"]["api_key"].as_str();
+    let status_url = format!("{}/v1/status", base);
+    let slots_url = format!("{}/slots", base);
+    let ((c_st, st_opt, _), (c_sl, sl_opt, _)) = tokio::join!(
+        http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0),
+        http_json(client, &slots_url, reqwest::Method::GET, api_key, None, 3.0)
+    );
+
+    let mut ctx_native: Option<u64> = None;
+    let mut ctx_used: Option<u64> = None;
+    let mut cache_n: Option<u64> = None;
+    let mut prompt_n: Option<u64> = None;
+    let mut completion_tokens: Option<u64> = None;
+
+    if c_st == 200 {
+        if let Some(st) = st_opt.as_ref() {
+            ctx_native = st["context"]["native"].as_u64().or_else(|| st["cache_max_tokens"].as_u64());
+            if let Some(timings) = st.get("last_timings").and_then(|v| v.as_object()) {
+                cache_n = timings.get("cache_n").and_then(|v| v.as_u64());
+                prompt_n = timings.get("prompt_n").and_then(|v| v.as_u64());
+                completion_tokens = timings.get("predicted_n").and_then(|v| v.as_u64());
+            }
+        }
+    }
+    if c_sl == 200 {
+        if let Some(first) = sl_opt.as_ref().and_then(|v| v.as_array()).and_then(|a| a.first()) {
+            if let Some(np) = first["n_prompt_tokens"].as_u64().filter(|&n| n > 0) {
+                ctx_used = Some(np);
+            } else if let Some(np) = first["next_token"]["n_past"].as_u64().filter(|&n| n > 0) {
+                ctx_used = Some(np);
+            }
+            if ctx_native.is_none() {
+                ctx_native = first["n_ctx"].as_u64();
+            }
+        }
+    }
+    let out = json!({
+        "context_native": ctx_native,
+        "context_used": ctx_used,
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "completion_tokens": completion_tokens,
+    });
+    if ctx_native.is_some() {
+        cache_set(&key, out.clone(), 2.0);
+    }
+    out
+}
+
+pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Value> {
+    let base = strata_base_url(cfg);
+    let api_key = cfg["strata"]["api_key"].as_str();
+    let (code, st_opt, raw) = http_json(client, &format!("{}/v1/status", base), reqwest::Method::GET, api_key, None, 4.0).await;
+    if code == 401 || code == 403 {
+        anyhow::bail!("Strata rejected API key (HTTP {})", code);
+    }
+    let st = st_opt.filter(|_| code == 200).ok_or_else(|| anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw))?;
+    if st["loaded"].as_bool().unwrap_or(false) {
+        return Ok(st);
+    }
+
+    let t0 = std::time::Instant::now();
+    let timeout_secs = cfg["strata"]["load_timeout_seconds"].as_f64().unwrap_or(300.0);
+    let (lcode, lobj, _) = http_json(client, &format!("{}/v1/load", base), reqwest::Method::POST, api_key, Some(&json!({})), timeout_secs.min(300.0)).await;
+    if lcode == 200 {
+        if let Some(obj) = lobj {
+            if obj["loaded"].as_bool().unwrap_or(false) {
+                return Ok(obj);
+            }
+        }
+    }
+    while t0.elapsed().as_secs_f64() < timeout_secs {
+        let (c2, st2_opt, _) = http_json(client, &format!("{}/v1/status", base), reqwest::Method::GET, api_key, None, 5.0).await;
+        if c2 == 200 {
+            if let Some(st2) = st2_opt {
+                if st2["loaded"].as_bool().unwrap_or(false) {
+                    return Ok(st2);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    anyhow::bail!("Strata model did not finish loading within {}s", timeout_secs as u64)
+}
+
+pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
+    let base = strata_base_url(cfg);
+    let api_key = cfg["strata"]["api_key"].as_str();
+    let (code, obj, raw) = http_json(client, &format!("{}/v1/unload", base), reqwest::Method::POST, api_key, Some(&json!({})), 30.0).await;
+    json!({
+        "ok": code == 200,
+        "http_status": code,
+        "response": obj.unwrap_or_else(|| json!(raw.chars().take(200).collect::<String>())),
+    })
+}
+
+pub async fn resolve_proxy_url(cfg: &Value, preferred_mode: Option<&str>) -> Result<(String, String)> {
+    let mode = preferred_mode
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg["proxy"]["mode"].as_str())
+        .unwrap_or("lms2-proxy");
+    let lms2_url = cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or("").to_string();
+    let lms_url = cfg["proxy"]["lms_proxy_url"].as_str().unwrap_or("").to_string();
+    let direct_url = cfg["proxy"]["direct_url"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}/v1", strata_base_url(cfg)));
+
+    if mode == "direct" {
+        return Ok((direct_url, "direct".to_string()));
+    }
+    if mode == "lms-proxy" {
+        if tcp_reachable(&lms_url, 1500).await {
+            return Ok((lms_url, "lms-proxy".to_string()));
+        }
+        if tcp_reachable(&lms2_url, 1500).await {
+            return Ok((lms2_url, "lms2-proxy".to_string()));
+        }
+        anyhow::bail!("Proxies unreachable ({}, {})", lms_url, lms2_url);
+    }
+    if tcp_reachable(&lms2_url, 1500).await {
+        return Ok((lms2_url, "lms2-proxy".to_string()));
+    }
+    if tcp_reachable(&lms_url, 1500).await {
+        return Ok((lms_url, "lms-proxy".to_string()));
+    }
+    anyhow::bail!("Proxies unreachable ({}, {})", lms2_url, lms_url);
+}
