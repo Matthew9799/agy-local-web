@@ -812,7 +812,13 @@ impl AgentManager {
             meta_from_llm: false,
         };
 
-        for _step_iter in 0..240 {
+        // v5.0.9: unlimited agent steps — turns now only end on natural completion,
+        // cancellation, stream error, or user cancel. Every iteration below is a real
+        // LLM step (no free spinning), and mid-turn context compaction plus cancellation
+        // and interrupt checks keep long autonomous turns under control.
+        let mut step_iter: u32 = 0;
+        loop {
+            step_iter += 1;
             {
                 let g = turn.lock().unwrap();
                 if g.cancelled || g.interrupted_for_queue {
@@ -1080,7 +1086,7 @@ impl AgentManager {
                 // Prevent stopping mid-intent when the reply ends cleanly with a deferred tool lead-in (e.g. "Let me check:")
                 let trimmed_text = step.text.trim_end();
                 if dangling_retries < 2
-                    && _step_iter > 0
+                    && step_iter > 1 // preserves pre-v5.0.9 `for _step_iter in 0..240` semantics: skip on the first iteration only
                     && trimmed_text.ends_with(':')
                     && !trimmed_text.ends_with("```")
                 {
@@ -1367,9 +1373,12 @@ impl AgentManager {
             }
         }
 
+        // Unlimited loop (v5.0.9): no step-iteration cap exists, so falling through
+        // here with status still "done" means a cancellation raced without setting
+        // `g.cancelled`. Report that defensively instead of a fake success.
         if !completed_naturally && final_status == "done" {
             final_status = "error".to_string();
-            loop_error = "Turn reached maximum 240 step iterations before completing all tasks.".to_string();
+            loop_error = "Agent loop ended unexpectedly without completing the task.".to_string();
         }
 
         // Persist finalized assistant message & segments
