@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -251,6 +252,29 @@ impl LiveTurn {
     }
 }
 
+/// v5.1.3: RAII guard that marks a background one-shot LLM helper call
+/// (sidebar title, push summary, compaction digest) as in-flight for the
+/// lifetime of the request. The main turn path checks this counter before
+/// calling Strata's ensure_loaded — a POST /v1/load while a helper is
+/// mid-request can reset the single inference slot and evict the whole
+/// conversation's KV prefix from engine memory (the "brand new 20-200 token
+/// chat right after I finish" symptom). Decrements on drop, even on panic
+/// or cancellation, so the counter can never leak.
+struct HelperLlmGuard<'a>(&'a AtomicUsize);
+
+impl<'a> HelperLlmGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for HelperLlmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct AgentManager {
     pub db: Arc<Database>,
     pub http: reqwest::Client,
@@ -269,6 +293,12 @@ pub struct AgentManager {
     summary_inflight: Mutex<HashSet<String>>,
     last_activity_ts: Mutex<f64>,
     active_turns: Mutex<usize>,
+    /// v5.1.3: one-shot LLM helper requests (titles / push summaries) must never
+    /// evict the main conversation's KV prefix from Strata's single slot. Each
+    /// in-flight helper increments this counter; the main turn path checks it
+    /// before calling ensure_loaded (which would POST /v1/load and can reset
+    /// the slot, dumping the whole conversation out of engine memory).
+    helper_llm_inflight: AtomicUsize,
 }
 
 impl AgentManager {
@@ -297,6 +327,7 @@ impl AgentManager {
             summary_inflight: Mutex::new(HashSet::new()),
             last_activity_ts: Mutex::new(now_ts()),
             active_turns: Mutex::new(0),
+            helper_llm_inflight: AtomicUsize::new(0),
         }
     }
 
@@ -737,21 +768,37 @@ impl AgentManager {
 
         // If connection type is Strata, ensure target model is loaded (handles WoL + swap + warmup)
         if conn_type == "strata" {
-            let mut load_cfg = cfg.clone();
-            if !selected_model.is_empty() && load_cfg.get("strata").and_then(|v| v.as_object()).is_some() {
-                load_cfg["strata"]["model"] = json!(selected_model);
+            // v5.1.3: never POST /v1/load while a background one-shot helper (sidebar
+            // title / push summary) is in flight. A load can reset Strata's single
+            // slot and evict the main conversation's KV prefix — the exact mechanism
+            // behind "brand new 20-200 token chat right after I finish" dumping the
+            // whole conversation out of engine memory. Wait briefly instead; if a
+            // helper is still running, skip the probe (the model is evidently up —
+            // the helper just talked to it) and let the turn proceed warm.
+            let mut waited = 0;
+            while self.helper_llm_inflight.load(Ordering::SeqCst) > 0 && waited < 40 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                waited += 1;
             }
-            {
-                let mut g = turn.lock().unwrap();
-                let phase = json!({"stage": "loading", "detail": format!("Loading {display_model} on Strata…")});
-                g.status_phase = Some(phase.clone());
-                g.emit("status", phase);
-            }
-            if let Err(e) = ensure_loaded(&self.http, &load_cfg).await {
-                let mut g = turn.lock().unwrap();
-                g.emit("status", json!({"stage": "warn", "detail": format!("Strata notice: {e}")}));
+            if self.helper_llm_inflight.load(Ordering::SeqCst) == 0 {
+                let mut load_cfg = cfg.clone();
+                if !selected_model.is_empty() && load_cfg.get("strata").and_then(|v| v.as_object()).is_some() {
+                    load_cfg["strata"]["model"] = json!(selected_model);
+                }
+                {
+                    let mut g = turn.lock().unwrap();
+                    let phase = json!({"stage": "loading", "detail": format!("Loading {display_model} on Strata…")});
+                    g.status_phase = Some(phase.clone());
+                    g.emit("status", phase);
+                }
+                if let Err(e) = ensure_loaded(&self.http, &load_cfg).await {
+                    let mut g = turn.lock().unwrap();
+                    g.emit("status", json!({"stage": "warn", "detail": format!("Strata notice: {e}")}));
+                } else {
+                    upstream = get_provider_upstream(&load_cfg);
+                }
             } else {
-                upstream = get_provider_upstream(&load_cfg);
+                tracing::info!("turn start: helper LLM call still in flight; skipping Strata load probe to protect KV slot");
             }
         }
 
@@ -2202,6 +2249,19 @@ impl AgentManager {
         prompt: &str,
         max_tokens: i64,
     ) -> Option<String> {
+        // v5.1.3: mark this helper request in-flight so the main turn path
+        // skips its Strata ensure_loaded probe (which POSTs /v1/load and can
+        // reset the single slot, evicting the conversation's KV prefix).
+        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+        self.one_shot_completion_inner(upstream, prompt, max_tokens).await
+    }
+
+    async fn one_shot_completion_inner(
+        &self,
+        upstream: &Value,
+        prompt: &str,
+        max_tokens: i64,
+    ) -> Option<String> {
         let base_url = upstream["base_url"]
             .as_str()
             .unwrap_or("")
@@ -2309,6 +2369,36 @@ impl AgentManager {
     }
 
     pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
+        // v5.1.3: throttle — only schedule a sidebar refresh when the conversation
+        // has no summary yet OR >= 2 new messages landed since the last summary.
+        // Without this, EVERY turn fired a one-shot LLM title request right after
+        // the main turn finished, which hit Strata as a stray 20-200 token "brand
+        // new chat" and could evict the conversation's KV prefix (the reported
+        // memory-dump symptom). The refresh_conversation_summary function itself
+        // also checks is_generic and skips the LLM when the title is already set
+        // and force=false, but this early-exit avoids even building the transcript.
+        {
+            let conv = self.db.get_conversation(cid);
+            if let Some(c) = conv {
+                let existing_title = c["title"].as_str().unwrap_or("");
+                let is_generic = existing_title.is_empty()
+                    || existing_title == "New Chat"
+                    || existing_title.starts_with("Chat ");
+                if !is_generic {
+                    // Title already set; only refresh if >= 2 new messages since last summary
+                    let summary_updated = c["summary_updated_at"].as_f64().unwrap_or(0.0);
+                    let msgs = self.db.get_messages(cid);
+                    let new_since = msgs.iter()
+                        .filter(|m| m["created_at"].as_f64().unwrap_or(0.0) > summary_updated)
+                        .count();
+                    if new_since < 2 {
+                        tracing::debug!("schedule_conversation_summary: throttled (< 2 new messages since last summary)");
+                        return;
+                    }
+                }
+            }
+        }
+
         {
             let mut inflight = self.summary_inflight.lock().unwrap();
             if !inflight.insert(cid.to_string()) {
@@ -2343,6 +2433,16 @@ impl AgentManager {
         let is_generic = existing_title.is_empty()
             || existing_title == "New Chat"
             || existing_title.starts_with("Chat ");
+
+        // v5.1.3: only call the LLM when there is something to update. Previously
+        // this fired a one-shot completion after EVERY turn (even when the title
+        // was already set and force=false), which meant a stray 20-200 token
+        // request hit Strata right after the main turn finished — the exact
+        // "brand new chat" symptom the user reported. Now: skip entirely unless
+        // (a) the title is generic AND we are allowed to set it, or (b) force=true.
+        if !is_generic && !force {
+            return json!({"ok": true, "title": existing_title, "summary": "", "conversation": conv});
+        }
 
         let prompt = format!(
             "Write ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
@@ -2408,6 +2508,36 @@ impl AgentManager {
     }
 
     async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value) {
+        // v5.1.3: skip the LLM helper entirely when no push subscriptions exist.
+        // Previously this fired a one-shot completion after EVERY turn (even when
+        // the user had no browser tab subscribed to web push), burning a Strata
+        // slot and evicting the conversation's KV prefix. Now: check subscriptions
+        // first; if empty, use the fallback snippet and return immediately.
+        use crate::push::list_subscriptions;
+        let subs = list_subscriptions(&self.db);
+        if subs.is_empty() {
+            tracing::debug!("send_turn_push: no subscriptions; using fallback snippet");
+            // Still send the fallback push (in case a subscription appears mid-turn),
+            // but skip the expensive LLM call.
+            let conv_title = self
+                .db
+                .get_conversation(cid)
+                .and_then(|c| c["title"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "Antigravity".to_string());
+            let fallback = fallback_push_summary(reply_text);
+            let _ = send_push(
+                &self.db,
+                &self.http,
+                &format!("{conv_title} — done"),
+                &fallback,
+                &format!("/?cid={cid}"),
+                &format!("turn-{cid}"),
+                "",
+            )
+            .await;
+            return;
+        }
+
         let conv_title = self
             .db
             .get_conversation(cid)
