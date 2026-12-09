@@ -115,7 +115,7 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     let cid = conv["id"].as_str().unwrap();
     let m1 = env.db.add_message(cid, "user", "first prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
     let m2 = env.db.add_message(cid, "assistant", "first reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
 
     // Fresh, no anchor: everything is replayed, nothing omitted.
     let (fresh, fresh_count, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);

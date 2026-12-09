@@ -156,8 +156,12 @@ pub fn encrypt_webpush_aes128gcm(ua_pub_b64: &str, auth_b64: &str, plaintext: &[
     record.push(0x02); // delimiter byte for last record
 
     let cipher = Aes128Gcm::new_from_slice(&cek)?;
+    // aes-gcm 0.10 still depends on generic-array 0.14, whose Nonce::from_slice
+    // is deprecated pending the 1.x upgrade (audit L3). Silenced scoped until
+    // the dependency moves to aes-gcm 0.11 / generic-array 1.x.
+    #[allow(deprecated)]
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), record.as_slice())
+        .encrypt(Nonce::from_slice(&nonce_bytes), &record[..])
         .map_err(|_| anyhow::anyhow!("aes128gcm encrypt failed"))?;
 
     // Header: salt (16B) || rs (4B BE, 4096) || idlen (1B = 65) || keyid (65B eph_pub)

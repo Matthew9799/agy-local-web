@@ -106,12 +106,17 @@ impl PendingApproval {
     }
 }
 
+/// Live overlay payload for a running turn: (content, thinking, model_label,
+/// tools, steps). Factored out to satisfy clippy::type_complexity (audit L3).
+pub type LiveTurnOverlay = (String, String, String, Vec<Value>, Vec<Value>);
+
 pub struct LiveTurn {
     pub turn_id: String,
     pub conversation_id: String,
     pub gen: u64,
     pub prompt: String,
     pub force_compact: bool,
+    pub force_approve: bool,
     pub model_label: String,
     pub provider_label: String,
     pub assistant_msg_id: String,
@@ -142,6 +147,7 @@ impl LiveTurn {
             gen,
             prompt: prompt.to_string(),
             force_compact,
+            force_approve: false,
             model_label: String::new(),
             provider_label: String::new(),
             assistant_msg_id: String::new(),
@@ -325,7 +331,7 @@ impl AgentManager {
         self.turns.lock().unwrap().get(cid).cloned()
     }
 
-    pub fn live_turn_msg_overlay(&self, cid: &str) -> Option<(String, String, String, Vec<Value>, Vec<Value>)> {
+    pub fn live_turn_msg_overlay(&self, cid: &str) -> Option<LiveTurnOverlay> {
         let t = self.get_live_turn(cid)?;
         let g = t.lock().unwrap();
         if g.done {
@@ -615,14 +621,33 @@ impl AgentManager {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(get_default_workspace);
-        let mut approval_mode = if read_only {
-            "yolo".to_string()
-        } else if conv["allow_all_tools"].as_bool().unwrap_or(false) {
+        // Audit H1 fix (v5.1.1): the approval gate is derived from BOTH per-conversation
+        // flags and is now actually enforced:
+        //  - allow_all_tools = false (new default) -> "standard" mode: file-modifying
+        //    tools and run_command/send_command_input require human approval.
+        //  - review_file_edits = true (default) -> file-modifying tools ALWAYS require
+        //    inline Allow/Deny review, even when auto-approve (yolo) is ON.
+        //  - read-only subagent turns stay "yolo" (they cannot modify files anyway).
+        // The effective mode is echoed to the UI via an "approval_mode" event so the
+        // operator can always see whether the agent is running unattended.
+        let allow_all = conv["allow_all_tools"].as_bool().unwrap_or(false);
+        let review_edits = conv["review_file_edits"].as_bool().unwrap_or(true);
+        let approval_mode = if read_only || allow_all {
             "yolo".to_string()
         } else {
             "standard".to_string()
         };
-        let _ = &mut approval_mode;
+        // File-modifying tools require inline review whenever review_file_edits is on,
+        // independent of the yolo/standard mode (matches the toggle's documented UI).
+        let review_file_edits = !read_only && review_edits;
+        {
+            let mut g = turn.lock().unwrap();
+            g.emit("approval_mode", json!({
+                "mode": approval_mode,
+                "allow_all_tools": allow_all,
+                "review_file_edits": review_edits,
+            }));
+        }
         let selected_model = model_override
             .filter(|s| !s.is_empty())
             .or_else(|| conv["model"].as_str().filter(|s| !s.is_empty()))
@@ -835,7 +860,8 @@ impl AgentManager {
                 let g = turn.lock().unwrap();
                 if g.cancelled || g.interrupted_for_queue {
                     final_status = if g.cancelled { "cancelled".to_string() } else { "done".to_string() };
-                    completed_naturally = true;
+                    // Cancelled/interrupted turns are terminal by design; the
+                    // fallthrough guard below only applies to genuine completions.
                     break;
                 }
             }
@@ -845,11 +871,11 @@ impl AgentManager {
             // snapshot. No tool-output / assistant-text pruning happens anywhere
             // below — the user keeps the full transcript verbatim so the LLM
             // engine's KV/prompt-cache prefix stays stable until this compaction.
-            if last_prompt_tokens as usize >= compaction_limit || estimate_messages_tokens(&messages) >= compaction_limit {
-                if auto_compactions < 6 {
-                    auto_compactions += 1;
-                    self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
-                }
+            if (last_prompt_tokens as usize >= compaction_limit || estimate_messages_tokens(&messages) >= compaction_limit)
+                && auto_compactions < 6
+            {
+                auto_compactions += 1;
+                self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
             }
 
             let step_out = if is_gemini {
@@ -1158,7 +1184,9 @@ impl AgentManager {
 
                 let approved = if parse_err.is_some() {
                     false
-                } else if needs_approval(&approval_mode, &fn_name) {
+                } else if (review_file_edits && is_file_modify_tool(&fn_name))
+                    || needs_approval(&approval_mode, &fn_name)
+                {
                     let diff = compute_approval_diff(&fn_name, &args_val, &workspace);
                     self.request_approval(cid, turn, &fn_name, &args_val, &diff).await
                 } else {
@@ -2149,7 +2177,7 @@ impl AgentManager {
             .one_shot_completion(upstream, &prompt, 900)
             .await
             .unwrap_or_else(|| truncate_chars(&digest, 4000));
-        self.db.set_setting(
+        let _ = self.db.set_setting(
             &format!("compaction_anchor:{cid}"),
             &json!({"after_msg_id": last_id, "summary": summary, "ts": now_ts()}),
         );
@@ -2799,19 +2827,16 @@ impl AgentManager {
             None,
         );
         if let Some(wf) = self.db.workflow_get(wf_id) {
-            if !self.is_workflow_running(wf_id) {
-                if matches!(
-                    wf["status"].as_str(),
-                    Some("done" | "error" | "cancelled" | "running")
-                ) {
-                    self.db.workflow_update(wf_id, Some("running"), None, None);
-                    let mgr_c = self.clone();
-                    let db_c = self.db.clone();
-                    let wid_c = wf_id.to_string();
-                    tokio::spawn(async move {
-                        crate::workflows::run_workflow(mgr_c, db_c, wid_c, true).await;
-                    });
-                }
+            if !self.is_workflow_running(wf_id)
+                && matches!(wf["status"].as_str(), Some("done" | "error" | "cancelled" | "running"))
+            {
+                self.db.workflow_update(wf_id, Some("running"), None, None);
+                let mgr_c = self.clone();
+                let db_c = self.db.clone();
+                let wid_c = wf_id.to_string();
+                tokio::spawn(async move {
+                    crate::workflows::run_workflow(mgr_c, db_c, wid_c, true).await;
+                });
             }
         }
         Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})))
@@ -3096,8 +3121,8 @@ pub fn format_clean_chat_title(raw: &str) -> String {
         s = s[off..].trim().to_string();
     }
     s = s
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '_' | '-' | ' '))
-        .trim_end_matches(|c: char| matches!(c, '.' | ':' | ';' | '!' | '?'))
+        .trim_matches(['"', '\'', '`', '*', '_', '-', ' '])
+        .trim_end_matches(['.', ':', ';', '!', '?'])
         .trim()
         .to_string();
     if s.is_empty() {
@@ -3339,7 +3364,6 @@ pub fn build_resume_history(
         if used_chars + block.len() + 4 > max_chars {
             if selected_rev.is_empty() {
                 let clipped = truncate_chars(&block, max_chars);
-                used_chars = clipped.len();
                 selected_rev.push(clipped);
             }
             break;

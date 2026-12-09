@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Value};
-use similar::{ChangeTag, DiffOp, TextDiff};
+use similar::{ChangeTag, TextDiff};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -166,12 +166,7 @@ pub fn build_file_diff_entry(
                     }
                 }
             }
-            let _ = match op {
-                DiffOp::Equal { .. }
-                | DiffOp::Delete { .. }
-                | DiffOp::Insert { .. }
-                | DiffOp::Replace { .. } => (),
-            };
+            let _ = op;
         }
         if !hunk_lines.is_empty() {
             hunks.push(json!({
@@ -585,8 +580,7 @@ pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<Value> {
             .unwrap_or("pending")
             .trim()
             .to_ascii_lowercase()
-            .replace('-', "_")
-            .replace(' ', "_");
+            .replace(['-', ' '], "_");
         let mut st = match st_raw.as_str() {
             "completed" | "complete" | "finished" | "ok" => "done",
             "running" | "active" | "working" | "current" => "in_progress",
@@ -1397,6 +1391,7 @@ pub fn resolve_workspace_path(
     Ok(resolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute_sync_fs_tool(
     name: &str,
     args: &Value,

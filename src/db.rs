@@ -120,7 +120,7 @@ fn row_to_conv(row: &Row<'_>) -> rusqlite::Result<Value> {
             .unwrap_or(def)
     };
     map.insert("lightweight".to_string(), json!(as_bool(&map, "lightweight", true)));
-    map.insert("allow_all_tools".to_string(), json!(as_bool(&map, "allow_all_tools", true)));
+    map.insert("allow_all_tools".to_string(), json!(as_bool(&map, "allow_all_tools", false)));
     map.insert("allow_outside_reads".to_string(), json!(as_bool(&map, "allow_outside_reads", true)));
     map.insert("review_file_edits".to_string(), json!(as_bool(&map, "review_file_edits", true)));
     map.insert("pinned".to_string(), json!(as_bool(&map, "pinned", false)));
@@ -222,7 +222,7 @@ impl Database {
                 model TEXT NOT NULL DEFAULT 'auto',
                 persona_id TEXT NOT NULL DEFAULT 'default',
                 lightweight INTEGER NOT NULL DEFAULT 1,
-                allow_all_tools INTEGER NOT NULL DEFAULT 1,
+                allow_all_tools INTEGER NOT NULL DEFAULT 0,
                 mcp_servers_json TEXT NOT NULL DEFAULT '[]',
                 sdk_conversation_id TEXT,
                 created_at REAL NOT NULL,
@@ -408,6 +408,27 @@ impl Database {
         ensure_column(&conn, "messages", "usage_json", "TEXT NOT NULL DEFAULT '{}'");
         ensure_column(&conn, "messages", "segments_json", "TEXT NOT NULL DEFAULT '[]'");
 
+        // Audit H1 (v5.1.1): the agent approval gate used to default to "yolo"
+        // (allow_all_tools = 1), so every tool executed without human review.
+        // The default is now false; migrate existing conversations to the safe
+        // default exactly once (guarded by a settings flag so an intentional
+        // later opt-in is never overwritten on subsequent boots).
+        let migrated: Option<String> = conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params!["allow_all_tools_default_migrated"],
+            |r| r.get(0),
+        ).ok();
+        if migrated.is_none() {
+            let _ = conn.execute(
+                "UPDATE conversations SET allow_all_tools = 0 WHERE allow_all_tools = 1",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params!["allow_all_tools_default_migrated", "true"],
+            );
+        }
+
         ensure_column(&conn, "schedules", "workflow_id", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "schedules", "steps_json", "TEXT NOT NULL DEFAULT '[]'");
 
@@ -524,7 +545,7 @@ impl Database {
         let raw: String = conn
             .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
             .ok()?;
-        serde_json::from_str(&raw).ok().or_else(|| Some(Value::String(raw)))
+        serde_json::from_str(&raw).ok().or(Some(Value::String(raw)))
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> Result<()> {
@@ -887,6 +908,7 @@ impl Database {
         count > 0
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_message(
         &self,
         cid: &str,
@@ -914,6 +936,7 @@ impl Database {
             .map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_message(
         &self,
         mid: &str,
@@ -1083,7 +1106,7 @@ impl Database {
                 orig["model"].as_str().unwrap_or("auto"),
                 orig["persona_id"].as_str().unwrap_or("default"),
                 orig["lightweight"].as_bool().unwrap_or(true),
-                orig["allow_all_tools"].as_bool().unwrap_or(true),
+                orig["allow_all_tools"].as_bool().unwrap_or(false),
                 orig["allow_outside_reads"].as_bool().unwrap_or(true),
                 orig["review_file_edits"].as_bool().unwrap_or(true),
                 &mcps,

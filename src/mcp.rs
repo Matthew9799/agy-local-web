@@ -349,12 +349,7 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
             .into_iter()
             .filter_entry(|e| {
                 let fname = e.file_name().to_string_lossy();
-                if e.depth() > 0 && e.file_type().is_dir() {
-                    if fname.starts_with('.') || skip_dirs.contains(fname.as_ref()) {
-                        return false;
-                    }
-                }
-                true
+                !(e.depth() > 0 && e.file_type().is_dir() && (fname.starts_with('.') || skip_dirs.contains(fname.as_ref())))
             });
         for entry in walker.flatten() {
             if !entry.file_type().is_file() {
@@ -368,8 +363,11 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
                         discovered.extend(import_mcp_json_config(&parsed, &fp.to_string_lossy(), false));
                     }
                 }
-            } else if low.contains("mcp") && (low.ends_with(".py") || low.ends_with(".js") || low.ends_with(".mjs")) {
-                if looks_like_mcp_script(fp) {
+            } else if low.contains("mcp")
+                && (low.ends_with(".py") || low.ends_with(".js") || low.ends_with(".mjs"))
+                && looks_like_mcp_script(fp)
+            {
+                {
                     let cmd = if low.ends_with(".py") { "python3" } else { "node" };
                     let stem = fp.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     let nice_name = stem.replace(['_', '-'], " ");

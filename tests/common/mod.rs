@@ -1,4 +1,7 @@
 //! Shared integration test harness for agy-local-web Rust suites.
+//! Some helpers are only exercised by a subset of the test binaries, so dead
+//! code is allowed here (audit L3 cleanup).
+#![allow(dead_code)]
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -33,6 +36,46 @@ pub struct TestEnv {
 
 impl TestEnv {
     pub fn new() -> Self {
+        // Audit M3 fix (v5.1.1): the harness must be hermetic. The dev host shell
+        // exports AGY_WEB_PASSWORD_HASH / IN_DOCKER / AGY_LOCAL_CONFIG / LMS*
+        // proxies which leak into the test process and cause false failures
+        // (get_credentials prefers the host hash; rewrite_loopback_for_docker
+        // rewrites the mock server's 127.0.0.1 URL to host.docker.internal; the
+        // real desktop config overrides test expectations). Clear them before
+        // anything reads the environment.
+        for k in [
+            "AGY_WEB_PASSWORD_HASH",
+            "AGY_WEB_USERNAME",
+            "AGY_WEB_PASSWORD",
+            "IN_DOCKER",
+            "AGY_LOCAL_CONFIG",
+            "LMS_PROXY_URL",
+            "LMS2_PROXY_URL",
+            "STRATA_HOST",
+            "STRATA_PORT",
+            "STRATA_MAC",
+            "STRATA_API_KEY",
+            "STRATA_MODEL",
+            "UPSTREAM_API_KEY",
+            "LLM_PROVIDER",
+            "LLM_BASE_URL",
+            "LLM_API_KEY",
+            "LLM_MODEL",
+            "LLM_COMPACTION_THRESHOLD",
+            "LLM_EXTRA_HEADERS",
+            "AGY_LOCAL_PROXY_MODE",
+            "AGY_WORKSPACES",
+            "AGY_HOST_EXEC",
+            "AGY_HOST_USER",
+            "AGY_LOG_DIR",
+            "AGY_SCRIPTS_DIR",
+            "AGY_DISK_PATHS",
+            "AGY_FILES_UNRESTRICTED",
+            "AGY_FORCE_SECURE_COOKIE",
+        ] {
+            std::env::remove_var(k);
+        }
+
         let dir = TempDir::new().expect("tempdir");
         let db_path = dir.path().join("test.db");
         let ws_path = dir.path().join("workspace");

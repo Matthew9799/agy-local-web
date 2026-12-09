@@ -152,7 +152,7 @@ pub fn list_skills(db: &Database) -> Vec<SharedSkill> {
             out.push(item);
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 

@@ -210,10 +210,8 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
                         }
                     }
                     b"v" => in_v = true,
-                    b"is" | b"t" => {
-                        if in_is || local_name(e.name().as_ref()) == b"is" {
-                            in_is = true;
-                        }
+                    b"is" | b"t" if in_is || local_name(e.name().as_ref()) == b"is" => {
+                        in_is = true;
                     }
                     _ => {}
                 },

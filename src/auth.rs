@@ -6,7 +6,6 @@ use base64::Engine;
 use ciborium::value::Value as CborVal;
 use ed25519_dalek::{Signature as EdSig, Verifier as EdVerifier, VerifyingKey as EdVk};
 use hmac::{Hmac, Mac};
-use p256::ecdsa::signature::Verifier as P256Verifier;
 use p256::ecdsa::{Signature as P256Sig, VerifyingKey as P256Vk};
 use p256::elliptic_curve::sec1::FromEncodedPoint;
 use p256::EncodedPoint;
@@ -28,7 +27,8 @@ const CHALLENGE_TTL_SECONDS: f64 = 300.0;
 static RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
 static CACHED_SECRET: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
 static USED_TOTP: OnceLock<Mutex<HashMap<String, f64>>> = OnceLock::new();
-static WEBAUTHN_CHALS: OnceLock<Mutex<HashMap<String, (Vec<u8>, f64)>>> = OnceLock::new();
+type WebauthnChal = (Vec<u8>, f64);
+static WEBAUTHN_CHALS: OnceLock<Mutex<HashMap<String, WebauthnChal>>> = OnceLock::new();
 
 fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
@@ -302,6 +302,7 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn require_session(db: &Database, headers: &HeaderMap) -> Result<Value, ()> {
     let tok = extract_cookie(headers, SESSION_COOKIE_NAME).or_else(|| {
         headers
@@ -493,7 +494,7 @@ pub fn begin_passkey_registration(db: &Database, username: &str, headers: &Heade
     })
 }
 
-fn cbor_map_get<'a>(map: &'a [(CborVal, CborVal)], key_int: i128) -> Option<&'a CborVal> {
+fn cbor_map_get(map: &[(CborVal, CborVal)], key_int: i128) -> Option<&CborVal> {
     map.iter().find_map(|(k, v)| match k {
         CborVal::Integer(i) if i128::from(*i) == key_int => Some(v),
         _ => None,
@@ -576,7 +577,7 @@ pub fn complete_passkey_registration(
         anyhow::bail!("authData too short");
     }
     let rp_hash = Sha256::digest(rp_id.as_bytes());
-    if !constant_time_eq(&auth_data[..32], rp_hash.as_slice()) {
+    if !constant_time_eq(&auth_data[..32], &rp_hash) {
         anyhow::bail!("rpIdHash mismatch");
     }
     let flags = auth_data[32];
@@ -671,7 +672,7 @@ pub fn complete_passkey_login(
         anyhow::bail!("authenticatorData too short");
     }
     let rp_hash = Sha256::digest(rp_id.as_bytes());
-    if !constant_time_eq(&auth_data[..32], rp_hash.as_slice()) {
+    if !constant_time_eq(&auth_data[..32], &rp_hash) {
         anyhow::bail!("rpIdHash mismatch");
     }
     if (auth_data[32] & 0x01) == 0 {
@@ -697,7 +698,7 @@ pub fn complete_passkey_login(
 
     let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
     signed_msg.extend_from_slice(&auth_data);
-    signed_msg.extend_from_slice(Sha256::digest(&cd_bytes).as_slice());
+    signed_msg.extend_from_slice(&Sha256::digest(&cd_bytes));
 
     if kty == 2 {
         // EC2 P-256 (ES256)

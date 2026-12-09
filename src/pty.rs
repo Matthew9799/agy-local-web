@@ -1,6 +1,5 @@
 //! Linux PTY host/container shell bridged over Axum WebSocket.
 
-use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::Stdio;
@@ -72,7 +71,6 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
     let Ok(fds) = open_pty_pair() else {
         return;
     };
-    let master_raw = fds.master.as_raw_fd();
     let slave_raw = fds.slave.as_raw_fd();
 
     let mut cmd = if host_exec_available() {
@@ -121,10 +119,17 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
     };
     drop(fds.slave);
 
-    let Ok(async_master) = AsyncFd::with_interest(fds.master, Interest::READABLE) else {
+    // Audit L1 fix (v5.1.1): AsyncFd::with_interest is deprecated upstream as
+    // unsound (lack of I/O safety). register_with_interest is the supported
+    // replacement; the master fd has a single owner here (the AsyncFd), and the
+    // raw fd used for writes / TIOCSWINSZ is borrowed from it, so the fd can
+    // never be closed out from under a live owner (no fd-reuse race).
+    let reg_result = unsafe { AsyncFd::register_with_interest(fds.master, Interest::READABLE) };
+    let Ok(async_master) = reg_result else {
         let _ = child.kill().await;
         return;
     };
+    let master_raw = async_master.get_ref().as_raw_fd();
     let async_master = Arc::new(async_master);
 
     let (ws_tx, mut ws_rx) = ws.split();
@@ -211,8 +216,6 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
 
     pump.abort();
     if let Some(pid) = child.id() {
-        let _ = CString::new("pty");
-        let _ = CStr::from_bytes_with_nul(b"\0");
         unsafe {
             let pgid = libc::getpgid(pid as i32);
             if pgid > 0 {

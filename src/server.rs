@@ -81,20 +81,24 @@ fn require_auth(db: &Database, headers: &HeaderMap) -> Result<Value, ApiErr> {
     require_session(db, headers).map_err(|_| api_err(StatusCode::UNAUTHORIZED, "Authentication required"))
 }
 
-fn set_session_cookie_header(headers: &HeaderMap, token: &str) -> HeaderValue {
-    let forwarded_proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let secure = if forwarded_proto.eq_ignore_ascii_case("https") {
-        "; Secure"
-    } else {
-        ""
-    };
+fn set_session_cookie_header(token: &str) -> HeaderValue {
+    // Audit M2 fix (v5.1.1): the cookie Secure flag used to be derived from the
+    // client-supplied X-Forwarded-Proto header, which an attacker on a MITM path
+    // can spoof to downgrade the cookie to plaintext. It is now driven by the
+    // server-side AGY_FORCE_SECURE_COOKIE flag only (set when terminating TLS at
+    // a reverse proxy). See .env.example.
+    let secure = if force_secure_cookies() { "; Secure" } else { "" };
     let val = format!(
         "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}{secure}"
     );
     HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+fn force_secure_cookies() -> bool {
+    matches!(
+        std::env::var("AGY_FORCE_SECURE_COOKIE").unwrap_or_default().trim(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn clear_session_cookie_header() -> HeaderValue {
@@ -448,7 +452,7 @@ async fn login_handler(
     }))
     .into_response();
     resp.headers_mut()
-        .insert(header::SET_COOKIE, set_session_cookie_header(&headers, &token));
+        .insert(header::SET_COOKIE, set_session_cookie_header(&token));
     Ok(resp)
 }
 
@@ -728,7 +732,7 @@ async fn passkey_login_complete_handler(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut resp = Json(json!({"ok": true, "username": user})).into_response();
     resp.headers_mut()
-        .insert(header::SET_COOKIE, set_session_cookie_header(&headers, &token));
+        .insert(header::SET_COOKIE, set_session_cookie_header(&token));
     Ok(resp)
 }
 
@@ -740,7 +744,10 @@ async fn internal_llm_proxy_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiErr> {
-    if token != internal_proxy_token() {
+    // Audit L5 fix (v5.1.1): compare the internal proxy token in constant time
+    // (the token is a 24-byte OsRng secret; plain string != leaks length/content
+    // via timing, however marginally).
+    if !crate::auth::constant_time_eq(token.as_bytes(), internal_proxy_token().as_bytes()) {
         return Err(api_err(StatusCode::FORBIDDEN, "Invalid proxy token"));
     }
     let cfg = load_config_cached(&st.db);
@@ -1135,8 +1142,8 @@ async fn get_settings_handler(
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
     Ok(Json(json!({
-        "idle_unload_minutes": st.db.get_setting("idle_unload_minutes").unwrap_or_else(|| json!(30)),
-        "auto_resume_enabled": st.db.get_setting("auto_resume_enabled").unwrap_or_else(|| json!(true)),
+        "idle_unload_minutes": st.db.get_setting("idle_unload_minutes").unwrap_or(json!(30)),
+        "auto_resume_enabled": st.db.get_setting("auto_resume_enabled").unwrap_or(json!(true)),
         "gemini_api_key_set": !get_gemini_api_key(&st.db).is_empty(),
         "subagents_enabled": st.manager.subagents_enabled(),
         "native_subagents_enabled": st.manager.native_subagents_enabled(),
@@ -1682,7 +1689,7 @@ async fn create_conv_handler(
     let model = b["model"].as_str().unwrap_or("");
     let persona_id = b["persona_id"].as_str().unwrap_or("");
     let lightweight = b["lightweight"].as_bool().unwrap_or(false);
-    let allow_all_tools = b["allow_all_tools"].as_bool().unwrap_or(true);
+    let allow_all_tools = b["allow_all_tools"].as_bool().unwrap_or(false);
     let allow_outside_reads = b["allow_outside_reads"].as_bool().unwrap_or(false);
     let review_file_edits = b["review_file_edits"].as_bool().unwrap_or(false);
     let mcp_servers: Vec<String> = b["mcp_servers"]
@@ -2160,7 +2167,13 @@ async fn resolve_approval_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
-    let approved = body["approved"].as_bool().unwrap_or(false);
+    // Audit fix (v5.1.1): the UI approval card posts {"allow": bool} while older
+    // clients post {"approved": bool} — accept both so a decision is never
+    // silently coerced to "denied" by a payload-shape mismatch.
+    let approved = body["approved"]
+        .as_bool()
+        .or_else(|| body["allow"].as_bool())
+        .unwrap_or(false);
     let ok = st.manager.resolve_approval(&approval_id, approved);
     Ok(Json(json!({"ok": ok, "approved": approved})))
 }
@@ -2799,13 +2812,87 @@ async fn list_files_handler(
     Ok(Json(json!({"path": dir.display().to_string(), "entries": entries})))
 }
 
+// Audit M1 fix (v5.1.1): /api/files/* used to accept arbitrary absolute paths,
+// giving any stolen session unrestricted filesystem read/write. By default these
+// endpoints are now confined to the same workspace model the agent tools use
+// (configured workspaces + shared-skills dir, canonicalized to block symlink
+// escapes). Operators who deliberately want the old unrestricted behavior can
+// opt in with AGY_FILES_UNRESTRICTED=1 (documented in .env.example).
+fn files_unrestricted() -> bool {
+    matches!(
+        std::env::var("AGY_FILES_UNRESTRICTED").unwrap_or_default().trim(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn confine_files_path(db: &Database, raw: &str, for_write: bool) -> Result<PathBuf, ApiErr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Path is required"));
+    }
+    let p = if trimmed.starts_with('~') {
+        let home = std::env::var("HOME").unwrap_or_default();
+        PathBuf::from(home).join(trimmed.trim_start_matches("~/").trim_start_matches('~'))
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let p = if p.is_absolute() { p } else { PathBuf::from(get_default_workspace()).join(p) };
+
+    let mut allowed: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<String> = get_default_workspaces();
+    let def_ws = get_default_workspace();
+    if !roots.contains(&def_ws) {
+        roots.push(def_ws);
+    }
+    for ws in roots {
+        if let Ok(c) = std::fs::canonicalize(&ws) {
+            if !allowed.contains(&c) {
+                allowed.push(c);
+            }
+        }
+    }
+    if let Ok(c) = std::fs::canonicalize(crate::skills::get_shared_skills_dir(db.db_dir())) {
+        allowed.push(c);
+    }
+    let resolved = if p.exists() {
+        std::fs::canonicalize(&p).unwrap_or(p)
+    } else if let Some(parent) = p.parent() {
+        match std::fs::canonicalize(parent) {
+            Ok(canon_parent) => canon_parent.join(p.file_name().unwrap_or_default()),
+            Err(_) => p,
+        }
+    } else {
+        p
+    };
+    if !allowed.iter().any(|root| resolved.starts_with(root)) {
+        let detail = if for_write {
+            format!("Refusing to write outside the configured workspaces: {}", resolved.display())
+        } else {
+            format!("Refusing to read outside the configured workspaces: {}", resolved.display())
+        };
+        return Err(api_err(StatusCode::FORBIDDEN, detail));
+    }
+    Ok(resolved)
+}
+
+fn files_confine(db: &Database, raw: &str, for_write: bool) -> Result<PathBuf, ApiErr> {
+    if files_unrestricted() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(api_err(StatusCode::BAD_REQUEST, "Path is required"));
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+    confine_files_path(db, raw, for_write)
+}
+
 async fn read_file_handler(
     State(st): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
-    let p = PathBuf::from(q.path.trim());
+    let p = files_confine(&st.db, q.path.trim(), false)?;
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
     }
@@ -2834,7 +2921,7 @@ async fn write_file_handler(
         return Err(api_err(StatusCode::BAD_REQUEST, "Path is required"));
     }
     let content = body["content"].as_str().unwrap_or("");
-    let p = PathBuf::from(path_str);
+    let p = files_confine(&st.db, path_str, true)?;
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -3319,7 +3406,7 @@ async fn logs_stream_handler(
     let src = q.source.clone();
     let tail = q.tail.clamp(10, 500);
     let sse = async_stream::stream! {
-        let mut child = if let Some(cname) = src.strip_prefix("docker:") {
+        let child = if let Some(cname) = src.strip_prefix("docker:") {
             Command::new("docker")
                 .args(["logs", "--tail", &tail.to_string(), "-f", cname])
                 .stdout(Stdio::piped())
