@@ -790,7 +790,20 @@ impl AgentManager {
         // history is replayed verbatim so the LLM engine's KV/prompt-cache prefix
         // stays stable. Only the threshold compaction (compaction_limit) ever
         // rewrites it.
-        let history_ctx = build_resume_history(&self.db, cid, &HashSet::from([assistant_msg_id.clone()]), usize::MAX, false);
+        // v5.1.2 cold-resume guard: when a turn STARTS by reconstructing history
+        // from the DB (picking a conversation back up cold), the replay is capped
+        // at 75% of the compaction limit so the first request always leaves
+        // headroom for the system prompt, tool schemas, the new prompt, and
+        // generation before the mid-turn threshold compaction takes over at 100%.
+        let cold_start_cap = (compaction_limit / 4) * 3;
+        let history_ctx = build_resume_history_capped(
+            &self.db,
+            cid,
+            &HashSet::from([assistant_msg_id.clone()]),
+            usize::MAX,
+            false,
+            cold_start_cap,
+        );
 
         let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
             .as_array()
@@ -3276,6 +3289,23 @@ pub fn read_last_usage() -> Option<(u64, Value)> {
     Some((mtime, val))
 }
 
+/// Rough char cost of one DB message as rendered by the resume-history formatter
+/// (role header + full tool lines + content). Mirrors `build_resume_history_capped`
+/// so the cap arithmetic and the final selection agree.
+fn estimate_msg_chars(m: &Value) -> usize {
+    let mut n = 12; // "### USER" / "### ASSISTANT" + newline
+    if let Some(tools) = m["tools"].as_array() {
+        for t in tools {
+            n += t["name"].as_str().unwrap_or("tool").len()
+                + t["args"].to_string().len()
+                + t["result"].as_str().unwrap_or("").len()
+                + t["error"].as_str().unwrap_or("").len()
+                + 12;
+        }
+    }
+    n + m["content"].as_str().unwrap_or("").trim().len()
+}
+
 pub fn build_resume_history(
     db: &Database,
     cid: &str,
@@ -3283,6 +3313,36 @@ pub fn build_resume_history(
     token_budget: usize,
     compact_digest: bool,
 ) -> (String, usize, usize) {
+    build_resume_history_capped(db, cid, exclude_ids, token_budget, compact_digest, usize::MAX)
+}
+
+/// v5.1.2 cold-resume variant: `cold_start_cap_tokens` (0 = disabled) additionally
+/// clamps the replayed transcript to a fraction of the UI-set compaction limit,
+/// so resuming a large, already-compacted conversation never exceeds context on
+/// the first upstream request. The cap only ever trims OLDER messages — the
+/// compacted-state snapshot and everything after it always survive.
+pub fn build_resume_history_capped(
+    db: &Database,
+    cid: &str,
+    exclude_ids: &HashSet<String>,
+    token_budget: usize,
+    compact_digest: bool,
+    cold_start_cap_tokens: usize,
+) -> (String, usize, usize) {
+    // v5.1.2: the cold-start cap applies whenever the caller supplies a positive
+    // cap; it clamps the replayed transcript to a fraction of the UI-set
+    // compaction limit so resuming a large, already-compacted conversation never
+    // exceeds context on the first upstream request.
+    let capped = cold_start_cap_tokens > 0;
+    let effective_budget = if capped {
+        if token_budget == usize::MAX {
+            cold_start_cap_tokens
+        } else {
+            token_budget.min(cold_start_cap_tokens)
+        }
+    } else {
+        token_budget
+    };
     let mut msgs: Vec<Value> = db
         .get_messages(cid)
         .into_iter()
@@ -3312,9 +3372,78 @@ pub fn build_resume_history(
     if msgs.is_empty() {
         return (String::new(), 0, 0);
     }
+    let total_for_omission = msgs.len();
+
+    // v5.1.2: cold-start cap — keep the most recent messages that fit the cap while
+    // ALWAYS preserving the compacted-state snapshot (index 0 after the anchor
+    // splice above) when present, so resumed sessions never lose their compressed
+    // state. Older pre-snapshot messages are dropped as far back as the cap allows.
+    if capped {
+        const CHARS_PER_TOK: f64 = 3.3;
+        // Reserve room for the fixed resume wrapper (~250 chars) + join
+        // separators so the FINAL estimated token count stays under the cap.
+        let cap_chars = (((effective_budget as f64) * CHARS_PER_TOK) as usize).saturating_sub(420);
+        let anchor_present = msgs.len() > 1
+            && msgs[0]["role"].as_str() == Some("assistant")
+            && msgs[0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("[COMPACTED STATE SNAPSHOT]");
+        // Walk the tail (newest first) and count how many post-snapshot messages
+        // fit inside the cap (the snapshot itself, if present, is unconditionally kept).
+        let mut used = if anchor_present { estimate_msg_chars(&msgs[0]) + 4 } else { 0 };
+        let mut kept_tail = 0usize;
+        for m in msgs.iter().rev().skip(if anchor_present { 1 } else { 0 }) {
+            let block = estimate_msg_chars(m) + 4;
+            if used + block > cap_chars {
+                break;
+            }
+            used += block;
+            kept_tail += 1;
+        }
+        // Rebuild explicitly: keep the snapshot (index 0) plus the newest
+        // kept_tail messages, or simply the newest kept_tail messages when there
+        // is no snapshot. (An earlier drop_count formulation was off by one and
+        // could push the snapshot past the selection budget.)
+        let keep_from = msgs.len().saturating_sub(kept_tail);
+        let mut trimmed: Vec<Value> = if anchor_present {
+            let mut v = vec![msgs[0].clone()];
+            if keep_from < msgs.len() {
+                v.extend_from_slice(&msgs[keep_from..]);
+            }
+            v
+        } else {
+            if keep_from < msgs.len() {
+                msgs[keep_from..].to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        if !trimmed.is_empty() {
+            msgs = std::mem::take(&mut trimmed);
+        }
+    }
 
     let chars_per_tok = 3.3f64;
-    let max_chars = ((token_budget as f64) * chars_per_tok).round().max(4000.0) as usize;
+    // v5.1.2: in cold-start cap mode the caller's cap IS the authority — the
+    // legacy 4000-char floor must not inflate the budget past it (which would
+    // let the selection clip drop the compacted-state snapshot again).
+    let max_chars = if capped {
+        (((effective_budget as f64) * chars_per_tok) as usize).saturating_sub(420)
+    } else {
+        ((effective_budget as f64) * chars_per_tok).round().max(4000.0) as usize
+    };
+    // The anchor snapshot (index 0 after the splice above) is preserved through
+    // the cap; when the tail alone would still overflow, it is the block that
+    // gets clipped — from its END, keeping the newest content closest to the
+    // snapshot marker.
+    let anchor_head = capped
+        && msgs.len() > 1
+        && msgs[0]["role"].as_str() == Some("assistant")
+        && msgs[0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("[COMPACTED STATE SNAPSHOT]");
     let mut selected_rev = Vec::new();
     let mut used_chars = 0usize;
 
@@ -3362,9 +3491,17 @@ pub fn build_resume_history(
         }
         let block = parts.join("\n");
         if used_chars + block.len() + 4 > max_chars {
-            if selected_rev.is_empty() {
-                let clipped = truncate_chars(&block, max_chars);
-                selected_rev.push(clipped);
+            if selected_rev.is_empty() && max_chars > 0 {
+                if anchor_head {
+                    // Degenerate: the snapshot block alone exceeds the budget.
+                    // Clip from the END of the block so the snapshot marker and
+                    // the newest summarized content survive.
+                    let keep = max_chars.min(block.len());
+                    let start = block.len() - keep;
+                    selected_rev.push(block[start..].to_string());
+                } else {
+                    selected_rev.push(truncate_chars(&block, max_chars));
+                }
             }
             break;
         }
@@ -3374,7 +3511,7 @@ pub fn build_resume_history(
 
     let selected: Vec<String> = selected_rev.into_iter().rev().collect();
     let count = selected.len();
-    let omitted = msgs.len().saturating_sub(count);
+    let omitted = total_for_omission.saturating_sub(count);
     let omit_note = if omitted > 0 {
         format!(", {omitted} older message(s) omitted to stay under the compaction limit")
     } else {

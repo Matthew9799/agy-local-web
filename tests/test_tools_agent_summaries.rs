@@ -139,6 +139,107 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
 }
 
 #[test]
+fn test_cold_resume_cap_limits_history_to_75_percent_of_compaction_limit() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+
+    // A large conversation that has been compacted several times: anchor after the
+    // 4th message, then ~40 more messages (the "cold resume" tail) that would
+    // otherwise blow the context window when the chat is picked up again.
+    let conv = env
+        .db
+        .create_conversation("Cold Resume", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    let mut last = env
+        .db
+        .add_message(cid, "user", "first", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    for i in 0..3 {
+        last = env
+            .db
+            .add_message(cid, "assistant", &format!("reply {i}"), "", &json!([]), &json!({}), &json!([]), "done")
+            .unwrap();
+    }
+    env.db
+        .set_setting(
+            &format!("compaction_anchor:{cid}"),
+            &json!({"after_msg_id": last["id"], "summary": "STATE=v9-compacted"}),
+        )
+        .unwrap();
+    // 40 post-anchor messages, each ~500 chars (~150 tokens at 3.3 chars/tok).
+    for i in 0..40 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        env.db
+            .add_message(cid, role, &format!("msg {i} {}", "x".repeat(500)), "", &json!([]), &json!({}), &json!([]), "done")
+            .unwrap();
+    }
+
+    // Small limit so the test data (41 msgs x ~500 chars ~ 6.2k tokens) actually
+    // exceeds the cap and trimming is observable; production uses the UI-set value.
+    let compaction_limit = 6_000usize;
+    let cold_start_cap = (compaction_limit / 4) * 3; // 75% -> 4_500 tokens
+
+    // Uncapped replay (legacy behavior): everything comes back.
+    let (uncapped, uncapped_count, _) =
+        build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 0);
+    assert_eq!(uncapped_count, 41, "anchor snapshot + 40 post-anchor messages");
+    assert!(uncapped.contains("STATE=v9-compacted"));
+    assert!(uncapped.contains("msg 39"));
+    assert!(uncapped.contains("msg 0"));
+
+    // Capped cold-start replay: only the newest messages that fit 75% of the
+    // compaction limit are sent; the snapshot and the newest messages survive.
+    let (capped, capped_count, capped_toks) = build_resume_history_capped(
+        &env.db,
+        cid,
+        &HashSet::new(),
+        usize::MAX,
+        false,
+        cold_start_cap,
+    );
+    assert!(capped.contains("STATE=v9-compacted"), "snapshot must always survive the cap");
+    assert!(capped.contains("msg 39"), "newest messages must survive the cap");
+    assert!(capped_count < uncapped_count, "cap must trim older messages: {capped_count} vs {uncapped_count}");
+    assert!(capped_toks <= cold_start_cap, "capped transcript must fit the cold-start cap: {capped_toks} > {cold_start_cap}");
+    assert!(capped.contains("older message(s) omitted"), "omission note expected: {capped}");
+}
+
+#[test]
+fn test_cold_resume_cap_preserves_recent_window_when_anchor_missing() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+
+    // Unanchored conversation: the cap still trims from the OLDEST end and keeps
+    // the most recent window intact.
+    let conv = env
+        .db
+        .create_conversation("Cold Resume No Anchor", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    for i in 0..40 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        env.db
+            .add_message(cid, role, &format!("msg {i} {}", "y".repeat(500)), "", &json!([]), &json!({}), &json!([]), "done")
+            .unwrap();
+    }
+
+    let cold_start_cap = 2_000usize; // tiny cap: only the newest few messages fit
+    let (capped, capped_count, capped_toks) = build_resume_history_capped(
+        &env.db,
+        cid,
+        &HashSet::new(),
+        usize::MAX,
+        false,
+        cold_start_cap,
+    );
+    assert!(capped.contains("msg 39"), "newest message must survive");
+    assert!(capped_count < 40, "older messages must be trimmed: {capped_count}");
+    assert!(capped_toks <= cold_start_cap + 600, "cap leaves formatter slack only: {capped_toks}");
+    assert!(!capped.contains("msg 0"), "oldest message must be dropped");
+}
+
+#[test]
 fn test_tools_workspace_isolation_and_run_command() {
     let _guard = common::ENV_LOCK.blocking_lock();
     let env = common::TestEnv::new();
