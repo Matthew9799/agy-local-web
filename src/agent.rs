@@ -743,17 +743,29 @@ impl AgentManager {
             }
         }
 
-        let max_ctx_tokens = conv["context_size"]
+        // v5.1.0: proactive context management is driven solely by the UI-set
+        // "Compaction Limit" (Settings -> LLM Connection ->
+        // llm_connection.compaction_token_threshold). When the limit is reached a
+        // single threshold compaction rewrites the prefix into a dense snapshot —
+        // the only permitted context rewrite. All older-pruning paths are gone
+        // (soft-limit tool-output pruning, leaked/length-retry pruning, and the
+        // capped resume-history budget), because in-place rewrites of tool
+        // outputs / assistant text / prior messages change the conversation
+        // prefix and break upstream KV/prompt-cache reuse. The operator runs a
+        // long context window on fast hardware and has opted out of pruning.
+        let compaction_limit = cfg["agent"]["compaction_token_threshold"]
             .as_i64()
-            .or_else(|| cfg["strata"]["context_size"].as_i64())
-            .or_else(|| cfg["provider"]["context_size"].as_i64())
-            .unwrap_or(131_072)
-            .max(16_384) as usize;
-        let resume_token_budget = (max_ctx_tokens * 50 / 100).clamp(20_000, 56_000);
+            .or_else(|| cfg["provider"]["compaction_token_threshold"].as_i64())
+            .filter(|t| *t >= 4_000)
+            .unwrap_or(96_000) as usize;
 
         // Build system prompt & prior conversation history
         let system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
-        let history_ctx = build_resume_history(&self.db, cid, &HashSet::from([assistant_msg_id.clone()]), resume_token_budget, false);
+        // v5.1.0: full transcript, never budget-pruned — prior chat/tool-call
+        // history is replayed verbatim so the LLM engine's KV/prompt-cache prefix
+        // stays stable. Only the threshold compaction (compaction_limit) ever
+        // rewrites it.
+        let history_ctx = build_resume_history(&self.db, cid, &HashSet::from([assistant_msg_id.clone()]), usize::MAX, false);
 
         let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
             .as_array()
@@ -828,14 +840,13 @@ impl AgentManager {
                 }
             }
 
-            // Proactive mid-turn context management around 60k-100k+ tokens across long multi-step turns
-            let soft_limit = (max_ctx_tokens * 62 / 100).max(12_000);
-            let hard_limit = (max_ctx_tokens * 74 / 100).max(14_000);
-            if last_prompt_tokens as usize >= soft_limit || estimate_messages_tokens(&messages) >= soft_limit {
-                let pruned = prune_old_tool_outputs(&mut messages, max_ctx_tokens * 52 / 100);
-                if (pruned || estimate_messages_tokens(&messages) >= hard_limit) && auto_compactions < 6
-                    && (last_prompt_tokens as usize >= hard_limit || estimate_messages_tokens(&messages) >= hard_limit)
-                {
+            // Threshold compaction only (v5.1.0): at the UI-set Compaction Limit a
+            // single mid-turn compaction rewrites the prefix into a dense
+            // snapshot. No tool-output / assistant-text pruning happens anywhere
+            // below — the user keeps the full transcript verbatim so the LLM
+            // engine's KV/prompt-cache prefix stays stable until this compaction.
+            if last_prompt_tokens as usize >= compaction_limit || estimate_messages_tokens(&messages) >= compaction_limit {
+                if auto_compactions < 6 {
                     auto_compactions += 1;
                     self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
                 }
@@ -877,7 +888,11 @@ impl AgentManager {
                         || low_e.contains("maximum");
                     if is_ctx_err && ctx_recoveries < 4 {
                         ctx_recoveries += 1;
-                        prune_old_tool_outputs(&mut messages, max_ctx_tokens * 40 / 100);
+                        // v5.1.0: emergency recovery after a genuine upstream
+                        // context rejection. Full threshold compaction only — the
+                        // user opted out of tool-output pruning; compaction
+                        // collapses the history into a snapshot, which is enough
+                        // to get back under the real limit.
                         self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
                         continue;
                     }
@@ -946,7 +961,6 @@ impl AgentManager {
                 if let Some(leaked) = detect_leaked_tool_call(&step.text) {
                     if leaked_retries < 3 {
                         leaked_retries += 1;
-                        prune_old_tool_outputs(&mut messages, max_ctx_tokens * 55 / 100);
                         {
                             let mut g = turn.lock().unwrap();
                             strip_leaked_tool_call_from_turn(&mut g);
@@ -963,7 +977,6 @@ impl AgentManager {
                 }
                 if matches!(step.finish_reason.as_str(), "length" | "truncated") && length_retries < 2 {
                     length_retries += 1;
-                    prune_old_tool_outputs(&mut messages, max_ctx_tokens * 50 / 100);
                     messages.push(json!({"role": "assistant", "content": step.text}));
                     messages.push(json!({
                         "role": "user",
@@ -1314,7 +1327,7 @@ impl AgentManager {
                         "name": fn_name,
                         "args": args_val,
                         "status": if tool_err.is_empty() { "done" } else { "error" },
-                        "result": truncate_chars(&tool_result, 30_000),
+                        "result": tool_result,
                         "error": truncate_chars(&tool_err, 4_000),
                     });
                     if tool_entry_idx < g.tools.len() {
@@ -1368,7 +1381,7 @@ impl AgentManager {
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": truncate_chars(&tool_result, 30_000),
+                    "content": tool_result,
                 }));
             }
         }
@@ -2938,57 +2951,6 @@ pub fn contains_leaked_tool_markup(text: &str) -> bool {
     low.contains("tool_call") || low.contains("<function=") || low.contains("<parameter=")
 }
 
-/// Prune bulky older `tool` outputs inside `messages` (leaving the latest 6 messages untouched)
-/// to keep long multi-step sessions well inside context without extra LLM calls.
-fn prune_old_tool_outputs(messages: &mut [Value], target_tokens: usize) -> bool {
-    if messages.len() <= 8 {
-        return false;
-    }
-    let cutoff = messages.len().saturating_sub(6);
-    let mut changed = false;
-    let mut est = estimate_messages_tokens(messages);
-    if est <= target_tokens {
-        return false;
-    }
-    for msg in &mut messages[1..cutoff] {
-        let role = msg["role"].as_str().unwrap_or("");
-        if role == "tool" {
-            if let Some(c) = msg["content"].as_str() {
-                if c.len() > 500
-                    && !c.starts_with("[Compacted earlier tool output")
-                    && !contains_leaked_tool_markup(c)
-                {
-                    let old_len = c.len();
-                    let compacted = format!(
-                        "[Compacted earlier tool output ({} chars): {}...]",
-                        old_len,
-                        truncate_chars(c, 260)
-                    );
-                    let new_len = compacted.len();
-                    msg["content"] = json!(compacted);
-                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
-                    changed = true;
-                }
-            }
-        } else if role == "assistant" {
-            if let Some(c) = msg["content"].as_str() {
-                if c.len() > 1200 && !contains_leaked_tool_markup(c) {
-                    let old_len = c.len();
-                    let compacted = format!("{}...[truncated]", truncate_chars(c, 600));
-                    let new_len = compacted.len();
-                    msg["content"] = json!(compacted);
-                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
-                    changed = true;
-                }
-            }
-        }
-        if est <= target_tokens {
-            break;
-        }
-    }
-    changed
-}
-
 pub fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
     // rfind runs on the lowercased copy; clamp to a char boundary before truncating
     // the original to avoid a panic when case folding shifts byte offsets.
@@ -3351,9 +3313,12 @@ pub fn build_resume_history(
                     };
                     parts.push(format!("[Tool `{tname}` args={targs}{tail}]"));
                 } else {
-                    let targs = truncate_chars(&t["args"].to_string(), 600);
-                    let tres = truncate_chars(t["result"].as_str().unwrap_or(""), 1500);
-                    let terr = truncate_chars(t["error"].as_str().unwrap_or(""), 400);
+                    // v5.1.0: full tool-call transcript replay — no per-field caps.
+                    // Prior chat/tool-call content must stay verbatim so the LLM
+                    // engine's KV/prompt-cache prefix remains stable.
+                    let targs = t["args"].to_string();
+                    let tres = t["result"].as_str().unwrap_or("").to_string();
+                    let terr = t["error"].as_str().unwrap_or("").to_string();
                     let mut line = format!("[Tool `{tname}` args={targs}");
                     if !tres.is_empty() {
                         line.push_str(&format!(" -> {tres}"));

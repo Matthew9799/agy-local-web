@@ -104,7 +104,10 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     let fin = finalize_steps(&norm, "done");
     assert_eq!(fin[1]["status"], json!("done"));
 
-    // Resume history + cold /compact compaction_anchor slicing
+    // v5.1.0: replay is budget-free (usize::MAX). With a compaction anchor the
+    // anchor replaces everything up to and including the anchored message; messages
+    // after the anchor are kept verbatim. A fresh (unanchored) conversation replays
+    // the entire transcript with zero omission.
     let conv = env
         .db
         .create_conversation("Compact", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
@@ -112,7 +115,15 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     let cid = conv["id"].as_str().unwrap();
     let m1 = env.db.add_message(cid, "user", "first prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
     let m2 = env.db.add_message(cid, "assistant", "first reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let _m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+
+    // Fresh, no anchor: everything is replayed, nothing omitted.
+    let (fresh, fresh_count, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    assert!(fresh.contains("first prompt"));
+    assert!(fresh.contains("first reply"));
+    assert!(fresh.contains("after compact"));
+    assert_eq!(fresh_count, 3);
+    assert!(!fresh.contains("omitted"));
 
     env.db
         .set_setting(
@@ -120,7 +131,7 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
             &json!({"after_msg_id": m2["id"], "summary": "STATE=v1"}),
         )
         .unwrap();
-    let (hist, count, _) = build_resume_history(&env.db, cid, &HashSet::new(), 8000, true);
+    let (hist, count, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, true);
     assert!(hist.contains("STATE=v1"));
     assert!(!hist.contains(m1["content"].as_str().unwrap()));
     assert!(hist.contains("after compact"));
