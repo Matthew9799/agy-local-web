@@ -127,16 +127,30 @@ def test_workflow_launch_runs_steps_and_list_panel_actions(page):
         # rows collapsed again (re-render race) — the next click re-expands
     assert len(step_rows) == 2, f"expected 2 step rows in drill-down, got {len(step_rows)}"
 
-    # delete (workflow is settled, so the delete button is offered)
-    page.evaluate(f"document.querySelector('[data-wf-delete=\"{wid}\"]')?.click()")
-    page.wait_for_timeout(600)
-    gone = page.evaluate(
-        """async (wid) => {
-            const r = await fetch(`/api/workflows/${wid}`);
-            return r.status;
-        }""",
+    # delete (workflow is settled, so the delete button is offered). The list
+    # panel re-renders asynchronously; wait for the delete button to actually
+    # exist before clicking (a `?.` click would silently no-op) and then poll
+    # the API until the workflow is gone instead of trusting a fixed delay.
+    page.wait_for_selector(f'#wf-list-body [data-wf-delete="{wid}"]', timeout=8000)
+    page.evaluate(
+        """(wid) => { document.querySelector(`[data-wf-delete="${wid}"]`)?.click(); }""",
         wid,
     )
+    import time as _time
+
+    gone = None
+    deadline = _time.time() + 8
+    while _time.time() < deadline:
+        gone = page.evaluate(
+            """async (wid) => {
+                const r = await fetch(`/api/workflows/${wid}`);
+                return r.status;
+            }""",
+            wid,
+        )
+        if gone == 404:
+            break
+        _time.sleep(0.25)
     assert gone == 404, f"expected 404 after delete, got {gone}"
 
     # close the list panel via its X button

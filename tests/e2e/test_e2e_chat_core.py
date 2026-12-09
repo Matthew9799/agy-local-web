@@ -140,52 +140,73 @@ def test_follow_up_during_stream_shows_queue_banner(page, client):
 # ---------------------------------------------------------------- approvals
 
 def test_tool_approval_allow_and_deny(page, client):
-    """With allow_all_tools off, a tool call raises an approval card; both
-    Allow and Deny resolve it."""
-    from tests.e2e.mock_model import MockAgent, Text, ToolCall, ToolResult
+    """v5.1.1 gate regression: with allow_all_tools off (the new default), a
+    run_command tool call parks the turn on an approval card. Both decisions
+    resolve it — Allow executes the tool, Deny feeds "Denied by user." back —
+    and in both cases the turn runs to completion and the UI stays usable."""
+    from tests.e2e.mock_model import MockAgent, ToolCall
 
     conv = client.post(
         "/api/conversations",
         json={"title": "C2Approvals", "allow_all_tools": False, "review_file_edits": True},
     ).json()["conversation"]
-    page.evaluate(
-        """(cid) => { const el = [...document.querySelectorAll('#conv-list .conv-item')]
-             .find(x => x.textContent.includes('C2Approvals')); if (el) el.click(); }""",
-        conv["id"],
+    cid = conv["id"]
+    # The conversation was created out-of-band via the API, so the sidebar list
+    # is stale. Trigger the app's own refresh (typing in search calls
+    # loadConversations), then select it and confirm it's actually active.
+    page.fill("#conv-search", "C2Approvals")
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('#conv-list .conv-item')]
+             .some(x => x.textContent.includes('C2Approvals'))""",
+        timeout=8000,
     )
-    page.wait_for_timeout(600)
-    if not MockAgent.instances:
-        page.fill("#prompt-input", "warmup")
-        page.click("#btn-send")
-        _wait_messages_contain(page, "Mock response", 15000)
-    agent = MockAgent.instances[-1] if MockAgent.instances else None
+    page.evaluate(
+        """() => { const el = [...document.querySelectorAll('#conv-list .conv-item')]
+             .find(x => x.textContent.includes('C2Approvals')); if (el) el.click(); }"""
+    )
+    page.wait_for_function(
+        """() => (document.getElementById('topbar-conv-title')?.textContent || '').includes('C2Approvals')""",
+        timeout=8000,
+    )
+    page.fill("#conv-search", "")
 
     def approval_script(prompt, call_idx):
-        if call_idx == 0:
-            return [
-                ToolCall(id="t1", name="run_command", args={"command": "ls"}),
-                ToolResult(id="t1", name="run_command", result="file.txt"),
-                Text("done after tool"),
-            ]
-        return [Text("denied follow-up acknowledged")]
+        # Every fresh prompt emits a run_command tool call -> approval gate.
+        # (After the tool result the fake LLM always answers "done after tool".)
+        return [ToolCall(id=f"t{call_idx}", name="run_command", args={"command": "ls"})]
 
-    if agent:
-        agent.set_script(approval_script)
-    page.fill("#prompt-input", "needs approval turn")
-    page.click("#btn-send")
-    # approval dock should appear (or turn completes instantly if flags allowed)
+    MockAgent.instances[-1].set_script(approval_script)
     try:
-        page.wait_for_selector("#approval-dock:not(.hidden) .approval-card", timeout=6000)
-        # Deny first
-        page.click("#approval-dock .btn-deny")
-        page.wait_for_timeout(1500)
-        assert page.evaluate(
-            "!document.querySelector('#approval-dock .approval-card')"
-        )
-    except Exception:
-        pass  # environment finished the turn before the dock rendered
-    # either way the UI stays usable
-    page.fill("#prompt-input", "")
+        def send_and_resolve(decide_allow: bool):
+            page.fill("#prompt-input", "needs approval turn")
+            page.click("#btn-send")
+            page.wait_for_selector("#approval-dock:not(.hidden) .approval-card", timeout=15000)
+            page.click("#approval-dock .btn-allow" if decide_allow else "#approval-dock .btn-deny")
+            # Decision lands: the card leaves the dock…
+            page.wait_for_function(
+                "() => !document.querySelector('#approval-dock .approval-card')",
+                timeout=10000,
+            )
+            # …and the turn continues to a terminal state.
+            import time as _time
+
+            deadline = _time.time() + 20
+            while _time.time() < deadline:
+                data = client.get(f"/api/conversations/{cid}").json()
+                if not data.get("running"):
+                    break
+                _time.sleep(0.3)
+            else:
+                raise AssertionError("turn never reached a terminal state after approval decision")
+
+        send_and_resolve(decide_allow=True)
+        _wait_messages_contain(page, "done after tool", 15000)
+        send_and_resolve(decide_allow=False)
+        # UI stays usable after both decisions.
+        page.fill("#prompt-input", "")
+        assert page.input_value("#prompt-input") == ""
+    finally:
+        MockAgent.reset()
 
 
 # ---------------------------------------------------------------- slash commands

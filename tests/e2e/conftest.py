@@ -314,6 +314,66 @@ def _pin_e2e_credentials(e2e_env):
     yield
 
 
+def _authed_client(e2e_env):
+    """An httpx client carrying a valid session cookie for the live E2E server."""
+    import httpx
+
+    from app import auth
+
+    token, _sid = auth.create_session_token("e2eadmin", ip="127.0.0.1")
+    c = httpx.Client(base_url=e2e_env["base_url"], timeout=10.0)
+    c.cookies.set(auth.SESSION_COOKIE_NAME, token)
+    return c
+
+
+@pytest.fixture(autouse=True)
+def _quiesce_running_turns(e2e_env):
+    """Guarantee a clean, idle server before every test.
+
+    The v5.1.1 approval gate parks a turn on `run_command` / file-edit tool
+    calls until a human allows/denies it (300s timeout). If a test leaves such
+    a turn parked, its conversation stays `running`; the NEXT test's fresh
+    browser page auto-selects that most-recently-updated conversation and
+    reconnects to the live turn (replaying the stale `approval_required`
+    banner and sticking `state.streaming=true`), so that test's send is
+    silently queued instead of streamed — the assistant response lands in the
+    DB but never renders. This fixture cancels stragglers and waits for the
+    server to go idle so each test starts from a known-good state."""
+    import time
+
+    c = _authed_client(e2e_env)
+    try:
+        # Cancel any turn still running (e.g. parked at the approval gate) and
+        # drop queued follow-ups so they can't drain into this test.
+        for _ in range(2):
+            convs = c.get("/api/conversations").json().get("conversations", [])
+            running = [cv["id"] for cv in convs if cv.get("running") and cv.get("id")]
+            for cid in running:
+                try:
+                    c.post(f"/api/conversations/{cid}/cancel")
+                except Exception:
+                    pass
+                try:
+                    c.delete(f"/api/conversations/{cid}/queue")
+                except Exception:
+                    pass
+            if not running:
+                break
+            time.sleep(0.3)
+        # Wait (bounded) for the server to report no running turns.
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            convs = c.get("/api/conversations").json().get("conversations", [])
+            if not any(cv.get("running") for cv in convs):
+                break
+            time.sleep(0.25)
+    finally:
+        c.close()
+    # Defensive: ensure no stale global mock script survives into this test.
+    MockAgent.reset()
+    yield
+
+
 @pytest.fixture
 def client(e2e_env):
     """httpx client with a valid session cookie (logged in)."""
@@ -374,8 +434,12 @@ def _new_logged_in_context(e2e_env):
 
 
 @pytest.fixture
-def browser_ctx(e2e_env):
-    """Fresh headless-Chromium context per test, logged in via the real login form."""
+def browser_ctx(e2e_env, _quiesce_running_turns):
+    """Fresh headless-Chromium context per test, logged in via the real login form.
+
+    Depends on `_quiesce_running_turns` so the server is guaranteed idle before
+    the browser boots — otherwise boot auto-selects the most-recent conversation
+    and reconnects to a leftover running/parked turn."""
     pw, browser, context, _page = _new_logged_in_context(e2e_env)
     yield context
     context.close()
