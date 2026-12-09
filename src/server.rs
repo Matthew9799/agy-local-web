@@ -328,6 +328,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/automations", get(list_automations_handler))
         .route("/api/automations/runs", get(list_automation_runs_handler))
         .route("/api/backup/export", get(backup_export_handler))
+        .route("/api/ops/file-backups", get(file_backup_status_handler))
+        .route("/api/ops/file-backups/sweep", post(file_backup_sweep_handler))
         .route("/api/git/diff", get(git_diff_handler))
         .route("/api/logs/sources", get(logs_sources_handler))
         .route("/api/logs/stream", get(logs_stream_handler))
@@ -1835,6 +1837,8 @@ async fn delete_conv_handler(
     if !st.db.delete_conversation(&cid) {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     }
+    // v5.1.4: drop backup sets that belonged to this conversation.
+    let _removed = crate::backups::purge_conversation(&st.db, &cid);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -3319,6 +3323,28 @@ async fn backup_export_handler(
         bytes,
     )
         .into_response())
+}
+
+async fn file_backup_status_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiErr> {
+    require_auth(&st.db, &headers)?;
+    Ok(Json(crate::backups::backup_status(&st.db)))
+}
+
+async fn file_backup_sweep_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiErr> {
+    require_auth(&st.db, &headers)?;
+    let removed = tokio::task::spawn_blocking({
+        let db = st.db.clone();
+        move || crate::backups::sweep_backups(&db)
+    })
+    .await
+    .unwrap_or(0);
+    Ok(Json(json!({"ok": true, "removed_sets": removed})))
 }
 
 #[derive(Deserialize)]

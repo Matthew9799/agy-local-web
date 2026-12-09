@@ -24,9 +24,10 @@ use crate::strata::{ensure_loaded, get_full_status_cached, get_live_context};
 use crate::tools::{
     build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
     execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, finalize_steps,
-    is_file_modify_tool, merge_steps, needs_approval, normalize_steps, read_text_snapshot,
-    truncate_chars, ShellPool,
+    file_modify_op, is_file_modify_tool, merge_steps, needs_approval, normalize_steps,
+    read_text_snapshot, truncate_chars, ShellPool,
 };
+use crate::backups;
 
 /// Return the largest prefix of `s` that ends on a UTF-8 char boundary at or before `pos`.
 /// `rfind` on a lowercased copy can yield indices that are not char boundaries in the
@@ -127,6 +128,9 @@ pub struct LiveTurn {
     pub steps: Vec<Value>,
     pub edited_file_order: Vec<String>,
     pub file_snapshots: HashMap<String, Option<String>>,
+    /// v5.1.4: backup sets written for this turn (set dirs), so post-turn
+    /// cleanup can drop subagent-child sets immediately.
+    pub backup_sets: Vec<String>,
     pub file_changes: Vec<Value>,
     pub history: Vec<(String, Value)>,
     pub tx: broadcast::Sender<(String, Value)>,
@@ -158,6 +162,7 @@ impl LiveTurn {
             steps: Vec::new(),
             edited_file_order: Vec::new(),
             file_snapshots: HashMap::new(),
+            backup_sets: Vec::new(),
             file_changes: Vec::new(),
             history: Vec::new(),
             tx,
@@ -731,6 +736,20 @@ impl AgentManager {
                     g.emit("title", json!({"title": auto_title}));
                 }
             }
+            // v5.1.4: post-confirmation backup cleanup. A new user message is
+            // explicit proof the user saw the previous turn's file changes and
+            // moved on, so backup sets older than the 24h grace window can be
+            // pruned. Never touches the current turn's sets (created after the
+            // message timestamp) — those stay until the next confirmation.
+            {
+                let db = self.db.clone();
+                tokio::task::spawn_blocking(move || {
+                    let removed = backups::sweep_backups(&db);
+                    if removed > 0 {
+                        tracing::info!(removed, "pruned confirmed stale file backup sets");
+                    }
+                });
+            }
         }
         let assistant_msg_id = self
             .db
@@ -1272,6 +1291,51 @@ impl AgentManager {
                                 g.edited_file_order.push(key);
                             }
                         }
+                    }
+
+                    // v5.1.4: backup-before-write. For destructive ops, mirror the
+                    // pre-write bytes into the turn's backup set BEFORE the tool
+                    // runs (the snapshot above is the same pre-state, reused here).
+                    // Backup failure never blocks the edit — it only skips the undo copy.
+                    let backup_set_dir = if is_file_modify_tool(&fn_name) {
+                        file_modify_op(&fn_name, &args_val).and_then(|op| {
+                            let target_path = extract_file_path_from_args(&args_val, &workspace)?;
+                            let pre = read_text_snapshot(&target_path, 32 * 1024 * 1024);
+                            let (turn_id, db) = {
+                                let g = turn.lock().unwrap();
+                                (g.turn_id.clone(), self.db.clone())
+                            };
+                            // Subagent child conversations never receive user
+                            // messages, so link their backup sets to the parent
+                            // conversation for post-confirmation pruning.
+                            let parent_cid = if subagent_run_id.is_empty() {
+                                None
+                            } else {
+                                self.db
+                                    .subagent_run_get(subagent_run_id)
+                                    .and_then(|r| r["parent_conversation_id"].as_str().map(str::to_string))
+                            };
+                            let set_dir = backups::record_backup(
+                                &db,
+                                cid,
+                                &turn_id,
+                                op,
+                                &target_path,
+                                pre.as_deref(),
+                                parent_cid.as_deref(),
+                            )?;
+                            let mut g = turn.lock().unwrap();
+                            let dir_s = set_dir.display().to_string();
+                            if !g.backup_sets.contains(&dir_s) {
+                                g.backup_sets.push(dir_s.clone());
+                            }
+                            Some(dir_s)
+                        })
+                    } else {
+                        None
+                    };
+                    if backup_set_dir.is_some() {
+                        tracing::info!(cid, tool = %fn_name, "file backup recorded before write");
                     }
 
                     if fn_name.eq_ignore_ascii_case("update_steps") {
