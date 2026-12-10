@@ -2433,33 +2433,27 @@ impl AgentManager {
     }
 
     pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
-        // v5.1.3: throttle — only schedule a sidebar refresh when the conversation
-        // has no summary yet OR >= 2 new messages landed since the last summary.
-        // Without this, EVERY turn fired a one-shot LLM title request right after
-        // the main turn finished, which hit Strata as a stray 20-200 token "brand
-        // new chat" and could evict the conversation's KV prefix (the reported
-        // memory-dump symptom). The refresh_conversation_summary function itself
-        // also checks is_generic and skips the LLM when the title is already set
-        // and force=false, but this early-exit avoids even building the transcript.
+        // v5.1.5: HARD-ONCE semantics. The sidebar title/summary is generated
+        // exactly ONCE — on the first message of a new conversation. That one
+        // update is delivered by the instant auto-title + the streamed
+        // [[CHAT_TITLE: ...]] header (zero extra requests). This background
+        // pass is only a safety net for the rare first turn where the title is
+        // STILL generic at turn end (the model streamed no header). A
+        // conversation whose title is already set is NEVER re-summarized in the
+        // background: no recurring throttle, no per-turn transcript scans, and
+        // no stray post-turn LLM call that could hit Strata as a "brand new
+        // chat" and evict the conversation's KV prefix (the reported
+        // memory-dump symptom).
         {
             let conv = self.db.get_conversation(cid);
-            if let Some(c) = conv {
-                let existing_title = c["title"].as_str().unwrap_or("");
-                let is_generic = existing_title.is_empty()
-                    || existing_title == "New Chat"
-                    || existing_title.starts_with("Chat ");
-                if !is_generic {
-                    // Title already set; only refresh if >= 2 new messages since last summary
-                    let summary_updated = c["summary_updated_at"].as_f64().unwrap_or(0.0);
-                    let msgs = self.db.get_messages(cid);
-                    let new_since = msgs.iter()
-                        .filter(|m| m["created_at"].as_f64().unwrap_or(0.0) > summary_updated)
-                        .count();
-                    if new_since < 2 {
-                        tracing::debug!("schedule_conversation_summary: throttled (< 2 new messages since last summary)");
-                        return;
-                    }
-                }
+            let Some(c) = conv else { return };
+            let existing_title = c["title"].as_str().unwrap_or("");
+            let is_generic = existing_title.is_empty()
+                || existing_title == "New Chat"
+                || existing_title.starts_with("Chat ");
+            if !is_generic {
+                tracing::debug!("schedule_conversation_summary: title already set once; never re-updating");
+                return;
             }
         }
 

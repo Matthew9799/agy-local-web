@@ -189,3 +189,76 @@ async fn test_db_conversations_messages_pagination_fork_and_backup() {
     env.db.backup_sqlite_to_file(&bak).unwrap();
     assert!(bak.is_file() && std::fs::metadata(&bak).unwrap().len() > 0);
 }
+
+// ---------- v5.1.5: hidden bookkeeping messages (push summaries) ----------
+
+#[tokio::test]
+async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let conv = env
+        .db
+        .create_conversation(
+            "Hidden Test",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+
+    // Visible pair + a hidden bookkeeping row (the LLM-authored push summary).
+    env.db
+        .add_message(cid, "user", "do the thing", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    env.db
+        .add_message(cid, "assistant", "all done", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    let hidden = env
+        .db
+        .add_message_with_flags(cid, "assistant", "PUSH: did the thing", "", &json!([]), &json!({}), &json!([]), "done", true)
+        .unwrap();
+    assert_eq!(hidden["hidden"], json!(1), "hidden flag persisted on insert");
+
+    // Full transcript (LLM context replay) INCLUDES the hidden row...
+    let all = env.db.get_messages(cid);
+    assert_eq!(all.len(), 3);
+    // ...but every UI-facing view excludes it.
+    assert_eq!(env.db.count_messages(cid), 2);
+    let page = env.db.get_messages_page(cid, 10, None);
+    assert_eq!(page["total_messages"], json!(2));
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert!(page["messages"].as_array().unwrap().iter().all(|m| m["hidden"].as_i64().unwrap_or(0) == 0));
+
+    // Fork preserves the hidden flag so the forked transcript keeps its
+    // bookkeeping rows intact for LLM context replay.
+    let forked = env.db.fork_conversation(cid, None).unwrap();
+    let fid = forked["id"].as_str().unwrap();
+    assert_eq!(env.db.get_messages(fid).len(), 3, "fork keeps hidden rows");
+    assert_eq!(env.db.count_messages(fid), 2, "fork UI count excludes hidden rows");
+    assert!(env.db.get_messages(fid).iter().any(|m| m["hidden"].as_i64().unwrap_or(0) == 1));
+
+    // Regenerate deletes the last VISIBLE pair only — the trailing hidden row
+    // is bookkeeping, never a turn, so it survives.
+    assert!(env.db.delete_last_turn(fid).is_some());
+    let after = env.db.get_messages(fid);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["content"].as_str().unwrap(), "PUSH: did the thing");
+    assert_eq!(after[0]["hidden"].as_i64().unwrap_or(0), 1);
+
+    // add_message (no flags) still defaults to visible.
+    let plain = env
+        .db
+        .add_message(fid, "user", "visible again", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    assert_eq!(plain["hidden"], json!(0));
+}

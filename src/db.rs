@@ -407,6 +407,12 @@ impl Database {
 
         ensure_column(&conn, "messages", "usage_json", "TEXT NOT NULL DEFAULT '{}'");
         ensure_column(&conn, "messages", "segments_json", "TEXT NOT NULL DEFAULT '[]'");
+        // v5.1.5: hidden messages are internal bookkeeping rows (currently the
+        // LLM-authored push-notification summary). They replay into the LLM
+        // context like any other assistant message — so every later request
+        // carries the conversation prefix and the engine's KV cache stays warm —
+        // but the chat UI never renders them.
+        ensure_column(&conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0");
 
         // Audit H1 (v5.1.1): the agent approval gate used to default to "yolo"
         // (allow_all_tools = 1), so every tool executed without human review.
@@ -920,6 +926,27 @@ impl Database {
         segments: &Value,
         status: &str,
     ) -> Result<Value> {
+        self.add_message_with_flags(cid, role, content, thoughts, tools, usage, segments, status, false)
+    }
+
+    /// v5.1.5: variant with the `hidden` flag. Hidden messages are internal
+    /// bookkeeping rows (currently: the LLM-generated push-notification summary)
+    /// that replay into the LLM context like any other assistant message — so the
+    /// summary request carries the conversation prefix and the KV cache stays
+    /// warm — but the chat UI never renders them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_message_with_flags(
+        &self,
+        cid: &str,
+        role: &str,
+        content: &str,
+        thoughts: &str,
+        tools: &Value,
+        usage: &Value,
+        segments: &Value,
+        status: &str,
+        hidden: bool,
+    ) -> Result<Value> {
         let mid = hex12();
         let now = now_ts();
         let tj = serde_json::to_string(tools)?;
@@ -927,9 +954,9 @@ impl Database {
         let sj = serde_json::to_string(segments)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![mid, cid, role, content, thoughts, tj, uj, sj, status, now],
+            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![mid, cid, role, content, thoughts, tj, uj, sj, hidden as i64, status, now],
         )?;
         conn.execute("UPDATE conversations SET updated_at = ?1 WHERE id = ?2", params![now, cid])?;
         conn.query_row("SELECT * FROM messages WHERE id = ?1", params![mid], row_to_msg)
@@ -993,8 +1020,13 @@ impl Database {
 
     pub fn count_messages(&self, cid: &str) -> i64 {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1", params![cid], |r| r.get(0))
-            .unwrap_or(0)
+        // v5.1.5: UI-facing count — hidden bookkeeping rows are excluded.
+        conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND hidden = 0",
+            params![cid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
     }
 
     pub fn count_messages_since(&self, cid: &str, since_ts: f64) -> i64 {
@@ -1024,13 +1056,24 @@ impl Database {
         rows
     }
 
+    /// v5.1.5: UI-facing paginated message view. Hidden messages (internal
+    /// bookkeeping rows like the LLM-authored push summary) are excluded here —
+    /// the chat never renders them. The full transcript INCLUDING hidden rows
+    /// stays available via `get_messages`, so the LLM context replay still
+    /// carries them and the engine's KV prefix remains warm.
     pub fn get_messages_page(&self, cid: &str, limit: usize, before_id: Option<&str>) -> Value {
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn
-            .query_row("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1", params![cid], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND hidden = 0",
+                params![cid],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         if limit == 0 {
-            let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC") else {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at ASC",
+            ) else {
                 return json!({"messages": [], "total_messages": 0, "has_more": false, "oldest_id": Value::Null});
             };
             let msgs: Vec<Value> = stmt.query_map(params![cid], row_to_msg).ok().map(|r| r.flatten().collect()).unwrap_or_default();
@@ -1044,19 +1087,19 @@ impl Database {
                 .ok();
             if let Some((cts, rid)) = cutoff {
                 let Ok(mut stmt) = conn.prepare(
-                    "SELECT * FROM messages WHERE conversation_id = ?1 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3)) ORDER BY created_at DESC, rowid DESC LIMIT ?4",
+                    "SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3)) ORDER BY created_at DESC, rowid DESC LIMIT ?4",
                 ) else {
                     return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
                 };
                 stmt.query_map(params![cid, cts, rid, lim + 1], row_to_msg).ok().map(|r| r.flatten().collect()).unwrap_or_default()
             } else {
-                let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
+                let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
                     return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
                 };
                 stmt.query_map(params![cid, lim + 1], row_to_msg).ok().map(|r| r.flatten().collect()).unwrap_or_default()
             }
         } else {
-            let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
+            let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
                 return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
             };
             stmt.query_map(params![cid, lim + 1], row_to_msg).ok().map(|r| r.flatten().collect()).unwrap_or_default()
@@ -1115,7 +1158,10 @@ impl Database {
             .ok()?;
         let new_cid = new_conv["id"].as_str().unwrap_or("");
         for m in kept {
-            let _ = self.add_message(
+            // v5.1.5: preserve the hidden flag so forked transcripts keep their
+            // internal bookkeeping rows (push summaries) intact for the LLM context.
+            let hidden = m["hidden"].as_i64().unwrap_or(0) != 0;
+            let _ = self.add_message_with_flags(
                 new_cid,
                 m["role"].as_str().unwrap_or("user"),
                 m["content"].as_str().unwrap_or(""),
@@ -1124,13 +1170,21 @@ impl Database {
                 &m["usage"],
                 &m["segments"],
                 m["status"].as_str().unwrap_or("done"),
+                hidden,
             );
         }
         Some(new_conv)
     }
 
     pub fn delete_last_turn(&self, cid: &str) -> Option<String> {
-        let mut msgs = self.get_messages(cid);
+        // v5.1.5: hidden bookkeeping rows (push summaries) are skipped — they
+        // never represent a visible turn, so regenerate must delete the last
+        // VISIBLE assistant + user pair instead.
+        let mut msgs: Vec<Value> = self
+            .get_messages(cid)
+            .into_iter()
+            .filter(|m| m["hidden"].as_i64().unwrap_or(0) == 0)
+            .collect();
         if msgs.is_empty() {
             return None;
         }
