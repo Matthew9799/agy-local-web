@@ -24,8 +24,8 @@ use crate::strata::{ensure_loaded, get_full_status_cached, get_live_context};
 use crate::tools::{
     build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
     execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, finalize_steps,
-    file_modify_op, is_file_modify_tool, merge_steps, needs_approval, normalize_steps,
-    read_text_snapshot, truncate_chars, ShellPool,
+    file_modify_op, is_file_modify_tool, needs_approval, normalize_steps,
+    read_text_snapshot, reconcile_plan, truncate_chars, ShellPool,
 };
 use crate::backups;
 
@@ -787,6 +787,20 @@ impl AgentManager {
 
         {
             let mut g = turn.lock().unwrap();
+            // v5.2.0: rehydrate the persisted task card. A plan with still-open
+            // rows survives restarts, cancels, and steers — the user sees the
+            // same checklist they had before. A fully-completed plan is NOT
+            // rehydrated: a fresh task in the same conversation gets a fresh card.
+            let persisted = self.db.plan_steps_get(cid);
+            if !persisted.is_empty()
+                && persisted.iter().any(|s| {
+                    !crate::tools::is_complete_step_status(s["status"].as_str().unwrap_or(""))
+                })
+            {
+                g.steps = persisted.clone();
+                let steps_val = g.steps.clone();
+                g.emit("steps", json!({"steps": steps_val}));
+            }
             g.assistant_msg_id = assistant_msg_id.clone();
             g.model_label = display_model.clone();
             g.provider_label = provider_label.clone();
@@ -1359,10 +1373,28 @@ impl AgentManager {
                     if fn_name.eq_ignore_ascii_case("update_steps") {
                         let norm = normalize_steps(&args_val["steps"], 1);
                         let mut g = turn.lock().unwrap();
-                        let merged = merge_steps(&g.steps, &norm);
+                        // v5.1.7: the card is locked once declared — reconcile the
+                        // incoming payload instead of blindly replacing it, so a
+                        // re-planned/short/bulk-closed payload can't desync the
+                        // table the user is watching.
+                        let (merged, note) = reconcile_plan(&g.steps, &norm);
                         g.steps = merged.clone();
                         g.emit("steps", json!({"steps": merged}));
-                        format!("Steps updated ({} steps in plan).", merged.len())
+                        // v5.2.0: persist the reconciled card so it survives restarts,
+                        // resumes, and context compaction; `get_steps` reads it back.
+                        let _ = self.db.plan_steps_set(cid, &merged);
+                        match note {
+                            Some(n) => format!("Steps updated and persisted ({} steps in plan). {n}", merged.len()),
+                            None => format!("Steps updated and persisted ({} steps in plan).", merged.len()),
+                        }
+                    } else if fn_name.eq_ignore_ascii_case("get_steps") {
+                        // v5.2.0: authoritative plan state straight from the DB.
+                        // Prefer the in-memory card when it is ahead of the DB
+                        // (same process, just written); otherwise read the DB.
+                        let mem = { turn.lock().unwrap().steps.clone() };
+                        let db_rows = self.db.plan_steps_get(cid);
+                        let steps = if mem.is_empty() { db_rows } else { mem };
+                        crate::tools::format_plan_status(&steps)
                     } else if fn_name.eq_ignore_ascii_case("invoke_subagent") && allow_subagents {
                         let sub_prompt = args_val["Prompt"]
                             .as_str()
@@ -1571,6 +1603,9 @@ impl AgentManager {
             if !fin_steps.is_empty() {
                 g.steps = fin_steps.clone();
                 g.emit("steps", json!({"steps": fin_steps}));
+                // v5.2.0: persist the settled card too (turn ended; the stored
+                // snapshot is the conversation's final plan state).
+                let _ = self.db.plan_steps_set(cid, &fin_steps);
             }
             if !loop_error.is_empty() && g.content.is_empty() {
                 g.content = format!("Error: {loop_error}");
@@ -2268,7 +2303,12 @@ impl AgentManager {
              </task_completion>\n\n\
              <plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
+             The task card is a PERSISTED FRAMEWORK: the first `update_steps` call writes the plan to the conversation database and it survives restarts, resumes, and context compaction. Every later `update_steps` call updates that same persisted record.\n\
              Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
+             Plan freeze: the FIRST `update_steps` call of a task fixes the plan. From then on only `status` values change — the row set, their count, and their order are frozen for the rest of the turn.\n\
+             Mid-turn discoveries: never add, remove, rename, or renumber a row when you learn something new. Fold the new work into the single existing row whose goal it is closest to and keep working; if it does not belong to any row, do it and report it in prose instead of editing the card.\n\
+             Progress honesty: flip a row to `done` only after that stage is verified, one row per call, and only ever one row `in_progress`. Never close out several open rows in one call and never mark steps `done` in bulk at the end.\n\
+             Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state (after compaction, on resume, or when unsure which stages remain).\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              </plan_guidance>\n\n\
              <section_formatting>\n\

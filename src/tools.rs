@@ -30,6 +30,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "search_directory"
             | "command_status"
             | "update_steps"
+            | "get_steps"
             | "invoke_subagent"
     )
 }
@@ -638,100 +639,223 @@ pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<Value> {
     out
 }
 
-pub fn merge_steps(existing: &[Value], incoming: &[Value]) -> Vec<Value> {
+/// v5.1.7: normalized title key — whitespace-collapsed, case-folded.
+fn norm_title_key(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// Same matching rules the plan card has always used: exact, substring, or
+/// >=50% word overlap (kept from the old `merge_steps` so reworded titles still
+/// resolve to the same locked row).
+fn titles_match(a: &str, b: &str) -> bool {
+    let (ka, kb) = (norm_title_key(a), norm_title_key(b));
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    if ka.len() >= 6 && kb.len() >= 6 && (ka.contains(&kb) || kb.contains(&ka)) {
+        return true;
+    }
+    let aw: Vec<&str> = ka.split_whitespace().collect();
+    let bw: Vec<&str> = kb.split_whitespace().collect();
+    let shared = aw.iter().filter(|w| bw.contains(w)).count();
+    shared * 2 >= aw.len().max(bw.len())
+}
+
+const TITLE_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "then", "into", "onto", "that", "this", "from", "are", "was", "has",
+    "add", "new", "fix", "run", "check", "verify", "update", "use", "via", "all", "also", "step",
+];
+
+/// Content words of a title, minus filler — used to decide which locked step a
+/// late discovery belongs to.
+fn significant_words(title: &str) -> Vec<String> {
+    norm_title_key(title)
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
+        .filter(|w| w.len() >= 3 && !TITLE_STOPWORDS.contains(&w.as_str()))
+        .collect()
+}
+
+/// Index of the locked row whose goal a title is closest to, or `None` when it
+/// shares no meaningful vocabulary with the plan.
+fn closest_step_index(title: &str, rows: &[Value]) -> Option<usize> {
+    let words = significant_words(title);
+    if words.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, row) in rows.iter().enumerate() {
+        let other = significant_words(row["title"].as_str().unwrap_or(""));
+        if other.is_empty() {
+            continue;
+        }
+        let shared = words.iter().filter(|w| other.contains(w)).count();
+        if shared == 0 {
+            continue;
+        }
+        let denom = words.len().max(other.len());
+        if denom == 0 || shared * 100 / denom < 34 {
+            continue;
+        }
+        let better = match best {
+            Some((_, b)) => shared > b,
+            None => true,
+        };
+        if better {
+            best = Some((idx, shared));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+pub fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "done" | "skipped" | "failed")
+}
+
+/// v5.2.0: a plan row counts as complete once the turn settles, even if the
+/// settle status was "cancelled" (the UI renders cancelled rows distinctly).
+pub fn is_complete_step_status(status: &str) -> bool {
+    matches!(status, "done" | "skipped" | "failed" | "cancelled")
+}
+
+/// v5.1.7 — enforce the task-card contract the prompt asks for, deterministically.
+///
+/// Once the model has declared a plan the card is **locked**: its rows never
+/// change again, only their statuses. Three observed failure modes are repaired
+/// here, and each one is reported back through the tool result so the model
+/// learns the rule instead of repeating it:
+///
+/// 1. **Re-planning** (row count changing mid-task) — incoming rows that do not
+///    match a locked row are never appended. They are folded into the step whose
+///    goal they are closest to; genuinely unrelated wording is still folded
+///    (reported) rather than growing the card.
+/// 2. **Silent row loss** — a payload that mentions only part of the plan can
+///    never delete the unmentioned rows; they keep their existing status.
+/// 3. **Bulk close-out** ("forgetting to update, then marking them all done") —
+///    a single call may not close out two or more still-open rows. The card has
+///    to track what is actually happening, so the call is rejected and the open
+///    rows stay open.
+///
+/// Returns the reconciled plan plus an optional note for the tool result.
+pub fn reconcile_plan(existing: &[Value], incoming: &[Value]) -> (Vec<Value>, Option<String>) {
     if existing.is_empty() {
-        return incoming.to_vec();
+        return (incoming.to_vec(), None);
     }
     if incoming.is_empty() {
-        return existing.to_vec();
+        return (existing.to_vec(), None);
     }
 
-    let norm_key = |s: &str| -> String {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase()
-    };
-    let find_match = |title: &str, pool: &[Value]| -> Option<usize> {
-        let k = norm_key(title);
-        if let Some(i) = pool
-            .iter()
-            .position(|p| norm_key(p["title"].as_str().unwrap_or("")) == k)
-        {
-            return Some(i);
-        }
-        // Fuzzy match for minor rewording (prefix/substring or >=60% word overlap)
-        let words: std::collections::HashSet<&str> = k.split_whitespace().collect();
-        pool.iter().position(|p| {
-            let pk = norm_key(p["title"].as_str().unwrap_or(""));
-            if pk.len() >= 6 && k.len() >= 6 && (pk.contains(&k) || k.contains(&pk)) {
-                return true;
-            }
-            let pw: std::collections::HashSet<&str> = pk.split_whitespace().collect();
-            if words.is_empty() || pw.is_empty() {
-                return false;
-            }
-            let shared = words.intersection(&pw).count();
-            shared * 2 >= words.len().max(pw.len())
-        })
-    };
-
-    let matched = incoming
+    let open_titles: Vec<String> = existing
         .iter()
-        .filter(|inc| find_match(inc["title"].as_str().unwrap_or(""), existing).is_some())
+        .filter(|s| !is_terminal_status(s["status"].as_str().unwrap_or("pending")))
+        .filter_map(|s| s["title"].as_str().map(str::to_string))
+        .collect();
+
+    // (3) Bulk close-out guard — the "forgot to update all session, then marked
+    // everything done at the end" pattern. When the card still has several open
+    // rows AND this single call would close two or more of them, the card was
+    // clearly not tracking the work: reject the call so those rows stay open and
+    // the completion guard keeps the turn honest.
+    let closing_open = incoming
+        .iter()
+        .filter(|inc| is_terminal_status(inc["status"].as_str().unwrap_or("")))
+        .filter(|inc| {
+            let title = inc["title"].as_str().unwrap_or("");
+            existing
+                .iter()
+                .position(|ex| titles_match(ex["title"].as_str().unwrap_or(""), title))
+                .or_else(|| closest_step_index(title, existing))
+                .map(|idx| !is_terminal_status(existing[idx]["status"].as_str().unwrap_or("pending")))
+                .unwrap_or(false)
+        })
         .count();
-
-    // If caller sent the complete/expanded list (>= existing length), use it directly.
-    if incoming.len() >= existing.len() && (matched > 0 || incoming.len() >= 2) {
-        return incoming.iter().take(12).cloned().collect();
+    if open_titles.len() >= 2 && closing_open >= 2 {
+        return (
+            existing.to_vec(),
+            Some(format!(
+                "Bulk close-out rejected: {} steps are still open ({}) and one call may not mark {} of them finished. Update the card as each stage actually completes — flip one row `done` and the next `in_progress` per call — so the table stays in sync with what you are doing.",
+                open_titles.len(),
+                open_titles.join(", "),
+                closing_open
+            )),
+        );
     }
-    // Partial update: merge incoming status changes into existing plan without erasing upcoming/past steps.
-    if matched == 0 && incoming.len() >= 2 {
-        return incoming.iter().take(12).cloned().collect();
-    }
 
-    let mut merged = existing.to_vec();
-    let mut active_idx: Option<usize> = None;
+    let mut rows = existing.to_vec();
+    let mut folded: Vec<String> = Vec::new();
+    let mut changed = false;
+    // Rows this payload explicitly (re)declared `in_progress` — an explicit flip
+    // beats a row that was merely left active from a previous call.
+    let mut explicitly_active: Vec<usize> = Vec::new();
+
     for inc in incoming {
         let title = inc["title"].as_str().unwrap_or("");
         let st = inc["status"].as_str().unwrap_or("pending");
-        if let Some(idx) = find_match(title, &merged) {
-            merged[idx]["status"] = json!(st);
-            if !title.is_empty() {
-                merged[idx]["title"] = json!(title);
+        // (2) A row the plan does not contain is never appended: it is folded into
+        // the locked row whose goal it is closest to, and that row's status is
+        // updated. Genuinely unrelated wording (no shared vocabulary) is reported
+        // and otherwise ignored — the card stays the size it was declared at.
+        let idx = match rows.iter().position(|ex| {
+            titles_match(ex["title"].as_str().unwrap_or(""), title)
+        }) {
+            Some(i) => Some(i),
+            None => closest_step_index(title, &rows).or_else(|| {
+                folded.push(title.to_string());
+                None
+            }),
+        };
+        if let Some(i) = idx {
+            // Titles are locked: a reworded label updates the status only.
+            if rows[i]["status"].as_str() != Some(st) {
+                changed = true;
             }
+            rows[i]["status"] = json!(st);
             if st == "in_progress" {
-                active_idx = Some(idx);
-            }
-        } else if matched == 0 && incoming.len() == 1 {
-            // Single-step unlabeled rename/update applies to current active or first non-done step
-            let target_idx = merged
-                .iter()
-                .position(|s| s["status"].as_str() == Some("in_progress"))
-                .or_else(|| merged.iter().position(|s| s["status"].as_str() == Some("pending")));
-            if let Some(idx) = target_idx {
-                merged[idx]["status"] = json!(st);
-                if st == "in_progress" {
-                    active_idx = Some(idx);
-                }
-            }
-        } else if merged.len() < 12 {
-            merged.push(inc.clone());
-            if st == "in_progress" {
-                active_idx = Some(merged.len() - 1);
+                explicitly_active.push(i);
             }
         }
     }
 
-    if let Some(a_idx) = active_idx {
-        for (i, item) in merged.iter_mut().enumerate() {
-            if item["status"].as_str() == Some("in_progress") && i != a_idx {
-                item["status"] = json!(if i < a_idx { "done" } else { "pending" });
-            }
+    // Exactly one active row. An explicitly declared `in_progress` in this
+    // payload wins over rows that were already active; otherwise the most
+    // recently declared row wins (plan order tracks work order).
+    let active: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s["status"].as_str() == Some("in_progress"))
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(&keep) = explicitly_active.iter().rev().find(|i| active.contains(i)) {
+        for idx in active.iter().copied().filter(|i| *i != keep) {
+            rows[idx]["status"] = json!(if idx < keep { "done" } else { "pending" });
+        }
+    } else if let Some(&last) = active.last() {
+        for idx in active.iter().take(active.len().saturating_sub(1)) {
+            rows[*idx]["status"] = json!(if *idx < last { "done" } else { "pending" });
         }
     }
-    merged.truncate(12);
-    merged
+
+    let mut notes: Vec<String> = Vec::new();
+    if !folded.is_empty() {
+        notes.push(format!(
+            "Plan is locked at {} rows — the row set never changes. Unfamiliar work was folded into the closest existing step; report anything that fits no step in prose instead: {}.",
+            rows.len(),
+            folded.join("; ")
+        ));
+    }
+    if !changed && !open_titles.is_empty() {
+        notes.push(format!(
+            "No status changed and {} step(s) are still open ({}). Mark the stage you just finished `done` and the one you are starting `in_progress`.",
+            open_titles.len(),
+            open_titles.join(", ")
+        ));
+    }
+
+    let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
+    (rows, note)
 }
 
 pub fn finalize_steps(steps: &[Value], final_status: &str) -> Vec<Value> {
@@ -754,6 +878,37 @@ pub fn finalize_steps(steps: &[Value], final_status: &str) -> Vec<Value> {
             json!({"title": title, "status": st})
         })
         .collect()
+}
+
+/// Human-readable rendering of the persisted plan for the `get_steps` tool
+/// result. Includes a summary line the model can quote verbatim.
+pub fn format_plan_status(steps: &[Value]) -> String {
+    if steps.is_empty() {
+        return "No plan has been declared for this conversation yet. Call `update_steps` first when starting multi-stage work.".to_string();
+    }
+    let total = steps.len();
+    let done = steps.iter().filter(|s| s["status"].as_str() == Some("done")).count();
+    let open = steps
+        .iter()
+        .filter(|s| !is_complete_step_status(s["status"].as_str().unwrap_or("")))
+        .count();
+    let mut lines = vec![format!(
+        "Persisted plan for this conversation — {done}/{total} steps done, {open} still open (authoritative state from the database):"
+    )];
+    for (i, s) in steps.iter().enumerate() {
+        let title = s["title"].as_str().unwrap_or("");
+        let st = s["status"].as_str().unwrap_or("pending");
+        let icon = match st {
+            "done" => "[x]",
+            "in_progress" => "[>]",
+            "failed" => "[!]",
+            "skipped" | "cancelled" => "[-]",
+            _ => "[ ]",
+        };
+        lines.push(format!("{}. {} {icon} {st}", i + 1, title));
+    }
+    lines.push("This card is persisted and locked: only `status` values may change via `update_steps`; rows are never added, removed, renamed, or reordered.".to_string());
+    lines.join("\n")
 }
 
 /// Shell-quote a single argument safely for `/bin/bash`.
@@ -1231,19 +1386,19 @@ pub fn builtin_tool_schemas(
         ),
         fn_schema(
             "update_steps",
-            "Show or update the full live task card for all stages of your plan. ALWAYS pass the complete ordered list of ALL steps (including already `done`, current `in_progress`, and remaining `pending` steps) on every call — never omit remaining `pending` or completed steps.",
+            "Show or update the live task card for all stages of your plan. The plan is PERSISTED to the conversation database and locked once declared: the first call fixes the row set, and every later call may only change `status` values. ALWAYS pass the complete ordered list of ALL rows with their ORIGINAL titles and CURRENT statuses (already `done`, current `in_progress`, remaining `pending`) — never omit, add, rename, reorder, or renumber rows. New discoveries fold into the closest existing row; they never become new rows. Never mark several open rows `done` in one call.",
             json!({
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "The COMPLETE ordered plan array (always include every done, in_progress, and upcoming pending step).",
+                        "description": "The COMPLETE ordered plan array, identical in rows and order to the plan you declared on your first `update_steps` call (every done, in_progress, and upcoming pending step).",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "title": {
                                     "type": "string",
-                                    "description": "Confident, succinct 3-6 word Title-Case task label naming the exact stage (e.g. 'Run Docker FFmpeg Version', 'Web Server Access Troubleshooting', 'Install Sportarr Docker Container'). Preserve acronyms; no filler or trailing periods."
+                                    "description": "Confident, succinct 3-6 word Title-Case task label naming the exact stage (e.g. 'Run Docker FFmpeg Version', 'Web Server Access Troubleshooting', 'Install Sportarr Docker Container'). Preserve acronyms; no filler or trailing periods. Once declared, a title never changes."
                                 },
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
                             },
@@ -1252,6 +1407,15 @@ pub fn builtin_tool_schemas(
                     }
                 },
                 "required": ["steps"]
+            }),
+        ),
+        fn_schema(
+            "get_steps",
+            "Read the persisted task-card plan for this conversation from the database: every step, its current status, and the overall progress. Use it whenever you need to recall the authoritative plan state (e.g. after a compaction, resume, or when unsure which stages remain). It never modifies anything.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": []
             }),
         ),
     ];

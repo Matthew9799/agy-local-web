@@ -227,6 +227,12 @@ def init_db() -> None:
                 updated_at REAL NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS plan_steps (
+                conversation_id TEXT PRIMARY KEY,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS workflows (
                 id TEXT PRIMARY KEY,
                 parent_conversation_id TEXT NOT NULL DEFAULT '',
@@ -780,6 +786,7 @@ def delete_conversation(cid: str) -> bool:
         conn = _connect()
         cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
         conn.execute("DELETE FROM agent_resume_notes WHERE conversation_id = ?", (cid,))
+        conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?", (cid,))
         conn.commit()
         return cur.rowcount > 0
 
@@ -880,6 +887,58 @@ def agent_note_delete(conversation_id: str) -> bool:
     with _LOCK:
         conn = _connect()
         cur = conn.execute("DELETE FROM agent_resume_notes WHERE conversation_id = ?", (conversation_id,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------- Plan steps (v5.2.0)
+# The conversation's persisted task-card plan. Rehydrated at turn start so an
+# in-flight plan survives restarts/cancels/steers; `get_steps` reads it back
+# for the model. One row per conversation; rows are a JSON array of
+# {title, status} objects, frozen once declared (status-only updates).
+def plan_steps_get(conversation_id: str) -> list[dict[str, str]]:
+    with _LOCK:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT steps_json FROM plan_steps WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+    if not row:
+        return []
+    try:
+        data = json.loads(row["steps_json"])
+    except (ValueError, TypeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def plan_steps_has_open(conversation_id: str) -> bool:
+    terminal = {"done", "skipped", "failed", "cancelled"}
+    return any(
+        str(s.get("status", "pending")).lower() not in terminal
+        for s in plan_steps_get(conversation_id)
+    )
+
+
+def plan_steps_set(conversation_id: str, steps: list[dict[str, str]]) -> None:
+    now = time.time()
+    payload = json.dumps(steps, ensure_ascii=False)
+    with _LOCK:
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO plan_steps (conversation_id, steps_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET steps_json = excluded.steps_json, updated_at = excluded.updated_at
+            """,
+            (conversation_id, payload, now),
+        )
+        conn.commit()
+
+
+def plan_steps_delete(conversation_id: str) -> bool:
+    with _LOCK:
+        conn = _connect()
+        cur = conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?", (conversation_id,))
         conn.commit()
         return cur.rowcount > 0
 

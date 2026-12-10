@@ -336,19 +336,229 @@ def _finalize_steps(steps: list[dict[str, str]], final_status: str) -> list[dict
     return out
 
 
+_STEP_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "then", "into", "onto", "that", "this", "from", "are", "was", "has",
+        "add", "new", "fix", "run", "check", "verify", "update", "use", "via", "all", "also", "step",
+    }
+)
+
+_TERMINAL_STEP_STATUSES = ("done", "skipped", "failed")
+
+
+def _title_key(title: str) -> str:
+    return " ".join(str(title or "").split()).lower()
+
+
+def _titles_match(a: str, b: str) -> bool:
+    """Same matching rules the plan card has always used: exact, substring, or >=50% word overlap."""
+    ka, kb = _title_key(a), _title_key(b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    if len(ka) >= 6 and len(kb) >= 6 and (ka in kb or kb in ka):
+        return True
+    aw, bw = ka.split(), kb.split()
+    shared = len(set(aw) & set(bw))
+    return shared * 2 >= max(len(aw), len(bw))
+
+
+def _significant_words(title: str) -> set[str]:
+    """Content words of a title, minus filler — used to pick the locked step a
+    late discovery belongs to."""
+    return {
+        w for w in _title_key(title).split() if len(w) >= 3 and w not in _STEP_STOPWORDS
+    }
+
+
+def _closest_step_index(title: str, rows: list[dict[str, str]]) -> int | None:
+    """Index of the locked row whose goal `title` is closest to, else None."""
+    words = _significant_words(title)
+    if not words:
+        return None
+    best: tuple[int, int] | None = None
+    for idx, row in enumerate(rows):
+        other = _significant_words(row.get("title", ""))
+        if not other:
+            continue
+        shared = len(words & other)
+        if not shared:
+            continue
+        denom = max(len(words), len(other))
+        if denom and shared * 100 // denom < 34:
+            continue
+        if best is None or shared > best[1]:
+            best = (idx, shared)
+    return best[0] if best else None
+
+
+def _reconcile_plan(
+    existing: list[dict[str, str]], incoming: list[dict[str, str]]
+) -> tuple[list[dict[str, str]], str | None]:
+    """v5.1.7: enforce the frozen task-card contract (mirror of src/tools.rs::reconcile_plan).
+
+    The first `update_steps` call fixes the plan; later calls may only change
+    `status`. Rows are never added, removed, renamed, or reordered, and one call
+    may not close out several still-open rows (the bulk "mark them all done at
+    the end" pattern). New discoveries fold into the closest existing row.
+    Returns (rows, note) where `note` is fed back to the model as the tool result.
+    """
+    if not existing:
+        return list(incoming), None
+    if not incoming:
+        return list(existing), None
+
+    open_titles = [
+        s.get("title", "")
+        for s in existing
+        if s.get("status", "pending") not in _TERMINAL_STEP_STATUSES
+    ]
+
+    closing_open = 0
+    for inc in incoming:
+        if inc.get("status", "pending") not in _TERMINAL_STEP_STATUSES:
+            continue
+        title = inc.get("title", "")
+        idx = next(
+            (i for i, ex in enumerate(existing) if _titles_match(ex.get("title", ""), title)),
+            None,
+        )
+        if idx is None:
+            idx = _closest_step_index(title, existing)
+        if idx is not None and existing[idx].get("status", "pending") not in _TERMINAL_STEP_STATUSES:
+            closing_open += 1
+    if len(open_titles) >= 2 and closing_open >= 2:
+        return list(existing), (
+            f"Bulk close-out rejected: {len(open_titles)} steps are still open ({', '.join(open_titles)}) "
+            f"and one call may not mark {closing_open} of them finished. Update the card as each stage "
+            "actually completes — flip one row `done` and the next `in_progress` per call — so the table "
+            "stays in sync with what you are doing."
+        )
+
+    rows = [dict(s) for s in existing]
+    folded: list[str] = []
+    changed = False
+    # Rows this payload explicitly (re)declared `in_progress` — an explicit flip
+    # beats a row that was merely left active from a previous call.
+    explicitly_active: list[int] = []
+    for inc in incoming:
+        title = inc.get("title", "")
+        st = inc.get("status", "pending")
+        idx = next(
+            (i for i, ex in enumerate(rows) if _titles_match(ex.get("title", ""), title)),
+            None,
+        )
+        if idx is None:
+            idx = _closest_step_index(title, rows)
+            if idx is None:
+                folded.append(title)
+        if idx is not None:
+            if rows[idx].get("status") != st:
+                changed = True
+            rows[idx]["status"] = st
+            if st == "in_progress":
+                explicitly_active.append(idx)
+
+    # Exactly one active row. An explicitly declared `in_progress` in this
+    # payload wins over rows that were already active; otherwise the most
+    # recently declared row wins (plan order tracks work order).
+    active = [i for i, s in enumerate(rows) if s.get("status") == "in_progress"]
+    keep = next((i for i in reversed(explicitly_active) if i in active), None)
+    if keep is not None:
+        for i in [i for i in active if i != keep]:
+            rows[i]["status"] = "done" if i < keep else "pending"
+    elif active:
+        last = active[-1]
+        for i in active[:-1]:
+            rows[i]["status"] = "done" if i < last else "pending"
+
+    notes: list[str] = []
+    if folded:
+        notes.append(
+            f"Plan is locked at {len(rows)} rows — the row set never changes. Unfamiliar work was folded "
+            f"into the closest existing step; report anything that fits no step in prose instead: "
+            f"{'; '.join(folded)}."
+        )
+    if not changed and open_titles:
+        notes.append(
+            f"No status changed and {len(open_titles)} step(s) are still open ({', '.join(open_titles)}). "
+            "Mark the stage you just finished `done` and the one you are starting `in_progress`."
+        )
+    return rows, (" ".join(notes) if notes else None)
+
+
 def update_steps(steps: list[dict[str, str]]) -> str:
     """Show the user a live multi-step checklist of the stages you are carrying out.
 
-    Call this at the start of any multi-step task (2+ stages) with the full ordered
-    list of 2-8 concise steps (mark the active step 'in_progress' and the rest 'pending').
-    Call it again whenever a stage finishes (mark finished 'done', next 'in_progress'),
-    and once more with all steps 'done' before your final answer.
+    Call this ONCE at the start of any multi-step task (2+ stages) with the full
+    ordered list of 2-8 concise steps (one step 'in_progress', the rest 'pending').
+    That first call fixes the plan and PERSISTS it to the conversation database;
+    every later call updates the same persisted record and may only change
+    `status` values. Pass the COMPLETE ordered list with the ORIGINAL titles and
+    CURRENT statuses — never add, remove, rename, reorder, or renumber rows. Fold
+    new discoveries into the closest existing row instead of adding one, and never
+    close out several open rows in a single call.
 
     Args:
-        steps: Ordered list of step objects, each with 'title' (short 2-7 word imperative
-            title) and 'status' ('pending', 'in_progress', 'done', 'skipped', or 'failed').
+        steps: Complete ordered plan array, identical in rows and order to the plan
+            you declared first. Each object has 'title' (unchanged 3-6 word Title-Case
+            label) and 'status' ('pending', 'in_progress', 'done', 'skipped', or 'failed').
     """
     return "Steps updated."
+
+
+_TERMINAL_PLAN_STATUSES = ("done", "skipped", "failed", "cancelled")
+
+
+def _format_plan_status(steps: list[dict[str, str]]) -> str:
+    """Human-readable rendering of the persisted plan for `get_steps` results."""
+    if not steps:
+        return (
+            "No plan has been declared for this conversation yet. Call `update_steps` "
+            "first when starting multi-stage work."
+        )
+    total = len(steps)
+    done = sum(1 for s in steps if s.get("status") == "done")
+    open_n = sum(1 for s in steps if s.get("status") not in _TERMINAL_PLAN_STATUSES)
+    lines = [
+        f"Persisted plan for this conversation — {done}/{total} steps done, "
+        f"{open_n} still open (authoritative state from the database):"
+    ]
+    icons = {
+        "done": "[x]",
+        "in_progress": "[>]",
+        "failed": "[!]",
+        "skipped": "[-]",
+        "cancelled": "[-]",
+    }
+    for i, s in enumerate(steps, 1):
+        st = str(s.get("status", "pending"))
+        lines.append(f"{i}. {s.get('title', '')} {icons.get(st, '[ ]')} {st}")
+    lines.append(
+        "This card is persisted and locked: only `status` values may change via "
+        "`update_steps`; rows are never added, removed, renamed, or reordered."
+    )
+    return "\n".join(lines)
+
+
+def _make_get_steps_tool(cid: str):
+    """v5.2.0: SDK tool that reads the conversation's persisted task-card plan."""
+
+    def get_steps() -> str:
+        """Read the persisted task-card plan for this conversation from the
+        database: every step, its current status, and the overall progress. Use it
+        whenever you need to recall the authoritative plan state (e.g. after a
+        compaction, resume, or when unsure which stages remain). It never
+        modifies anything.
+        """
+        try:
+            rows = db.plan_steps_get(cid)
+        except Exception:
+            rows = []
+        return _format_plan_status(rows)
+
+    return get_steps
 
 
 def _make_read_file_tool(workspace: str, allow_outside_reads: bool):
@@ -1493,11 +1703,24 @@ class AgentManager:
             "request that involves 2 or more distinct execution stages, ALWAYS call "
             "`update_steps` FIRST with an ordered list of 2-8 concise imperative steps "
             "(4-8 for larger tasks; mark ONLY ONE step `in_progress` at a time when working "
-            "solo, and the rest `pending`). EXCEPTION: for conversational questions, status "
-            "checks, or single-tool-call tasks, do NOT call update_steps. Never call "
-            "update_steps more than once per completed stage; batch status changes. "
-            "Call `update_steps` again whenever a stage completes (mark finished `done` and the "
-            "next single step `in_progress`), and mark every step `done` before your final reply. "
+            "solo, and the rest `pending`). The task card is a PERSISTED FRAMEWORK: that first "
+            "call writes the plan to the conversation database, where it survives restarts, "
+            "resumes, and context compaction; every later `update_steps` call updates the same "
+            "persisted record. EXCEPTION: for conversational questions, status checks, or "
+            "single-tool-call tasks, do NOT call update_steps. "
+            "PLAN FREEZE: the first `update_steps` call of a task fixes the plan. From then on "
+            "only `status` values change — the row set, their count, and their order are frozen "
+            "for the rest of the task. Never call update_steps more than once per completed "
+            "stage; batch status changes. When a stage completes, call `update_steps` again "
+            "with the COMPLETE list: the finished row `done`, the next row `in_progress`, the "
+            "rest unchanged. MID-TURN DISCOVERIES: never add, remove, rename, or renumber a row "
+            "when you learn something new — fold the work into the single existing row whose "
+            "goal it is closest to; if it fits no row, do it and report it in prose. "
+            "PROGRESS HONESTY: flip a row to `done` only after that stage is verified, one row "
+            "per call, and only ever one row `in_progress`; never close out several open rows "
+            "in one call and never mark steps `done` in bulk at the end. RECALLING THE PLAN: "
+            "call `get_steps` whenever you need the authoritative persisted plan state (after "
+            "compaction, on resume, or when unsure which stages remain). "
             "Always invoke native tools directly (e.g. `view_file`, `read_file`, `search_directory`, "
             "`list_directory`, `find_file`, `run_command`, `edit_file`, `create_file`) — never write "
             "raw `<tool_call>` XML in text."
@@ -1541,7 +1764,11 @@ class AgentManager:
             "workspaces": ws_list,
             "policies": policies,
             "save_dir": str(SDK_SAVE_DIR / cid),
-            "tools": [update_steps, _make_read_file_tool(workspace, allow_outside_reads)],
+            "tools": [
+                update_steps,
+                _make_get_steps_tool(cid),
+                _make_read_file_tool(workspace, allow_outside_reads),
+            ],
         }
         if agent_hooks:
             common_kwargs["hooks"] = agent_hooks
@@ -2474,6 +2701,17 @@ class AgentManager:
                 turn.emit("title", {"title": short_title})
 
         assistant_msg = db.add_message(cid, role="assistant", content="", thoughts="", tools=[], usage={}, status="streaming")
+        # v5.2.0: rehydrate the persisted task card. A plan with still-open rows
+        # survives restarts, cancels, and steers — the user sees the same checklist
+        # they had before. A fully-completed plan is NOT rehydrated: a fresh task in
+        # the same conversation gets a fresh card.
+        try:
+            persisted = db.plan_steps_get(cid)
+        except Exception:
+            persisted = []
+        if persisted and db.plan_steps_has_open(cid):
+            turn.steps = persisted
+            turn.emit("steps", {"steps": persisted})
         turn.emit("start", {"user_message_id": user_msg["id"], "assistant_message_id": assistant_msg["id"], "prompt": prompt})
 
         if is_new_conv and raw_prompt.strip():
@@ -2800,6 +3038,12 @@ class AgentManager:
                 if existing_step_seg is not None:
                     existing_step_seg["steps"] = settled
                 turn.emit("steps", {"steps": settled})
+            # v5.2.0: persist the settled card (turn ended; the stored snapshot is
+            # the conversation's final plan state).
+            try:
+                db.plan_steps_set(cid, turn.steps)
+            except Exception:
+                pass
 
         async with sess.lock:
             sess.live_turn = turn
@@ -2860,14 +3104,24 @@ class AgentManager:
                             if name.lower() == "update_steps":
                                 max_active_steps = self.subagent_max_parallel() if self.native_subagents_enabled() else 1
                                 norm_steps = _normalize_steps(args_dict.get("steps"), max_in_progress=max_active_steps)
-                                if norm_steps:
-                                    turn.steps = norm_steps
+                                # v5.1.7: the card is locked once declared — reconcile
+                                # instead of replacing, so a re-planned / shortened /
+                                # bulk-closed payload can't desync the visible table.
+                                reconciled, plan_note = _reconcile_plan(turn.steps, norm_steps)
+                                if reconciled:
+                                    turn.steps = reconciled
                                     existing_step_seg = next((s for s in segments if s.get("type") == "steps"), None)
                                     if existing_step_seg is not None:
-                                        existing_step_seg["steps"] = norm_steps
+                                        existing_step_seg["steps"] = reconciled
                                     else:
-                                        segments.insert(0, {"type": "steps", "steps": norm_steps})
-                                    turn.emit("steps", {"steps": norm_steps})
+                                        segments.insert(0, {"type": "steps", "steps": reconciled})
+                                    turn.emit("steps", {"steps": reconciled})
+                                    # v5.2.0: persist the reconciled card so it survives
+                                    # restarts, resumes, and context compaction.
+                                    try:
+                                        db.plan_steps_set(cid, reconciled)
+                                    except Exception:
+                                        pass
                                 continue
                             entry = {"id": tid, "name": name, "args": args_dict, "status": "running", "result": None, "error": None}
                             tool_index[tid] = len(tools)
@@ -2896,6 +3150,11 @@ class AgentManager:
                             tid = chunk.id or ""
                             name = str(getattr(chunk.name, "value", chunk.name))
                             if name.lower() == "update_steps":
+                                continue
+                            if name.lower() == "get_steps":
+                                # v5.2.0: the SDK-executed `get_steps` tool already
+                                # read the persisted plan from the DB; the emitted
+                                # result IS the tool response. Nothing else to do.
                                 continue
                             res_text = _stringify_result(chunk.result)
                             err_text = str(chunk.error) if chunk.error else None
