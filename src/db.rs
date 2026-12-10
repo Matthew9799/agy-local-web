@@ -1190,11 +1190,13 @@ impl Database {
         }
         let mut to_del = Vec::new();
         let mut prompt = None;
+        let mut last_del_ts = 0f64;
         if msgs.last().and_then(|m| m["role"].as_str()) == Some("assistant") {
             let m = msgs.pop().unwrap();
             if let Some(id) = m["id"].as_str() {
                 to_del.push(id.to_string());
             }
+            last_del_ts = m["created_at"].as_f64().unwrap_or(0.0);
         }
         if msgs.last().and_then(|m| m["role"].as_str()) == Some("user") {
             let m = msgs.pop().unwrap();
@@ -1202,11 +1204,23 @@ impl Database {
             if let Some(id) = m["id"].as_str() {
                 to_del.push(id.to_string());
             }
+            last_del_ts = last_del_ts.max(m["created_at"].as_f64().unwrap_or(0.0));
         }
         if !to_del.is_empty() {
             let conn = self.conn.lock().unwrap();
-            for mid in to_del {
+            for mid in &to_del {
                 let _ = conn.execute("DELETE FROM messages WHERE id = ?1", params![mid]);
+            }
+            // v5.1.6: also drop hidden bookkeeping rows (push summaries) written
+            // AFTER the deleted pair — they belong to the turn being regenerated,
+            // and leaving them would splice a stale summary into the middle of
+            // the regenerated transcript. Hidden rows from EARLIER turns
+            // (created before the deleted pair) stay intact.
+            if last_del_ts > 0.0 {
+                let _ = conn.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?1 AND hidden = 1 AND created_at >= ?2",
+                    params![cid, last_del_ts],
+                );
             }
         }
         prompt

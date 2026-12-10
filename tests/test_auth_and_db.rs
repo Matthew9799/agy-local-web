@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::collections::HashSet;
+
+use agy_local_web::agent::build_resume_history;
 use agy_local_web::auth::*;
 use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::json;
@@ -247,13 +250,54 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
     assert_eq!(env.db.count_messages(fid), 2, "fork UI count excludes hidden rows");
     assert!(env.db.get_messages(fid).iter().any(|m| m["hidden"].as_i64().unwrap_or(0) == 1));
 
-    // Regenerate deletes the last VISIBLE pair only — the trailing hidden row
-    // is bookkeeping, never a turn, so it survives.
+    // Regenerate deletes the last VISIBLE pair — and, as of v5.1.6, the
+    // trailing hidden bookkeeping row(s) written after that pair too, so a
+    // stale push summary is never spliced into the middle of the regenerated
+    // transcript on the next replay. Earlier hidden rows (before the deleted
+    // pair) stay intact.
     assert!(env.db.delete_last_turn(fid).is_some());
     let after = env.db.get_messages(fid);
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0]["content"].as_str().unwrap(), "PUSH: did the thing");
-    assert_eq!(after[0]["hidden"].as_i64().unwrap_or(0), 1);
+    assert!(
+        after.is_empty(),
+        "trailing hidden bookkeeping row removed with the regenerated turn, got {after:?}"
+    );
+
+    // v5.1.6: hidden rows from EARLIER turns (written before the deleted pair)
+    // survive regeneration untouched — only bookkeeping rows belonging to the
+    // turn being regenerated are dropped.
+    env.db
+        .add_message(fid, "user", "older turn", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    let older_hidden = env
+        .db
+        .add_message_with_flags(fid, "assistant", "older push summary", "", &json!([]), &json!({}), &json!([]), "done", true)
+        .unwrap();
+    env.db
+        .add_message(fid, "assistant", "older reply", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    env.db
+        .add_message(fid, "user", "newer turn", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    env.db
+        .add_message(fid, "assistant", "newer reply", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    env.db
+        .add_message_with_flags(fid, "assistant", "newer push summary", "", &json!([]), &json!({}), &json!([]), "done", true)
+        .unwrap();
+    assert!(env.db.delete_last_turn(fid).is_some());
+    let after2 = env.db.get_messages(fid);
+    assert_eq!(
+        after2.len(),
+        3,
+        "earlier turn + its hidden row survive; newer pair + its hidden row deleted, got {after2:?}"
+    );
+    assert_eq!(after2[0]["content"].as_str().unwrap(), "older turn");
+    assert_eq!(
+        after2[1]["id"].as_str().unwrap(),
+        older_hidden["id"].as_str().unwrap(),
+        "older hidden row preserved by id"
+    );
+    assert_eq!(after2[2]["content"].as_str().unwrap(), "older reply");
 
     // add_message (no flags) still defaults to visible.
     let plain = env
@@ -261,4 +305,79 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
         .add_message(fid, "user", "visible again", "", &json!([]), &json!({}), &json!([]), "done")
         .unwrap();
     assert_eq!(plain["hidden"], json!(0));
+}
+
+// ---------- v5.1.6: in-context bookkeeping replay ----------
+
+#[tokio::test]
+async fn test_hidden_rows_replay_into_resume_history_v5_1_6() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let conv = env
+        .db
+        .create_conversation(
+            "Replay Test",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+
+    env.db
+        .add_message(cid, "user", "fix the deploy", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    env.db
+        .add_message(cid, "assistant", "deploy fixed and verified", "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    env.db
+        .add_message_with_flags(
+            cid,
+            "assistant",
+            "Deploy pipeline repaired and verified end to end",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+            true,
+        )
+        .unwrap();
+
+    // The hidden row must replay into the LLM context transcript so the next
+    // request carries the conversation prefix (KV warmth) — this is the whole
+    // point of the v5.1.6 in-context bookkeeping fix.
+    let (hist, _count, _est) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    assert!(
+        hist.contains("Deploy pipeline repaired and verified end to end"),
+        "hidden bookkeeping row replays into resume history: {hist}"
+    );
+    assert!(hist.contains("fix the deploy") && hist.contains("deploy fixed and verified"));
+
+    // A compaction anchor placed AFTER the hidden row keeps the hidden row out
+    // of the replay (the snapshot replaces everything up to the anchor) — pins
+    // the splice semantics the post-turn path relies on.
+    let msgs = env.db.get_messages(cid);
+    let last_id = msgs.last().unwrap()["id"].as_str().unwrap().to_string();
+    env.db
+        .set_setting(
+            &format!("compaction_anchor:{cid}"),
+            &json!({"after_msg_id": last_id, "summary": "snapshot", "ts": 1.0}),
+        )
+        .unwrap();
+    let (hist2, _, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    assert!(hist2.contains("[COMPACTED STATE SNAPSHOT]"));
+    assert!(
+        !hist2.contains("fix the deploy"),
+        "pre-anchor messages replaced by snapshot: {hist2}"
+    );
 }

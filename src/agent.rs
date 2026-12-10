@@ -62,6 +62,24 @@ pub fn get_gemini_api_key(db: &Database) -> String {
 
 pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
 
+/// v5.1.6: the bookkeeping ask appended to the conversation replay when
+/// generating the push-notification summary IN CONTEXT. The model sees the
+/// full conversation history (so the request carries the KV prefix and the
+/// summary is grounded in the actual turn) and replies with one short
+/// sentence. That reply is persisted as a HIDDEN message (never rendered in
+/// the UI) so every later request replays it too.
+const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT address the user, and do NOT repeat any prior work.\n\
+     Write ONE confident, succinct, grammatically clean push notification sentence (<=110 chars, plain text) stating the concrete outcome or action taken in the most recent assistant turn above.\n\
+     Style rules:\n\
+     - Direct, authoritative, properly capitalized sentence; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
+     - No markdown, no quotes, and no conversational filler (\"I have\", \"Sure!\", \"Here is\", \"Done!\").\n\
+     - Reference tone:\n\
+       Verified Docker FFmpeg version and GPU hardware acceleration.\n\
+       Uninstalled Unsloth and removed background daemon services.\n\
+       Resolved web server LAN access permissions and reloaded Nginx.\n\
+       Installed Sportarr Docker container and confirmed web UI on port 8989.\n\
+     Reply with ONLY that one sentence.";
+
 fn usage_log_path() -> std::path::PathBuf {
     std::env::var("AGY_USAGE_LOG")
         .map(std::path::PathBuf::from)
@@ -2566,23 +2584,28 @@ impl AgentManager {
     }
 
     async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value) {
-        // v5.1.3: skip the LLM helper entirely when no push subscriptions exist.
-        // Previously this fired a one-shot completion after EVERY turn (even when
-        // the user had no browser tab subscribed to web push), burning a Strata
-        // slot and evicting the conversation's KV prefix. Now: check subscriptions
-        // first; if empty, use the fallback snippet and return immediately.
+        // v5.1.6: the push summary is now generated IN THE CHAT CONTEXT — a real
+        // chat/completions request whose transcript is the conversation's own
+        // replayed history (build_resume_history) plus the bookkeeping ask, and
+        // whose response is persisted as a HIDDEN message (add_message_with_flags)
+        // that the UI never renders but every later request replays, keeping the
+        // engine's KV prefix warm. This supersedes the v5.1.3/v5.1.5 standalone
+        // one_shot_completion (a context-less single-user-message request that
+        // hit Strata as a "brand new chat" and evicted the conversation's KV).
         use crate::push::list_subscriptions;
         let subs = list_subscriptions(&self.db);
+        let conv_title = self
+            .db
+            .get_conversation(cid)
+            .and_then(|c| c["title"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "Antigravity".to_string());
+        let fallback = fallback_push_summary(reply_text);
+
         if subs.is_empty() {
+            // v5.1.3: no push subscriptions — skip the LLM helper entirely and
+            // send the deterministic fallback snippet. Still no standalone
+            // request: nothing to notify, and the KV slot stays untouched.
             tracing::debug!("send_turn_push: no subscriptions; using fallback snippet");
-            // Still send the fallback push (in case a subscription appears mid-turn),
-            // but skip the expensive LLM call.
-            let conv_title = self
-                .db
-                .get_conversation(cid)
-                .and_then(|c| c["title"].as_str().map(str::to_string))
-                .unwrap_or_else(|| "Antigravity".to_string());
-            let fallback = fallback_push_summary(reply_text);
             let _ = send_push(
                 &self.db,
                 &self.http,
@@ -2596,33 +2619,41 @@ impl AgentManager {
             return;
         }
 
-        let conv_title = self
-            .db
-            .get_conversation(cid)
-            .and_then(|c| c["title"].as_str().map(str::to_string))
-            .unwrap_or_else(|| "Antigravity".to_string());
-        let fallback = fallback_push_summary(reply_text);
-        let prompt = format!(
-            "Write ONE confident, succinct, grammatically clean push notification sentence (<=110 chars, plain text) stating the concrete outcome or action taken.\n\
-             Style rules:\n\
-             - Direct, authoritative, properly capitalized sentence; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
-             - No markdown, no quotes, and no conversational filler (\"I have\", \"Sure!\", \"Here is\", \"Done!\").\n\
-             - Reference tone:\n\
-               Verified Docker FFmpeg version and GPU hardware acceleration.\n\
-               Uninstalled Unsloth and removed background daemon services.\n\
-               Resolved web server LAN access permissions and reloaded Nginx.\n\
-               Installed Sportarr Docker container and confirmed web UI on port 8989.\n\n\
-             Assistant reply:\n{}",
-            truncate_chars(reply_text, 1500)
-        );
-        let summary = match self.one_shot_completion(upstream, &prompt, 128).await {
+        // v5.1.6: in-context transcript replay — the request mirrors the main
+        // turn's construction as closely as possible: the SAME system prompt,
+        // the conversation history block, and the bookkeeping ask. Matching the
+        // main turn's prefix byte-for-byte is what lets the engine reuse the
+        // conversation's cached KV prefix instead of treating the helper as a
+        // brand-new chat (the original eviction symptom).
+        let conv = self.db.get_conversation(cid).unwrap_or(json!({}));
+        let workspace = conv["workspace"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(get_default_workspace);
+        let system_prompt = self.build_system_prompt(cid, &conv, &workspace, false, "");
+        let history_ctx = build_resume_history(&self.db, cid, &HashSet::new(), usize::MAX, false);
+        let mut ctx_messages: Vec<Value> = vec![json!({"role": "system", "content": system_prompt})];
+        if !history_ctx.0.is_empty() {
+            ctx_messages.push(json!({"role": "user", "content": history_ctx.0}));
+            ctx_messages.push(json!({
+                "role": "assistant",
+                "content": "Understood. I have reviewed the prior conversation context and will continue from here."
+            }));
+        }
+        ctx_messages.push(json!({"role": "user", "content": PUSH_SUMMARY_BOOKKEEPING_ASK}));
+
+        let summary = match self
+            .context_bookkeeping_completion(cid, &ctx_messages, upstream, 128)
+            .await
+        {
             Some(raw) => {
                 let s = clean_push_text(&raw, 140);
                 if s.is_empty() {
                     tracing::warn!("send_turn_push empty after clean; using fallback");
                     fallback
                 } else {
-                    tracing::info!("send_turn_push LLM summary: {}", s);
+                    tracing::info!("send_turn_push in-context LLM summary: {}", s);
                     s
                 }
             }
@@ -2631,6 +2662,23 @@ impl AgentManager {
                 fallback
             }
         };
+
+        // v5.1.6: persist the summary as a HIDDEN bookkeeping message so every
+        // later request in this conversation replays it (KV prefix stays warm)
+        // while the chat UI never renders it. Best-effort: a failed write never
+        // blocks the push.
+        let _ = self.db.add_message_with_flags(
+            cid,
+            "assistant",
+            &summary,
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+            true,
+        );
+
         let _ = send_push(
             &self.db,
             &self.http,
@@ -2641,6 +2689,132 @@ impl AgentManager {
             "",
         )
         .await;
+    }
+
+    /// v5.1.6: in-context bookkeeping completion — sends `messages` (the full
+    /// conversation replay + the bookkeeping ask) to the chat/completions
+    /// endpoint. Unlike `one_shot_completion` (a context-less single user
+    /// message), this request carries the conversation prefix so the engine's
+    /// KV cache stays warm and the model answers about THIS conversation.
+    /// The response is a hidden bookkeeping row, never a visible chat message.
+    async fn context_bookkeeping_completion(
+        &self,
+        cid: &str,
+        messages: &[Value],
+        upstream: &Value,
+        max_tokens: i64,
+    ) -> Option<String> {
+        // Mark in-flight so a concurrent turn start skips its Strata
+        // ensure_loaded probe (which can reset the single slot / KV prefix).
+        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+        let base_url = upstream["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+        if base_url.is_empty() {
+            tracing::warn!("context_bookkeeping_completion skipped: empty base_url");
+            return None;
+        }
+        let api_key = upstream["api_key"].as_str().unwrap_or("");
+        let model = upstream["model"].as_str().unwrap_or("default");
+        let budget = max_tokens.max(512);
+
+        // Gemini path: extract the system message into systemInstruction and
+        // flatten the remaining transcript into one text block.
+        if upstream["type"].as_str() == Some("gemini") {
+            let mut sys_text = String::new();
+            let mut rest: Vec<&Value> = Vec::new();
+            for m in messages {
+                if m["role"].as_str() == Some("system") && sys_text.is_empty() {
+                    sys_text = m["content"].as_str().unwrap_or("").to_string();
+                } else {
+                    rest.push(m);
+                }
+            }
+            let flat: String = rest
+                .iter()
+                .map(|m| {
+                    let role = m["role"].as_str().unwrap_or("user");
+                    format!("[{}]: {}", role.to_uppercase(), m["content"].as_str().unwrap_or(""))
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            );
+            let mut body = json!({
+                "contents": [{"parts": [{"text": flat}]}],
+                "generationConfig": {"maxOutputTokens": budget, "temperature": 0.2},
+            });
+            if !sys_text.is_empty() {
+                body["systemInstruction"] = json!({"parts": [{"text": sys_text}]});
+            }
+            let resp = self
+                .http
+                .post(&url)
+                .json(&body)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                tracing::warn!("context_bookkeeping_completion Gemini HTTP {}", resp.status());
+                return None;
+            }
+            let v: Value = resp.json().await.ok()?;
+            let parts = v["candidates"][0]["content"]["parts"].as_array()?;
+            let out: String = parts
+                .iter()
+                .filter(|p| !p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false))
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cleaned = strip_thinking_blocks(&out);
+            return if cleaned.is_empty() { None } else { Some(cleaned) };
+        }
+
+        let url = format!("{base_url}/chat/completions");
+        let body = json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": budget,
+            "temperature": 0.2,
+            "stream": false,
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let mut req = self.http.post(&url).json(&body);
+        if !api_key.is_empty() && api_key != "none" {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = match req.timeout(Duration::from_secs(120)).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("context_bookkeeping_completion request failed: {e}");
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                "context_bookkeeping_completion HTTP {} from {} (cid={}): {}",
+                st,
+                url,
+                cid,
+                truncate_chars(&err_txt, 200)
+            );
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+        let cleaned = strip_thinking_blocks(raw);
+        if cleaned.is_empty() {
+            tracing::warn!(
+                "context_bookkeeping_completion returned empty visible content (model={})",
+                model
+            );
+            None
+        } else {
+            Some(cleaned)
+        }
     }
 
     // --------------------------------------------------------- Subagents
