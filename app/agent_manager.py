@@ -34,6 +34,31 @@ USAGE_LOG_PATH = Path(os.environ.get("AGY_USAGE_LOG", "/var/log/mcp-agents/usage
 # phrase can never trigger a compact from appearing mid-conversation.
 COMPACT_MARKER = "[AGY_COMPACT]"
 
+# v5.2.1: anti-loop detection for streaming thinking output. The detector keeps
+# a rolling WINDOW of the most recent thought characters (the classic
+# "repetition trap" signature is a period-N cycle that stays inside the last
+# few hundred characters). When a suffix of the window is an exact repeat of an
+# earlier substring — the shortest such cycle wins — confidence is built from
+# how much of the recent window the cycle covers, how many whole cycles fit,
+# and how many independent phases agree. Past the threshold a `loop_detected`
+# SSE event fires ONCE per episode so the UI can raise the alert banner and
+# the hidden restart notice can be injected into the next prompt.
+LOOP_DETECTION_WINDOW = 500
+LOOP_DETECTION_MIN_CYCLE = 3
+LOOP_DETECTION_MAX_CYCLE = 200
+LOOP_DETECTION_THRESHOLD = 0.75
+LOOP_DETECTION_COOLDOWN_SECS = 20.0
+# System notice injected into the model on the NEXT request when thinking was
+# detected looping mid-turn (hidden bookkeeping — never rendered in the UI).
+LOOP_RESTART_NOTICE = (
+    "[LOOP-RECOVERY NOTICE] Your previous response detected that your thinking "
+    "output had entered a repetition loop (the same phrase/cycle repeated many "
+    "times within the last few hundred characters). Do NOT resume that line of "
+    "thought: restate the current task state in one or two fresh sentences, "
+    "then proceed directly with a concrete next step (a tool call or a concise "
+    "answer). Never repeat text you already produced."
+)
+
 # Last engine context size observed from any status probe (ContextVar: the
 # turn path sets it right after get_full_status, sessions capture it at
 # creation, and warm turns read sess.context_native instead of re-probing).
@@ -192,6 +217,151 @@ class PendingApproval:
     created_at: float = field(default_factory=time.time)
 
 
+class ThinkingLoopDetector:
+    """v5.2.1: client-side dynamic-programming repetition detector for thinking deltas.
+
+    Keeps a rolling window of the last LOOP_DETECTION_WINDOW thought characters
+    and, after each feed, runs an O(n*max_cycle) scan that answers the classic
+    "is the tail a repeated substring?" question with a confidence score:
+
+      * find the SHORTEST cycle length p (3..min(max_cycle, n//3)) whose last
+        p characters also occur earlier in the window with the same period
+        (window[n-p-k*p : n-(k+1)*p] == window[n-p-(k+1)*p : n-p-k*p] for at
+        least one full earlier period k), i.e. the tail is an exact repeat of
+        an earlier block with period p;
+      * coverage  = (k+1)*p / n        — how much of the recent window the
+                                        repetition explains;
+      * phases    = number of independent start offsets (0..p-1) whose periodic
+                    phase also matches across the covered span — guards against
+                    false positives on legitimately repetitive text (tables,
+                    code lists) where only one alignment happens to line up;
+      * confidence = coverage * phase_bonus, capped at 1.0, where phase_bonus
+                    grows with the number of agreeing phases (1 phase -> 0.8,
+                    2 -> 0.9, 3+ -> 1.0).
+
+    Confidence >= LOOP_DETECTION_THRESHOLD reports a loop episode. The detector
+    is per-LiveTurn, one-shot per episode with a cooldown so a still-looping
+    stream re-alerts at most every LOOP_DETECTION_COOLDOWN_SECS.
+    """
+
+    def __init__(
+        self,
+        window: int = LOOP_DETECTION_WINDOW,
+        threshold: float = LOOP_DETECTION_THRESHOLD,
+        cooldown: float = LOOP_DETECTION_COOLDOWN_SECS,
+        min_cycle: int = LOOP_DETECTION_MIN_CYCLE,
+        max_cycle: int = LOOP_DETECTION_MAX_CYCLE,
+    ) -> None:
+        self.window = max(60, int(window))
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.min_cycle = max(2, int(min_cycle))
+        self.max_cycle = max(self.min_cycle + 1, int(max_cycle))
+        self.buf: deque[str] = deque()
+        self.buf_len = 0
+        self._snapshot: str | None = None
+        self._last_report = 0.0
+        self.episodes = 0
+
+    def _text(self) -> str:
+        if self._snapshot is None:
+            self._snapshot = "".join(self.buf)
+        return self._snapshot
+
+    def feed(self, delta: str) -> None:
+        """Append a thought delta, trimming the rolling window to `window` chars."""
+        if not delta:
+            return
+        self._snapshot = None
+        self.buf.append(delta)
+        self.buf_len += len(delta)
+        while self.buf_len > self.window:
+            head = self.buf[0]
+            if self.buf_len - len(head) <= self.window:
+                self.buf.popleft()
+                self.buf_len -= len(head)
+            else:
+                # One oversized delta: clip its head so the tail stays intact.
+                excess = self.buf_len - self.window
+                self.buf[0] = head[excess:]
+                self.buf_len -= excess
+
+    def reset(self) -> None:
+        self.buf.clear()
+        self.buf_len = 0
+        self._snapshot = None
+        self._last_report = 0.0
+        self.episodes = 0
+
+    def scan(self, now: float | None = None) -> dict[str, Any] | None:
+        """Return loop info {cycle, repeats, coverage, confidence, sample} when
+        the tail of the window is confidently repeating, else None.
+
+        One report per episode: after firing, further alerts for the SAME
+        ongoing loop are cooldown-gated (LOOP_DETECTION_COOLDOWN_SECS) so a
+        still-looping stream re-alerts at most every cooldown window.
+        """
+        text = self._text()
+        n = len(text)
+        max_p = min(self.max_cycle, n // 3)
+        if n < self.min_cycle * 3 or max_p < self.min_cycle:
+            return None
+        best: dict[str, Any] | None = None
+        # Search periods shortest-first: the classic repetition trap is a small
+        # cycle ("ok ok ok", "I need to I need to"). For each period p, walk the
+        # window backwards in p-sized blocks from the tail and count how many
+        # consecutive blocks are byte-identical to the final block — the period
+        # with the longest run wins (a 2x-repeated 3-char cycle beats a 1x
+        # 200-char cycle, matching how repetition traps actually look).
+        for p in range(self.min_cycle, max_p + 1):
+            tail = text[n - p :]
+            run = 0
+            i = n - 2 * p
+            while i >= 0 and text[i : i + p] == tail:
+                run += 1
+                i -= p
+            if run < 1:
+                continue
+            covered = (run + 1) * p
+            coverage = covered / n
+            # Independent phase agreement: split the covered span into p phase
+            # streams; a phase whose characters are ALL identical means the
+            # repetition is a true periodic cycle rather than accidental
+            # substring coincidence (tables/code lists usually agree on one
+            # phase at most). phase_bonus scales confidence accordingly.
+            span_start = i + p
+            body = text[span_start : span_start + covered]
+            phases = 0
+            for o in range(p):
+                seg = body[o::p]
+                if len(seg) >= 2 and all(c == seg[0] for c in seg):
+                    phases += 1
+            phase_bonus = 0.8 if phases <= 1 else (0.9 if phases == 2 else 1.0)
+            confidence = min(1.0, coverage * phase_bonus)
+            cand = {
+                "cycle": p,
+                "repeats": run + 1,
+                "coverage": round(coverage, 3),
+                "phases": phases,
+                "confidence": round(confidence, 3),
+                "sample": tail[:80],
+            }
+            if best is None or cand["confidence"] > best["confidence"]:
+                best = cand
+        if best is None or best["confidence"] < self.threshold:
+            return None
+        ts = time.monotonic() if now is None else now
+        if self.episodes and (ts - self._last_report) < self.cooldown:
+            return None
+        self.episodes += 1
+        self._last_report = ts
+        return best
+
+    def check(self, now: float | None = None) -> dict[str, Any] | None:
+        """Convenience: scan after the current window contents (no feed)."""
+        return self.scan(now=now)
+
+
 @dataclass
 class LiveTurn:
     conversation_id: str
@@ -214,6 +384,9 @@ class LiveTurn:
     # M2: explicit /compact signal from the client (chat API force_compact or the
     # COMPACT_MARKER stamped by the frontend). Never inferred from message text.
     force_compact: bool = False
+    # v5.2.1: anti-loop detection state for streaming thinking output.
+    loop_detector: ThinkingLoopDetector = field(default_factory=ThinkingLoopDetector)
+    loop_notice_pending: bool = False
 
     def emit(self, event: str, data: dict[str, Any]) -> None:
         seq = len(self.events)
@@ -2925,6 +3098,9 @@ class AgentManager:
         tools: list[dict[str, Any]] = []
         segments: list[dict[str, Any]] = []
         tool_index: dict[str, int] = {}
+        # v5.2.1: anti-loop detection state for this turn's thinking stream.
+        turn.loop_detector.reset()
+        turn.loop_notice_pending = False
         usage_cursor = {"size": _read_last_usage()[0], "latest": {}}
         ctx_native = st.get("context_native") or 262144
         # Turn timing for the app-side usage row: t0 at turn start, first text
@@ -3055,6 +3231,13 @@ class AgentManager:
                 for _attempt in range(3):
                     attempt_text_parts: list[str] = []
                     saw_spurious_cancel = False
+                    _loop_reported_this_attempt = False
+                    # v5.2.1: hidden restart. When an earlier attempt in this turn
+                    # detected the thinking stream looping, prepend the loop-recovery
+                    # notice so the model breaks the cycle instead of resuming it.
+                    if turn.loop_notice_pending and not turn.interrupted_for_queue:
+                        cur_prompt = LOOP_RESTART_NOTICE + "\n\n" + cur_prompt
+                        turn.loop_notice_pending = False
                     response = await sess.agent.chat(cur_prompt)
                     sess.active_response = response
                     async for chunk in response.chunks:
@@ -3096,6 +3279,25 @@ class AgentManager:
                                 last_delta_box[0] = time.monotonic()
                                 thought_parts.append(delta)
                                 turn.emit("thought", {"delta": delta})
+                                # v5.2.1: anti-loop detection on the streaming
+                                # thinking output. Feed the rolling 500-char window
+                                # and scan; on a confident hit, emit the banner
+                                # event ONCE per attempt and arm the hidden
+                                # restart notice for the next attempt.
+                                turn.loop_detector.feed(delta)
+                                if not _loop_reported_this_attempt:
+                                    loop_info = turn.loop_detector.scan()
+                                    if loop_info:
+                                        _loop_reported_this_attempt = True
+                                        turn.loop_notice_pending = True
+                                        turn.emit("loop_detected", {
+                                            "active": True,
+                                            "cycle": loop_info.get("cycle"),
+                                            "repeats": loop_info.get("repeats"),
+                                            "confidence": loop_info.get("confidence"),
+                                            "sample": loop_info.get("sample", ""),
+                                            "detail": "Thinking output is repeating itself — recovery notice queued for the next step.",
+                                        })
                         elif isinstance(chunk, types.ToolCall) or cls_name == "ToolCall":
                             _emit_usage_if_updated()
                             tid = chunk.id or f"tool-{len(tools) + 1}"

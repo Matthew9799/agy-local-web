@@ -513,3 +513,56 @@ async def test_agent_manager_wol_gemini_and_cancelled_error(monkeypatch, tmp_pat
     assert any(ev == "status" and d.get("stage") == "wol" for ev, d in t_wol.events)
     assert any(ev == "done" for ev, _ in t_wol.events)
     await mgr.close_all()
+
+
+def test_thinking_loop_detector_v5_2_1():
+    """v5.2.1: rolling-window repetition detector for streaming thinking output."""
+    D = agent_manager.ThinkingLoopDetector
+
+    # Classic small-cycle repetition trap inside the 500-char window fires.
+    d = D()
+    d.feed("Let me think about this. " * 20)
+    info = d.scan(now=1.0)
+    assert info is not None, "repetition trap must be detected"
+    assert info["confidence"] >= agent_manager.LOOP_DETECTION_THRESHOLD
+    assert info["cycle"] == 25
+    assert info["repeats"] >= 3
+
+    # Varied prose must NOT trigger.
+    import random
+
+    d2 = D()
+    words = ["The", "quick", "brown", "fox", "jumps", "over", "lazy", "dogs",
+             "while", "analyzing", "the", "code", "base", "carefully", "."]
+    rng = random.Random(7)
+    d2.feed(" ".join(rng.choice(words) for _ in range(300)))
+    assert d2.scan(now=1.0) is None, "varied prose must not trip the detector"
+
+    # Cooldown: an immediate re-scan of the SAME episode is suppressed, but a
+    # scan after the cooldown window fires again.
+    d3 = D()
+    d3.feed("ab" * 150)
+    assert d3.scan(now=100.0) is not None
+    assert d3.scan(now=105.0) is None, "cooldown must suppress the immediate re-scan"
+    assert d3.scan(now=200.0) is not None, "post-cooldown scan must report again"
+
+    # Rolling window trims to LOOP_DETECTION_WINDOW chars.
+    d4 = D()
+    for _ in range(60):
+        d4.feed("abcdefghij" * 10)
+    assert d4.buf_len <= agent_manager.LOOP_DETECTION_WINDOW
+    assert d4.scan(now=1.0) is not None
+
+    # Recovery: after fresh (non-repeating) text arrives the loop clears.
+    d5 = D()
+    d5.feed("I need to check I need to check " * 15)
+    assert d5.scan(now=1.0) is not None
+    d5.feed(" Actually, the fix is simple: update the config and rerun.")
+    assert d5.scan(now=50.0) is None, "fresh text must clear the loop state"
+
+    # reset() clears everything.
+    d6 = D()
+    d6.feed("ab" * 150)
+    assert d6.scan(now=1.0) is not None
+    d6.reset()
+    assert d6.scan(now=2.0) is None

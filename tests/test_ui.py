@@ -87,16 +87,16 @@ def test_ui_css_has_antigravity_style_scrollbars():
     assert ".drawer-tabs" in css and "display: none" in css
 
 
-def test_ui_assets_cache_version_bumped_to_70():
-    """Regression: CSS/JS cache-busting version bumped from v69 to v70 after scrollbar styling."""
+def test_ui_assets_cache_version_bumped_to_71():
+    """Regression: CSS/JS cache-busting version bumped from v70 to v71 after the anti-loop banner."""
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
     
-    # index.html references v=70 for styles.css and app.js
-    assert 'href="/static/styles.css?v=70"' in html
-    assert 'src="/static/app.js?v=70"' in html
+    # index.html references v=71 for styles.css and app.js
+    assert 'href="/static/styles.css?v=71"' in html
+    assert 'src="/static/app.js?v=71"' in html
     
-    # sw.js CACHE constant and SHELL array also at v=70
-    assert 'const CACHE = "agy-local-v70"' in sw_js
-    assert '"/static/styles.css?v=70"' in sw_js
-    assert '"/static/app.js?v=70"' in sw_js
+    # sw.js CACHE constant and SHELL array also at v=71
+    assert 'const CACHE = "agy-local-v71"' in sw_js
+    assert '"/static/styles.css?v=71"' in sw_js
+    assert '"/static/app.js?v=71"' in sw_js

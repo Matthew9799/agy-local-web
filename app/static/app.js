@@ -3264,6 +3264,22 @@
     }, 250);
   }
 
+  // v5.2.1: anti-loop alert banner (same show/hide mechanism as the compaction
+  // banner, red variant). Shown when the backend's thinking-loop detector fires;
+  // hidden when the turn settles or a new turn starts.
+  function showLoopBanner(detail) {
+    const banner = $("loop-banner");
+    const txt = $("loop-banner-text");
+    if (!banner) return;
+    if (txt) txt.textContent = detail || "Thinking output is repeating itself — recovery queued";
+    banner.classList.remove("hidden");
+  }
+
+  function hideLoopBanner() {
+    const banner = $("loop-banner");
+    if (banner) banner.classList.add("hidden");
+  }
+
   function setStreamingUi(active, bannerText = "") {
     state.streaming = active;
     $("composer")?.classList.toggle("is-streaming", Boolean(active));
@@ -3287,6 +3303,7 @@
       stopStartupProgress();
       setLiveActivity("", "");
       updateLiveThoughtPeek("");
+      hideLoopBanner();
     }
     if (bannerText) $("stream-banner-text").textContent = bannerText;
     syncFloatingPill(bannerText);
@@ -3667,6 +3684,8 @@
             if (userMsg) userMsg.id = payload.user_message_id || userMsg.id;
             asstMsg.id = payload.assistant_message_id || asstMsg.id;
             if (asstRow && asstMsg.id) asstRow.dataset.msgId = asstMsg.id;
+            // v5.2.1: a fresh turn clears any previous loop alert.
+            hideLoopBanner();
           } else if (evName === "title" && payload.title) {
             const c = state.conversations.find((x) => x.id === cid);
             if (c && c.title !== payload.title) {
@@ -3784,6 +3803,15 @@
               }
             }
             scrollToBottom(false);
+          } else if (evName === "loop_detected") {
+            // v5.2.1: backend anti-loop detector fired on the thinking stream.
+            // Raise the alert banner (compaction-banner mechanism) and toast;
+            // the backend also arms a hidden restart notice for the next step.
+            if (isActiveConv()) {
+              stopStartupProgress();
+              showLoopBanner(payload.detail || "Thinking output is repeating itself — recovery queued");
+              showToast("Loop detected in thinking output — recovery notice queued", 5000);
+            }
           } else if (evName === "thought") {
             asstMsg.thoughts += payload.delta || "";
             if (isActiveConv()) {

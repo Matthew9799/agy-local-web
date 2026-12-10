@@ -668,3 +668,79 @@ test("artifact download/copy buttons and conv search with no results", async () 
     await ctx.flush(8);
   } finally { ctx.cleanup(); }
 });
+
+// ---------------------------------------------------------------------------
+// v5.2.1: anti-loop banner — loop_detected SSE event raises the red banner;
+// a new turn's start event and turn settle both clear it.
+// ---------------------------------------------------------------------------
+
+test("loop_detected SSE event shows the anti-loop banner and turn end clears it", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+
+    const banner = doc.getElementById("loop-banner");
+    assert.ok(banner, "loop-banner element must exist");
+    assert.ok(banner.classList.contains("hidden"), "loop banner starts hidden");
+
+    // The whole SSE body is consumed within one flush, so observe the banner's
+    // class mutations to prove the show -> hide lifecycle instead of polling.
+    const classChanges = [];
+    const obs = new ctx.window.MutationObserver((mutations) => {
+      for (const m of mutations) classChanges.push(banner.className);
+    });
+    obs.observe(banner, { attributes: true, attributeFilter: ["class"] });
+
+    ctx.setRoute("POST /api/conversations/c1/chat", () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: sseBody([
+        ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+        ["thought", { delta: "Let me think about this. Let me think about this. " }],
+        ["loop_detected", { active: true, cycle: 25, repeats: 20, confidence: 1.0, detail: "Thinking output is repeating itself — recovery notice queued." }],
+        ["text", { delta: "Recovered." }],
+        ["done", {}],
+      ]),
+    }));
+
+    doc.getElementById("prompt-input").value = "probe the loop banner";
+    doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+    await ctx.flush(30);
+    obs.disconnect();
+
+    // Banner text must come from the event payload, and the banner must have
+    // been un-hidden (shown) at some point during the stream.
+    assert.ok(
+      doc.getElementById("loop-banner-text").textContent.includes("recovery notice queued"),
+      "banner text must come from the event payload"
+    );
+    assert.ok(
+      classChanges.some((cn) => !cn.includes("hidden")),
+      `loop banner must be un-hidden during the stream; saw: ${JSON.stringify(classChanges)}`
+    );
+
+    // Turn settle clears the banner (setStreamingUi(false) -> hideLoopBanner):
+    // the final observed state must be hidden again.
+    assert.ok(banner.classList.contains("hidden"), "loop banner must hide once the turn settles");
+
+    // A fresh turn's start event also clears a stale banner.
+    banner.classList.remove("hidden");
+    ctx.setRoute("POST /api/conversations/c1/chat", () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: sseBody([
+        ["start", { user_message_id: "u2", assistant_message_id: "a2" }],
+        ["done", {}],
+      ]),
+    }));
+    doc.getElementById("prompt-input").value = "second turn";
+    doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+    await ctx.flush(30);
+    assert.ok(banner.classList.contains("hidden"), "new turn start must clear the loop banner");
+  } finally {
+    ctx.cleanup();
+  }
+});

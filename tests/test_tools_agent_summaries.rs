@@ -681,3 +681,146 @@ async fn test_agent_enforces_holistic_completion_when_plan_steps_remain_pending(
     let msgs = env.db.get_messages(&cid);
     assert!(msgs[1]["content"].as_str().unwrap().contains("All tasks completed and verified."));
 }
+
+// ---------------------------------------------------------------------------
+// v5.2.1: anti-loop detection for streaming thinking output
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_thinking_loop_detector_v5_2_1() {
+    // Classic small-cycle repetition trap inside the 500-char window fires.
+    let mut d = ThinkingLoopDetector::new();
+    d.feed(&"Let me think about this. ".repeat(20));
+    let info = d.scan().expect("repetition trap must be detected");
+    assert!(info.confidence >= LOOP_DETECTION_THRESHOLD, "got {info:?}");
+    assert_eq!(info.cycle, 25);
+    assert!(info.repeats >= 3);
+
+    // Varied prose must NOT trigger.
+    let mut d2 = ThinkingLoopDetector::new();
+    let words = ["The", "quick", "brown", "fox", "jumps", "over", "lazy", "dogs", "while", "analyzing", "the", "code", "base", "carefully", "."];
+    let mut text = String::new();
+    // Deterministic pseudo-random pick (no rand crate needed in tests).
+    let mut seed = 7u32;
+    for _ in 0..300 {
+        seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+        text.push_str(words[(seed >> 16) as usize % words.len()]);
+        text.push(' ');
+    }
+    d2.feed(&text);
+    assert!(d2.scan().is_none(), "varied prose must not trip the detector");
+
+    // Cooldown: an immediate re-scan of the SAME episode is suppressed, but a
+    // scan after the cooldown window fires again.
+    let mut d3 = ThinkingLoopDetector::new();
+    d3.feed(&"ab".repeat(150));
+    assert!(d3.scan().is_some(), "first scan must report");
+    assert!(d3.scan().is_none(), "cooldown must suppress the immediate re-scan");
+
+    // Rolling window trims to LOOP_DETECTION_WINDOW chars.
+    let mut d4 = ThinkingLoopDetector::new();
+    for _ in 0..60 {
+        d4.feed(&"abcdefghij".repeat(10));
+    }
+    assert!(d4.scan().is_some());
+
+    // Recovery: after fresh (non-repeating) text arrives the loop clears.
+    let mut d5 = ThinkingLoopDetector::new();
+    d5.feed(&"I need to check I need to check ".repeat(15));
+    assert!(d5.scan().is_some());
+    d5.feed(" Actually, the fix is simple: update the config and rerun.");
+    assert!(d5.scan().is_none(), "fresh text must clear the loop state");
+
+    // reset() clears everything.
+    let mut d6 = ThinkingLoopDetector::new();
+    d6.feed(&"ab".repeat(150));
+    assert!(d6.scan().is_some());
+    d6.reset();
+    assert!(d6.scan().is_none());
+}
+
+#[tokio::test]
+async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_1() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cc = call_count.clone();
+
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+            let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Round 1: the model's thinking stream falls into a repetition
+                // trap (>500 chars of the same 25-char cycle), then emits a
+                // benign tool call so the turn continues into round 2.
+                let mut sse = String::new();
+                for _ in 0..24 {
+                    let c = json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Let me think about this. "}}]});
+                    sse.push_str(&format!("data: {c}\n\n"));
+                }
+                let c = json!({
+                    "choices": [{"index": 0, "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_loop_1",
+                            "type": "function",
+                            "function": {"name": "view_file", "arguments": "{\"path\": \"/tmp/loop-probe.txt\"}"}
+                        }]
+                    }}]
+                });
+                sse.push_str(&format!("data: {c}\n\ndata: [DONE]\n\n"));
+                (200, "text/event-stream", sse)
+            } else if n == 1 {
+                // Round 2: assert the hidden restart notice reached the model.
+                assert!(
+                    body.contains("LOOP-RECOVERY NOTICE"),
+                    "second request must carry the hidden loop-recovery notice"
+                );
+                let c = json!({"choices": [{"index": 0, "delta": {"content": "Recovered and finished."}}]});
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            } else {
+                let c = json!({"choices": [{"index": 0, "delta": {"content": "Done."}}]});
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            }
+        } else {
+            (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: Loop Probe"}}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_q, handle) = env.manager.start_or_queue(&cid, "probe the loop detector");
+    let turn = env.manager.get_live_turn(&cid).expect("expected active live turn");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    let events = turn.lock().unwrap().history.clone();
+    let idx_loop = events
+        .iter()
+        .position(|(k, _)| k == "loop_detected")
+        .expect("loop_detected event must be emitted");
+    let idx_done = events.iter().position(|(k, _)| k == "done").expect("done event");
+    assert!(idx_loop < idx_done, "loop_detected must fire before the turn ends");
+    let (_, payload) = &events[idx_loop];
+    assert_eq!(payload["active"], json!(true));
+    assert!(payload["confidence"].as_f64().unwrap_or(0.0) >= LOOP_DETECTION_THRESHOLD);
+    assert!(call_count.load(std::sync::atomic::Ordering::SeqCst) >= 2, "turn must continue into a second LLM round after detection");
+    let msgs = env.db.get_messages(&cid);
+    assert!(msgs.iter().any(|m| m["content"].as_str().unwrap_or("").contains("Recovered and finished.")));
+}
