@@ -881,3 +881,87 @@ async def test_context_usage_rejects_cumulative_overflow_and_cross_chat_bleed(mo
 
 
 
+
+
+# ---------- v5.2.3 regression: the task-card oscillation bug ----------
+#
+# The old overlap rule in _titles_match counted stopwords/generic words, so two
+# DIFFERENT locked rows matched ("Implement Web Detection And Restart" vs "Add
+# Web Banner And Hidden Restart" shared and/web/restart -> >=50%). A full-card
+# payload then folded row N+1 into row N and clobbered its status, so the
+# visible table oscillated done -> in_progress -> pending across turns and the
+# bulk-close-out guard rejected legitimate writes against the corrupted state.
+
+
+def test_reconcile_similar_but_distinct_rows_never_cross_write():
+    existing = [
+        {"title": "Map Streaming And Banner Architecture", "status": "done"},
+        {"title": "Implement Web Detection And Restart", "status": "in_progress"},
+        {"title": "Add Web Banner And Hidden Restart", "status": "pending"},
+        {"title": "Port Feature To Windows Repo", "status": "pending"},
+    ]
+    # Full-card payload flipping row 2 done and row 3 in_progress (the exact
+    # cadence that used to clobber row 2 back to in_progress).
+    incoming = [dict(s) for s in existing]
+    incoming[1]["status"] = "done"
+    incoming[2]["status"] = "in_progress"
+    rows, note = agent_manager._reconcile_plan(existing, incoming)
+    assert rows[1]["status"] == "done", "row 2 flip must stick"
+    assert rows[2]["status"] == "in_progress", "row 3 flip must stick"
+    active = [s for s in rows if s["status"] == "in_progress"]
+    assert len(active) == 1, "exactly one active row after the flip"
+    assert note is None, f"legitimate cadence must not be flagged: {note!r}"
+
+
+def test_reconcile_first_claim_wins_on_duplicate_resolution():
+    # Two incoming rows that both resolve to the same locked row: only the
+    # first may write it, so the second cannot clobber the first's status.
+    existing = [
+        {"title": "Run Test Suites", "status": "pending"},
+        {"title": "Ship Release Notes", "status": "pending"},
+    ]
+    incoming = [
+        {"title": "Run Test Suites", "status": "done"},
+        {"title": "run tests suite", "status": "pending"},  # same row, stale status
+    ]
+    rows, _note = agent_manager._reconcile_plan(existing, incoming)
+    assert rows[0]["status"] == "done", "first claim must win"
+
+
+def test_titles_match_ignores_stopword_overlap():
+    # Distinct locked rows that share only filler/generic words must NOT match.
+    assert not agent_manager._titles_match(
+        "Implement Web Detection And Restart", "Add Web Banner And Hidden Restart"
+    )
+    # A genuine reword of the SAME row still matches.
+    assert agent_manager._titles_match(
+        "Implement Web Detection And Restart", "web detection restart implement"
+    )
+
+
+def test_reconcile_terminal_status_is_monotonic():
+    # v5.2.3: a stale full-card payload must never demote a finished row.
+    # The model resends the whole plan from memory and can carry an outdated
+    # status for an already-done row; writing it back is what made the card
+    # oscillate done -> pending -> done across turns.
+    existing = [
+        {"title": "Survey Changes", "status": "done"},
+        {"title": "Apply Fixes", "status": "done"},
+        {"title": "Run Test Suites", "status": "in_progress"},
+        {"title": "Ship Release Notes", "status": "pending"},
+    ]
+    incoming = [
+        {"title": "Survey Changes", "status": "pending"},
+        {"title": "Apply Fixes", "status": "pending"},
+        {"title": "Run Test Suites", "status": "in_progress"},
+        {"title": "Ship Release Notes", "status": "pending"},
+    ]
+    rows, _note = agent_manager._reconcile_plan(existing, incoming)
+    assert rows[0]["status"] == "done", "done must never regress to pending"
+    assert rows[1]["status"] == "done", "done must never regress to pending"
+    # skipped -> done is the one permitted promotion.
+    rows2, _note = agent_manager._reconcile_plan(
+        [{"title": "Optional Stage", "status": "skipped"}],
+        [{"title": "Optional Stage", "status": "done"}],
+    )
+    assert rows2[0]["status"] == "done", "skipped may promote to done"

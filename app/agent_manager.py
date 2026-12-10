@@ -532,7 +532,18 @@ def _title_key(title: str) -> str:
 
 
 def _titles_match(a: str, b: str) -> bool:
-    """Same matching rules the plan card has always used: exact, substring, or >=50% word overlap."""
+    """Same matching rules the plan card has always used: exact, substring, or
+    >=50% CONTENT-WORD overlap.
+
+    v5.2.3: the overlap rule counts significant words only (stopwords and
+    generic stage verbs filtered, same list `_closest_step_index` uses). The
+    raw-word version matched two DIFFERENT locked rows whenever they shared
+    filler ("Implement Web Detection And Restart" vs "Add Web Banner And
+    Hidden Restart" -> 50% overlap via and/web/restart), so a full-card
+    payload folded row N+1 into row N and clobbered its status — the card
+    oscillated done -> in_progress -> pending across turns and the guard
+    rejected legitimate writes against the corrupted state.
+    """
     ka, kb = _title_key(a), _title_key(b)
     if not ka or not kb:
         return False
@@ -540,9 +551,11 @@ def _titles_match(a: str, b: str) -> bool:
         return True
     if len(ka) >= 6 and len(kb) >= 6 and (ka in kb or kb in ka):
         return True
-    aw, bw = ka.split(), kb.split()
-    shared = len(set(aw) & set(bw))
-    return shared * 2 >= max(len(aw), len(bw))
+    aw, bw = _significant_words(a), _significant_words(b)
+    if not aw or not bw:
+        return False
+    shared = len(aw & bw)
+    return shared * 2 > max(len(aw), len(bw))
 
 
 def _significant_words(title: str) -> set[str]:
@@ -623,6 +636,11 @@ def _reconcile_plan(
     # Rows this payload explicitly (re)declared `in_progress` — an explicit flip
     # beats a row that was merely left active from a previous call.
     explicitly_active: list[int] = []
+    # v5.2.3: first claim wins. If two incoming rows resolve to the same
+    # locked row (legitimately similar wording, or a fuzzy-match collision),
+    # only the FIRST payload row may write it — a second write would clobber
+    # the first row's status and make the card oscillate between turns.
+    claimed: list[int] = []
     for inc in incoming:
         title = inc.get("title", "")
         st = inc.get("status", "pending")
@@ -635,6 +653,24 @@ def _reconcile_plan(
             if idx is None:
                 folded.append(title)
         if idx is not None:
+            if idx in claimed:
+                continue  # row already written by an earlier payload row
+            claimed.append(idx)
+            # v5.2.3: terminal statuses are MONOTONIC. A stale full-card
+            # payload (the model resends the whole plan from memory and can
+            # carry an outdated status for an already-finished row) must
+            # never demote a done/failed/skipped row back to pending or
+            # in_progress — that backwards flip is what made the visible
+            # card oscillate across turns. Non-terminal updates still apply
+            # freely (pending <-> in_progress), and skipped -> done is the
+            # one permitted promotion.
+            existing_st = rows[idx].get("status", "pending")
+            if (
+                existing_st in _TERMINAL_STEP_STATUSES
+                and st not in _TERMINAL_STEP_STATUSES
+                and not (existing_st == "skipped" and st == "done")
+            ):
+                continue
             if rows[idx].get("status") != st:
                 changed = True
             rows[idx]["status"] = st
