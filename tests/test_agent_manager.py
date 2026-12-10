@@ -566,3 +566,143 @@ def test_thinking_loop_detector_v5_2_1():
     assert d6.scan(now=1.0) is not None
     d6.reset()
     assert d6.scan(now=2.0) is None
+
+
+def test_live_turn_msg_overlay_v5_2_2():
+    """v5.2.2: the Python backend's live overlay (parity with the Rust
+    backend) exposes the streaming message's partial state so a page reload
+    mid-turn renders the steps card + partial text instead of stale rows."""
+    mgr = agent_manager.AgentManager()
+    conv = db.create_conversation(title="Overlay test", workspace="/tmp", backend="strata")
+    cid = conv["id"]
+
+    # No live turn -> no overlay.
+    assert mgr.live_turn_msg_overlay(cid) is None
+
+    # A live turn with steps + partial content produces the overlay payload.
+    turn = agent_manager.LiveTurn(conversation_id=cid, prompt="do the thing")
+    turn.assistant_msg_id = "amsg1"
+    turn.steps = [
+        {"title": "Map Architecture", "status": "done"},
+        {"title": "Fix Reconnect Bug", "status": "in_progress"},
+    ]
+    turn.snap_content = "partial answer"
+    turn.snap_thinking = "pondering"
+    turn.snap_tools = [{"id": "t1", "name": "run_command", "status": "done"}]
+    mgr._live_turns[cid] = turn
+
+    overlay = mgr.live_turn_msg_overlay(cid)
+    assert overlay is not None, "live turn must produce an overlay"
+    assert overlay["assistant_msg_id"] == "amsg1"
+    assert overlay["content"] == "partial answer"
+    assert overlay["thoughts"] == "pondering"
+    seg_types = [s["type"] for s in overlay["segments"]]
+    assert "steps" in seg_types and "text" in seg_types and "tool" in seg_types
+    steps_seg = next(s for s in overlay["segments"] if s["type"] == "steps")
+    assert steps_seg["steps"][1]["status"] == "in_progress"
+
+    # A finished turn must NOT overlay (the persisted message is authoritative).
+    turn.done = True
+    assert mgr.live_turn_msg_overlay(cid) is None
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_snapshot_persists_live_message_v5_2_2(monkeypatch, tmp_path: Path):
+    """v5.2.2: mid-turn message snapshots (parity with the Rust backend) —
+    after a tool result the streaming assistant message in the DB carries the
+    partial content, so a crash/reload mid-turn never shows an empty row."""
+    mgr = agent_manager.AgentManager()
+    monkeypatch.setattr(agent_manager, "SDK_SAVE_DIR", tmp_path / "sdk_save")
+    monkeypatch.setattr(agent_manager.push, "fire_and_forget_push", lambda *a, **kw: None)
+    monkeypatch.setattr(agent_manager.mcp_registry, "scan_directories", lambda: {"added": []})
+    usage_file = tmp_path / "usage3.jsonl"
+    monkeypatch.setattr(agent_manager, "USAGE_LOG_PATH", usage_file)
+    usage_file.write_text("")
+    monkeypatch.setattr(
+        agent_manager,
+        "load_config",
+        lambda: {
+            "provider": {"type": "strata", "base_url": "", "api_key": "", "model": "auto", "extra_headers": {}},
+            "desktop": {"host": "127.0.0.1", "port": 9999, "wol_enabled": False, "mac": ""},
+            "strata": {"host": "127.0.0.1", "port": 9999, "wol_enabled": False, "mac": "", "fallback_model": "qwen-test"},
+            "proxy": {"mode": "auto"},
+            "agent": {"compaction_token_threshold": 50000, "system_instructions": "Be helpful."},
+        },
+    )
+
+    async def fake_status(cfg):
+        return {"desktop_reachable": True, "loaded": True, "model": "qwen-test", "context_native": 65536}
+
+    monkeypatch.setattr(agent_manager.strata, "get_full_status", fake_status)
+    monkeypatch.setattr(agent_manager.strata, "ensure_loaded", fake_status)
+    monkeypatch.setattr(
+        agent_manager.strata,
+        "resolve_proxy_url",
+        lambda cfg, preferred_mode="auto": asyncio.sleep(0, result=("http://127.0.0.1:9999/v1", "direct")),
+    )
+
+    conv = db.create_conversation(title="Snapshot test", workspace=str(tmp_path), backend="strata", allow_all_tools=True)
+    cid = conv["id"]
+
+    captured: dict = {}
+
+    class FakeAgent:
+        def __init__(self, cfg) -> None:
+            self.cfg = cfg
+            self.conversation_id = "sdk-snap-1"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def chat(self, prompt: str):
+            async def _snap_probe():
+                # Mid-turn probe: read the streaming row WHILE the turn runs,
+                # after the tool result was emitted (the tracking emit snapshots
+                # it into the DB). Find it directly — no reliance on test timing.
+                captured["row_during_turn"] = next(
+                    (m for m in db.get_messages(cid)
+                     if m["role"] == "assistant" and m["status"] == "streaming"),
+                    None,
+                )
+
+            return FakeResponse(
+                [
+                    FakeTextChunk("Working on it. "),
+                    types.ToolCall(id="t1", name="run_command", args={"command_line": "ls"}),
+                    types.ToolResult(id="t1", name="run_command", result="fileA"),
+                    _snap_probe,
+                    FakeTextChunk("All done."),
+                ]
+            )
+
+    monkeypatch.setattr(agent_manager, "Agent", FakeAgent)
+
+    turn, queued = mgr.start_or_queue(cid, "do work")
+    assert queued is False
+    # Grab the streaming message id as soon as it exists.
+    for _ in range(100):
+        if turn.assistant_msg_id:
+            captured["mid"] = turn.assistant_msg_id
+            break
+        await asyncio.sleep(0.02)
+    await turn.task
+
+    mid = captured.get("mid")
+    assert mid, "streaming message id must be captured"
+    row = captured.get("row_during_turn")
+    assert row is not None, "message row must be readable mid-turn"
+    # The mid-turn snapshot must carry partial content — NOT an empty row.
+    assert row["status"] == "streaming"
+    seg_types = [s.get("type") for s in row["segments"]]
+    assert "text" in seg_types, f"mid-turn snapshot must include partial text; got {seg_types}"
+    assert any(
+        "Working on it" in (s.get("text") or "")
+        for s in row["segments"] if s.get("type") == "text"
+    ), "snapshot text must contain the partial streamed answer"
+    # Final state is fully persisted too.
+    final = next((m for m in db.get_messages(cid) if m["id"] == mid), None)
+    assert final is not None and final["status"] == "done"
+    await mgr.close_all()

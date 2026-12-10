@@ -252,7 +252,7 @@ async def lifespan(_: FastAPI):
             _LLM_PROXY_CLIENT = None
 
 
-app = FastAPI(title="agy-local Web", version="4.2.7", lifespan=lifespan)
+app = FastAPI(title="agy-local Web", version="5.2.2", lifespan=lifespan)
 
 
 def _resolve_build_id() -> str:
@@ -1798,9 +1798,40 @@ async def get_conversation(
         raise HTTPException(status_code=404, detail="Conversation not found")
     # M6: message pages deserialize full tool/usage JSON — keep off the loop.
     page = await asyncio.to_thread(functools.partial(db.get_messages_page, cid, limit=limit, before_id=before))
+    # v5.2.2: overlay the live in-progress turn onto the streaming message so a
+    # page reload mid-turn shows the partial response immediately (parity with
+    # the Rust backend's get_conv_handler live_turn_msg_overlay). Without this,
+    # reloads showed stale/empty persisted segments — the steps card and tool
+    # cards vanished until the next SSE event ("table UI not updating").
+    overlay = manager.live_turn_msg_overlay(cid)
+    messages = page["messages"]
+    if overlay:
+        target = None
+        for m in reversed(messages):
+            if (overlay["assistant_msg_id"] and m.get("id") == overlay["assistant_msg_id"]) or m.get("status") == "streaming":
+                target = m
+                break
+        if target is not None:
+            target["content"] = overlay["content"]
+            target["thoughts"] = overlay["thoughts"]
+            target["tools"] = overlay["tools"]
+            target["segments"] = overlay["segments"]
+            target["status"] = "streaming"
+        else:
+            messages.append({
+                "id": overlay["assistant_msg_id"] or "a-live",
+                "conversation_id": cid,
+                "role": "assistant",
+                "content": overlay["content"],
+                "thoughts": overlay["thoughts"],
+                "tools": overlay["tools"],
+                "segments": overlay["segments"],
+                "usage": {},
+                "status": "streaming",
+            })
     return {
         "conversation": conv,
-        "messages": page["messages"],
+        "messages": messages,
         "total_messages": page["total_messages"],
         "has_more": page["has_more"],
         "oldest_id": page["oldest_id"],

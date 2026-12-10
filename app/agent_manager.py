@@ -387,6 +387,14 @@ class LiveTurn:
     # v5.2.1: anti-loop detection state for streaming thinking output.
     loop_detector: ThinkingLoopDetector = field(default_factory=ThinkingLoopDetector)
     loop_notice_pending: bool = False
+    # v5.2.2: mid-turn persistence snapshot state. The Rust backend persists a
+    # live snapshot after every tool result; the Python backend now mirrors that
+    # so a page reload / crash mid-turn never shows an empty streaming message.
+    assistant_msg_id: str = ""
+    snap_content: str = ""
+    snap_thinking: str = ""
+    snap_tools: list = field(default_factory=list)
+    snap_segments: list = field(default_factory=list)
 
     def emit(self, event: str, data: dict[str, Any]) -> None:
         seq = len(self.events)
@@ -1280,6 +1288,43 @@ class AgentManager:
     def is_running(self, conversation_id: str) -> bool:
         t = self._live_turns.get(conversation_id)
         return bool(t and not t.done)
+
+    def live_turn_msg_overlay(self, conversation_id: str) -> dict[str, Any] | None:
+        """v5.2.2: live overlay for the in-progress turn (parity with the Rust
+        backend's live_turn_msg_overlay). Returns the streaming assistant
+        message's partial content/thoughts/tools/segments so a page reload
+        mid-turn shows the live state instead of stale persisted rows."""
+        t = self._live_turns.get(conversation_id)
+        if not t or t.done:
+            return None
+        segments: list[dict[str, Any]] = []
+        if t.snap_thinking:
+            segments.append({"type": "thinking", "text": t.snap_thinking})
+        for tool in t.snap_tools:
+            tid = tool.get("id") if isinstance(tool, dict) else None
+            if tid:
+                segments.append({"type": "tool", "tool_id": tid})
+        if t.steps:
+            segments.append({"type": "steps", "steps": t.steps})
+        if t.file_changes:
+            ta = sum(int(f.get("added") or 0) for f in t.file_changes)
+            tr = sum(int(f.get("removed") or 0) for f in t.file_changes)
+            segments.append({
+                "type": "file_changes",
+                "files": t.file_changes,
+                "total_added": ta,
+                "total_removed": tr,
+                "prompt": (t.prompt or "")[:140],
+            })
+        if t.snap_content:
+            segments.append({"type": "text", "text": t.snap_content})
+        return {
+            "assistant_msg_id": t.assistant_msg_id,
+            "content": t.snap_content,
+            "thoughts": t.snap_thinking,
+            "tools": t.snap_tools,
+            "segments": segments,
+        }
 
     def get_queue(self, conversation_id: str) -> list[str]:
         q = self._queues.get(conversation_id)
@@ -2874,6 +2919,9 @@ class AgentManager:
                 turn.emit("title", {"title": short_title})
 
         assistant_msg = db.add_message(cid, role="assistant", content="", thoughts="", tools=[], usage={}, status="streaming")
+        # v5.2.2: track the streaming message id on the turn so mid-turn
+        # snapshots and the live overlay can target it.
+        turn.assistant_msg_id = assistant_msg["id"]
         # v5.2.0: rehydrate the persisted task card. A plan with still-open rows
         # survives restarts, cancels, and steers — the user sees the same checklist
         # they had before. A fully-completed plan is NOT rehydrated: a fresh task in
@@ -3114,6 +3162,29 @@ class AgentManager:
         # model-launched workers appear on the orchestrator board with live status.
         native_run_by_tid: dict[str, str] = {}
 
+        def _persist_live_snapshot() -> None:
+            """v5.2.2: mid-turn message snapshot (parity with the Rust backend's
+            post-tool-result update_message). A crash/reload mid-turn then shows
+            the partial response + steps card instead of an empty streaming row."""
+            try:
+                mid = turn.assistant_msg_id
+                if not mid:
+                    return
+                turn.snap_content = "".join(text_parts)
+                turn.snap_thinking = "".join(thought_parts)
+                turn.snap_tools = [dict(t) for t in tools]
+                turn.snap_segments = [dict(s) for s in segments]
+                db.update_message(
+                    mid,
+                    content=turn.snap_content,
+                    thoughts=turn.snap_thinking,
+                    tools=turn.snap_tools,
+                    segments=turn.snap_segments,
+                    status="streaming",
+                )
+            except Exception:
+                pass
+
         def _emit_usage_if_updated() -> None:
             if backend == "gemini":
                 return
@@ -3165,6 +3236,10 @@ class AgentManager:
                         target["error"] = data["error"]
                     data = dict(target)
                 orig_emit(ev, data)
+                # v5.2.2: mid-turn snapshot after every tool result (parity with
+                # the Rust backend) so a reload/crash mid-turn shows the live
+                # message + steps card instead of an empty streaming row.
+                _persist_live_snapshot()
                 # Immediately estimate added tool-output tokens so the context bar reflects big tool outputs right away
                 res_s = data.get("result") or ""
                 if isinstance(res_s, str) and len(res_s) > 400 and backend != "gemini":
@@ -3324,6 +3399,9 @@ class AgentManager:
                                         db.plan_steps_set(cid, reconciled)
                                     except Exception:
                                         pass
+                                    # v5.2.2: snapshot so the steps card survives a
+                                    # mid-turn reload even before the next tool result.
+                                    _persist_live_snapshot()
                                 continue
                             entry = {"id": tid, "name": name, "args": args_dict, "status": "running", "result": None, "error": None}
                             tool_index[tid] = len(tools)
