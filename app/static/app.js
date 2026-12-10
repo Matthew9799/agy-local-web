@@ -3408,10 +3408,15 @@
     showPendingApprovalInDock(payload);
   }
 
-  // v5.2.2: single idempotent writer for the live steps card. The card always
-  // lives at the END of the assistant wrap (after the activity list and
-  // timeline, before the settle-time footer only), so reconnect replay, live
-  // updates, and settle all agree on placement. Returns the element for
+  // v5.2.4: single idempotent writer for the live steps card. The card always
+  // lives at the TOP of the assistant wrap (first child, above the activity
+  // list and timeline) — the placement it has had since v4.1.14 and the one
+  // the persisted re-render in renderMessageNode uses (an empty wrap gets the
+  // card appended before the activity details and timeline are attached).
+  // v5.2.2 regressed this by appending the card at the END of the wrap, so
+  // live turns pushed the table to the bottom of the chat while reconnect
+  // replays / reloads snapped it back to the top. Live updates, settle, and
+  // replay all agree on first-child placement. Returns the element for
   // callers that need it.
   function patchLiveStepsCard(wrap, steps, opts = {}) {
     if (!wrap || !Array.isArray(steps) || !steps.length) return null;
@@ -3421,11 +3426,7 @@
     if (!fresh) return null;
     const old = wrap.querySelector(":scope > .agy-steps-card");
     if (old) old.replaceWith(fresh);
-    else {
-      const footer = wrap.querySelector(":scope > .msg-footer");
-      if (footer) wrap.insertBefore(fresh, footer);
-      else wrap.appendChild(fresh);
-    }
+    else wrap.insertBefore(fresh, wrap.firstChild);
     return fresh;
   }
 
@@ -3787,7 +3788,7 @@
             const existingIdx = asstMsg.segments.findIndex((s) => s.type === "steps");
             if (existingIdx >= 0) asstMsg.segments[existingIdx] = { type: "steps", steps: payload.steps };
             else asstMsg.segments.unshift({ type: "steps", steps: payload.steps });
-            // v5.2.2: idempotent end-of-wrap placement (same position the
+            // v5.2.4: idempotent TOP-of-wrap placement (same position the
             // persisted re-render uses) so replays never duplicate or reorder.
             const wrapEl = getLiveWrap();
             if (wrapEl) patchLiveStepsCard(wrapEl, payload.steps, { isLive: true });

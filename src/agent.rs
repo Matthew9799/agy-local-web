@@ -2301,7 +2301,7 @@ impl AgentManager {
         res
     }
 
-    fn build_system_prompt(
+    pub fn build_system_prompt(
         &self,
         cid: &str,
         conv: &Value,
@@ -2372,6 +2372,14 @@ impl AgentManager {
              Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state (after compaction, on resume, or when unsure which stages remain).\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              </plan_guidance>\n\n\
+             <chat_visibility>\n\
+             Your chat text is a deliverable, not a running commentary. While you are still figuring a task out — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute and clutters the conversation.\n\
+             - Emit your ONE user-facing chat response only on the FINAL turn, as you finish the task, when every plan step is `done` (or `skipped`/`failed`) and the ask is fully completed and verified.\n\
+             - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
+             - Do NOT end the turn with a text-only message while any plan step is still `in_progress` or `pending`; keep calling tools (and `update_steps`) until the work is actually finished.\n\
+             - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during multi-stage work, not ordinary replies.\n\
+             - The single final response may still be thorough and well structured; only the mid-task chatter is suppressed.\n\
+             </chat_visibility>\n\n\
              <section_formatting>\n\
              When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
              Examples: `Docker FFmpeg Verification`, `Daemon Removal Summary`, `Web Server Access Troubleshooting`, `Sportarr Container Setup`.\n\

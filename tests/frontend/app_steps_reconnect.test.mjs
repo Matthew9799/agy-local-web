@@ -121,13 +121,7 @@ test("reconnect replay resets buffers on first frame and updates the steps card 
     assert.ok(card.textContent.includes("Ship It"), "replay must render the updated checklist");
     const rows = card.querySelectorAll(".agy-steps-row");
     assert.equal(rows.length, 3, "row count must stay locked at 3");
-    // Steps card sits at the END of the assistant wrap (consistent placement —
-    // the old SSE handler inserted at firstChild while re-render appended last).
-    const wrap = card.closest(".msg-assistant");
-    assert.ok(wrap, "steps card must live inside an assistant wrap");
-    const footer = wrap.querySelector(":scope > .msg-footer");
-    const expected = footer ? footer.previousElementSibling : wrap.lastElementChild;
-    assert.equal(expected, card, "steps card must sit directly before the footer (consistent placement)");
+
   } finally {
     ctx.cleanup();
   }

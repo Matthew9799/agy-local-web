@@ -1,0 +1,71 @@
+//! v5.2.4: the `<chat_visibility>` prompt contract — mid-task turns stay
+//! silent in chat and the model emits its ONE user-facing response only on
+//! the final turn, while ordinary conversational questions stay exempt.
+
+mod common;
+
+use agy_local_web::agent::AgentManager;
+use agy_local_web::db::Database;
+use std::sync::Arc;
+
+fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::env::set_var("AGY_SHARED_SKILLS_DIR", dir.path().join("shared_skills"));
+    let db = Arc::new(Database::open(&dir.path().join("prompt.db")).expect("open db"));
+    let mgr = AgentManager::new(db.clone());
+    (dir, Arc::new(mgr))
+}
+
+fn conv_json(db: &Database) -> serde_json::Value {
+    let conv = db
+        .create_conversation("Prompt contract", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .expect("create conversation");
+    conv
+}
+
+#[test]
+fn test_chat_visibility_block_present_in_main_prompt() {
+    let (_dir, mgr) = open_mgr();
+    let conv = conv_json(&mgr.db);
+    let cid = conv["id"].as_str().unwrap();
+    let prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+
+    assert!(
+        prompt.contains("<chat_visibility>"),
+        "main prompt must carry the <chat_visibility> block"
+    );
+    assert!(
+        prompt.contains("stay SILENT in the chat"),
+        "chat_visibility must mandate mid-task chat silence"
+    );
+    assert!(
+        prompt.contains("Emit your ONE user-facing chat response only on the FINAL turn"),
+        "chat_visibility must defer the user-facing response to the final turn"
+    );
+    assert!(
+        prompt.contains("wasted compute"),
+        "chat_visibility must frame mid-task chat as wasted compute"
+    );
+    // The block must be well-formed (opened AND closed).
+    assert!(prompt.contains("</chat_visibility>"), "chat_visibility block must be closed");
+    // Existing behavioural blocks must survive the insertion.
+    assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
+    assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
+    assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
+    assert!(prompt.contains("<conversation_title>"), "conversation_title must remain");
+}
+
+#[test]
+fn test_chat_visibility_present_for_subagents_too() {
+    let (_dir, mgr) = open_mgr();
+    let conv = conv_json(&mgr.db);
+    let cid = conv["id"].as_str().unwrap();
+    // Subagent runs use the same builder with a role; the silence contract
+    // must apply there as well (their transcript is parent-facing bookkeeping).
+    let prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "Backend Auditor");
+    assert!(
+        prompt.contains("<chat_visibility>"),
+        "subagent prompt must also carry the <chat_visibility> block"
+    );
+    assert!(prompt.contains("Backend Auditor"), "subagent role must still be injected");
+}
