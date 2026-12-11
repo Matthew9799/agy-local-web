@@ -87,17 +87,19 @@ def test_ui_css_has_antigravity_style_scrollbars():
     assert ".drawer-tabs" in css and "display: none" in css
 
 
-def test_ui_assets_cache_version_bumped_to_73():
-    """Regression: CSS/JS cache-busting version bumped from v72 to v73 for the
-    steps-card top-placement restoration (v5.2.4) + final-response-only chat."""
+def test_ui_assets_cache_version_bumped_to_74():
+    """Regression: CSS/JS cache-busting version bumped from v73 to v74 for the
+    duplicate-notification fix (v5.3.1) — iOS home-screen PWAs were showing
+    both the server Web Push (LLM summary) and a page-level constructor
+    Notification with a raw reply snippet for the same completed turn."""
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    # index.html references v=73 for styles.css and app.js
-    assert 'href="/static/styles.css?v=73"' in html
-    assert 'src="/static/app.js?v=73"' in html
+    # index.html references v=74 for styles.css and app.js
+    assert 'href="/static/styles.css?v=74"' in html
+    assert 'src="/static/app.js?v=74"' in html
 
-    # sw.js CACHE constant and SHELL array also at v=73
-    assert 'const CACHE = "agy-local-v73"' in sw_js
-    assert '"/static/styles.css?v=73"' in sw_js
-    assert '"/static/app.js?v=73"' in sw_js
+    # sw.js CACHE constant and SHELL array also at v=74
+    assert 'const CACHE = "agy-local-v74"' in sw_js
+    assert '"/static/styles.css?v=74"' in sw_js
+    assert '"/static/app.js?v=74"' in sw_js

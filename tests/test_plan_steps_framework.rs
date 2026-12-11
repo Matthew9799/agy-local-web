@@ -1,11 +1,14 @@
-//! v5.2.0: persisted plan-steps framework — DB round-trip, freeze/reconcile
-//! semantics, and the `get_steps` status formatter.
+//! v5.3.0: persisted plan-steps framework — DB round-trip, index-based CRUD
+//! operation semantics, and the `get_steps` status formatter.
 
 mod common;
 
 use agy_local_web::db::Database;
-use agy_local_web::tools::{format_plan_status, reconcile_plan};
-use serde_json::json;
+use agy_local_web::tools::{
+    apply_step_operations, format_plan_status, parse_step_operations, reconcile_plan, StepOp,
+    StepOpKind,
+};
+use serde_json::{json, Value};
 
 fn open_db() -> (tempfile::TempDir, std::sync::Arc<Database>) {
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -92,108 +95,158 @@ fn test_plan_steps_cascade_with_conversation_delete() {
     );
 }
 
+// ---------- v5.3.0: index-based CRUD operation semantics ----------
+//
+// The old `reconcile_plan` guardrails (bulk-close-out rejection, monotonic
+// terminal status, row-set freeze, fuzzy fold) are GONE. `update_steps` now
+// applies explicit index-based CRUD operations and never blocks a legitimate
+// write — the exact class of deadlock that stranded a card in an out-of-order
+// state no legal call could repair.
+
 #[test]
-fn test_reconcile_plan_first_call_fixes_the_plan() {
+fn test_full_card_set_replaces_the_whole_plan() {
+    // The legacy `steps` array (index-less updates) replaces the entire card.
+    let existing = vec![
+        json!({"title": "Old Survey", "status": "done"}),
+        json!({"title": "Old Apply", "status": "in_progress"}),
+    ];
     let incoming = vec![
-        json!({"title": "Survey Changes", "status": "in_progress"}),
-        json!({"title": "Apply Fixes", "status": "pending"}),
+        json!({"title": "New Survey", "status": "done"}),
+        json!({"title": "New Apply", "status": "in_progress"}),
+        json!({"title": "New Verify", "status": "pending"}),
     ];
-    let (rows, note) = reconcile_plan(&[], &incoming);
-    assert_eq!(rows, incoming, "first call declares the plan verbatim");
-    assert!(note.is_none(), "first call carries no violation note");
+    let (rows, note) = reconcile_plan(&existing, &incoming);
+    assert_eq!(rows, incoming, "full-card payload replaces the plan verbatim");
+    assert!(note.is_some(), "a full-card replacement is reported");
 }
 
 #[test]
-fn test_reconcile_plan_partial_payload_never_drops_rows() {
-    let existing = vec![
-        json!({"title": "Survey Changes", "status": "done"}),
-        json!({"title": "Apply Fixes", "status": "in_progress"}),
-        json!({"title": "Run Test Suites", "status": "pending"}),
-    ];
-    // Model only mentions the row it is thinking about
-    let (rows, _note) = reconcile_plan(&existing, &[json!({"title": "Apply Fixes", "status": "done"})]);
-    assert_eq!(rows.len(), 3, "unmentioned rows must survive a partial payload");
-    assert_eq!(rows[1]["status"], json!("done"));
-    assert_eq!(rows[2]["status"], json!("pending"));
-}
-
-#[test]
-fn test_reconcile_plan_locks_row_set_against_growth() {
-    let existing = vec![
-        json!({"title": "Survey Changes", "status": "done"}),
-        json!({"title": "Apply Fixes", "status": "in_progress"}),
-        json!({"title": "Run Test Suites", "status": "pending"}),
-    ];
-    // Model tries to append a brand-new, vocabulary-unrelated row
-    let (rows, note) = reconcile_plan(
-        &existing,
-        &[
-            json!({"title": "Apply Fixes", "status": "done"}),
-            json!({"title": "Zebra Quantum Flurb", "status": "pending"}),
-        ],
-    );
-    assert_eq!(rows.len(), 3, "the card must never grow beyond its declared rows");
-    assert_eq!(rows[1]["status"], json!("done"));
-    let note = note.expect("growth attempt must be reported");
-    assert!(note.contains("locked"), "note must explain the freeze: {note}");
-    assert!(note.contains("Zebra Quantum Flurb"), "note must name the folded row: {note}");
-}
-
-#[test]
-fn test_reconcile_plan_renames_keep_locked_title() {
-    let existing = vec![
-        json!({"title": "Survey Changes", "status": "done"}),
-        json!({"title": "Apply Fixes", "status": "in_progress"}),
-    ];
-    // Reworded label resolves to the same row; the locked title is kept
-    let (rows, _note) = reconcile_plan(
-        &existing,
-        &[json!({"title": "apply the fixes now", "status": "done"})],
-    );
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1]["title"], json!("Apply Fixes"), "locked title must win");
-    assert_eq!(rows[1]["status"], json!("done"));
-}
-
-#[test]
-fn test_reconcile_plan_rejects_bulk_close_out() {
+fn test_bulk_close_out_is_now_allowed() {
+    // The old guard rejected closing 2+ open rows in one call. CRUD allows it:
+    // two index-based updates close both rows in a single call.
     let existing = vec![
         json!({"title": "Survey Changes", "status": "done"}),
         json!({"title": "Apply Fixes", "status": "in_progress"}),
         json!({"title": "Run Test Suites", "status": "pending"}),
         json!({"title": "Ship Release Notes", "status": "pending"}),
     ];
-    // The "forgot to update all session, then marked everything done" pattern
-    let (rows, note) = reconcile_plan(
-        &existing,
-        &[
-            json!({"title": "Apply Fixes", "status": "done"}),
-            json!({"title": "Run Test Suites", "status": "done"}),
-        ],
-    );
-    assert_eq!(rows, existing, "bulk close-out must be rejected outright");
-    let note = note.expect("rejection must be explained");
-    assert!(note.contains("Bulk close-out rejected"), "{note}");
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "index": 2, "status": "done"},
+        {"op": "update", "index": 3, "status": "done"},
+    ]}));
+    let (rows, note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows[1]["status"], json!("done"), "row 2 closes");
+    assert_eq!(rows[2]["status"], json!("done"), "row 3 closes");
+    assert!(note.is_none(), "a legitimate bulk close-out is not flagged: {note:?}");
 }
 
 #[test]
-fn test_reconcile_plan_allows_legitimate_single_flip() {
+fn test_terminal_status_is_no_longer_monotonic() {
+    // An explicit update may now move a row back to pending — the model owns
+    // the card. This is the deliberate reversal of the v5.2.3 rule.
+    let existing = vec![json!({"title": "Survey Changes", "status": "done"})];
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "index": 1, "status": "pending"},
+    ]}));
+    let (rows, _note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows[0]["status"], json!("pending"), "an explicit update may demote a done row");
+}
+
+#[test]
+fn test_add_operation_appends_and_inserts() {
+    let existing = vec![
+        json!({"title": "Survey Changes", "status": "done"}),
+        json!({"title": "Ship Release", "status": "pending"}),
+    ];
+    // Append at the end (no index) and insert at position 2 (1-based).
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "add", "title": "Append Stage", "status": "pending"},
+        {"op": "add", "index": 2, "title": "Inserted Stage", "status": "pending"},
+    ]}));
+    let (rows, _note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["title"], json!("Survey Changes"));
+    assert_eq!(rows[1]["title"], json!("Inserted Stage"), "insert at 1-based index 2");
+    assert_eq!(rows[2]["title"], json!("Ship Release"));
+    assert_eq!(rows[3]["title"], json!("Append Stage"), "append lands at the end");
+}
+
+#[test]
+fn test_delete_operation_removes_row() {
     let existing = vec![
         json!({"title": "Survey Changes", "status": "done"}),
         json!({"title": "Apply Fixes", "status": "in_progress"}),
         json!({"title": "Run Test Suites", "status": "pending"}),
     ];
-    // One row done + next in_progress in the same call is the normal cadence
-    let (rows, note) = reconcile_plan(
-        &existing,
-        &[
-            json!({"title": "Apply Fixes", "status": "done"}),
-            json!({"title": "Run Test Suites", "status": "in_progress"}),
-        ],
-    );
-    assert!(note.is_none(), "normal one-row-per-stage cadence must not be flagged: {note:?}");
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "delete", "index": 2},
+    ]}));
+    let (rows, _note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows.len(), 2, "delete removes exactly one row");
+    assert_eq!(rows[0]["title"], json!("Survey Changes"));
+    assert_eq!(rows[1]["title"], json!("Run Test Suites"), "the middle row is gone");
+}
+
+#[test]
+fn test_update_can_rename_and_restatus_by_index() {
+    let existing = vec![
+        json!({"title": "Survey Changes", "status": "done"}),
+        json!({"title": "Apply Fixes", "status": "in_progress"}),
+    ];
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "index": 2, "title": "Apply And Verify", "status": "done"},
+    ]}));
+    let (rows, _note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows[1]["title"], json!("Apply And Verify"), "title is editable now");
     assert_eq!(rows[1]["status"], json!("done"));
-    assert_eq!(rows[2]["status"], json!("in_progress"));
+}
+
+#[test]
+fn test_out_of_range_and_malformed_ops_are_reported_not_fatal() {
+    let existing = vec![json!({"title": "Only Step", "status": "pending"})];
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "index": 9, "status": "done"},   // out of range
+        {"op": "delete", "index": 5},                     // out of range
+        {"op": "update", "index": 1},                     // no title/status
+    ]}));
+    let (rows, note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows.len(), 1, "invalid ops leave the card intact");
+    let note = note.expect("invalid ops must be reported");
+    assert!(note.contains("out of range"), "{note}");
+    assert!(note.contains("carried no title or status"), "{note}");
+}
+
+#[test]
+fn test_at_most_one_row_stays_in_progress() {
+    // Two rows declared in_progress in one call: the LAST wins, earlier becomes done.
+    let existing: Vec<Value> = Vec::new();
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "add", "title": "First Stage", "status": "in_progress"},
+        {"op": "add", "title": "Second Stage", "status": "in_progress"},
+    ]}));
+    let (rows, _note) = apply_step_operations(&existing, &ops);
+    let active: Vec<_> = rows.iter().filter(|s| s["status"] == json!("in_progress")).collect();
+    assert_eq!(active.len(), 1, "the UI invariant keeps exactly one active row");
+    assert_eq!(rows[1]["status"], json!("in_progress"), "the last declared row stays active");
+    assert_eq!(rows[0]["status"], json!("done"), "the earlier active row settles to done");
+}
+
+#[test]
+fn test_status_aliases_are_normalized() {
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "index": 1, "status": "completed"},
+        {"op": "update", "index": 2, "status": "running"},
+        {"op": "update", "index": 3, "status": "skip"},
+    ]}));
+    let existing = vec![
+        json!({"title": "A", "status": "pending"}),
+        json!({"title": "B", "status": "pending"}),
+        json!({"title": "C", "status": "pending"}),
+    ];
+    let (rows, _note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows[0]["status"], json!("done"), "completed -> done");
+    assert_eq!(rows[1]["status"], json!("in_progress"), "running -> in_progress");
+    assert_eq!(rows[2]["status"], json!("skipped"), "skip -> skipped");
 }
 
 #[test]
@@ -213,85 +266,19 @@ fn test_format_plan_status_reports_authoritative_state() {
     assert!(out.contains("1. Survey Changes [x] done"), "{out}");
     assert!(out.contains("2. Apply Fixes [>] in_progress"), "{out}");
     assert!(out.contains("4. Ship Release Notes [-] skipped"), "{out}");
-    assert!(out.contains("persisted and locked"), "{out}");
+    // v5.3.0: the card is editable, no longer "locked".
+    assert!(out.contains("fully editable"), "{out}");
+    assert!(!out.contains("locked"), "the locked language must be gone: {out}");
 }
 
-// ---------- v5.2.3 regression: the card-oscillation bug ----------
-//
-// The old overlap rule counted stopwords/generic words, so two DIFFERENT
-// locked rows matched ("Implement Web Detection And Restart" vs "Add Web
-// Banner And Hidden Restart" shared and/web/restart -> >=50%). A full-card
-// payload then folded row N+1 into row N and clobbered its status, so the
-// visible table oscillated done -> in_progress -> pending across turns and
-// the guard rejected legitimate writes against the corrupted state.
-
+// The StepOp/StepOpKind types are part of the public surface; keep them exercised
+// so a refactor can't silently drop them.
 #[test]
-fn test_reconcile_similar_but_distinct_rows_never_cross_write() {
-    let existing = vec![
-        json!({"title": "Map Streaming And Banner Architecture", "status": "done"}),
-        json!({"title": "Implement Web Detection And Restart", "status": "in_progress"}),
-        json!({"title": "Add Web Banner And Hidden Restart", "status": "pending"}),
-        json!({"title": "Port Feature To Windows Repo", "status": "pending"}),
-    ];
-    // Full-card payload flipping row 2 done and row 3 in_progress (the exact
-    // cadence that used to clobber row 2 back to in_progress).
-    let incoming = vec![
-        json!({"title": "Map Streaming And Banner Architecture", "status": "done"}),
-        json!({"title": "Implement Web Detection And Restart", "status": "done"}),
-        json!({"title": "Add Web Banner And Hidden Restart", "status": "in_progress"}),
-        json!({"title": "Port Feature To Windows Repo", "status": "pending"}),
-    ];
-    let (rows, note) = reconcile_plan(&existing, &incoming);
-    assert_eq!(rows[1]["status"], json!("done"), "row 2 flip must stick");
-    assert_eq!(rows[2]["status"], json!("in_progress"), "row 3 flip must stick");
-    let active: Vec<_> = rows.iter().filter(|s| s["status"] == json!("in_progress")).collect();
-    assert_eq!(active.len(), 1, "exactly one active row after the flip");
-    assert!(note.is_none(), "legitimate cadence must not be flagged: {note:?}");
-}
-
-#[test]
-fn test_reconcile_first_claim_wins_on_duplicate_resolution() {
-    // Two incoming rows that both resolve to the same locked row: only the
-    // first may write it, so the second cannot clobber the first's status.
-    let existing = vec![
-        json!({"title": "Run Test Suites", "status": "pending"}),
-        json!({"title": "Ship Release Notes", "status": "pending"}),
-    ];
-    let incoming = vec![
-        json!({"title": "Run Test Suites", "status": "done"}),
-        json!({"title": "run tests suite", "status": "pending"}), // same row, stale status
-    ];
-    let (rows, _note) = reconcile_plan(&existing, &incoming);
-    assert_eq!(rows[0]["status"], json!("done"), "first claim must win");
-}
-
-#[test]
-fn test_reconcile_terminal_status_is_monotonic() {
-    // v5.2.3: a stale full-card payload must never demote a finished row.
-    // The model resends the whole plan from memory and can carry an outdated
-    // status for an already-done row; writing it back is what made the card
-    // oscillate done -> pending -> done across turns.
-    let existing = vec![
-        json!({"title": "Survey Changes", "status": "done"}),
-        json!({"title": "Apply Fixes", "status": "done"}),
-        json!({"title": "Run Test Suites", "status": "in_progress"}),
-        json!({"title": "Ship Release Notes", "status": "pending"}),
-    ];
-    // Stale full card: rows 0-1 forgotten back to pending, row 2 active.
-    let incoming = vec![
-        json!({"title": "Survey Changes", "status": "pending"}),
-        json!({"title": "Apply Fixes", "status": "pending"}),
-        json!({"title": "Run Test Suites", "status": "in_progress"}),
-        json!({"title": "Ship Release Notes", "status": "pending"}),
-    ];
-    let (rows, _note) = reconcile_plan(&existing, &incoming);
-    assert_eq!(rows[0]["status"], json!("done"), "done must never regress to pending");
-    assert_eq!(rows[1]["status"], json!("done"), "done must never regress to pending");
-    // skipped -> done is the one permitted promotion.
-    let existing2 = vec![json!({"title": "Optional Stage", "status": "skipped"})];
-    let incoming2 = vec![json!({"title": "Optional Stage", "status": "done"})];
-    let (rows2, _note) = reconcile_plan(&existing2, &incoming2);
-    assert_eq!(rows2[0]["status"], json!("done"), "skipped may promote to done");
+fn test_step_op_kinds_are_distinct() {
+    assert_ne!(StepOpKind::Add, StepOpKind::Update);
+    assert_ne!(StepOpKind::Update, StepOpKind::Delete);
+    let op = StepOp { kind: StepOpKind::Add, index: Some(0), title: Some("X".into()), status: Some("pending".into()) };
+    assert_eq!(op.kind, StepOpKind::Add);
 }
 // ---------- End-to-end: a declared plan persists through a real turn ----------
 
@@ -409,39 +396,36 @@ async fn test_plan_persists_through_turn_and_survives_restart() {
     assert!(rehydrated.iter().all(|s| s["title"].is_string()));
 }
 
-// ---------- v5.2.3 end-to-end: the oscillating-card scenario through a real turn ----------
+// ---------- v5.3.0 end-to-end: index-based CRUD through a real turn ----------
 //
-// Reproduces the exact production failure: a 3-row plan whose titles share
-// filler words ("...And Restart" twice). The model resends the FULL card each
-// time it flips a row. Before the fix, the old overlap matcher folded row N+1
-// into row N, so the row just marked done was clobbered back to in_progress
-// and the persisted card oscillated across turns. After the fix every flip
-// sticks and exactly one row is active at a time.
+// The v5.2.3 "oscillation" scenario (the model resends the FULL card each time
+// it flips a row, and two titles cross-match under a filler-counting overlap
+// rule) is a NON-ISSUE under the new design: the model owns the card and an
+// index-less `steps` payload is an authoritative full-card replacement, so a
+// deliberate re-declaration can never silently clobber a sibling row.
+//
+// This test exercises the real dispatch path instead — `update_steps`
+// operations keyed off 1-based indexes (`add` / `update` / `delete`) driving a
+// 4-row card down to 3, then a final full-card flip — and asserts the EXACT
+// persisted card after the turn settles. It is the guarantee that replaces the
+// old oscillation regression: index operations land on exactly the rows they
+// name, through a live turn, and survive into the database.
 
 #[tokio::test]
-async fn test_plan_card_flips_stick_through_real_turn_v5_2_3() {
+async fn test_index_crud_operations_stick_through_real_turn_v5_3_0() {
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
 
     let step_no = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sn = step_no.clone();
 
-    let flip_payload = |from: usize, to: usize| -> String {
-        let titles = [
-            "Implement Web Detection And Restart",
-            "Add Web Banner And Hidden Restart",
-            "Port Feature To Windows Repo",
-        ];
-        let mut steps = vec![];
-        for (i, title) in titles.iter().enumerate() {
-            let st = if i == from { "done" } else if i == to { "in_progress" } else { "pending" };
-            steps.push(json!({"title": title, "status": st}));
-        }
+    // A full-card (index-less `steps`) write — the legacy cadence.
+    let full_card_payload = |steps: Vec<Value>| -> String {
         let c = json!({
             "choices": [{"index": 0, "delta": {
                 "tool_calls": [{
                     "index": 0,
-                    "id": format!("call_flip_{from}_{to}"),
+                    "id": "call_full",
                     "type": "function",
                     "function": {
                         "name": "update_steps",
@@ -453,47 +437,58 @@ async fn test_plan_card_flips_stick_through_real_turn_v5_2_3() {
         format!("data: {c}\n\ndata: [DONE]\n\n")
     };
 
+    // An index-based CRUD operations write.
+    let crud_payload = |ops: Vec<Value>| -> String {
+        let c = json!({
+            "choices": [{"index": 0, "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_crud",
+                    "type": "function",
+                    "function": {
+                        "name": "update_steps",
+                        "arguments": serde_json::to_string(&json!({"operations": ops})).unwrap()
+                    }
+                }]
+            }}]
+        }).to_string();
+        format!("data: {c}\n\ndata: [DONE]\n\n")
+    };
+
     let mock_llm = common::start_mock_http(move |path, _body| {
         if path.ends_with("/chat/completions") {
             let n = sn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
-                // Declare the 3-row plan, row 0 active. The first two titles
-                // are the REAL production pair that cross-matched under the
-                // old filler-counting overlap rule.
-                let titles = [
-                    "Implement Web Detection And Restart",
-                    "Add Web Banner And Hidden Restart",
-                    "Port Feature To Windows Repo",
-                ];
-                let steps: Vec<_> = titles
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| json!({"title": t, "status": if i == 0 { "in_progress" } else { "pending" }}))
-                    .collect();
-                let c = json!({
-                    "choices": [{"index": 0, "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": "call_declare",
-                            "type": "function",
-                            "function": {
-                                "name": "update_steps",
-                                "arguments": serde_json::to_string(&json!({"steps": steps})).unwrap()
-                            }
-                        }]
-                    }}]
-                }).to_string();
-                (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
+                // Declare a 4-row plan; the first two titles are the REAL
+                // production pair that cross-matched under the old overlap rule.
+                (200, "text/event-stream", full_card_payload(vec![
+                    json!({"title": "Implement Web Detection And Restart", "status": "in_progress"}),
+                    json!({"title": "Add Web Banner And Hidden Restart", "status": "pending"}),
+                    json!({"title": "Port Feature To Windows Repo", "status": "pending"}),
+                    json!({"title": "Ship Release Notes", "status": "pending"}),
+                ]))
             } else if n == 1 {
-                (200, "text/event-stream", flip_payload(0, 1))
+                // Index CRUD against the CURRENT plan: close row 1, insert a new
+                // row before row 3, delete row 4. One call, three index ops.
+                (200, "text/event-stream", crud_payload(vec![
+                    json!({"op": "update", "index": 1, "status": "done"}),
+                    json!({"op": "add", "index": 2, "title": "Verify Detection Works", "status": "done"}),
+                    json!({"op": "delete", "index": 4}),
+                ]))
             } else if n == 2 {
-                (200, "text/event-stream", flip_payload(1, 2))
+                // Final full-card flip: row 1 now active, the rest closed.
+                (200, "text/event-stream", full_card_payload(vec![
+                    json!({"title": "Implement Web Detection And Restart", "status": "done"}),
+                    json!({"title": "Verify Detection Works", "status": "in_progress"}),
+                    json!({"title": "Add Web Banner And Hidden Restart", "status": "done"}),
+                    json!({"title": "Port Feature To Windows Repo", "status": "done"}),
+                ]))
             } else {
                 let c = json!({"choices": [{"index": 0, "delta": {"content": "All stages complete."}}]}).to_string();
                 (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
             }
         } else {
-            (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: Oscillation Regression"}}]}).to_string())
+            (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: Index CRUD Regression"}}]}).to_string())
         }
     })
     .await;
@@ -512,22 +507,27 @@ async fn test_plan_card_flips_stick_through_real_turn_v5_2_3() {
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
-    let (_q, handle) = env.manager.start_or_queue(&cid, "run the three-stage task");
+    let (_q, handle) = env.manager.start_or_queue(&cid, "run the CRUD task");
     if let Some(h) = handle {
         h.await.unwrap();
     }
 
+    // Exact persisted card: index ops landed on the rows they named and the
+    // full-card flip stuck. `finalize_steps` settles the active row to done at
+    // turn end (status "done"), so every row is `done` and the order is intact.
     let persisted = env.db.plan_steps_get(&cid);
-    assert_eq!(persisted.len(), 3, "plan must keep its declared rows: {persisted:?}");
-    // Every flip in the sequence must have stuck: rows 0 and 1 done, row 2
-    // settled by finalize. Before the fix row 1 was clobbered back to
-    // in_progress/pending by row 2's fold and the card never settled.
-    assert_eq!(persisted[0]["status"], json!("done"), "row 0 flip must persist");
-    assert_eq!(persisted[1]["status"], json!("done"), "row 1 flip must persist (the oscillation victim)");
+    let expected = vec![
+        json!({"title": "Implement Web Detection And Restart", "status": "done"}),
+        json!({"title": "Verify Detection Works", "status": "done"}),
+        json!({"title": "Add Web Banner And Hidden Restart", "status": "done"}),
+        json!({"title": "Port Feature To Windows Repo", "status": "done"}),
+    ];
+    assert_eq!(persisted, expected, "index CRUD + full-card flip must persist exactly");
+    assert_eq!(persisted.len(), 4, "add(+1) and delete(-1) net to the original row count");
     assert!(
-        matches!(persisted[2]["status"].as_str(), Some("done") | Some("in_progress")),
-        "row 2 must be active or settled, not clobbered: {persisted:?}"
+        !env.db.plan_steps_has_open(&cid),
+        "a fully-completed plan must report no open rows"
     );
     let active: Vec<_> = persisted.iter().filter(|s| s["status"] == json!("in_progress")).collect();
-    assert!(active.len() <= 1, "at most one active row at settle: {persisted:?}");
+    assert!(active.is_empty(), "turn settles with every row closed: {persisted:?}");
 }

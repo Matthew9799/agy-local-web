@@ -639,256 +639,249 @@ pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<Value> {
     out
 }
 
-/// v5.1.7: normalized title key — whitespace-collapsed, case-folded.
-fn norm_title_key(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+/// v5.3.0: normalize a raw status string (case/synonym tolerant) into one of
+/// the five canonical statuses. Mirrors the aliases `normalize_steps` accepts so
+/// an operation payload and a full-card payload agree on meaning.
+pub fn normalize_step_status(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match s.as_str() {
+        "completed" | "complete" | "finished" | "ok" | "done" => "done".to_string(),
+        "running" | "active" | "working" | "current" | "in_progress" => "in_progress".to_string(),
+        "skipped" | "skip" | "cancelled" | "canceled" => "skipped".to_string(),
+        "error" | "errored" | "failed" => "failed".to_string(),
+        "pending" | "" => "pending".to_string(),
+        _ => "pending".to_string(),
+    }
 }
 
-/// Same matching rules the plan card has always used: exact, substring, or
-/// >=50% CONTENT-WORD overlap (kept from the old `merge_steps` so reworded
-/// titles still resolve to the same locked row).
-///
-/// v5.2.3: the overlap rule counts significant words only (stopwords and
-/// generic stage verbs filtered, same list `closest_step_index` uses). The
-/// raw-word version matched two DIFFERENT locked rows whenever they shared
-/// filler ("Implement Web Detection And Restart" vs "Add Web Banner And
-/// Hidden Restart" -> 50% overlap via and/web/restart), so a full-card
-/// payload folded row N+1 into row N and clobbered its status — the card
-/// oscillated done -> in_progress -> pending across turns and the guard
-/// rejected legitimate writes against the corrupted state.
-fn titles_match(a: &str, b: &str) -> bool {
-    let (ka, kb) = (norm_title_key(a), norm_title_key(b));
-    if ka.is_empty() || kb.is_empty() {
-        return false;
-    }
-    if ka == kb {
-        return true;
-    }
-    if ka.len() >= 6 && kb.len() >= 6 && (ka.contains(&kb) || kb.contains(&ka)) {
-        return true;
-    }
-    let aw: Vec<String> = significant_words(a);
-    let bw: Vec<String> = significant_words(b);
-    if aw.is_empty() || bw.is_empty() {
-        return false;
-    }
-    let shared = aw.iter().filter(|w| bw.contains(w)).count();
-    shared * 2 > aw.len().max(bw.len())
-}
-
-const TITLE_STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "then", "into", "onto", "that", "this", "from", "are", "was", "has",
-    "add", "new", "fix", "run", "check", "verify", "update", "use", "via", "all", "also", "step",
-];
-
-/// Content words of a title, minus filler — used to decide which locked step a
-/// late discovery belongs to.
-fn significant_words(title: &str) -> Vec<String> {
-    norm_title_key(title)
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
-        .filter(|w| w.len() >= 3 && !TITLE_STOPWORDS.contains(&w.as_str()))
-        .collect()
-}
-
-/// Index of the locked row whose goal a title is closest to, or `None` when it
-/// shares no meaningful vocabulary with the plan.
-fn closest_step_index(title: &str, rows: &[Value]) -> Option<usize> {
-    let words = significant_words(title);
-    if words.is_empty() {
-        return None;
-    }
-    let mut best: Option<(usize, usize)> = None;
-    for (idx, row) in rows.iter().enumerate() {
-        let other = significant_words(row["title"].as_str().unwrap_or(""));
-        if other.is_empty() {
-            continue;
-        }
-        let shared = words.iter().filter(|w| other.contains(w)).count();
-        if shared == 0 {
-            continue;
-        }
-        let denom = words.len().max(other.len());
-        if denom == 0 || shared * 100 / denom < 34 {
-            continue;
-        }
-        let better = match best {
-            Some((_, b)) => shared > b,
-            None => true,
-        };
-        if better {
-            best = Some((idx, shared));
-        }
-    }
-    best.map(|(idx, _)| idx)
-}
-
-pub fn is_terminal_status(status: &str) -> bool {
-    matches!(status, "done" | "skipped" | "failed")
-}
-
-/// v5.2.0: a plan row counts as complete once the turn settles, even if the
-/// settle status was "cancelled" (the UI renders cancelled rows distinctly).
+/// A plan row counts as complete once the turn settles, even if the settle
+/// status was "cancelled" (the UI renders cancelled rows distinctly). Used to
+/// decide whether a persisted plan still has open work.
 pub fn is_complete_step_status(status: &str) -> bool {
     matches!(status, "done" | "skipped" | "failed" | "cancelled")
 }
 
-/// v5.1.7 — enforce the task-card contract the prompt asks for, deterministically.
-///
-/// Once the model has declared a plan the card is **locked**: its rows never
-/// change again, only their statuses. Three observed failure modes are repaired
-/// here, and each one is reported back through the tool result so the model
-/// learns the rule instead of repeating it:
-///
-/// 1. **Re-planning** (row count changing mid-task) — incoming rows that do not
-///    match a locked row are never appended. They are folded into the step whose
-///    goal they are closest to; genuinely unrelated wording is still folded
-///    (reported) rather than growing the card.
-/// 2. **Silent row loss** — a payload that mentions only part of the plan can
-///    never delete the unmentioned rows; they keep their existing status.
-/// 3. **Bulk close-out** ("forgetting to update, then marking them all done") —
-///    a single call may not close out two or more still-open rows. The card has
-///    to track what is actually happening, so the call is rejected and the open
-///    rows stay open.
-///
-/// Returns the reconciled plan plus an optional note for the tool result.
-pub fn reconcile_plan(existing: &[Value], incoming: &[Value]) -> (Vec<Value>, Option<String>) {
-    if existing.is_empty() {
-        return (incoming.to_vec(), None);
-    }
-    if incoming.is_empty() {
-        return (existing.to_vec(), None);
-    }
+/// v5.3.0: one row operation on the persisted task card. Every operation is
+/// keyed off the CURRENT plan (1-based `index`) so a single call can freely
+/// create, read, update, or delete rows. `set` is the full-card form — when
+/// present it REPLACES the whole plan and short-circuits every other op.
+pub struct StepOp {
+    pub kind: StepOpKind,
+    pub index: Option<usize>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+}
 
-    let open_titles: Vec<String> = existing
-        .iter()
-        .filter(|s| !is_terminal_status(s["status"].as_str().unwrap_or("pending")))
-        .filter_map(|s| s["title"].as_str().map(str::to_string))
-        .collect();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOpKind {
+    Add,
+    Update,
+    Delete,
+}
 
-    // (3) Bulk close-out guard — the "forgot to update all session, then marked
-    // everything done at the end" pattern. When the card still has several open
-    // rows AND this single call would close two or more of them, the card was
-    // clearly not tracking the work: reject the call so those rows stay open and
-    // the completion guard keeps the turn honest.
-    let closing_open = incoming
-        .iter()
-        .filter(|inc| is_terminal_status(inc["status"].as_str().unwrap_or("")))
-        .filter(|inc| {
-            let title = inc["title"].as_str().unwrap_or("");
-            existing
-                .iter()
-                .position(|ex| titles_match(ex["title"].as_str().unwrap_or(""), title))
-                .or_else(|| closest_step_index(title, existing))
-                .map(|idx| !is_terminal_status(existing[idx]["status"].as_str().unwrap_or("pending")))
-                .unwrap_or(false)
-        })
-        .count();
-    if open_titles.len() >= 2 && closing_open >= 2 {
-        return (
-            existing.to_vec(),
-            Some(format!(
-                "Bulk close-out rejected: {} steps are still open ({}) and one call may not mark {} of them finished. Update the card as each stage actually completes — flip one row `done` and the next `in_progress` per call — so the table stays in sync with what you are doing.",
-                open_titles.len(),
-                open_titles.join(", "),
-                closing_open
-            )),
-        );
-    }
-
-    let mut rows = existing.to_vec();
-    let mut folded: Vec<String> = Vec::new();
-    let mut changed = false;
-    // Rows this payload explicitly (re)declared `in_progress` — an explicit flip
-    // beats a row that was merely left active from a previous call.
-    let mut explicitly_active: Vec<usize> = Vec::new();
-    // v5.2.3: first claim wins. If two incoming rows resolve to the same
-    // locked row (legitimately similar wording, or a fuzzy-match collision),
-    // only the FIRST payload row may write it — a second write would clobber
-    // the first row's status and make the card oscillate between turns.
-    let mut claimed: Vec<usize> = Vec::new();
-
-    for inc in incoming {
-        let title = inc["title"].as_str().unwrap_or("");
-        let st = inc["status"].as_str().unwrap_or("pending");
-        // (2) A row the plan does not contain is never appended: it is folded into
-        // the locked row whose goal it is closest to, and that row's status is
-        // updated. Genuinely unrelated wording (no shared vocabulary) is reported
-        // and otherwise ignored — the card stays the size it was declared at.
-        let idx = match rows.iter().position(|ex| {
-            titles_match(ex["title"].as_str().unwrap_or(""), title)
-        }) {
-            Some(i) => Some(i),
-            None => closest_step_index(title, &rows).or_else(|| {
-                folded.push(title.to_string());
-                None
-            }),
-        };
-        if let Some(i) = idx {
-            if claimed.contains(&i) {
-                continue; // row already written by an earlier payload row
+/// v5.3.0: parse the `update_steps` tool arguments into ordered row
+/// operations. Accepts BOTH the new explicit `operations` array AND the legacy
+/// `steps` array (treated as a full-card `set`, so older prompts / the
+/// completion-guard resume notice keep working). Tolerates casing and the
+/// `{op, index, title, status}` / `{action, ...}` / `{title, status}` shapes.
+pub fn parse_step_operations(args: &Value) -> Vec<StepOp> {
+    let ops_val = args
+        .get("operations")
+        .or_else(|| args.get("Operations"))
+        .or_else(|| args.get("ops"))
+        .or_else(|| args.get("steps"))
+        .or_else(|| args.get("Steps"))
+        .cloned();
+    let ops_val = match ops_val {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(&s).ok(),
+        other => other,
+    };
+    let Some(Value::Array(items)) = ops_val else {
+        return Vec::new();
+    };
+    let mut ops = Vec::new();
+    for item in items.iter().take(64) {
+        // A bare string item is a legacy full-card row: {title, status: pending}.
+        if let Some(s) = item.as_str() {
+            let title: String = s.trim().chars().take(160).collect();
+            if !title.is_empty() {
+                ops.push(StepOp {
+                    kind: StepOpKind::Update,
+                    index: None,
+                    title: Some(title),
+                    status: Some("pending".to_string()),
+                });
             }
-            claimed.push(i);
-            // v5.2.3: terminal statuses are MONOTONIC. A stale full-card
-            // payload (the model resends the whole plan from memory and can
-            // carry an outdated status for an already-finished row) must
-            // never demote a done/failed/skipped row back to pending or
-            // in_progress — that backwards flip is what made the visible
-            // card oscillate across turns. Non-terminal updates still apply
-            // freely (pending <-> in_progress), and skipped -> done is the
-            // one permitted promotion.
-            let existing_st = rows[i]["status"].as_str().unwrap_or("pending");
-            if is_terminal_status(existing_st) && !is_terminal_status(st) && !(existing_st == "skipped" && st == "done") {
+            continue;
+        }
+        let Some(obj) = item.as_object() else { continue };
+        let kind_raw = obj
+            .get("op")
+            .or_else(|| obj.get("operation"))
+            .or_else(|| obj.get("action"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let index = obj
+            .get("index")
+            .or_else(|| obj.get("Index"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n.saturating_sub(1) as usize);
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("Title"))
+            .or_else(|| obj.get("step"))
+            .and_then(|v| v.as_str())
+            .map(|t| t.trim().chars().take(160).collect::<String>())
+            .filter(|t| !t.is_empty());
+        let status = obj
+            .get("status")
+            .or_else(|| obj.get("Status"))
+            .and_then(|v| v.as_str())
+            .map(normalize_step_status);
+        let kind = match kind_raw.as_str() {
+            "add" | "create" | "insert" | "new" => StepOpKind::Add,
+            "delete" | "remove" | "rm" => StepOpKind::Delete,
+            // "update"/"status"/"flip"/"set"/"replace"/"" all mean: write this
+            // row. Whether it targets one row (has an index) or replaces the
+            // whole card (no index) is decided in `apply_step_operations`. An
+            // update with neither title nor status is kept (not skipped) so the
+            // applier can report it as a no-op instead of silently dropping it.
+            _ => StepOpKind::Update,
+        };
+        ops.push(StepOp { kind, index, title, status });
+    }
+    ops
+}
+
+/// v5.3.0: apply the parsed row operations to the current plan, deterministically.
+///
+/// This REPLACES the old fuzzy `reconcile_plan` guardrails. The previous design
+/// blocked bulk close-outs, made terminal statuses monotonic, and folded
+/// unmatched rows into the closest existing row — which together created an
+/// out-of-order state no legal call could repair (the card deadlocked). Index-based
+/// CRUD never blocks a legitimate write: `add`/`update`/`delete` mutate the row
+/// set freely, `index` is 1-based against the CURRENT plan, and a full-card
+/// `set` op replaces the whole plan. After applying, at most one row is left
+/// `in_progress` (the last one declared), so the UI invariant holds.
+pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>, Option<String>) {
+    // FULL-CARD REPLACEMENT: when every op is an index-less write (the legacy
+    // `steps` array, or an explicit full-card `set`), the payload IS the whole
+    // new plan — replace the card outright instead of mutating row-by-row. This
+    // keeps the old "send the complete array" cadence working verbatim.
+    let full_card = !ops.is_empty() && ops.iter().all(|o| o.index.is_none() && o.kind == StepOpKind::Update);
+    if full_card {
+        let mut rows = Vec::new();
+        for o in ops {
+            let title = o.title.clone().unwrap_or_default();
+            if title.is_empty() {
                 continue;
             }
-            // Titles are locked: a reworded label updates the status only.
-            if rows[i]["status"].as_str() != Some(st) {
-                changed = true;
-            }
-            rows[i]["status"] = json!(st);
-            if st == "in_progress" {
-                explicitly_active.push(i);
-            }
+            let status = o.status.clone().unwrap_or_else(|| "pending".to_string());
+            rows.push(json!({"title": title, "status": status}));
+        }
+        if !rows.is_empty() {
+            return (cap_one_active(rows), Some("Plan replaced via full-card update.".to_string()));
         }
     }
 
-    // Exactly one active row. An explicitly declared `in_progress` in this
-    // payload wins over rows that were already active; otherwise the most
-    // recently declared row wins (plan order tracks work order).
+    // Otherwise apply each operation against the CURRENT plan (1-based index).
+    let mut rows = existing.to_vec();
+    let mut notes: Vec<String> = Vec::new();
+    for o in ops {
+        match o.kind {
+            StepOpKind::Add => {
+                let title = o.title.clone().unwrap_or_default();
+                if title.is_empty() {
+                    notes.push("Add skipped: missing title.".to_string());
+                    continue;
+                }
+                let status = o.status.clone().unwrap_or_else(|| "pending".to_string());
+                let row = json!({"title": title, "status": status});
+                match o.index {
+                    Some(i) if i <= rows.len() => rows.insert(i, row),
+                    _ => rows.push(row),
+                }
+            }
+            StepOpKind::Update => {
+                let Some(i) = o.index else {
+                    notes.push("Update skipped: missing index (1-based).".to_string());
+                    continue;
+                };
+                if i >= rows.len() {
+                    notes.push(format!("Update skipped: index {i} out of range (plan has {} rows).", rows.len()));
+                    continue;
+                }
+                if let Some(t) = &o.title {
+                    if !t.is_empty() {
+                        rows[i]["title"] = json!(t);
+                    }
+                }
+                if let Some(st) = &o.status {
+                    rows[i]["status"] = json!(st);
+                }
+                if o.title.is_none() && o.status.is_none() {
+                    notes.push(format!("Update skipped: index {i} carried no title or status."));
+                }
+            }
+            StepOpKind::Delete => {
+                let Some(i) = o.index else {
+                    notes.push("Delete skipped: missing index (1-based).".to_string());
+                    continue;
+                };
+                if i < rows.len() {
+                    rows.remove(i);
+                } else {
+                    notes.push(format!("Delete skipped: index {i} out of range."));
+                }
+            }
+        }
+    }
+    let rows = cap_one_active(rows);
+    let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
+    (rows, note)
+}
+
+/// Enforce the UI invariant: at most one row `in_progress`. The LAST declared
+/// active row wins; earlier active rows become `done` (they precede it in work
+/// order), any later ones become `pending`.
+fn cap_one_active(mut rows: Vec<Value>) -> Vec<Value> {
     let active: Vec<usize> = rows
         .iter()
         .enumerate()
         .filter(|(_, s)| s["status"].as_str() == Some("in_progress"))
         .map(|(i, _)| i)
         .collect();
-    if let Some(&keep) = explicitly_active.iter().rev().find(|i| active.contains(i)) {
-        for idx in active.iter().copied().filter(|i| *i != keep) {
+    if active.len() <= 1 {
+        return rows;
+    }
+    let keep = *active.last().unwrap();
+    for idx in active {
+        if idx != keep {
             rows[idx]["status"] = json!(if idx < keep { "done" } else { "pending" });
         }
-    } else if let Some(&last) = active.last() {
-        for idx in active.iter().take(active.len().saturating_sub(1)) {
-            rows[*idx]["status"] = json!(if *idx < last { "done" } else { "pending" });
-        }
     }
+    rows
+}
 
-    let mut notes: Vec<String> = Vec::new();
-    if !folded.is_empty() {
-        notes.push(format!(
-            "Plan is locked at {} rows — the row set never changes. Unfamiliar work was folded into the closest existing step; report anything that fits no step in prose instead: {}.",
-            rows.len(),
-            folded.join("; ")
-        ));
+/// Legacy full-card reconciler, retained ONLY so older callers/tests keep
+/// compiling; it now delegates to the index-based CRUD applier by treating the
+/// incoming rows as a single full-card `set` op.
+pub fn reconcile_plan(existing: &[Value], incoming: &[Value]) -> (Vec<Value>, Option<String>) {
+    if incoming.is_empty() {
+        return (existing.to_vec(), None);
     }
-    if !changed && !open_titles.is_empty() {
-        notes.push(format!(
-            "No status changed and {} step(s) are still open ({}). Mark the stage you just finished `done` and the one you are starting `in_progress`.",
-            open_titles.len(),
-            open_titles.join(", ")
-        ));
-    }
-
-    let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
-    (rows, note)
+    let ops: Vec<StepOp> = incoming
+        .iter()
+        .map(|inc| StepOp {
+            kind: StepOpKind::Update,
+            index: None,
+            title: inc["title"].as_str().map(str::to_string),
+            status: inc["status"].as_str().map(normalize_step_status),
+        })
+        .collect();
+    apply_step_operations(existing, &ops)
 }
 
 pub fn finalize_steps(steps: &[Value], final_status: &str) -> Vec<Value> {
@@ -940,7 +933,7 @@ pub fn format_plan_status(steps: &[Value]) -> String {
         };
         lines.push(format!("{}. {} {icon} {st}", i + 1, title));
     }
-    lines.push("This card is persisted and locked: only `status` values may change via `update_steps`; rows are never added, removed, renamed, or reordered.".to_string());
+    lines.push("Reference these 1-based indexes in `update_steps` operations (add/update/delete). The card is persisted and fully editable — you may add, rename, reorder, or delete rows at any time.".to_string());
     lines.join("\n")
 }
 
@@ -1419,38 +1412,48 @@ pub fn builtin_tool_schemas(
         ),
         fn_schema(
             "update_steps",
-            "Show or update the live task card for all stages of your plan. The plan is PERSISTED to the conversation database and locked once declared: the first call fixes the row set, and every later call may only change `status` values. ALWAYS pass the complete ordered list of ALL rows with their ORIGINAL titles and CURRENT statuses (already `done`, current `in_progress`, remaining `pending`) — never omit, add, rename, reorder, or renumber rows. New discoveries fold into the closest existing row; they never become new rows. Never mark several open rows `done` in one call.",
+            "Create or update the persisted task-card plan for this conversation. Send an `operations` array; each op is keyed off the CURRENT plan by 1-based `index` and performs ONE of: add / update / delete. You may freely add, rename, reorder, or delete rows at any time — nothing is locked and no write is blocked. An op with NO `index` replaces the ENTIRE plan with the ordered rows you list (full-card form). Keep at most one row `in_progress`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "steps": {
+                    "operations": {
                         "type": "array",
-                        "description": "The COMPLETE ordered plan array, identical in rows and order to the plan you declared on your first `update_steps` call (every done, in_progress, and upcoming pending step).",
+                        "description": "Ordered row operations. Each item: {op, index, title, status}. op = add|update|delete (default update). index = 1-based position in the CURRENT plan (omit index on an update to replace the whole card with the listed rows). title = 3-6 word Title-Case label (preserve acronyms). status = pending|in_progress|done|skipped|failed.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "title": {
-                                    "type": "string",
-                                    "description": "Confident, succinct 3-6 word Title-Case task label naming the exact stage (e.g. 'Run Docker FFmpeg Version', 'Web Server Access Troubleshooting', 'Install Sportarr Docker Container'). Preserve acronyms; no filler or trailing periods. Once declared, a title never changes."
-                                },
+                                "op": {"type": "string", "enum": ["add", "update", "delete"], "description": "Row operation. add inserts, update writes title/status, delete removes. Default update."},
+                                "index": {"type": "integer", "description": "1-based index into the current plan. Omit on an update to replace the whole card with the listed rows; omit on an add to append at the end."},
+                                "title": {"type": "string", "description": "Confident, succinct 3-6 word Title-Case task label (e.g. 'Run Docker FFmpeg Version'). Preserve acronyms; no filler or trailing periods."},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
+                            }
+                        }
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "LEGACY full-card form (still accepted): the complete ordered plan array of {title, status}. Equivalent to a single index-less update that replaces the whole card.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
                             },
                             "required": ["title", "status"]
                         }
                     }
-                },
-                "required": ["steps"]
+                }
             }),
         ),
         fn_schema(
             "get_steps",
-            "Read the persisted task-card plan for this conversation from the database: every step, its current status, and the overall progress. Use it whenever you need to recall the authoritative plan state (e.g. after a compaction, resume, or when unsure which stages remain). It never modifies anything.",
+            "Read the persisted task-card plan for this conversation from the database: every step with its 1-based index, current status, and the overall progress. Use it whenever you need the authoritative plan state (after a compaction, resume, or when unsure which stages remain) and to get the indexes you must reference for update_steps operations. It never modifies anything.",
             json!({
                 "type": "object",
                 "properties": {},
                 "required": []
             }),
         ),
+
     ];
 
     if !read_only {

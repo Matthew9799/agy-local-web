@@ -30,7 +30,7 @@ export function sseBody(events) {
   };
 }
 
-export function mountApp({ authed = true, routes = {}, initialCid = "" } = {}) {
+export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubscribed = false } = {}) {
   const url = initialCid ? `https://agy.local/?cid=${initialCid}` : "https://agy.local/";
   const dom = new JSDOM(INDEX_HTML, {
     url,
@@ -244,7 +244,7 @@ export function mountApp({ authed = true, routes = {}, initialCid = "" } = {}) {
       }),
       ready: Promise.resolve({
         pushManager: {
-          getSubscription: async () => null,
+          getSubscription: async () => (pushSubscribed ? { endpoint: "https://push.test/active" } : null),
           subscribe: async () => ({ toJSON: () => ({ endpoint: "https://push.test/1", keys: { p256dh: "a", auth: "b" } }), unsubscribe: async () => true }),
         },
       }),

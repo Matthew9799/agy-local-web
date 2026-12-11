@@ -24,8 +24,8 @@ use crate::strata::{ensure_loaded, get_full_status_cached, get_live_context};
 use crate::tools::{
     build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
     execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, finalize_steps,
-    file_modify_op, is_file_modify_tool, needs_approval, normalize_steps,
-    read_text_snapshot, reconcile_plan, truncate_chars, ShellPool,
+    file_modify_op, is_file_modify_tool, needs_approval, read_text_snapshot, truncate_chars,
+    ShellPool,
 };
 use crate::backups;
 
@@ -1393,13 +1393,14 @@ impl AgentManager {
                     }
 
                     if fn_name.eq_ignore_ascii_case("update_steps") {
-                        let norm = normalize_steps(&args_val["steps"], 1);
+                        // v5.3.0: index-based CRUD. Parse the operations (new
+                        // `operations` array or legacy `steps` full-card) and apply
+                        // them against the current plan. Nothing is locked and no
+                        // write is blocked — add/update/delete mutate the row set
+                        // freely, keyed off 1-based indexes from `get_steps`.
+                        let ops = crate::tools::parse_step_operations(&args_val);
                         let mut g = turn.lock().unwrap();
-                        // v5.1.7: the card is locked once declared — reconcile the
-                        // incoming payload instead of blindly replacing it, so a
-                        // re-planned/short/bulk-closed payload can't desync the
-                        // table the user is watching.
-                        let (merged, note) = reconcile_plan(&g.steps, &norm);
+                        let (merged, note) = crate::tools::apply_step_operations(&g.steps, &ops);
                         g.steps = merged.clone();
                         g.emit("steps", json!({"steps": merged}));
                         // v5.2.0: persist the reconciled card so it survives restarts,
@@ -2363,13 +2364,12 @@ impl AgentManager {
              - Ensure every stage in your plan is completed and verified cleanly.\n\
              </task_completion>\n\n\
              <plan_guidance>\n\
-             For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
-             The task card is a PERSISTED FRAMEWORK: the first `update_steps` call writes the plan to the conversation database and it survives restarts, resumes, and context compaction. Every later `update_steps` call updates that same persisted record.\n\
-             Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
-             Plan freeze: the FIRST `update_steps` call of a task fixes the plan. From then on only `status` values change — the row set, their count, and their order are frozen for the rest of the turn.\n\
-             Mid-turn discoveries: never add, remove, rename, or renumber a row when you learn something new. Fold the new work into the single existing row whose goal it is closest to and keep working; if it does not belong to any row, do it and report it in prose instead of editing the card.\n\
-             Progress honesty: flip a row to `done` only after that stage is verified, one row per call, and only ever one row `in_progress`. Never close out several open rows in one call and never mark steps `done` in bulk at the end.\n\
-             Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state (after compaction, on resume, or when unsure which stages remain).\n\
+             For multi-stage tasks (2+ stages), call `update_steps` first to declare the plan and keep it current until every stage is `done`.\n\
+             The task card is a PERSISTED FRAMEWORK: `update_steps` writes the plan to the conversation database and it survives restarts, resumes, and context compaction.\n\
+             The card is FULLY EDITABLE via index-based operations — nothing is locked and no write is blocked. Each operation targets the CURRENT plan by its 1-based `index` (shown by `get_steps`): `add` inserts a row, `update` changes a row's title/status, `delete` removes a row. You may add, rename, reorder, or delete rows at any time as the work evolves.\n\
+             An operation with NO `index` replaces the ENTIRE plan with the ordered rows you list (the full-card form) — useful for re-declaring the whole plan at once.\n\
+             Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
+             Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state AND the 1-based indexes to reference in your operations (after compaction, on resume, or when unsure which stages remain).\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
