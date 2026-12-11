@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -558,6 +559,44 @@ async fn query_http_mcp(client: &reqwest::Client, server: &Value, request_payloa
     anyhow::bail!("Unparseable MCP HTTP response")
 }
 
+/// v5.3.5: TTL cache for MCP tool discovery. Discovery previously ran on EVERY
+/// turn step, spawning each enabled stdio server and paying a full
+/// initialize + tools/list handshake per step — seconds of dead latency per
+/// step in MCP-enabled conversations. The cache keys on the ordered set of
+/// server ids + their config JSON so ANY registry mutation (add/edit/delete/
+/// enable/disable/import) changes the key and forces fresh discovery while
+/// leaving steady-state turns on the cached list.
+const MCP_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+type McpDiscoveryCache = Mutex<Option<(Instant, String, Vec<McpToolSpec>)>>;
+static MCP_DISCOVERY_CACHE: OnceLock<McpDiscoveryCache> = OnceLock::new();
+
+fn mcp_discovery_cache() -> &'static McpDiscoveryCache {
+    MCP_DISCOVERY_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drop the cached discovery results. Called on every MCP registry mutation so
+/// the next turn discovers fresh specs (stale specs would keep dead servers in
+/// the tool schema or hide newly added tools).
+pub fn invalidate_mcp_discovery_cache() {
+    if let Some(c) = MCP_DISCOVERY_CACHE.get() {
+        *c.lock().unwrap() = None;
+    }
+}
+
+fn mcp_server_fingerprint(srv: &Value) -> Value {
+    json!({
+        "id": srv["id"],
+        "enabled": srv["enabled"],
+        "transport": srv["transport"],
+        "url": srv["url"],
+        "command": srv["command"],
+        "args": srv["args"],
+        "env": srv["env"],
+        "cwd": srv["cwd"],
+        "headers": srv["headers"],
+    })
+}
+
 pub async fn discover_enabled_mcp_tools(client: &reqwest::Client, db: &Database, extra_ids: &[String]) -> Vec<McpToolSpec> {
     let extra_set: HashSet<&str> = extra_ids.iter().map(|s| s.as_str()).collect();
     let servers: Vec<Value> = list_servers(db)
@@ -567,6 +606,24 @@ pub async fn discover_enabled_mcp_tools(client: &reqwest::Client, db: &Database,
                 || s["id"].as_str().map(|id| extra_set.contains(id)).unwrap_or(false)
         })
         .collect();
+    // v5.3.5: serve from the TTL cache when the fingerprint is unchanged.
+    let mut fp_parts: Vec<String> = servers.iter().map(|srv| mcp_server_fingerprint(srv).to_string()).collect();
+    fp_parts.push(serde_json::to_string(&extra_ids).unwrap_or_default());
+    let fingerprint = fp_parts.join("|");
+    {
+        let cache = mcp_discovery_cache();
+        if let Some((ts, key, specs)) = cache.lock().unwrap().as_ref() {
+            if key == &fingerprint && ts.elapsed() < MCP_DISCOVERY_CACHE_TTL {
+                return specs.clone();
+            }
+        }
+    }
+    let specs = discover_mcp_tools_uncached(client, servers).await;
+    *mcp_discovery_cache().lock().unwrap() = Some((Instant::now(), fingerprint, specs.clone()));
+    specs
+}
+
+async fn discover_mcp_tools_uncached(client: &reqwest::Client, servers: Vec<Value>) -> Vec<McpToolSpec> {
     let mut specs = Vec::new();
     let mut seen_names = HashSet::new();
     for srv in servers {

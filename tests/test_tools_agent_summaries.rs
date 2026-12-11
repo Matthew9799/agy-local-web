@@ -13,7 +13,7 @@ use serde_json::json;
 #[test]
 fn test_leaked_markup_helpers_v5_0_8() {
     // floor_char_boundary clamps non-boundary indices instead of panicking
-    assert_eq!(floor_char_boundary("h\u{e9}llo", 2), 1); // '\u{e9}' spans bytes 1..3
+    assert_eq!(floor_char_boundary("héllo", 2), 1); // 'é' spans bytes 1..3
     assert_eq!(floor_char_boundary("abc", 99), 3);
     assert_eq!(floor_char_boundary("abc", 1), 1);
 
@@ -42,9 +42,25 @@ fn test_leaked_markup_helpers_v5_0_8() {
 
     // strip_leaked_tool_call_from_turn truncates at the LAST marker, char-boundary safe
     let mut turn3 = LiveTurn::new("c3", 1, "p", false);
-    turn3.content = format!("caf\u{e9} done {open}\n<function=edit_file>trunc");
+    turn3.content = format!("café done {open}\n<function=edit_file>trunc");
     strip_leaked_tool_call_from_turn(&mut turn3);
-    assert!(turn3.content.ends_with("caf\u{e9} done"), "got: {}", turn3.content);
+    assert!(turn3.content.ends_with("café done"), "got: {}", turn3.content);
+}
+
+#[test]
+fn test_strip_thinking_blocks_v5_3_5() {
+    // Single complete block removed, surrounding text preserved.
+    assert_eq!(strip_thinking_blocks("a<think>hidden</think>b"), "ab");
+    // Case-insensitive match.
+    assert_eq!(strip_thinking_blocks("a<THINK>hidden</THINK>b"), "ab");
+    // Multiple blocks.
+    assert_eq!(strip_thinking_blocks("a<think>1</think>b<think>2</think>c"), "abc");
+    // Unclosed block drops the tail.
+    assert_eq!(strip_thinking_blocks("keep<think>forever"), "keep");
+    // No markers: unchanged (trimmed).
+    assert_eq!(strip_thinking_blocks("  plain text  "), "plain text");
+    // Multi-byte UTF-8 around blocks keeps boundaries valid.
+    assert_eq!(strip_thinking_blocks("café<think>x</think>été"), "caféété");
 }
 
 #[test]

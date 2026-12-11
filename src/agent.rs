@@ -1919,18 +1919,26 @@ impl AgentManager {
             let bytes = item.map_err(|e| format!("Stream read error: {e}"))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
 
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
+            // v5.3.5: consume lines via an offset and drain ONCE per chunk — the
+            // old per-newline buf.drain(..=nl) shifted the whole buffer per line
+            // (O(n^2) on long streamed steps).
+            let mut consumed = 0usize;
+            while let Some(nl) = buf[consumed..].find('\n').map(|i| i + consumed) {
+                let line = buf[consumed..nl].trim().to_string();
+                consumed = nl + 1;
                 if !line.starts_with("data:") {
                     continue;
                 }
                 let payload = line[5..].trim();
                 if payload == "[DONE]" {
                     saw_done = true;
+                    // v5.3.5: consume this line before breaking so the offset
+                    // drain below does not re-read it as a trailing data line.
+                    consumed = nl + 1;
                     break;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                let parsed = serde_json::from_str::<Value>(payload);
+                let Ok(v) = parsed else {
                     continue;
                 };
                 if let Some(usage) = v.get("usage") {
@@ -1995,6 +2003,9 @@ impl AgentManager {
                         }
                     }
                 }
+            }
+            if consumed > 0 {
+                buf.drain(..=consumed - 1);
             }
         }
 
@@ -2166,9 +2177,12 @@ impl AgentManager {
             };
             let bytes = item.map_err(|e| format!("Gemini stream error: {e}"))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
+            // v5.3.5: offset-based line consumption with one drain per chunk
+            // (the per-newline drain shifted the buffer per line — O(n^2)).
+            let mut consumed = 0usize;
+            while let Some(nl) = buf[consumed..].find('\n').map(|i| i + consumed) {
+                let line = buf[consumed..nl].trim().to_string();
+                consumed = nl + 1;
                 if !line.starts_with("data:") {
                     continue;
                 }
@@ -2208,14 +2222,22 @@ impl AgentManager {
                         if let Some(fc) = p.get("functionCall") {
                             let fname = fc["name"].as_str().unwrap_or("tool");
                             let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            // v5.3.5: unique per-call id (Gemini gives none). The bare
+                            // function name collided when a step emitted parallel calls
+                            // to the SAME tool — tool results and persisted tool cards
+                            // then matched the wrong call.
+                            let call_id = format!("call_gm_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
                             tool_calls.push(json!({
-                                "id": fname,
+                                "id": call_id,
                                 "type": "function",
                                 "function": {"name": fname, "arguments": fargs.to_string()},
                             }));
                         }
                     }
                 }
+            }
+            if consumed > 0 {
+                buf.drain(..=consumed - 1);
             }
         }
 
@@ -3504,12 +3526,21 @@ struct StepOutcome {
 }
 
 fn estimate_messages_tokens(messages: &[Value]) -> usize {
+    // v5.3.5: sum the raw argument/name string lengths instead of re-serializing
+    // every tool_calls array per estimate (the compaction check calls this once
+    // per step; to_string() re-serialization dominated on long turns).
     let chars: usize = messages
         .iter()
         .map(|m| {
-            m["content"].as_str().map_or(0, str::len)
-                + m.get("tool_calls")
-                    .map_or(0, |tc| tc.to_string().len())
+            let mut n = m["content"].as_str().map_or(0, str::len);
+            if let Some(Value::Array(tcs)) = m.get("tool_calls") {
+                for tc in tcs {
+                    n += 24; // structural overhead approximation
+                    n += tc["function"]["name"].as_str().map_or(0, str::len);
+                    n += tc["function"]["arguments"].as_str().map_or(0, str::len);
+                }
+            }
+            n
         })
         .sum();
     (chars as f64 / 3.5) as usize
@@ -4438,20 +4469,32 @@ pub fn build_resume_history_capped(
 }
 
 pub fn strip_thinking_blocks(raw: &str) -> String {
-    let mut s = raw.to_string();
-    loop {
-        let low = s.to_ascii_lowercase();
-        let Some(start) = low.find("<think>") else {
-            break;
-        };
-        if let Some(rel_end) = low[start..].find("</think>") {
-            s.replace_range(start..start + rel_end + 8, "");
-        } else {
-            s.truncate(start);
-            break;
+    // v5.3.5: single lowercase pass + one linear walk (the old loop re-lowercased
+    // the whole remainder per block — O(n^2) on long streamed completions).
+    // to_ascii_lowercase preserves byte length, so `low` indexes align with `raw`.
+    let low = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < low.len() {
+        if low[i..].starts_with("<think>") {
+            match low[i + 7..].find("</think>") {
+                Some(rel) => i = i + 7 + rel + 8,
+                None => break, // unclosed block: drop the tail
+            }
+            continue;
+        }
+        match low[i..].find("<think>") {
+            Some(rel) => {
+                out.push_str(&raw[i..i + rel]);
+                i += rel;
+            }
+            None => {
+                out.push_str(&raw[i..]);
+                break;
+            }
         }
     }
-    s.trim().to_string()
+    out.trim().to_string()
 }
 
 pub fn clean_push_text(raw: &str, max_len: usize) -> String {

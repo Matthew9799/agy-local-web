@@ -43,7 +43,7 @@ use crate::config::{
 use crate::db::Database;
 use crate::extract::extract_document_text;
 use crate::mcp::{
-    delete_server, get_scan_dirs, import_mcp_json_config, list_servers, save_servers,
+    delete_server, get_scan_dirs, import_mcp_json_config, invalidate_mcp_discovery_cache, list_servers, save_servers,
     scan_directories, set_scan_dirs, set_server_enabled, upsert_server,
 };
 use crate::providers::{
@@ -1265,6 +1265,7 @@ async fn add_mcp_handler(
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
     let srv = upsert_server(&st.db, &body);
+    invalidate_mcp_discovery_cache();
     Ok(Json(json!({"ok": true, "server": srv, "servers": list_servers(&st.db)})))
 }
 
@@ -1277,6 +1278,7 @@ async fn patch_mcp_handler(
     require_auth(&st.db, &headers)?;
     if let Some(enabled) = body["enabled"].as_bool() {
         if let Some(srv) = set_server_enabled(&st.db, &sid, enabled) {
+            invalidate_mcp_discovery_cache();
             return Ok(Json(json!({"ok": true, "server": srv, "servers": list_servers(&st.db)})));
         }
     }
@@ -1291,6 +1293,7 @@ async fn patch_mcp_handler(
     }
     let updated = servers[pos].clone();
     let saved = save_servers(&st.db, &servers);
+    invalidate_mcp_discovery_cache();
     Ok(Json(json!({"ok": true, "server": updated, "servers": saved})))
 }
 
@@ -1303,6 +1306,7 @@ async fn delete_mcp_handler(
     if !delete_server(&st.db, &sid) {
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
     }
+    invalidate_mcp_discovery_cache();
     Ok(Json(json!({"ok": true, "servers": list_servers(&st.db)})))
 }
 
@@ -1317,6 +1321,7 @@ async fn import_mcp_handler(
     for srv in &imported {
         upsert_server(&st.db, srv);
     }
+    invalidate_mcp_discovery_cache();
     Ok(Json(json!({"ok": true, "imported": imported, "servers": list_servers(&st.db)})))
 }
 

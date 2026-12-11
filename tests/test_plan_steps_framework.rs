@@ -5,8 +5,8 @@ mod common;
 
 use agy_local_web::db::Database;
 use agy_local_web::tools::{
-    apply_step_operations, auto_start_first_step, format_plan_status, parse_step_operations,
-    reconcile_plan, StepOp, StepOpKind,
+    apply_step_operations, format_plan_status, parse_step_operations, reconcile_plan, StepOp,
+    StepOpKind,
 };
 
 use serde_json::{json, Value};
