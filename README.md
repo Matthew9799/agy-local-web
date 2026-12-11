@@ -167,7 +167,7 @@ By default the container runs safely isolated against `/workspace`. If you want 
 
 ## Development
 
-- **Tests**: `pytest` (unit, `tests/`), Playwright e2e (`tests/e2e/`, chromium), node frontend tests (`npm test`), and a meta-test that fails CI when new interactive controls ship without e2e coverage (`tests/e2e/test_e2e_coverage.py`).
-- **CI**: GitHub Actions workflow `AGY Local Web CI` runs the pytest suite and the Playwright e2e suite on every push.
+- **Tests**: Rust integration tests (`cargo test`, `tests/*.rs`), Playwright e2e (`pytest tests/e2e/`, chromium — runs against the compiled Rust binary), node frontend tests (`npm test`), and a meta-test that fails CI when new interactive controls ship without e2e coverage (`tests/e2e/test_e2e_coverage.py`). The Python backend was removed in the v5.0.0 Rust rewrite; the only Python that remains is the e2e harness plus the `app/{db,auth,cache,config}` helper modules it uses to seed the test database.
+- **CI**: GitHub Actions workflow `AGY Local Web CI` runs `cargo test` + the release build, the node frontend suite, and the Playwright e2e suite on every push.
 - **Screenshots**: regenerate the README gallery with `scripts/capture_readme_screenshots.py` (requires a running instance and a valid `agy_local_session` cookie in `/tmp/agy_session_token.txt`), then downscale to `docs/screenshots/*.jpg`.
 - **Deploy**: `POST /api/ops/self-update` (or `scripts/self_update.sh` on the host) rebuilds and recreates the container once active turns drain; `/api/build` reports the live `version` + `build_id` for verification.

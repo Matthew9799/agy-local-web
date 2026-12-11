@@ -1,13 +1,12 @@
 # Antigravity Local Web — End-to-End UX Test Plan
 
 Real-browser (headless Chromium via Playwright) UX tests against a **live**
-`app.main` FastAPI server running on an isolated temp directory:
+compiled Rust `agy-local-web` binary running on an isolated temp directory:
 
 - **SQLite dummy DB**: fresh `agy_local.db` in a temp dir on every run, deleted after.
-- **Mocked model, zero ML communication**: `agent_manager.Agent` is replaced with a
-  `MockAgent` that streams canned `Text` / `Thought` / `ToolCall` / `ToolResult` /
-  usage chunks. The real LLM endpoint is never contacted; provider status probes hit
-  a local stub.
+- **Mocked model, zero ML communication**: a local fake OpenAI-compatible LLM stub
+  (scripted via `tests/e2e/mock_model.py`) serves the binary's completions. The real
+  LLM endpoint is never contacted; provider status probes hit the local stub.
 - **Every button** in `index.html` is exercised at least once (see coverage matrix
   below); core chat-area buttons are covered in happy + edge scenarios.
 

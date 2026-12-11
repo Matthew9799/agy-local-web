@@ -3503,7 +3503,7 @@ pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
 }
 
 /// v5.2.1: anti-loop detection constants for streaming thinking output (the
-/// repetition-trap detector). Kept in sync with app/agent_manager.py.
+/// repetition-trap detector).
 pub const LOOP_DETECTION_WINDOW: usize = 500;
 pub const LOOP_DETECTION_MIN_CYCLE: usize = 3;
 pub const LOOP_DETECTION_MAX_CYCLE: usize = 200;
@@ -3526,7 +3526,7 @@ pub struct LoopScanInfo {
 }
 
 /// v5.2.1: client-side dynamic-programming repetition detector for thinking
-/// deltas (port of app/agent_manager.py `ThinkingLoopDetector`).
+/// deltas.
 ///
 /// Keeps a rolling window of the last LOOP_DETECTION_WINDOW thought characters
 /// and, after each feed, scans every period p (3..=min(max_cycle, n/3)) for

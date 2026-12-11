@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # self_update.sh — resume-safe self-update for the agy-local-web container.
 #
-# Called at the END of a perf/QoL update turn (see app/agent_manager.py
-# _maybe_schedule_self_update). The turn that triggers it may die from the
+# Called at the END of a perf/QoL update turn (the Rust server's
+# `POST /api/ops/self-update` handler spawns this script). The turn that triggers it may die from the
 # container restart it causes, so this script:
 #   1. waits until no agent turn is actively running (grace period),
 #   2. rebuilds the Docker image from /home/matt/agy-local-web,

@@ -1,14 +1,16 @@
-"""E2E fixtures: live FastAPI server on a real port, isolated SQLite DB,
-mocked SDK agent (no ML communication), and a logged-in Playwright browser.
+"""E2E fixtures: live Rust agy-local-web binary on a real port, isolated
+SQLite DB, a scripted fake OpenAI-compatible LLM (no real ML traffic), and a
+logged-in Playwright browser.
 
 The whole session shares one server + DB. Each test gets a fresh browser
 *context* (clean cookies/localStorage) but the DB persists so cross-test
-state (conversations, templates, personas) is observable. Tests that need a
-pristine DB can use the `fresh_db` fixture (resets the dummy DB file).
+state (conversations, templates, personas) is observable.
 
 NOTE: all environment isolation happens INSIDE the session-scoped `e2e_env`
-fixture (and is restored on teardown) — never at module import time — so this
-suite can coexist with tests/ unit suites in a single pytest session.
+fixture (and is restored on teardown) — never at module import time. The
+`app/{db,auth,cache,config}` modules are imported only as pure-Python DB/auth
+helpers to seed the shared SQLite the Rust server reads (the Python FastAPI
+backend itself was removed in the v5.0.0 Rust rewrite).
 """
 
 from __future__ import annotations
@@ -252,33 +254,16 @@ def e2e_env(tmp_path_factory):
         proc.kill()
     fake_llm.shutdown()
     shutil.rmtree(e2e_tmp, ignore_errors=True)
-    # Restore DB pointers + env so sibling test modules see pristine state.
-    # If the parent unit-suite conftest already loaded, hand its snapshot DB
-    # back so tests/test_unit.py & friends keep passing after e2e.
+    # Restore the pure-Python `app` helper DB pointer + env so any later
+    # pytest session in the same process sees pristine state. (The old Python
+    # unit suite this used to hand a snapshot DB back to was removed in the
+    # v5.0.0 Rust rewrite; only the e2e suite remains.)
     from app import auth as _auth, cache as _cache, db as _db
 
-    try:
-        import tests.conftest as _parent
-
-        restore_db = _parent._UNIT_TEST_DB_PATH
-    except Exception:
-        restore_db = Path(orig_env.get("AGY_WEB_DB_PATH") or "/data/agy_local.db")
+    restore_db = Path(orig_env.get("AGY_WEB_DB_PATH") or "/data/agy_local.db")
     _db.DB_PATH = restore_db
     _db.init_db()
     _db.delete_setting("password_hash")
-    try:
-        import tests.conftest as _parent
-
-        for k, v in getattr(_parent, "_UNIT_TEST_ENV_SNAPSHOT", {}).items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        # Belt & braces: the unit suite expects these exact identities.
-        os.environ["AGY_WEB_USERNAME"] = "testadmin"
-        os.environ["AGY_WEB_PASSWORD"] = "TestPassword123!"
-    except Exception:
-        pass
     _auth.ensure_initial_credentials()
     _cache.cache_delete("")
     _auth._LOGIN_FAILURES.clear()
@@ -291,15 +276,17 @@ def e2e_env(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _isolated_db(e2e_env):
-    """Override the parent tests/conftest autouse `_isolated_db` fixture for
-    everything under tests/e2e/: the e2e session uses ONE shared DB + server,
-    so the parent's per-test tmp DB swap and password_hash deletion must not
-    run here."""
+    """Keep the shared session DB + upload dir pinned for every e2e test.
+
+    The e2e session uses ONE shared DB + server (the Rust binary), so this
+    fixture just re-pins the pure-Python `app.db` helper's DB path before each
+    test and clears any stale mock script. (It used to also override a parent
+    Python unit-suite fixture; that suite was removed in the v5.0.0 Rust
+    rewrite.)"""
     MockAgent.reset()
-    from app import db as _db, main as web_main
+    from app import db as _db
 
     _db.DB_PATH = e2e_env["db_path"]
-    web_main.UPLOAD_DIR = e2e_env["e2e_tmp"] / "uploads"
     yield
 
 
@@ -497,31 +484,3 @@ def page(browser_ctx, request):
         except Exception:
             pass
 
-
-@pytest.fixture
-def fresh_db(e2e_env):
-    """Wipe the dummy SQLite DB (resets conversations/settings between heavy tests).
-
-    Preserves the seeded LLM connection (fake stub) and the known password so
-    the harness keeps working after the reset.
-    """
-    from app import auth, cache, db, mcp_registry
-
-    path = e2e_env["db_path"]
-    db.DB_PATH = path  # parent autouse fixture may have repointed it this test
-    keep_conn = db.get_setting("llm_connection")
-    keep_pw = db.get_setting("password_hash")
-    for suffix in ("", "-wal", "-shm"):
-        p = Path(str(path) + suffix)
-        if p.exists():
-            p.unlink()
-    db.init_db()
-    if keep_conn:
-        db.set_setting("llm_connection", keep_conn)
-    if keep_pw:
-        db.set_setting("password_hash", keep_pw)
-    else:
-        auth.ensure_initial_credentials()
-    cache.cache_delete("")
-    mcp_registry._seed_defaults()
-    yield path
