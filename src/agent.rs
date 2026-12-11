@@ -1401,14 +1401,21 @@ impl AgentManager {
                         let ops = crate::tools::parse_step_operations(&args_val);
                         let mut g = turn.lock().unwrap();
                         let (merged, note) = crate::tools::apply_step_operations(&g.steps, &ops);
+                        // v5.3.2: when the model declares a plan and leaves every row
+                        // pending, auto-start the first step so the table opens with
+                        // real momentum instead of an all-pending card.
+                        let (merged, auto_started) = crate::tools::auto_start_first_step(&merged);
                         g.steps = merged.clone();
                         g.emit("steps", json!({"steps": merged}));
                         // v5.2.0: persist the reconciled card so it survives restarts,
                         // resumes, and context compaction; `get_steps` reads it back.
                         let _ = self.db.plan_steps_set(cid, &merged);
+                        let auto_note = auto_started
+                            .map(|t| format!(" Auto-started step 1 as in_progress: {t}."))
+                            .unwrap_or_default();
                         match note {
-                            Some(n) => format!("Steps updated and persisted ({} steps in plan). {n}", merged.len()),
-                            None => format!("Steps updated and persisted ({} steps in plan).", merged.len()),
+                            Some(n) => format!("Steps updated and persisted ({} steps in plan). {n}{auto_note}", merged.len()),
+                            None => format!("Steps updated and persisted ({} steps in plan).{auto_note}", merged.len()),
                         }
                     } else if fn_name.eq_ignore_ascii_case("get_steps") {
                         // v5.2.0: authoritative plan state straight from the DB.
@@ -2369,6 +2376,7 @@ impl AgentManager {
              The card is FULLY EDITABLE via index-based operations — nothing is locked and no write is blocked. Each operation targets the CURRENT plan by its 1-based `index` (shown by `get_steps`): `add` inserts a row, `update` changes a row's title/status, `delete` removes a row. You may add, rename, reorder, or delete rows at any time as the work evolves.\n\
              An operation with NO `index` replaces the ENTIRE plan with the ordered rows you list (the full-card form) — useful for re-declaring the whole plan at once.\n\
              Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
+             When you declare a plan, mark the first row `in_progress` yourself, or leave every row `pending` — the tool auto-starts the first step for you and reports it in the tool result.\n\
              Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state AND the 1-based indexes to reference in your operations (after compaction, on resume, or when unsure which stages remain).\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              </plan_guidance>\n\n\

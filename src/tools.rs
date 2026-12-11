@@ -843,6 +843,31 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
     (rows, note)
 }
 
+/// v5.3.2: auto-start the first step. When the model declares a plan and
+/// leaves every row `pending`, the FIRST row is flipped to `in_progress`
+/// automatically — the agent is by definition already working on it the
+/// moment the plan exists. Rows the model explicitly marked active or
+/// finished are never touched.
+///
+/// Returns `(rows, auto_started)` where `auto_started` is `Some(title)`
+/// when this call flipped a row, so callers can report it in the tool
+/// result the model sees.
+pub fn auto_start_first_step(rows: &[Value]) -> (Vec<Value>, Option<String>) {
+    let any_active = rows
+        .iter()
+        .any(|s| s["status"].as_str() == Some("in_progress"));
+    if any_active {
+        return (rows.to_vec(), None);
+    }
+    let Some(first) = rows.iter().position(|s| s["status"].as_str() == Some("pending")) else {
+        return (rows.to_vec(), None);
+    };
+    let mut out = rows.to_vec();
+    out[first]["status"] = json!("in_progress");
+    let title = out[first]["title"].as_str().unwrap_or("").to_string();
+    (out, if title.is_empty() { None } else { Some(title) })
+}
+
 /// Enforce the UI invariant: at most one row `in_progress`. The LAST declared
 /// active row wins; earlier active rows become `done` (they precede it in work
 /// order), any later ones become `pending`.
@@ -1412,7 +1437,7 @@ pub fn builtin_tool_schemas(
         ),
         fn_schema(
             "update_steps",
-            "Create or update the persisted task-card plan for this conversation. Send an `operations` array; each op is keyed off the CURRENT plan by 1-based `index` and performs ONE of: add / update / delete. You may freely add, rename, reorder, or delete rows at any time — nothing is locked and no write is blocked. An op with NO `index` replaces the ENTIRE plan with the ordered rows you list (full-card form). Keep at most one row `in_progress`.",
+            "Create or update the persisted task-card plan for this conversation. Send an `operations` array; each op is keyed off the CURRENT plan by 1-based `index` and performs ONE of: add / update / delete. You may freely add, rename, reorder, or delete rows at any time — nothing is locked and no write is blocked. An op with NO `index` replaces the ENTIRE plan with the ordered rows you list (full-card form). Keep at most one row `in_progress`. If you declare a plan whose rows are all `pending`, the FIRST row is automatically flipped to `in_progress` for you — you do not need to mark it yourself.",
             json!({
                 "type": "object",
                 "properties": {

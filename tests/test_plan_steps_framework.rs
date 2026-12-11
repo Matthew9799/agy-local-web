@@ -5,9 +5,10 @@ mod common;
 
 use agy_local_web::db::Database;
 use agy_local_web::tools::{
-    apply_step_operations, format_plan_status, parse_step_operations, reconcile_plan, StepOp,
-    StepOpKind,
+    apply_step_operations, auto_start_first_step, format_plan_status, parse_step_operations,
+    reconcile_plan, StepOp, StepOpKind,
 };
+
 use serde_json::{json, Value};
 
 fn open_db() -> (tempfile::TempDir, std::sync::Arc<Database>) {
@@ -271,7 +272,7 @@ fn test_format_plan_status_reports_authoritative_state() {
     assert!(!out.contains("locked"), "the locked language must be gone: {out}");
 }
 
-// The StepOp/StepOpKind types are part of the public surface; keep them exercised
+
 // so a refactor can't silently drop them.
 #[test]
 fn test_step_op_kinds_are_distinct() {

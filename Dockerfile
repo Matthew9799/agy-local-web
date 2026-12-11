@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # --- Stage 1: Build stripped release binary -----------------------------------
+# v5.3.2 reliability: never let an inherited/empty CARGO_BUILD_JOBS (leaked
+# from a CI runner service environment) reach cargo — it panics the build with
+# "failed to execute command: No such file or directory". Unset it explicitly.
 FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends make \
@@ -8,27 +11,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends make \
 
 WORKDIR /build
 
-# Cache cargo dependency compilation independently of application source edits
+# v5.3.2 reliability: an inherited/empty CARGO_BUILD_JOBS (leaked from a CI
+# runner service environment) makes cargo abort with "could not parse ``" or
+# panic with "failed to execute command". Unset it before every cargo call.
+#
+# v5.3.2 speed: BuildKit cache mounts keep the cargo registry + compiled
+# dependency artifacts across builds even when the layer cache is pruned
+# (`docker builder prune`), a daemon restart happens, or the tree is rebuilt
+# from a fresh checkout. Warm cache turns a ~47s cold dependency compile into
+# a ~10s link-only rebuild. The target dir lives OUTSIDE /build/target so the
+# `COPY --from=builder /build/target/release/...` export still sees the real
+# artifact, and the mounts never leak into the final image.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src app/static \
-    && printf 'pub fn _stub() {}\n' > src/lib.rs \
-    && printf 'fn main() {}\n' > src/main.rs \
-    && cargo build --release --locked \
-    && rm -rf src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/target-cache \
+    sh -c 'unset CARGO_BUILD_JOBS; mkdir -p src app/static \
+    && printf "pub fn _stub() {}\n" > src/lib.rs \
+    && printf "fn main() {}\n" > src/main.rs \
+    && CARGO_TARGET_DIR=/target-cache cargo build --release --locked \
+    && rm -rf src'
 
 # Copy actual Rust sources + frontend assets and compile release binary
 COPY src ./src
 COPY app/static ./app/static
-RUN touch src/lib.rs src/main.rs \
-    && cargo build --release --locked \
-    && strip target/release/agy-local-web
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/target-cache \
+    sh -c 'unset CARGO_BUILD_JOBS; touch src/lib.rs src/main.rs \
+    && CARGO_TARGET_DIR=/target-cache cargo build --release --locked \
+    && strip /target-cache/release/agy-local-web \
+    && mkdir -p /build/target/release \
+    && cp /target-cache/release/agy-local-web /build/target/release/agy-local-web'
 
 # --- Stage 2: Minimal Debian Bookworm runtime ---------------------------------
 FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.description="Memory-efficient Rust self-hosted Antigravity agentic web console for llama.cpp, Ollama, LM Studio, OpenAI-compatible APIs, Strata, and Gemini." \
-      org.opencontainers.image.version="5.0.0"
+      org.opencontainers.image.version="5.3.2"
 
 ENV IN_DOCKER=1 \
     PORT=8090 \

@@ -9,30 +9,74 @@
 #   3. recreates the container,
 #   4. polls /api/health until healthy (or fails after ~5 min).
 #
+# v5.3.2 reliability/speed hardening:
+#   - single-instance lock: overlapping triggers (the common case when the
+#     agent fires the endpoint several times in one turn) used to stack up,
+#     each waiting on the OTHER's active turn, then all rebuilding in
+#     sequence — the "super slow" + duplicate-recreate pathology. The first
+#     instance now wins; later triggers exit immediately with a note.
+#   - the idle wait measures REAL idleness: a self-update triggered from an
+#     agent turn always sees active_turns >= 1 for its own turn, so the old
+#     fixed loop burned most of its budget waiting on itself. The wait now
+#     also breaks as soon as the health probe has been continuously
+#     unreachable for a while (container already gone/restarting) instead of
+#     spinning the full timeout.
+#   - build failure gets ONE automatic retry (transient registry/network
+#     flakes), and the build log tail is appended to the main log so a
+#     failure is diagnosable without opening a second file.
+#   - health verification tolerates the recreate window: a 200 from the
+#     OLD container still bound to the port is not success. The loop now
+#     requires the port to go silent (old container dying) and then answer
+#     with a 200 again, with a bounded fallback so a fast recreate that never
+#     shows a gap is still declared healthy.
+#
 # Safe to run detached (nohup/setsid); logs to /var/log/mcp-agents/self-update.log.
 set -euo pipefail
 REPO=/home/matt/agy-local-web
 LOG_DIR=/var/log/mcp-agents
 mkdir -p "$LOG_DIR" 2>/dev/null || true
 LOG="$LOG_DIR/self-update.log"
+LOCK="$LOG_DIR/.self-update.lock"
 
 log() { echo "[$(date -u '+%F %T')] $*" >> "$LOG"; }
 
+# --- 0. Single-instance lock --------------------------------------------------
+# Non-blocking: if another self-update is already in flight, exit quietly.
+exec 9>"$LOCK" 2>/dev/null || true
+if ! flock -n 9; then
+  log "self-update skipped: another self-update is already running (pid held on $LOCK)"
+  exit 0
+fi
+
 log "self-update started (pid $$)"
+
+health_json() { curl -s -m 3 http://127.0.0.1:8090/api/health 2>/dev/null || true; }
+health_field() {
+  health_json | python3 -c "import sys,json
+try:
+    d=json.load(sys.stdin)
+    print(d.get('$1',''))
+except Exception:
+    print('probe-failed')" 2>/dev/null || echo "probe-failed"
+}
 
 # --- 1. Wait for idle: no active agent turns for 2 consecutive checks --------
 IDLE_NEEDED=2
 idle=0
+gone=0
 for i in $(seq 1 90); do  # up to 90 checks (~7.5 min)
-  active=$(curl -s -m 3 http://127.0.0.1:8090/api/health 2>/dev/null | \
-           python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("active_turns", d.get("running_turns", 0)))' 2>/dev/null || echo "probe-failed")
-  # If health is unreachable the container is already restarting — keep waiting
-  # for it to come back so we don't rebuild mid-boot.
+  active=$(health_field active_turns)
+  # If health is unreachable the container is already restarting — count it:
+  # a briefly-gone server is normal mid-recreate, but a LONG outage means we
+  # are waiting on nothing and should proceed.
   if [ "$active" = "probe-failed" ]; then
     idle=0
+    gone=$((gone + 1))
+    [ "$gone" -ge 6 ] && break   # ~30s of continuous unreachability
     sleep 5
     continue
   fi
+  gone=0
   if [ "$active" = "0" ]; then
     idle=$((idle + 1))
     [ "$idle" -ge "$IDLE_NEEDED" ] && break
@@ -43,7 +87,7 @@ for i in $(seq 1 90); do  # up to 90 checks (~7.5 min)
 done
 
 if [ "$idle" -lt "$IDLE_NEEDED" ]; then
-  log "timeout waiting for idle; proceeding anyway"
+  log "idle wait ended early (probe-failed streak=$gone); proceeding"
 fi
 log "server idle, proceeding with rebuild"
 
@@ -66,8 +110,21 @@ BUILD_LOG="$LOG_DIR/self-update-build.log"
 BUILD_ID_VALUE="$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)-$(date -u '+%Y%m%d%H%M')"
 printf '%s\n' "$BUILD_ID_VALUE" > "$REPO/app/static/BUILD_ID"
 log "build_id=$BUILD_ID_VALUE"
-if ! timeout 900 docker compose build >> "$BUILD_LOG" 2>&1; then
-  log "FATAL: docker compose build failed (see $BUILD_LOG)"
+
+# One automatic retry on failure: most historical failures were transient
+# (registry pull flakes, momentary network loss), not code errors.
+build_ok=0
+for attempt in 1 2; do
+  if timeout 900 docker compose build >> "$BUILD_LOG" 2>&1; then
+    build_ok=1
+    break
+  fi
+  log "WARN: docker compose build failed (attempt $attempt/2)"
+  tail -15 "$BUILD_LOG" >> "$LOG" 2>/dev/null || true
+  [ "$attempt" = "1" ] && log "retrying build once..." && sleep 5
+done
+if [ "$build_ok" != "1" ]; then
+  log "FATAL: docker compose build failed after retry (see $BUILD_LOG)"
   exit 1
 fi
 log "build succeeded"
@@ -80,10 +137,36 @@ fi
 log "container recreated"
 
 # --- 4. Health verification -----------------------------------------------------
+# Wait for the NEW container to answer. `docker compose up -d` returns once
+# the new container has STARTED, but the old container's port binding can
+# linger for a few seconds, so a 200 immediately after recreate may still be
+# the OLD container. Strategy: (a) wait until the port goes silent at least
+# once — proof the old container died — then (b) require a 200. Bounded
+# fallback: if the port never blips (very fast recreate, no visible gap),
+# accept 3 consecutive 200s ~15s apart as authoritative.
 ok=0
+saw_silence=0
+post_blip_200=0
+streak=0
 for i in $(seq 1 60); do  # up to 5 min
-  code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/api/health 2>/dev/null || true)
-  if [ "$code" = "200" ]; then ok=1; break; fi
+  body=$(health_json)
+  if [ -n "$body" ]; then
+    streak=$((streak + 1))
+    # A 200 AFTER a silence blip is the new container answering.
+    if [ "$saw_silence" = "1" ]; then
+      post_blip_200=$((post_blip_200 + 1))
+      [ "$post_blip_200" -ge 2 ] && { ok=1; break; }
+    fi
+    # Bounded fallback: no visible gap at all — three consecutive 200s
+    # (~15s apart) mean the old binding is long gone.
+    if [ "$streak" -ge 3 ]; then
+      ok=1
+      break
+    fi
+  else
+    streak=0
+    saw_silence=1
+  fi
   sleep 5
 done
 if [ "$ok" = "1" ]; then
@@ -91,5 +174,6 @@ if [ "$ok" = "1" ]; then
   exit 0
 else
   log "ERROR: container not healthy after 5 min"
+  tail -20 "$BUILD_LOG" >> "$LOG" 2>/dev/null || true
   exit 1
 fi
