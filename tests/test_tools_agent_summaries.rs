@@ -108,12 +108,14 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     // anchor replaces everything up to and including the anchored message; messages
     // after the anchor are kept verbatim. A fresh (unanchored) conversation replays
     // the entire transcript with zero omission.
+    // v5.3.3: the ROOT (first) user request is pinned verbatim and survives both
+    // the cap and the anchor splice (agy CLI INITIAL_USER_REQUEST parity).
     let conv = env
         .db
         .create_conversation("Compact", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
-    let m1 = env.db.add_message(cid, "user", "first prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m1 = env.db.add_message(cid, "user", "first prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
     let m2 = env.db.add_message(cid, "assistant", "first reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
     let _m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
 
@@ -133,9 +135,13 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
         .unwrap();
     let (hist, count, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, true);
     assert!(hist.contains("STATE=v1"));
-    assert!(!hist.contains(m1["content"].as_str().unwrap()));
+    // v5.3.3: the root request survives the anchor splice verbatim (pinned at
+    // the head); only the middle assistant reply is replaced by the snapshot.
+    assert!(hist.contains("first prompt"), "root request must survive anchor splice: {hist}");
+    assert!(!hist.contains("first reply"));
     assert!(hist.contains("after compact"));
-    assert_eq!(count, 2);
+    // root (pinned) + snapshot + post-anchor message
+    assert_eq!(count, 3);
 }
 
 #[test]
@@ -181,9 +187,11 @@ fn test_cold_resume_cap_limits_history_to_75_percent_of_compaction_limit() {
     let cold_start_cap = (compaction_limit / 4) * 3; // 75% -> 4_500 tokens
 
     // Uncapped replay (legacy behavior): everything comes back.
+    // v5.3.3: the root ("first") user request is pinned at the head even under
+    // the anchor splice, so the uncapped replay is snapshot + root + 40 = 42.
     let (uncapped, uncapped_count, _) =
         build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 0);
-    assert_eq!(uncapped_count, 41, "anchor snapshot + 40 post-anchor messages");
+    assert_eq!(uncapped_count, 42, "anchor snapshot + pinned root + 40 post-anchor messages");
     assert!(uncapped.contains("STATE=v9-compacted"));
     assert!(uncapped.contains("msg 39"));
     assert!(uncapped.contains("msg 0"));
@@ -236,7 +244,133 @@ fn test_cold_resume_cap_preserves_recent_window_when_anchor_missing() {
     assert!(capped.contains("msg 39"), "newest message must survive");
     assert!(capped_count < 40, "older messages must be trimmed: {capped_count}");
     assert!(capped_toks <= cold_start_cap + 600, "cap leaves formatter slack only: {capped_toks}");
-    assert!(!capped.contains("msg 0"), "oldest message must be dropped");
+    // v5.3.3: msg 0 is the conversation ROOT (first user request) — it is pinned
+    // verbatim and must survive the cap (agy CLI INITIAL_USER_REQUEST parity).
+    // The middle (msg 1..29) is dropped; the newest contiguous tail survives.
+    assert!(capped.contains("msg 0"), "root request must be pinned through the cap: {capped}");
+    assert!(capped.contains("msg 30 "), "contiguous tail above the dropped middle survives: {capped}");
+    assert!(!capped.contains("msg 15 "), "middle messages are dropped by the cap: {capped}");
+    assert!(!capped.contains("msg 1 \n"), "oldest middle message dropped: {capped}");
+}
+
+#[test]
+fn test_cold_resume_cap_user_preference_pass_keeps_older_user_messages() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+
+    // Layout: assistant intro, six SMALL user messages, one HUGE assistant
+    // message, six more small user messages. The contiguous tail walk stops at
+    // the huge message; the v5.3.3 user-preference pass must then reach back
+    // and keep the older small USER messages that still fit (agy CLI
+    // USER_MESSAGES parity), while the huge assistant message stays dropped.
+    let conv = env
+        .db
+        .create_conversation("Pref Pass", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    env.db.add_message(cid, "assistant", "intro a0", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    for i in 0..6 {
+        env.db.add_message(cid, "user", &format!("user msg {i}"), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    }
+    env.db
+        .add_message(cid, "assistant", &format!("huge {}", "z".repeat(3000)), "", &json!([]), &json!({}), &json!([]), "done")
+        .unwrap();
+    for i in 6..12 {
+        env.db.add_message(cid, "user", &format!("user msg {i}"), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    }
+
+    // Tiny cap: the tail keeps only the newest small user messages; the huge
+    // assistant message blocks the contiguous walk.
+    let (capped, _count, _toks) = build_resume_history_capped(
+        &env.db,
+        cid,
+        &HashSet::new(),
+        usize::MAX,
+        false,
+        1_000,
+    );
+    assert!(capped.contains("user msg 0"), "root user request pinned: {capped}");
+    assert!(capped.contains("user msg 11"), "newest tail kept: {capped}");
+    assert!(capped.contains("user msg 1"), "preference pass keeps older user msg 1: {capped}");
+    assert!(capped.contains("user msg 5"), "preference pass keeps older user msg 5: {capped}");
+    assert!(!capped.contains("zzzz"), "huge assistant message must stay dropped: {capped}");
+    assert!(!capped.contains("intro a0"), "assistant intro dropped: {capped}");
+}
+
+#[test]
+fn test_compaction_digest_preserves_user_messages_verbatim() {
+    // v5.3.3: the compaction digest keeps USER messages verbatim (agy CLI
+    // USER_MESSAGES parity), condenses assistant text, and reduces tool
+    // outputs to one-line action-log markers.
+    let middle = vec![
+        json!({"role": "user", "content": "Please refactor the auth module to use argon2 and keep the session TTL at 3600 seconds"}),
+        json!({"role": "assistant", "content": "I will refactor auth.rs now. The argon2 dependency needs adding to Cargo.toml with the rand feature."}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "edit_file", "arguments": "{}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "x".repeat(5000)}),
+        json!({"role": "user", "content": "[LOOP-RECOVERY NOTICE] framework injected"}),
+    ];
+    let digest = build_compaction_digest(&middle);
+    // User's own words survive verbatim.
+    assert!(digest.contains("Please refactor the auth module to use argon2 and keep the session TTL at 3600 seconds"), "user message must be verbatim: {digest}");
+    assert!(digest.contains("<user_message>"), "user message wrapped in user_message tag: {digest}");
+    // Framework-injected context is condensed to an action-log line (the raw
+    // content must not appear as a verbatim <user_message> block).
+    assert!(!digest.contains("<user_message>\n[LOOP-RECOVERY NOTICE]"), "framework context not verbatim: {digest}");
+    assert!(digest.contains("user: [LOOP-RECOVERY NOTICE]"), "framework context condensed to action log: {digest}");
+    // Assistant text condensed but present.
+    assert!(digest.contains("argon2 dependency needs adding"), "assistant state kept: {digest}");
+    // Tool output bulk omitted — only a size marker remains.
+    assert!(!digest.contains("xxxxx"), "tool output bulk must be omitted: {digest}");
+    assert!(digest.contains("tool_result("), "tool result marker kept: {digest}");
+    assert!(digest.contains("call edit_file"), "tool call logged: {digest}");
+    assert!(digest.contains("<action_log>"), "action log present: {digest}");
+}
+
+#[test]
+fn test_rebuild_compacted_messages_preserves_root_and_system() {
+    // v5.3.3: rebuild always keeps [system, pinned root, snapshot, ack, tail];
+    // the pinned root survives byte-for-byte.
+    let sys = json!({"role": "system", "content": "SYS"});
+    let root = json!({"role": "user", "content": "<initial_user_request>\nROOT TASK\n</initial_user_request>"});
+    let tail = vec![json!({"role": "user", "content": "continue"})];
+    let mut messages = vec![
+        sys.clone(),
+        root.clone(),
+        json!({"role": "user", "content": "middle"}),
+        json!({"role": "assistant", "content": "more middle"}),
+        tail[0].clone(),
+    ];
+    rebuild_compacted_messages(&mut messages, &sys, Some(&root), "SUMMARY TEXT", &tail);
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0]["content"], json!("SYS"), "system prompt preserved");
+    assert_eq!(messages[1], root, "pinned root preserved verbatim");
+    assert!(messages[2]["content"].as_str().unwrap().contains("SUMMARY TEXT"));
+    assert!(messages[2]["content"].as_str().unwrap().starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]"));
+    assert_eq!(messages[3]["role"], json!("assistant"));
+    assert_eq!(messages[4], tail[0], "tail preserved");
+
+    // No-root variant: [system, snapshot, ack, tail]
+    let mut messages2 = vec![sys.clone(), json!({"role": "user", "content": "x"}), json!({"role": "user", "content": "y"}), tail[0].clone()];
+    rebuild_compacted_messages(&mut messages2, &sys, None, "S2", &tail);
+    assert_eq!(messages2.len(), 4);
+    assert_eq!(messages2[0]["content"], json!("SYS"));
+    assert!(messages2[1]["content"].as_str().unwrap().contains("S2"));
+    assert_eq!(messages2[3], tail[0]);
+
+    // Orphaned tool results at the tail head are re-attached under a synthetic
+    // assistant message (v5.0.8 guard) instead of being dropped.
+    let orphan_tail = vec![
+        json!({"role": "tool", "tool_call_id": "t1", "content": "result"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let mut messages3 = vec![sys.clone(), json!({"role": "user", "content": "z"})];
+    rebuild_compacted_messages(&mut messages3, &sys, None, "S3", &orphan_tail);
+    // [sys, snapshot, ack, synthetic-assistant, tool, user]
+    assert_eq!(messages3.len(), 6);
+    assert_eq!(messages3[3]["role"], json!("assistant"));
+    assert!(messages3[3]["tool_calls"].is_array());
+    assert_eq!(messages3[4]["role"], json!("tool"));
+    assert_eq!(messages3[5]["role"], json!("user"));
 }
 
 #[test]

@@ -366,6 +366,8 @@ async fn test_hidden_rows_replay_into_resume_history_v5_1_6() {
     // A compaction anchor placed AFTER the hidden row keeps the hidden row out
     // of the replay (the snapshot replaces everything up to the anchor) — pins
     // the splice semantics the post-turn path relies on.
+    // v5.3.3: the ROOT (first) user request is the one exception — it is pinned
+    // verbatim at the head of the replay and survives the anchor splice.
     let msgs = env.db.get_messages(cid);
     let last_id = msgs.last().unwrap()["id"].as_str().unwrap().to_string();
     env.db
@@ -377,7 +379,11 @@ async fn test_hidden_rows_replay_into_resume_history_v5_1_6() {
     let (hist2, _, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
     assert!(hist2.contains("[COMPACTED STATE SNAPSHOT]"));
     assert!(
-        !hist2.contains("fix the deploy"),
+        !hist2.contains("deploy fixed and verified"),
         "pre-anchor messages replaced by snapshot: {hist2}"
+    );
+    assert!(
+        hist2.contains("fix the deploy"),
+        "v5.3.3: root user request pinned verbatim through the anchor splice: {hist2}"
     );
 }

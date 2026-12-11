@@ -80,6 +80,27 @@ const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping 
        Installed Sportarr Docker container and confirmed web UI on port 8989.\n\
      Reply with ONLY that one sentence.";
 
+// v5.3.3: agy-CLI-style compaction preservation. The CLI never compacts the
+// initial user request or the tool definitions — its compacted history is
+// wrapped in <COMPACTED_HISTORY> with the initial request, latest checkpoint,
+// user messages, and an action log preserved verbatim. The web build mirrors
+// that contract: the root (first) user request of a conversation is PINNED as
+// a first-class message right after the system prompt, and every compaction
+// path (mid-turn threshold compaction, /compact anchor, cold-start replay
+// cap) is required to preserve it verbatim.
+pub const COMPACTION_PROTOCOL: &str = "<compaction_protocol>\n\
+     This conversation may be context-compacted as it grows. Compaction NEVER removes:\n\
+     - the tool definitions (they are part of every API request and are never compacted);\n\
+     - the initial user request (the <initial_user_request> message right after this system prompt);\n\
+     - any later verbatim <user_message> blocks.\n\
+     Everything between those anchors may be summarized into dense checkpoint notes.\n\
+     After compaction, treat the pinned initial request plus the checkpoint notes as the authoritative task state and continue seamlessly — never restate or re-ask for compacted history.\n\
+     </compaction_protocol>";
+
+/// Marker prefix for the pinned root request message injected after the system
+/// prompt (mirrors the agy CLI's INITIAL_USER_REQUEST preservation).
+pub const INITIAL_REQUEST_MARKER: &str = "<initial_user_request>";
+
 fn usage_log_path() -> std::path::PathBuf {
     std::env::var("AGY_USAGE_LOG")
         .map(std::path::PathBuf::from)
@@ -890,7 +911,13 @@ impl AgentManager {
             .unwrap_or(96_000) as usize;
 
         // Build system prompt & prior conversation history
-        let system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
+        // v5.3.3: the compaction protocol is part of the system prompt so every
+        // request (and every post-compaction continuation) knows the preservation
+        // contract: tool definitions and the pinned initial user request are
+        // never compacted (mirrors the agy CLI's INITIAL_USER_REQUEST handling).
+        let mut system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(COMPACTION_PROTOCOL);
         // v5.1.0: full transcript, never budget-pruned — prior chat/tool-call
         // history is replayed verbatim so the LLM engine's KV/prompt-cache prefix
         // stays stable. Only the threshold compaction (compaction_limit) ever
@@ -900,11 +927,23 @@ impl AgentManager {
         // at 75% of the compaction limit so the first request always leaves
         // headroom for the system prompt, tool schemas, the new prompt, and
         // generation before the mid-turn threshold compaction takes over at 100%.
+        // v5.3.3: the root (first) user request is excluded from the replay here
+        // because it is pinned verbatim as a first-class message below — the cap
+        // can therefore never trim it away.
         let cold_start_cap = (compaction_limit / 4) * 3;
+        let all_db_msgs = self.db.get_messages(cid);
+        let root_msg_id = all_db_msgs
+            .iter()
+            .find(|m| m["role"].as_str() == Some("user"))
+            .and_then(|m| m["id"].as_str().map(str::to_string));
+        let mut exclude_ids: HashSet<String> = HashSet::from([assistant_msg_id.clone()]);
+        if let Some(ref rid) = root_msg_id {
+            exclude_ids.insert(rid.clone());
+        }
         let history_ctx = build_resume_history_capped(
             &self.db,
             cid,
-            &HashSet::from([assistant_msg_id.clone()]),
+            &exclude_ids,
             usize::MAX,
             false,
             cold_start_cap,
@@ -929,8 +968,33 @@ impl AgentManager {
             subagent_run_id.is_empty() && self.subagents_enabled() && self.native_subagents_enabled();
         let tool_schemas = builtin_tool_schemas(read_only, allow_subagents, &mcp_tools);
 
-        // Construct OpenAI message array
+        // Construct OpenAI message array.
+        // v5.3.3: layout is [system, pinned-root-user (verbatim initial request),
+        // history wrapper + ack (when history exists), current prompt]. The pinned
+        // root mirrors the agy CLI's INITIAL_USER_REQUEST: compaction must never
+        // drop it (see compact_turn_messages), and the system prompt's
+        // <compaction_protocol> block tells the model about it.
         let mut messages = vec![json!({"role": "system", "content": system_prompt})];
+        let root_prompt_text = if let Some(ref rid) = root_msg_id {
+            all_db_msgs
+                .iter()
+                .find(|m| m["id"].as_str() == Some(rid.as_str()))
+                .and_then(|m| m["content"].as_str().map(str::to_string))
+                .filter(|c| !c.trim().is_empty())
+        } else {
+            None
+        };
+        // Pin the root request verbatim when it is not the current prompt (on the
+        // very first turn the current prompt IS the root request — pinning it
+        // twice would waste tokens and confuse the model).
+        if let Some(ref rt) = root_prompt_text {
+            if rt != prompt {
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!("{INITIAL_REQUEST_MARKER}\n{rt}\n</initial_user_request>")
+                }));
+            }
+        }
         if !history_ctx.0.is_empty() {
             messages.push(json!({"role": "user", "content": history_ctx.0}));
             messages.push(json!({"role": "assistant", "content": "Understood. I have reviewed the prior conversation context and will continue from here."}));
@@ -2171,12 +2235,27 @@ impl AgentManager {
         upstream: &Value,
         messages: &mut Vec<Value>,
     ) {
-        if messages.len() <= 6 {
-            return;
-        }
+        // v5.3.3: agy-CLI-style preservation. Message layout is
+        //   [0] system prompt
+        //   [1] pinned <initial_user_request> (verbatim root ask) — OPTIONAL
+        //   [2..] resume-history wrapper + ack (optional), assistant/tool steps, current prompt
+        // The pinned root request and the system prompt are NEVER compacted;
+        // tool definitions live in the request payload and are never part of
+        // `messages`, so they are untouched by construction (same guarantee the
+        // agy CLI gives via its INITIAL_USER_REQUEST preservation).
+        let sys = messages.first().cloned();
+        let Some(sys) = sys else { return };
+        let root = if messages.len() > 1
+            && messages[1]["role"].as_str() == Some("user")
+            && messages[1]["content"].as_str().unwrap_or("").starts_with(INITIAL_REQUEST_MARKER)
         {
-            let mut g = turn.lock().unwrap();
-            g.emit("compaction", json!({"active": true, "mode": "auto", "detail": "Compacting mid-turn context…"}));
+            Some(messages[1].clone())
+        } else {
+            None
+        };
+        let body_start = if root.is_some() { 2 } else { 1 };
+        if messages.len() <= body_start + 4 {
+            return;
         }
         let split_at = messages.len().saturating_sub(4);
         // v5.0.8: never cut between an assistant message carrying `tool_calls` and its
@@ -2190,76 +2269,39 @@ impl AgentManager {
         {
             split_at += 1;
         }
-        if split_at >= messages.len() {
-            // Degenerate: everything after sys+snapshot is tool results — bail out
-            // rather than emit an invalid sequence.
+        if split_at >= messages.len() || split_at <= body_start {
+            // Degenerate: nothing compressible between the preserved prefix
+            // (system + pinned root) and the tail — bail out WITHOUT emitting the
+            // banner rather than rewrite for zero benefit.
+            return;
+        }
+        {
+            let mut g = turn.lock().unwrap();
+            g.emit("compaction", json!({"active": true, "mode": "auto", "detail": "Compacting mid-turn context…"}));
+        }
+        let middle = &messages[body_start..split_at];
+        // v5.3.3: digest with preservation tiers (mirrors the agy CLI's compacted
+        // history: initial request + checkpoint + USER_MESSAGES verbatim +
+        // ACTION_LOG one-liners; only tool outputs/agent reasoning are omitted).
+        let digest = build_compaction_digest(middle);
+        if digest.trim().is_empty() {
             let mut g = turn.lock().unwrap();
             g.emit("compaction", json!({"active": false, "mode": "auto"}));
             return;
         }
-        let middle = &messages[1..split_at];
-        let digest = middle
-            .iter()
-            .filter_map(|m| {
-                let role = m["role"].as_str().unwrap_or("");
-                let content = m["content"].as_str().unwrap_or("").trim();
-                if content.is_empty() {
-                    None
-                } else {
-                    Some(format!("{}: {}", role, truncate_chars(content, 400)))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
         let summary_prompt = format!(
-            "Compress this active coding session history into a dense factual snapshot (files read/edited, exact current task progress, errors, verified outputs) to continue cleanly:\n\n{}",
-            truncate_chars(&digest, 12_000)
+            "You are compressing an active coding session. Below is the middle of the conversation. The INITIAL USER REQUEST is preserved separately and does NOT need summarizing.\n\
+             Produce a dense factual checkpoint of ONLY this middle section: files read/edited, exact task progress, decisions made, errors hit, and verified outputs. \n\
+             Keep every concrete identifier (paths, versions, commands, numbers). Omit pleasantries. Plain text, no preamble:\n\n{}",
+            truncate_chars(&digest, 24_000)
         );
         let summary = self
-            .one_shot_completion(upstream, &summary_prompt, 700)
+            .one_shot_completion(upstream, &summary_prompt, 1_500)
             .await
-            .unwrap_or_else(|| truncate_chars(&digest, 3500));
+            .unwrap_or_else(|| truncate_chars(&digest, 6_000));
 
         let tail: Vec<Value> = messages[split_at..].to_vec();
-        let sys = messages[0].clone();
-        messages.clear();
-        messages.push(sys);
-        messages.push(json!({
-            "role": "user",
-            "content": format!("[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n{summary}")
-        }));
-        messages.push(json!({
-            "role": "assistant",
-            "content": "Understood. Continuing work seamlessly from this compacted state."
-        }));
-        // v5.0.8: the synthetic assistant ack above has no `tool_calls`, so the tail must
-        // not begin with orphaned `tool` results; if sliding didn't fully clear them,
-        // re-attach them under a synthetic assistant message instead of dropping them.
-        if tail.first().and_then(|m| m["role"].as_str()) == Some("tool") {
-            let orphan_count = tail
-                .iter()
-                .take_while(|m| m["role"].as_str() == Some("tool"))
-                .count();
-            let synthetic_calls: Vec<Value> = tail[..orphan_count]
-                .iter()
-                .map(|m| {
-                    json!({
-                        "id": m["tool_call_id"].as_str().unwrap_or("compacted"),
-                        "type": "function",
-                        "function": {"name": "context_note", "arguments": "{}"}
-                    })
-                })
-                .collect();
-            messages.push(json!({
-                "role": "assistant",
-                "content": "(pre-compaction tool results retained for continuity)",
-                "tool_calls": synthetic_calls
-            }));
-            messages.extend(tail.iter().take(orphan_count).cloned());
-            messages.extend(tail.iter().skip(orphan_count).cloned());
-        } else {
-            messages.extend(tail);
-        }
+        rebuild_compacted_messages(messages, &sys, root.as_ref(), &summary, &tail);
         {
             let mut g = turn.lock().unwrap();
             g.emit("compaction", json!({"active": false, "mode": "auto"}));
@@ -2425,17 +2467,30 @@ impl AgentManager {
         let Some(last_id) = msgs.last().and_then(|m| m["id"].as_str()).map(str::to_string) else {
             return;
         };
-        let (digest, _, _) = build_resume_history(&self.db, cid, &HashSet::new(), 12_000, true);
+        // v5.3.3: the root (first) user request is pinned OUTSIDE the digest so
+        // the anchor summary can never paraphrase it away — on replay the root
+        // is re-injected verbatim at the head (build_resume_history_capped keeps
+        // it pinned) and the snapshot only ever covers what came after.
+        let root_id: Option<String> = msgs
+            .iter()
+            .find(|m| m["role"].as_str() == Some("user"))
+            .and_then(|m| m["id"].as_str().map(str::to_string));
+        let mut exclude = HashSet::new();
+        if let Some(ref rid) = root_id {
+            exclude.insert(rid.clone());
+        }
+        let (digest, _, _) = build_resume_history(&self.db, cid, &exclude, 24_000, true);
         if digest.is_empty() {
             return;
         }
         let prompt = format!(
-            "Produce a dense technical handoff snapshot (decisions, modified files, open bugs, verified outputs) for continuing this conversation:\n\n{digest}"
+            "The INITIAL USER REQUEST of this conversation is preserved separately and does NOT need summarizing.\n\
+             Produce a dense technical handoff snapshot of the conversation AFTER that request (decisions, modified files, open bugs, verified outputs) for continuing it:\n\n{digest}"
         );
         let summary = self
-            .one_shot_completion(upstream, &prompt, 900)
+            .one_shot_completion(upstream, &prompt, 1_500)
             .await
-            .unwrap_or_else(|| truncate_chars(&digest, 4000));
+            .unwrap_or_else(|| truncate_chars(&digest, 6_000));
         let _ = self.db.set_setting(
             &format!("compaction_anchor:{cid}"),
             &json!({"after_msg_id": last_id, "summary": summary, "ts": now_ts()}),
@@ -3972,11 +4027,134 @@ pub fn build_resume_history(
     build_resume_history_capped(db, cid, exclude_ids, token_budget, compact_digest, usize::MAX)
 }
 
+/// v5.3.3: build the preservation-tiered digest of the compacted middle section
+/// (pure function, unit-testable). Mirrors the agy CLI's compacted-history
+/// layout: USER_MESSAGES verbatim, assistant text condensed, tool outputs
+/// omitted to one-line action-log markers.
+///  - user messages: VERBATIM (the user's own words are the requirements),
+///    except framework-injected context wrappers which get one line
+///  - assistant messages: first 500 chars (task state, decisions, errors)
+///  - tool results: one-line result marker only (the bulk to omit)
+pub fn build_compaction_digest(middle: &[Value]) -> String {
+    let mut digest_parts: Vec<String> = Vec::new();
+    let mut action_log: Vec<String> = Vec::new();
+    for m in middle {
+        let role = m["role"].as_str().unwrap_or("");
+        let content = m["content"].as_str().unwrap_or("").trim();
+        match role {
+            "user" => {
+                if content.is_empty() {
+                    continue;
+                }
+                if content.starts_with("<prior_conversation_history>")
+                    || content.contains("The user is resuming an existing conversation")
+                    || content.starts_with("[LOOP-RECOVERY NOTICE]")
+                    || content.starts_with("[BOOKKEEPING]")
+                    || content.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
+                    || content.starts_with("[COMPACTED STATE SNAPSHOT]")
+                {
+                    // Framework-injected context, not the user's own words —
+                    // one line is enough; the pinned root carries the real ask.
+                    action_log.push(format!("user: {}", truncate_chars(content, 160)));
+                } else {
+                    digest_parts.push(format!("<user_message>\n{content}\n</user_message>"));
+                }
+            }
+            "assistant" => {
+                if !content.is_empty() {
+                    digest_parts.push(format!("assistant: {}", truncate_chars(content, 500)));
+                }
+                if let Some(tcs) = m["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let name = tc["function"]["name"].as_str().unwrap_or("tool");
+                        action_log.push(format!("call {name}"));
+                    }
+                }
+            }
+            "tool" => {
+                // Tool OUTPUT is the bulk being omitted (agy CLI parity):
+                // record only that a result came back, plus its size so the
+                // checkpoint knows the output existed without carrying it.
+                let len = content.chars().count();
+                action_log.push(format!("tool_result({len} chars)"));
+            }
+            _ => {}
+        }
+    }
+    if !action_log.is_empty() {
+        let log = action_log.join("; ");
+        digest_parts.push(format!("<action_log>\n{}\n</action_log>", truncate_chars(&log, 1_500)));
+    }
+    digest_parts.join("\n\n")
+}
+
+/// v5.3.3: rebuild the message array after a mid-turn compaction (pure
+/// function, unit-testable). The system prompt and the pinned initial user
+/// request are ALWAYS preserved verbatim at the head; the compacted middle is
+/// replaced by the snapshot + ack; the tail is re-attached with the v5.0.8
+/// orphaned-tool-result guard.
+pub fn rebuild_compacted_messages(
+    messages: &mut Vec<Value>,
+    sys: &Value,
+    root: Option<&Value>,
+    summary: &str,
+    tail: &[Value],
+) {
+    messages.clear();
+    messages.push(sys.clone());
+    // v5.3.3: the pinned initial user request survives EVERY compaction,
+    // verbatim, exactly like the agy CLI's INITIAL_USER_REQUEST preservation.
+    if let Some(root) = root {
+        messages.push(root.clone());
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": format!("[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n{summary}")
+    }));
+    messages.push(json!({
+        "role": "assistant",
+        "content": "Understood. Continuing work seamlessly from this compacted state."
+    }));
+    // v5.0.8: the synthetic assistant ack above has no `tool_calls`, so the tail must
+    // not begin with orphaned `tool` results; if sliding didn't fully clear them,
+    // re-attach them under a synthetic assistant message instead of dropping them.
+    if tail.first().and_then(|m| m["role"].as_str()) == Some("tool") {
+        let orphan_count = tail
+            .iter()
+            .take_while(|m| m["role"].as_str() == Some("tool"))
+            .count();
+        let synthetic_calls: Vec<Value> = tail[..orphan_count]
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m["tool_call_id"].as_str().unwrap_or("compacted"),
+                    "type": "function",
+                    "function": {"name": "context_note", "arguments": "{}"}
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "role": "assistant",
+            "content": "(pre-compaction tool results retained for continuity)",
+            "tool_calls": synthetic_calls
+        }));
+        messages.extend(tail.iter().take(orphan_count).cloned());
+        messages.extend(tail.iter().skip(orphan_count).cloned());
+    } else {
+        messages.extend(tail.iter().cloned());
+    }
+}
+
 /// v5.1.2 cold-resume variant: `cold_start_cap_tokens` (0 = disabled) additionally
 /// clamps the replayed transcript to a fraction of the UI-set compaction limit,
 /// so resuming a large, already-compacted conversation never exceeds context on
 /// the first upstream request. The cap only ever trims OLDER messages — the
 /// compacted-state snapshot and everything after it always survive.
+/// v5.3.3 (agy-CLI parity): the cap NEVER trims the conversation's root
+/// (first) user request — it is pinned at the head of the replay verbatim,
+/// like the CLI's INITIAL_USER_REQUEST preservation — and when the tail alone
+/// overflows the cap, USER messages are preferred for retention over assistant
+/// filler/tool-heavy messages (the user's own words are the requirements).
 pub fn build_resume_history_capped(
     db: &Database,
     cid: &str,
@@ -4008,6 +4186,26 @@ pub fn build_resume_history_capped(
         })
         .collect();
 
+    // v5.3.3: pin the root (first) user request. The caller normally excludes it
+    // (it is pinned as a first-class message in the turn payload), but when it
+    // IS in scope (push-summary / compact-digest callers) it must survive the
+    // cap verbatim — never summarized, never dropped.
+    let root_id: Option<String> = msgs
+        .iter()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .and_then(|m| m["id"].as_str().map(str::to_string));
+    let root_msg: Option<Value> = root_id.as_ref().and_then(|rid| {
+        msgs.iter()
+            .find(|m| m["id"].as_str() == Some(rid.as_str()))
+            .filter(|m| !m["content"].as_str().unwrap_or("").trim().is_empty())
+            .cloned()
+    });
+    if root_msg.is_some() {
+        if let Some(ref rid) = root_id {
+            msgs.retain(|m| m["id"].as_str() != Some(rid.as_str()));
+        }
+    }
+
     if let Some(anchor) = db.get_setting(&format!("compaction_anchor:{cid}")) {
         if let (Some(aid), Some(sum)) = (
             anchor.get("after_msg_id").and_then(|v| v.as_str()),
@@ -4026,14 +4224,36 @@ pub fn build_resume_history_capped(
     }
 
     if msgs.is_empty() {
+        // Nothing but the (excluded/pinned) root: still emit it so the replay is
+        // never silently empty when a root request exists.
+        if let Some(rm) = root_msg {
+            let block = format!("### USER\n{}", rm["content"].as_str().unwrap_or("").trim());
+            let full = format!(
+                "The user is resuming an existing conversation. Below is the prior conversation history (1 message(s)). Continue naturally from this context without repeating prior answers.\n\n<prior_conversation_history>\n{block}\n</prior_conversation_history>"
+            );
+            let est_toks = (full.len() as f64 / 3.3) as usize;
+            return (full, 1, est_toks);
+        }
         return (String::new(), 0, 0);
     }
-    let total_for_omission = msgs.len();
+    let total_for_omission = msgs.len() + if root_msg.is_some() { 1 } else { 0 };
+
+    // v5.3.3: uncapped replays re-insert the pinned root at the head (it was
+    // removed above so the cap arithmetic can account for it separately). In
+    // the capped path the trimmed rebuild below places it explicitly.
+    if !capped {
+        if let Some(rm) = root_msg.clone() {
+            msgs.insert(0, rm);
+        }
+    }
 
     // v5.1.2: cold-start cap — keep the most recent messages that fit the cap while
     // ALWAYS preserving the compacted-state snapshot (index 0 after the anchor
     // splice above) when present, so resumed sessions never lose their compressed
     // state. Older pre-snapshot messages are dropped as far back as the cap allows.
+    // v5.3.3: the pinned root request is unconditionally kept at the head, and
+    // when the tail alone overflows the cap, USER messages outrank assistant
+    // filler/tool-heavy messages for retention (agy CLI USER_MESSAGES parity).
     if capped {
         const CHARS_PER_TOK: f64 = 3.3;
         // Reserve room for the fixed resume wrapper (~250 chars) + join
@@ -4045,9 +4265,18 @@ pub fn build_resume_history_capped(
                 .as_str()
                 .unwrap_or("")
                 .starts_with("[COMPACTED STATE SNAPSHOT]");
+        // v5.3.3: reserve the root block's size so the pinned request always fits
+        // (it counts against the same budget the tail walk uses).
+        let mut used = 0usize;
+        if let Some(ref rm) = root_msg {
+            used += estimate_msg_chars(rm) + 4;
+        }
+        if anchor_present {
+            used += estimate_msg_chars(&msgs[0]) + 4;
+        }
         // Walk the tail (newest first) and count how many post-snapshot messages
-        // fit inside the cap (the snapshot itself, if present, is unconditionally kept).
-        let mut used = if anchor_present { estimate_msg_chars(&msgs[0]) + 4 } else { 0 };
+        // fit inside the cap (the snapshot and the pinned root, when present, are
+        // unconditionally kept).
         let mut kept_tail = 0usize;
         for m in msgs.iter().rev().skip(if anchor_present { 1 } else { 0 }) {
             let block = estimate_msg_chars(m) + 4;
@@ -4057,24 +4286,50 @@ pub fn build_resume_history_capped(
             used += block;
             kept_tail += 1;
         }
-        // Rebuild explicitly: keep the snapshot (index 0) plus the newest
-        // kept_tail messages, or simply the newest kept_tail messages when there
-        // is no snapshot. (An earlier drop_count formulation was off by one and
-        // could push the snapshot past the selection budget.)
+        // Rebuild explicitly: keep the pinned root + the snapshot (index 0) plus
+        // the newest kept_tail messages, or simply the newest kept_tail messages
+        // when there is no snapshot. (An earlier drop_count formulation was off
+        // by one and could push the snapshot past the selection budget.)
         let keep_from = msgs.len().saturating_sub(kept_tail);
-        let mut trimmed: Vec<Value> = if anchor_present {
-            let mut v = vec![msgs[0].clone()];
-            if keep_from < msgs.len() {
-                v.extend_from_slice(&msgs[keep_from..]);
+        let mut trimmed: Vec<Value> = Vec::new();
+        if let Some(ref rm) = root_msg {
+            trimmed.push(rm.clone());
+        }
+        if anchor_present {
+            trimmed.push(msgs[0].clone());
+        }
+        if keep_from < msgs.len() {
+            trimmed.extend_from_slice(&msgs[keep_from..]);
+        }
+        // v5.3.3: user-message preference pass — if the contiguous tail left
+        // room on the table, keep older USER messages (the user's own words)
+        // from the dropped region, newest-first until the room is exhausted
+        // (agy CLI USER_MESSAGES parity). They are re-inserted chronologically
+        // immediately before the kept tail. Only ever ADDS messages.
+        if kept_tail > 0 {
+            let body_start = if anchor_present { 1 } else { 0 };
+            let dropped = &msgs[body_start..keep_from];
+            let mut extra: Vec<Value> = Vec::new();
+            let mut extra_used = 0usize;
+            for m in dropped.iter().rev() {
+                if m["role"].as_str() != Some("user") {
+                    continue;
+                }
+                let block = estimate_msg_chars(m) + 4;
+                if used + extra_used + block > cap_chars {
+                    break;
+                }
+                extra_used += block;
+                extra.push(m.clone());
             }
-            v
-        } else {
-            if keep_from < msgs.len() {
-                msgs[keep_from..].to_vec()
-            } else {
-                Vec::new()
+            if !extra.is_empty() {
+                extra.reverse(); // chronological order
+                let insert_at = trimmed.len().saturating_sub(kept_tail);
+                for (i, m) in extra.into_iter().enumerate() {
+                    trimmed.insert(insert_at + i, m);
+                }
             }
-        };
+        }
         if !trimmed.is_empty() {
             msgs = std::mem::take(&mut trimmed);
         }
