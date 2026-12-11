@@ -46,6 +46,19 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         prompt.contains("wasted compute"),
         "chat_visibility must frame mid-task chat as wasted compute"
     );
+    // v5.3.4: the strengthened contract — explicit FINAL-turn gating.
+    assert!(
+        prompt.contains("after the LAST tool result"),
+        "chat_visibility must pin the final response to after the last tool result"
+    );
+    assert!(
+        prompt.contains("contract violation"),
+        "chat_visibility must make text-only mid-task replies an explicit violation"
+    );
+    assert!(
+        prompt.contains("redundant overhead"),
+        "chat_visibility must explain the app streams progress live (mid-task chat is redundant)"
+    );
     // The block must be well-formed (opened AND closed).
     assert!(prompt.contains("</chat_visibility>"), "chat_visibility block must be closed");
     // Existing behavioural blocks must survive the insertion.
