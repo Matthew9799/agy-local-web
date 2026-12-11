@@ -273,6 +273,103 @@ fn test_format_plan_status_reports_authoritative_state() {
 }
 
 
+// ---------- v5.3.2: recovery settles frozen plan cards ----------
+
+#[test]
+fn test_recovery_settles_frozen_plan_card_v5_3_2() {
+    // A turn killed mid-flight by a server restart leaves its message in
+    // 'streaming' status and its plan card frozen with open rows. Recovery
+    // must settle BOTH: the persisted plan table AND the steps segment
+    // baked into the interrupted message — open rows become `failed` so the
+    // frozen card never renders as if work were still live.
+    let (_dir, db) = open_db();
+    let cid = conv_id(&db);
+
+    // Simulate the interrupted turn: a streaming assistant message carrying a
+    // steps segment, plus the persisted plan with open rows.
+    let msg = db
+        .add_message(
+            &cid,
+            "assistant",
+            "partial output",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([{"type": "steps", "steps": [
+                {"title": "Stage One", "status": "done"},
+                {"title": "Stage Two", "status": "in_progress"},
+                {"title": "Stage Three", "status": "pending"},
+            ]}]),
+            "streaming",
+        )
+        .expect("add message");
+    let mid = msg["id"].as_str().unwrap().to_string();
+    db.plan_steps_set(
+        &cid,
+        &[
+            json!({"title": "Stage One", "status": "done"}),
+            json!({"title": "Stage Two", "status": "in_progress"}),
+            json!({"title": "Stage Three", "status": "pending"}),
+        ],
+    )
+    .unwrap();
+
+    let report = db.recover_orphaned_state();
+    assert!(
+        report["settled_plans"].as_array().map(|a| a.contains(&json!(cid))).unwrap_or(false),
+        "the interrupted conversation must be reported as settled: {report}"
+    );
+
+    // Persisted plan: open rows settled to failed, completed rows untouched.
+    let rows = db.plan_steps_get(&cid);
+    assert_eq!(rows[0]["status"], json!("done"), "a done row is never touched");
+    assert_eq!(rows[1]["status"], json!("failed"), "a frozen in_progress row is settled");
+    assert_eq!(rows[2]["status"], json!("failed"), "a frozen pending row is settled");
+    assert!(!db.plan_steps_has_open(&cid), "no open rows remain after recovery");
+
+    // The interrupted message's steps segment is settled too, so the chat
+    // history render of the frozen card is honest.
+    let msgs = db.get_messages(&cid);
+    let frozen = msgs.iter().find(|m| m["id"].as_str() == Some(mid.as_str())).expect("message exists");
+    let segs = frozen["segments"].as_array().cloned().unwrap_or_default();
+    let steps_seg = segs.iter().find(|s| s["type"].as_str() == Some("steps")).expect("steps segment survives");
+    let frozen_rows = steps_seg["steps"].as_array().cloned().unwrap_or_default();
+    assert_eq!(frozen_rows[1]["status"], json!("failed"), "frozen card row 1 settled");
+    assert_eq!(frozen_rows[2]["status"], json!("failed"), "frozen card row 2 settled");
+    assert_eq!(frozen_rows[0]["status"], json!("done"), "completed row untouched");
+
+    // The message itself is no longer 'streaming'.
+    assert_eq!(frozen["status"].as_str().unwrap_or(""), "error", "interrupted message marked errored");
+
+    // The resume note tells the next turn to verify and repair the card.
+    let note = db.agent_note_get(&cid).and_then(|v| v["note"].as_str().map(String::from)).unwrap_or_default();
+    assert!(note.contains("auto-settled"), "resume note must mention the auto-settled card: {note}");
+    assert!(note.contains("update_steps"), "resume note must direct the model to repair via update_steps");
+}
+
+#[test]
+fn test_recovery_leaves_fully_complete_plan_untouched_v5_3_2() {
+    // A fully-completed plan must NOT be touched by recovery — only genuinely
+    // open rows are settled.
+    let (_dir, db) = open_db();
+    let cid = conv_id(&db);
+    db.plan_steps_set(
+        &cid,
+        &[
+            json!({"title": "Stage One", "status": "done"}),
+            json!({"title": "Stage Two", "status": "skipped"}),
+        ],
+    )
+    .unwrap();
+    let report = db.recover_orphaned_state();
+    let settled = report["settled_plans"].as_array().cloned().unwrap_or_default();
+    assert!(!settled.contains(&json!(cid)), "a complete plan is not 'settled': {report}");
+    let rows = db.plan_steps_get(&cid);
+    assert_eq!(rows[0]["status"], json!("done"));
+    assert_eq!(rows[1]["status"], json!("skipped"));
+}
+
+// The StepOp/StepOpKind types are part of the public surface; keep them exercised
 // so a refactor can't silently drop them.
 #[test]
 fn test_step_op_kinds_are_distinct() {
