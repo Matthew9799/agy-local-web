@@ -71,9 +71,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fail2ban \
     python3 \
     python3-venv \
+    nodejs \
     && python3 -m venv /opt/mcp-venv \
     && /opt/mcp-venv/bin/pip install --no-cache-dir mcp httpx cryptography \
-    && find /opt/mcp-venv -type d -name '__pycache__' -exec rm -rf {} + \
+    && python3 -m venv /opt/plex-venv \
+    && /opt/plex-venv/bin/pip install --no-cache-dir 'mcp==1.26.0' plexapi==4.18.0 aiohttp python-dotenv requests \
+    && find /opt/mcp-venv /opt/plex-venv -type d -name '__pycache__' -exec rm -rf {} + \
     && apt-get purge -y --auto-remove python3-venv \
     && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/*
 

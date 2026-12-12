@@ -1317,12 +1317,19 @@ async fn import_mcp_handler(
 ) -> Result<Json<Value>, ApiErr> {
     require_auth(&st.db, &headers)?;
     let auto_enable = body["auto_enable"].as_bool().unwrap_or(true);
-    let imported = import_mcp_json_config(&body, "manual_import", auto_enable);
+    // Frontend sends { json_text: "<mcp.json contents>", auto_enable }. Accept the
+    // raw JSON envelope too. Parse json_text into a Value before importing.
+    let parsed: Value = if let Some(txt) = body["json_text"].as_str() {
+        serde_json::from_str::<Value>(txt).map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)))?
+    } else {
+        body.clone()
+    };
+    let imported = import_mcp_json_config(&parsed, "manual_import", auto_enable);
     for srv in &imported {
         upsert_server(&st.db, srv);
     }
     invalidate_mcp_discovery_cache();
-    Ok(Json(json!({"ok": true, "imported": imported, "servers": list_servers(&st.db)})))
+    Ok(Json(json!({"ok": true, "imported": imported, "imported_count": imported.len(), "servers": list_servers(&st.db)})))
 }
 
 async fn set_mcp_scan_dirs_handler(
