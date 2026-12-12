@@ -342,6 +342,10 @@ pub struct AgentManager {
     workflows_cancelled: Mutex<HashSet<String>>,
     term_lru: Mutex<HashMap<String, String>>,
     summary_inflight: Mutex<HashSet<String>>,
+    /// v5.3.7: conversation -> timestamp the turn was first observed `done`,
+    /// used by sweep_finished_turns() to evict finished LiveTurns after a
+    /// retention window (they were previously retained for process lifetime).
+    turn_done_since: Mutex<HashMap<String, f64>>,
     last_activity_ts: Mutex<f64>,
     active_turns: Mutex<usize>,
     /// v5.1.3: one-shot LLM helper requests (titles / push summaries) must never
@@ -376,6 +380,7 @@ impl AgentManager {
             workflows_cancelled: Mutex::new(HashSet::new()),
             term_lru: Mutex::new(HashMap::new()),
             summary_inflight: Mutex::new(HashSet::new()),
+            turn_done_since: Mutex::new(HashMap::new()),
             last_activity_ts: Mutex::new(now_ts()),
             active_turns: Mutex::new(0),
             helper_llm_inflight: AtomicUsize::new(0),
@@ -3159,6 +3164,10 @@ impl AgentManager {
             .lock()
             .unwrap()
             .insert(child_cid.clone(), turn.clone());
+        // v5.3.7: remember this LiveTurn so the subagent's completed turn can be
+        // dropped from `turns` — otherwise every subagent conversation leaked a
+        // finished LiveTurn (event history, content, file snapshots) forever.
+        let inserted_turn = turn.clone();
 
         let turn_cancel = turn.lock().unwrap().cancel_notify.clone();
         let relay = tokio::spawn(async move {
@@ -3207,6 +3216,45 @@ impl AgentManager {
                     .lock()
                     .unwrap()
                     .emit("subagent_update", json!({"run": run}));
+            }
+        }
+        // v5.3.7 leak fix: drop the completed child LiveTurn (see insertion note).
+        // Reconnect replay for a finished turn comes from persisted messages, not
+        // from this in-memory overlay.
+        {
+            let mut turns = self.turns.lock().unwrap();
+            if turns.get(&child_cid).map(|t| Arc::ptr_eq(t, &inserted_turn)).unwrap_or(false) {
+                turns.remove(&child_cid);
+            }
+        }
+    }
+
+    /// v5.3.7 leak fix: drop finished LiveTurns that have been done for longer
+    /// than the retention window. Finished turns are superseded by persisted
+    /// messages for both UI replay and reconnect (build_turn_sse_response only
+    /// replays `history` while !done), so retaining them forever only leaks
+    /// memory (event history, content, file snapshots). done_since tracks when
+    /// each turn first observed done; anything not done yet is kept.
+    pub fn sweep_finished_turns(&self) {
+        const TURN_RETENTION_SECS: f64 = 2.0 * 3600.0;
+        let now = now_ts();
+        let cids: Vec<String> = self.turns.lock().unwrap().keys().cloned().collect();
+        for cid in cids {
+            let is_done = {
+                let g = self.turns.lock().unwrap().get(&cid).cloned();
+                match g {
+                    None => false,
+                    Some(t) => t.lock().unwrap().done,
+                }
+            };
+            if !is_done {
+                self.turn_done_since.lock().unwrap().remove(&cid);
+                continue;
+            }
+            let first_done = *self.turn_done_since.lock().unwrap().entry(cid.clone()).or_insert(now);
+            if now - first_done >= TURN_RETENTION_SECS {
+                self.turn_done_since.lock().unwrap().remove(&cid);
+                self.turns.lock().unwrap().remove(&cid);
             }
         }
     }

@@ -777,6 +777,14 @@ impl Database {
         let _ = conn.execute("DELETE FROM sessions WHERE expires_at < ?1 OR revoked = 1", params![now - 86400.0]);
     }
 
+    /// v5.3.7: the session cache previously only lost entries on revoke; expired
+    /// and stale entries lingered for the process lifetime. Drop entries older
+    /// than 1h (cache TTL for a hit is 30s, so nothing live is affected).
+    pub fn prune_session_cache(&self) {
+        let mut cache = self.session_cache.lock().unwrap();
+        cache.retain(|_, (ts, _)| ts.elapsed().as_secs_f64() < 3600.0);
+    }
+
     // ---------- Personas, Templates, Artifacts ----------
     pub fn list_personas(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();

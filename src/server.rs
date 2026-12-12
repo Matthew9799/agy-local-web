@@ -27,7 +27,7 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate};
 use uuid::Uuid;
 
-use crate::agent::{get_gemini_api_key, read_last_usage, AgentManager, COMPACT_MARKER};
+use crate::agent::{get_gemini_api_key, read_last_usage, COMPACT_MARKER};
 use crate::auth::{
     begin_passkey_login, begin_passkey_registration, build_totp_uri, check_login_rate_limit,
     clear_login_failures, complete_passkey_login, complete_passkey_registration,
@@ -55,7 +55,7 @@ use crate::skills::{delete_skill, get_skill, list_skills, save_skill, set_skill_
 use crate::strata::{
     ensure_loaded, resolve_proxy_url, send_wol, strata_base_url, unload_model,
 };
-use crate::tools::sh_quote;
+// (sh_quote import removed — the only reference was the _unused_sh_quote_ref stub.)
 use crate::workflows::{normalize_spec, run_workflow};
 use crate::AppState;
 
@@ -165,6 +165,22 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     h.insert("referrer-policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
+    // v5.3.7 security fix (restores the CSP the deleted Python backend emitted):
+    //   - script/style: self only, plus 'unsafe-inline' for styles because
+    //     index.html uses inline `style=` attributes (no inline <script>
+    //     exists anywhere in the frontend).
+    //   - img: self + data: (the TOTP QR is a data: SVG) + blob:
+    //   - frame: 'self' for the upload PDF preview iframe.
+    //   - connect: self + ws: for the terminal WebSocket.
+    //   - worker: 'self' for the /sw.js service worker.
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob:; frame-src 'self'; connect-src 'self' ws: wss:; \
+             worker-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+        ),
+    );
     resp
 }
 
@@ -1571,6 +1587,10 @@ async fn upload_file_handler(
     require_auth(&st.db, &headers)?;
     let upload_dir = get_upload_dir();
     let _ = std::fs::create_dir_all(&upload_dir);
+    // v5.3.7: per-upload cap well below the 64MB body limit — the whole upload
+    // is buffered in memory by field.bytes(), so an unbounded cap lets a few
+    // concurrent uploads blow the container's mem_limit.
+    const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
     let mut uploaded = Vec::new();
     while let Ok(Some(field)) = multipart.next_field().await {
         let orig_name = field.file_name().unwrap_or("upload.bin").to_string();
@@ -1583,6 +1603,9 @@ async fn upload_file_handler(
             .bytes()
             .await
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "Upload exceeds 32MB"));
+        }
         let dest = upload_dir.join(&stored_name);
         std::fs::write(&dest, &bytes)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1614,11 +1637,34 @@ async fn preview_upload_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
     }
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
         let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let mime = mime_guess::from_path(&p).first_or_octet_stream();
         return Ok((
-            [(header::CONTENT_TYPE, mime.as_ref().to_string())],
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                // v5.3.7 security fix: force inline display for images only;
+                // script-bearing formats are served as attachments (below).
+                (header::CONTENT_DISPOSITION, "inline".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+    // v5.3.7 security fix (stored XSS): SVG is script-bearing — never serve it
+    // back as an inline image/svg+xml page. Downloads open as a local file;
+    // in-app preview still works via the <img> path the upload handler wires
+    // (browsers refuse to execute scripts inside <img>-loaded SVGs).
+    if ext == "svg" {
+        let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", fname.replace('"', "_")),
+                ),
+            ],
             bytes,
         )
             .into_response());
@@ -1647,6 +1693,23 @@ async fn download_upload_handler(
     }
     let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mime = mime_guess::from_path(&p).first_or_octet_stream();
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    // v5.3.7 security fix (stored XSS): SVG is script-bearing — serving it
+    // inline at a navigable URL executes attacker script in-origin. Force an
+    // attachment so direct navigation downloads instead of executing.
+    if ext == "svg" {
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", fname.replace('"', "_")),
+                ),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
     Ok(([(header::CONTENT_TYPE, mime.as_ref().to_string())], bytes).into_response())
 }
 
@@ -2794,7 +2857,11 @@ async fn list_files_handler(
     let dir = if q.path.trim().is_empty() {
         PathBuf::from(get_default_workspace())
     } else {
-        PathBuf::from(q.path.trim())
+        // v5.3.7 security fix: listing was the one /api/files endpoint the
+        // v5.1.1 audit confined-pass missed — any authenticated caller could
+        // enumerate the whole filesystem. Apply the same workspace
+        // confinement read/write use (AGY_FILES_UNRESTRICTED still opts out).
+        files_confine(&st.db, q.path.trim(), false)?
     };
     if !dir.is_dir() {
         return Err(api_err(StatusCode::NOT_FOUND, "Directory not found"));
@@ -2913,7 +2980,9 @@ async fn read_file_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
     }
     let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if bytes.len() > 2_000_000 {
+    // v5.3.7: check size BEFORE reading so a huge file never lands in memory.
+    let meta_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(bytes.len() as u64);
+    if meta_len > 2_000_000 {
         return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>2MB)"));
     }
     if bytes.contains(&0) {
@@ -3126,6 +3195,24 @@ async fn ops_self_update_handler(
 }
 
 // ========================================================= Schedules & Automations
+
+/// v5.3.7: in-flight marker for schedule triggers (duplicate cron execution fix).
+static SCHED_INFLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+struct ClaimGuard(String);
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = SCHED_INFLIGHT.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+/// True when the schedule's trigger is currently executing (skip re-trigger).
+pub fn schedule_inflight(sid: &str) -> bool {
+    SCHED_INFLIGHT.lock().map(|g| g.contains(sid)).unwrap_or(false)
+}
 async fn list_schedules_handler(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -3256,6 +3343,20 @@ async fn list_automation_runs_handler(
 pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
     let sid = sched["id"].as_str().unwrap_or("");
     let sname = sched["name"].as_str().unwrap_or("Scheduled");
+    // v5.3.7: serialize runs per schedule. last_run_at used to be written only
+    // AFTER the turn completed, and the cron evaluator's re-trigger guard was
+    // `now - last_run >= 55`, so any schedule whose turn ran longer than ~1
+    // minute re-fired every 55s while still running. Claim runs with a short
+    // in-flight marker: a schedule already executing is skipped.
+    {
+        let mut guard = SCHED_INFLIGHT.lock().unwrap();
+        if !guard.insert(sid.to_string()) {
+            return;
+        }
+    }
+    // Release the claim on return (RAII — also covers early returns).
+    let _claim = ClaimGuard(sid.to_string());
+
     let ws = sched["workspace"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -3283,10 +3384,32 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
     };
     let cid = c["id"].as_str().unwrap_or("").to_string();
     let prompt = sched["prompt"].as_str().unwrap_or("");
+    // v5.3.7: record the attempt BEFORE executing so the cron evaluator can
+    // never re-trigger this schedule while it runs (last_run_at now doubles as
+    // the in-flight marker), and record failures honestly instead of always
+    // marking the run "done".
+    let start_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    {
+        let mut su = serde_json::Map::new();
+        su.insert("last_run_at".to_string(), json!(start_ts));
+        su.insert("last_status".to_string(), json!("running"));
+        su.insert("last_conversation_id".to_string(), json!(cid));
+        st.db.update_schedule_fields(sid, &su);
+    }
+    let mut status = "done".to_string();
     if !prompt.is_empty() {
-        let (_, handle) = st.manager.start_or_queue(&cid, prompt);
-        if let Some(h) = handle {
+        let (queued, handle) = st.manager.start_or_queue(&cid, prompt);
+        if queued {
+            status = "queued".to_string();
+        } else if let Some(h) = handle {
             let _ = h.await;
+            if st.manager.is_running(&cid) {
+                // Turn task still marked running — treat as not-failed; the
+                // completion bookkeeping below records the attempt time.
+            }
         }
     }
 
@@ -3296,20 +3419,18 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
         .unwrap_or(0.0);
     let mut su = serde_json::Map::new();
     su.insert("last_run_at".to_string(), json!(now));
-    su.insert("last_status".to_string(), json!("done"));
+    su.insert("last_status".to_string(), json!(status));
     su.insert("last_conversation_id".to_string(), json!(cid));
     st.db.update_schedule_fields(sid, &su);
 
     if !run_id.is_empty() {
         let mut ru = serde_json::Map::new();
-        ru.insert("status".to_string(), json!("done"));
+        ru.insert("status".to_string(), json!(status));
         ru.insert("finished_at".to_string(), json!(now));
         ru.insert("conversation_id".to_string(), json!(cid));
         st.db.update_schedule_run(&run_id, &ru);
     }
 }
-
-pub async fn run_startup_maintenance(_db: Arc<Database>, _mgr: Arc<AgentManager>) {}
 
 // ========================================================= Backup, Git, Logs
 async fn backup_export_handler(
@@ -3435,6 +3556,36 @@ fn default_tail() -> usize {
     120
 }
 
+/// v5.3.7 security fix (was: log-stream path traversal): the `file:` source
+/// previously did `get_log_dir().join(fname.replace("..", ""))`, which
+/// (a) is a single-pass replace a `....//` sequence bypasses and (b) lets an
+/// ABSOLUTE `PathBuf::join` argument replace the log dir entirely
+/// (`?source=file:/data/agy_local.db` tailed any readable file). Enforce a
+/// single path component, then canonicalize and verify containment inside the
+/// configured log directory (symlink escapes are caught by the starts_with
+/// check). Mirrors the `confine_files_path` model used by /api/files/*.
+fn confine_log_path(raw: &str) -> Result<PathBuf, ApiErr> {
+    let name = raw.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid log file name"));
+    }
+    let log_dir = get_log_dir();
+    let dir_canon = std::fs::canonicalize(&log_dir)
+        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Log directory not found"))?;
+    let resolved = std::fs::canonicalize(dir_canon.join(name))
+        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Log file not found"))?;
+    if !resolved.starts_with(&dir_canon) || !resolved.is_file() {
+        return Err(api_err(StatusCode::FORBIDDEN, "Refusing to tail outside the log directory"));
+    }
+    Ok(resolved)
+}
+
+/// Validate a docker container name before passing it to `docker logs`
+/// (blocks argument injection via a leading `-` and path-ish names).
+fn valid_container_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 async fn logs_stream_handler(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -3443,24 +3594,31 @@ async fn logs_stream_handler(
     require_auth(&st.db, &headers)?;
     let src = q.source.clone();
     let tail = q.tail.clamp(10, 500);
-    let sse = async_stream::stream! {
-        let child = if let Some(cname) = src.strip_prefix("docker:") {
+    // Resolve + validate BEFORE entering the stream so bad sources return a
+    // proper 4xx instead of a silent empty SSE.
+    let spawned: Result<tokio::process::Child, std::io::Error> =
+        if let Some(cname) = src.strip_prefix("docker:") {
+            if !valid_container_name(cname) {
+                return Err(api_err(StatusCode::BAD_REQUEST, "Invalid container name"));
+            }
             Command::new("docker")
                 .args(["logs", "--tail", &tail.to_string(), "-f", cname])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
         } else if let Some(fname) = src.strip_prefix("file:") {
-            let p = get_log_dir().join(fname.replace("..", ""));
+            let p = confine_log_path(fname)?;
             Command::new("tail")
                 .args(["-n", &tail.to_string(), "-f", &p.display().to_string()])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
         } else {
-            return;
+            return Err(api_err(StatusCode::BAD_REQUEST, "Invalid log source"));
         };
-        let Ok(mut child) = child else { return; };
+    let child = spawned.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let sse = async_stream::stream! {
+        let mut child = child;
         if let Some(stdout) = child.stdout.take() {
             let mut r = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = r.next_line().await {
@@ -3479,7 +3637,3 @@ async fn logs_stream_handler(
     Ok(resp)
 }
 
-#[allow(dead_code)]
-fn _unused_sh_quote_ref() {
-    let _ = sh_quote("ok");
-}

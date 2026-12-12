@@ -6670,6 +6670,16 @@
     // Security & Settings Modal
     $("btn-security").addEventListener("click", () => { closeSidebar(); openSecurityModal("conn"); });
     $("btn-open-mcp-settings")?.addEventListener("click", () => { closeSidebar(); openSecurityModal("mcp"); });
+  // Deep link / hash shortcut: open MCP settings directly even when the
+  // sidebar "Workspace & Options" fold (the only MCP entry point) is collapsed.
+  function openMcpSettingsShortcut() {
+    closeSidebar();
+    openSecurityModal("mcp");
+    const fold = document.querySelector(".sidebar-config-fold");
+    if (fold && !fold.open) fold.open = true;
+  }
+  if (location.hash === "#mcp") openMcpSettingsShortcut();
+  window.addEventListener("hashchange", () => { if (location.hash === "#mcp") openMcpSettingsShortcut(); });
     $("btn-close-security").addEventListener("click", () => $("security-modal").classList.add("hidden"));
     $("security-modal").addEventListener("click", (ev) => { if (ev.target === $("security-modal")) $("security-modal").classList.add("hidden"); });
     document.querySelectorAll(".settings-tab").forEach((btn) => {

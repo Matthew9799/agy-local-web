@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-web"
-version = "5.3.5"
+version = "5.3.7"
 edition = "2021"
 description = "Memory-efficient Rust backend for Antigravity Local Web Console (llama.cpp, Ollama, LM Studio, OpenAI-compatible, Strata, Gemini)."
 license = "LicenseRef-Proprietary"
@@ -70,4 +70,8 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# v5.3.7: panic="unwind" (was "abort") — one poisoned mutex or panicking
+# background task no longer kills the whole server process; spawned tasks
+# unwind and the process keeps serving. Slightly larger binary, far more
+# robust for a stateful agent orchestrator.
+panic = "unwind"

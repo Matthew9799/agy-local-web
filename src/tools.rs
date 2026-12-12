@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
 use regex::Regex;
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
@@ -1030,9 +1029,27 @@ pub struct BgCmdState {
     pub output: String,
     pub stdin: Option<ChildStdin>,
     pub pid: Option<u32>,
+    /// v5.3.7: creation time — bg_tasks entries used to be inserted and NEVER
+    /// removed (each holding up to 120KB of output), a permanent leak under
+    /// the container's mem_limit. sweep_bg_tasks() prunes finished entries
+    /// older than the grace window below.
+    pub created_at: Instant,
 }
 
+/// Finished bg commands older than this are pruned (matches the 1h window the
+/// agent itself uses for background command lifetime expectations).
+const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
+
 impl ShellPool {
+    /// Prune finished bg tasks older than the grace window (v5.3.7 leak fix).
+    pub fn sweep_bg_tasks(&self) {
+        let mut pool = self.bg_tasks.lock().unwrap();
+        pool.retain(|_, s| {
+            let g = s.lock().unwrap();
+            !g.done || g.created_at.elapsed() < BG_TASK_GRACE
+        });
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1121,6 +1138,7 @@ impl ShellPool {
             output: String::new(),
             stdin,
             pid: Some(pid),
+            created_at: Instant::now(),
         }));
         self.bg_tasks.lock().unwrap().insert(bg_id.clone(), state.clone());
 

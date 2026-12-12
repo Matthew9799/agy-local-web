@@ -14,9 +14,10 @@ use tracing_subscriber::EnvFilter;
 
 use agy_local_web::agent::AgentManager;
 use agy_local_web::auth::ensure_initial_credentials;
+use agy_local_web::backups;
 use agy_local_web::config::{get_default_workspace, load_config_cached};
 use agy_local_web::db::Database;
-use agy_local_web::server::{build_router, execute_schedule_trigger, run_startup_maintenance};
+use agy_local_web::server::{build_router, execute_schedule_trigger};
 use agy_local_web::strata::{get_full_status_cached, unload_model};
 use agy_local_web::workflows::resume_workflows;
 use agy_local_web::AppState;
@@ -96,19 +97,49 @@ async fn async_main() {
         let db_c = db.clone();
         tokio::spawn(async move {
             let _ = resume_workflows(mgr_c.clone(), db_c.clone()).await;
-            run_startup_maintenance(db_c, mgr_c).await;
+            // v5.3.7: run_startup_maintenance was an empty dead stub (it only
+            // existed to be called); removed its invocation with the function.
         });
     }
 
-    // Background 1: Periodic SQLite WAL checkpoint & expired session prune (every 5m)
+    // Background 1: Periodic SQLite WAL checkpoint, expired session prune, and
+    // memory sweeps (every 5m). v5.3.7: sweeps bound the in-memory caches that
+    // previously grew without limit under the container's mem_limit — finished
+    // bg commands (bg_tasks), finished LiveTurns, stale session-cache entries,
+    // and the file-backup sets.
     {
         let db_c = db.clone();
+        let mgr_c = manager.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(300));
             iv.tick().await;
             loop {
                 iv.tick().await;
                 db_c.prune_expired_sessions();
+                db_c.prune_session_cache();
+                mgr_c.shell_pool.sweep_bg_tasks();
+                mgr_c.sweep_finished_turns();
+                let _ = backups::sweep_backups(&db_c);
+                // Uploads accumulated forever under AGY_WEB_UPLOAD_DIR; prune
+                // files not touched in 7 days (v5.3.7 leak fix).
+                {
+                    const UPLOAD_MAX_AGE_SECS: f64 = 7.0 * 86400.0;
+                    if let Ok(rd) = std::fs::read_dir(agy_local_web::config::get_upload_dir()) {
+                        let cutoff = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() - UPLOAD_MAX_AGE_SECS)
+                            .unwrap_or(0.0);
+                        for e in rd.flatten() {
+                            if let Ok(md) = e.metadata() {
+                                if let Ok(mt) = md.modified() {
+                                    if mt.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) < cutoff {
+                                        let _ = std::fs::remove_file(e.path());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 db_c.checkpoint_wal();
             }
         });
@@ -195,6 +226,13 @@ async fn async_main() {
                         .as_f64()
                         .or_else(|| sched["last_run"].as_f64())
                         .unwrap_or(0.0);
+                    // v5.3.7: skip schedules whose trigger is currently in flight
+                    // (execute_schedule_trigger claims an in-flight marker), on top
+                    // of the pre-execution last_run_at write — belt and suspenders
+                    // against duplicate cron execution.
+                    if agy_local_web::server::schedule_inflight(sched["id"].as_str().unwrap_or("")) {
+                        continue;
+                    }
                     let window_start = chrono::DateTime::from_timestamp(
                         ((now_secs - 60.0).max(last_run + 1.0)) as i64,
                         0,

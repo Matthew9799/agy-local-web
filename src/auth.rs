@@ -420,23 +420,51 @@ pub fn render_qr_svg(data: &str) -> String {
 }
 
 // ---------- WebAuthn / Passkeys ----------
+/// v5.3.7 security hardening: rp_id and the expected origin are now derived
+/// from the *server-side* `Host` header only. They previously preferred the
+/// client-controlled `X-Forwarded-Host`/`X-Forwarded-Proto`, letting a request
+/// that carries spoofed forwarding headers steer challenge binding (the origin
+/// check passed if EITHER the full origin matched OR only the host matched).
+/// Exact origin equality (scheme + host + port) is enforced by callers via
+/// the same derivation. Set AGY_WEB_ORIGIN (e.g. "https://agy.example.com")
+/// when behind a reverse proxy to pin the canonical origin instead.
 pub fn get_rp_info(headers: &HeaderMap) -> (String, String) {
+    if let Ok(pinned) = std::env::var("AGY_WEB_ORIGIN") {
+        let t = pinned.trim().trim_end_matches('/');
+        if !t.is_empty() {
+            let rp_id = t
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split(':')
+                .next()
+                .unwrap_or("localhost")
+                .to_lowercase();
+            return (rp_id, t.to_string());
+        }
+    }
     let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(axum::http::header::HOST))
+        .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost")
         .trim()
         .to_string();
     let rp_id = host.split(':').next().unwrap_or("localhost").trim().to_lowercase();
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("https")
-        .trim()
-        .to_lowercase();
+    let proto = if is_loopback_request(headers) { "http" } else { "https" };
     let origin = format!("{}://{}", proto, host);
     (rp_id, origin)
+}
+
+fn is_loopback_request(headers: &HeaderMap) -> bool {
+    matches!(
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost")
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or("localhost"),
+        "localhost" | "127.0.0.1" | "::1"
+    )
 }
 
 fn store_challenge(key: &str, chal: Vec<u8>) {
@@ -517,7 +545,7 @@ fn check_client_data(
     client_data_bytes: &[u8],
     expected_type: &str,
     expected_chal: &[u8],
-    rp_id: &str,
+    #[allow(unused)] _rp_id: &str,
     expected_origin: &str,
 ) -> Result<()> {
     let cd: Value = serde_json::from_slice(client_data_bytes)?;
@@ -530,14 +558,10 @@ fn check_client_data(
         anyhow::bail!("Challenge mismatch");
     }
     let origin = cd["origin"].as_str().unwrap_or("");
-    let origin_host = origin
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    if origin != expected_origin && origin_host != rp_id {
+    // v5.3.7 security hardening: exact origin equality (scheme + host + port).
+    // The old check passed if only the HOST matched, ignoring scheme/port and
+    // trusting client-controlled forwarded headers for the expected origin.
+    if origin != expected_origin {
         anyhow::bail!("Origin mismatch ({} vs {})", origin, expected_origin);
     }
     Ok(())
