@@ -11,6 +11,42 @@ use agy_local_web::tools::*;
 use serde_json::json;
 
 #[test]
+fn test_build_bookkeeping_messages_reuses_turn_prefix_v5_3_9() {
+    // v5.3.9: the push-summary helper must replay the MAIN TURN'S OWN final
+    // message array verbatim (byte-identical KV prefix) plus the final reply
+    // and the bookkeeping ask — never a foreign DB-rebuilt transcript.
+    let turn_messages = vec![
+        json!({"role": "system", "content": "SYS PROMPT"}),
+        json!({"role": "user", "content": "<initial_user_request>do the thing</initial_user_request>"}),
+        json!({"role": "user", "content": "current prompt"}),
+    ];
+    let msgs = build_bookkeeping_messages(&turn_messages, "All done and verified.");
+    assert_eq!(msgs.len(), 5, "turn prefix + final reply + ask");
+    assert_eq!(msgs[0], turn_messages[0], "system prompt identical to turn's");
+    assert_eq!(msgs[1], turn_messages[1], "pinned root identical to turn's");
+    assert_eq!(msgs[2], turn_messages[2], "prompt identical to turn's");
+    assert_eq!(msgs[3]["role"], json!("assistant"));
+    assert_eq!(msgs[3]["content"], json!("All done and verified."));
+    assert!(msgs[4]["content"].as_str().unwrap().starts_with("[BOOKKEEPING]"));
+    // The turn's prefix is untouched (verbatim replay).
+    assert_eq!(turn_messages.len(), 3);
+
+    // Empty transcript -> empty helper transcript (caller falls back).
+    assert!(build_bookkeeping_messages(&[], "x").is_empty());
+
+    // When the final reply is already the last assistant message, it is NOT
+    // duplicated.
+    let with_reply = vec![
+        json!({"role": "system", "content": "SYS"}),
+        json!({"role": "assistant", "content": "the reply"}),
+    ];
+    let msgs2 = build_bookkeeping_messages(&with_reply, "the reply");
+    assert_eq!(msgs2.len(), 3);
+    assert_eq!(msgs2[1]["content"], json!("the reply"));
+    assert!(msgs2[2]["content"].as_str().unwrap().starts_with("[BOOKKEEPING]"));
+}
+
+#[test]
 fn test_leaked_markup_helpers_v5_0_8() {
     // floor_char_boundary clamps non-boundary indices instead of panicking
     assert_eq!(floor_char_boundary("héllo", 2), 1); // 'é' spans bytes 1..3

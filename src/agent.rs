@@ -1813,7 +1813,10 @@ impl AgentManager {
             if !meta_ctx.meta_from_llm {
                 self.schedule_conversation_summary(cid);
             }
-            self.send_turn_push(cid, &final_content, &upstream).await;
+            // v5.3.9: hand the turn's OWN final message array to the push
+            // helper so its bookkeeping request replays the exact KV prefix
+            // this turn just computed (no foreign-prefix eviction).
+            self.send_turn_push(cid, &final_content, &upstream, &messages).await;
         }
     }
 
@@ -2810,15 +2813,20 @@ impl AgentManager {
         }
     }
 
-    async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value) {
-        // v5.1.6: the push summary is now generated IN THE CHAT CONTEXT — a real
-        // chat/completions request whose transcript is the conversation's own
-        // replayed history (build_resume_history) plus the bookkeeping ask, and
-        // whose response is persisted as a HIDDEN message (add_message_with_flags)
-        // that the UI never renders but every later request replays, keeping the
-        // engine's KV prefix warm. This supersedes the v5.1.3/v5.1.5 standalone
-        // one_shot_completion (a context-less single-user-message request that
-        // hit Strata as a "brand new chat" and evicted the conversation's KV).
+    async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value, turn_messages: &[Value]) {
+        // v5.1.6: the push summary is generated IN THE CHAT CONTEXT — a real
+        // chat/completions request whose response is persisted as a HIDDEN
+        // message (add_message_with_flags) that the UI never renders but every
+        // later request replays.
+        // v5.3.9: the request transcript is now the MAIN TURN'S OWN final
+        // message array (captured from execute_single_turn) plus the trailing
+        // bookkeeping ask — byte-identical prefix. Previously the helper
+        // REBUILT the transcript from the DB with a different system prompt
+        // (no COMPACTION_PROTOCOL), no pinned root, and a differently-capped
+        // history wrapper, so its prefix shared almost nothing with the turn
+        // that just ran: the engine treated it as a brand-new chat, evicted
+        // the conversation's KV, and the next message forced a complete
+        // prefill re-evaluation (the reported context-reuse bug).
         use crate::push::list_subscriptions;
         let subs = list_subscriptions(&self.db);
         let conv_title = self
@@ -2846,29 +2854,21 @@ impl AgentManager {
             return;
         }
 
-        // v5.1.6: in-context transcript replay — the request mirrors the main
-        // turn's construction as closely as possible: the SAME system prompt,
-        // the conversation history block, and the bookkeeping ask. Matching the
-        // main turn's prefix byte-for-byte is what lets the engine reuse the
-        // conversation's cached KV prefix instead of treating the helper as a
-        // brand-new chat (the original eviction symptom).
-        let conv = self.db.get_conversation(cid).unwrap_or(json!({}));
-        let workspace = conv["workspace"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(get_default_workspace);
-        let system_prompt = self.build_system_prompt(cid, &conv, &workspace, false, "");
-        let history_ctx = build_resume_history(&self.db, cid, &HashSet::new(), usize::MAX, false);
-        let mut ctx_messages: Vec<Value> = vec![json!({"role": "system", "content": system_prompt})];
-        if !history_ctx.0.is_empty() {
-            ctx_messages.push(json!({"role": "user", "content": history_ctx.0}));
-            ctx_messages.push(json!({
-                "role": "assistant",
-                "content": "Understood. I have reviewed the prior conversation context and will continue from here."
-            }));
+        let ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
+        if ctx_messages.is_empty() {
+            tracing::warn!("send_turn_push: empty turn transcript; using fallback snippet");
+            let _ = send_push(
+                &self.db,
+                &self.http,
+                &format!("{conv_title} — done"),
+                &fallback,
+                &format!("/?cid={cid}"),
+                &format!("turn-{cid}"),
+                "",
+            )
+            .await;
+            return;
         }
-        ctx_messages.push(json!({"role": "user", "content": PUSH_SUMMARY_BOOKKEEPING_ASK}));
 
         let summary = match self
             .context_bookkeeping_completion(cid, &ctx_messages, upstream, 128)
@@ -4600,6 +4600,37 @@ pub fn build_resume_history_capped(
     );
     let est_toks = ((full.len() as f64) / chars_per_tok) as usize;
     (full, count, est_toks)
+}
+
+/// v5.3.9: build the push-summary bookkeeping transcript. The main turn's own
+/// final message array IS the prefix — replaying it verbatim (plus the final
+/// assistant reply, which the loop never pushes on natural completion, plus
+/// the bookkeeping ask) lets the engine reuse the KV the turn just computed
+/// instead of re-evaluating the whole context from scratch. Pure function
+/// (unit-testable): returns an empty vec when there is no transcript.
+pub fn build_bookkeeping_messages(turn_messages: &[Value], final_reply: &str) -> Vec<Value> {
+    if turn_messages.is_empty() {
+        return Vec::new();
+    }
+    let mut out = turn_messages.to_vec();
+    let trimmed = final_reply.trim();
+    // Append the final assistant reply when it is not already the transcript's
+    // last assistant message (natural-completion steps are never pushed into
+    // `messages`, so this is the normal case).
+    if !trimmed.is_empty() {
+        let last_is_same_reply = out
+            .iter()
+            .rev()
+            .find(|m| m["role"].as_str() == Some("assistant"))
+            .and_then(|m| m["content"].as_str())
+            .map(|c| c.trim() == trimmed)
+            .unwrap_or(false);
+        if !last_is_same_reply {
+            out.push(json!({"role": "assistant", "content": final_reply}));
+        }
+    }
+    out.push(json!({"role": "user", "content": PUSH_SUMMARY_BOOKKEEPING_ASK}));
+    out
 }
 
 pub fn strip_thinking_blocks(raw: &str) -> String {
