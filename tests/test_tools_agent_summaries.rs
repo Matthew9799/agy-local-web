@@ -582,6 +582,52 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
     assert_eq!(short.finish(), "[");
 }
 
+#[test]
+fn test_strip_chat_meta_tags_v5_3_8() {
+    // Leading tag + trailing newlines removed; prose kept verbatim
+    assert_eq!(
+        strip_chat_meta_tags("[[CHAT_TITLE: Workspace Directory Summary]]\n\n## Workspace Overview"),
+        "## Workspace Overview"
+    );
+    // Case-insensitive, leading whitespace tolerated
+    assert_eq!(strip_chat_meta_tags("  [[chat_title: some title]]\nHello"), "Hello");
+    // Legacy CHAT_META also stripped
+    assert_eq!(
+        strip_chat_meta_tags("[[CHAT_META: title=\"web server access\" | summary=\"x\"]]\nOK"),
+        "OK"
+    );
+    // Duplicate headers: a second one mid-message is removed too, gap preserved
+    assert_eq!(
+        strip_chat_meta_tags("[[CHAT_TITLE: a b]]\nBody [[CHAT_TITLE: c d]] more"),
+        "Body  more"
+    );
+    // Unterminated tag is never eaten — prose survives verbatim
+    let unterminated = "[[CHAT_TITLE: partial never closes prose stays";
+    assert_eq!(strip_chat_meta_tags(unterminated), unterminated);
+    // Untouched passthrough (no tag marker at all)
+    assert_eq!(strip_chat_meta_tags("Plain answer [[not a meta"), "Plain answer [[not a meta");
+    // clean_push_text no longer leaks a raw header into notifications
+    assert_eq!(
+        clean_push_text("[[CHAT_TITLE: Workspace Directory Summary]]\nVerified workspace layout.", 140),
+        "Verified workspace layout."
+    );
+    // parse_title_and_summary tolerates a stray header line before TITLE:
+    assert_eq!(
+        parse_title_and_summary("[[CHAT_TITLE: x y]]\nTITLE: Run Docker FFmpeg Version"),
+        ("Run Docker FFmpeg Version".to_string(), String::new())
+    );
+}
+
+#[test]
+fn test_stream_meta_parser_disabled_passthrough_unchanged() {
+    // When disabled (subagent / meta_from_llm) the parser passes text through
+    // raw — the finalization scrub is what protects those paths.
+    let mut off = StreamMetaParser::new(false);
+    let (m, v) = off.push("[[CHAT_TITLE: hidden title]]\nvisible");
+    assert!(m.is_none());
+    assert_eq!(v, "[[CHAT_TITLE: hidden title]]\nvisible");
+}
+
 #[tokio::test]
 async fn test_streamed_chat_meta_updates_title_and_summary_live() {
     let _guard = common::ENV_LOCK.lock().await;

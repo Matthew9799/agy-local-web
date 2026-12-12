@@ -1709,6 +1709,22 @@ impl AgentManager {
             if !loop_error.is_empty() && g.content.is_empty() {
                 g.content = format!("Error: {loop_error}");
             }
+            // v5.3.8: last-resort scrub — if a leaked [[CHAT_TITLE:/[[CHAT_META:
+            // tag somehow survived streaming (double-emitted header, parser
+            // disabled after the first step, non-streamed step), strip it here so
+            // it never reaches the persisted bubble, sidebar, or push summary.
+            if !g.content.is_empty() {
+                let low = g.content.to_ascii_lowercase();
+                if low.contains("[[chat_title") || low.contains("[[chat_meta") {
+                    let cleaned = strip_chat_meta_tags(&g.content);
+                    if cleaned != g.content {
+                        tracing::info!("stripped leaked CHAT_TITLE/CHAT_META tag from final content");
+                        g.content = cleaned;
+                        let synced = g.content.clone();
+                        g.emit("content_sync", json!({"content": synced}));
+                    }
+                }
+            }
             let fc_seg = if !g.file_changes.is_empty() {
                 Some(json!({
                     "type": "file_changes",
@@ -1886,7 +1902,12 @@ impl AgentManager {
         let mut saw_done = false;
         let mut received_any = false;
         let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
-        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled && !meta_ctx.meta_from_llm);
+        // v5.3.8: ALWAYS run the prefix filter when meta is enabled — the parser
+        // both extracts the title AND hides the tag. Disabling it after the first
+        // parse (old `!meta_from_llm` gate) let a second [[CHAT_TITLE:...]] header
+        // in a later step stream through raw into the bubble. Title application
+        // is gated separately below.
+        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled);
         // v5.2.1: per-step anti-loop reporting flag (one banner per streaming step).
         let mut loop_reported = false;
 
@@ -1972,7 +1993,10 @@ impl AgentManager {
                     if !c.is_empty() {
                         let (parsed_meta, visible) = meta_parser.push(c);
                         if let Some((m_title, _)) = parsed_meta {
-                            if !m_title.is_empty() && meta_ctx.allow_ai_title {
+                            if !m_title.is_empty()
+                                && meta_ctx.allow_ai_title
+                                && !meta_ctx.meta_from_llm
+                            {
                                 self.apply_live_chat_meta(cid, turn, &m_title, "");
                                 meta_ctx.meta_from_llm = true;
                             }
@@ -2161,7 +2185,7 @@ impl AgentManager {
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
         let mut finish_reason = String::new();
-        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled && !meta_ctx.meta_from_llm);
+        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled); // v5.3.8: see stream_openai_step
 
         loop {
             let chunk = tokio::select! {
@@ -2211,7 +2235,10 @@ impl AgentManager {
                             if !t.is_empty() {
                                 let (parsed_meta, visible) = meta_parser.push(t);
                                 if let Some((m_title, _)) = parsed_meta {
-                                    if !m_title.is_empty() && meta_ctx.allow_ai_title {
+                                    if !m_title.is_empty()
+                                        && meta_ctx.allow_ai_title
+                                        && !meta_ctx.meta_from_llm
+                                    {
                                         self.apply_live_chat_meta(cid, turn, &m_title, "");
                                         meta_ctx.meta_from_llm = true;
                                     }
@@ -2735,7 +2762,7 @@ impl AgentManager {
         let raw = self.one_shot_completion(&upstream, &prompt, 48).await;
         let (mut new_title, _) = raw
             .as_deref()
-            .map(parse_title_and_summary)
+            .map(|r| parse_title_and_summary(&strip_chat_meta_tags(r)))
             .unwrap_or_default();
 
         if !is_generic && !force {
@@ -3914,6 +3941,65 @@ impl StreamMetaParser {
     }
 }
 
+/// v5.3.8: defense-in-depth removal of leaked `[[CHAT_TITLE: ...]]` /
+/// `[[CHAT_META: ...]]` tags from COMPLETE assistant text (one-shot summaries,
+/// compaction digests, final persisted content). The streaming
+/// [`StreamMetaParser`] already strips the tag as it arrives; this catches the
+/// rare paths where a raw tag ends up in final text (e.g. a model that emits
+/// the header twice, or non-streamed completions), so it can never leak into
+/// chat bubbles or push notifications.
+///
+/// Rules:
+/// - A tag at the very start (after whitespace) with a `]]` terminator is
+///   removed along with the following newlines.
+/// - Any further complete tag anywhere in the text is removed too.
+/// - Unterminated / malformed tags are left untouched (never eat real prose).
+pub fn strip_chat_meta_tags(raw: &str) -> String {
+    let low_all = raw.to_ascii_lowercase();
+    if !low_all.contains("[[chat_title") && !low_all.contains("[[chat_meta") {
+        return raw.to_string();
+    }
+    let b = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        // Find the next complete tag at or after position i.
+        let low = raw[i..].to_ascii_lowercase();
+        let (plen, tag_end_rel) = if let Some(p) = low.find("[[chat_title") {
+            let p2 = low.find("[[chat_meta");
+            if let Some(m) = p2 {
+                if m < p { (11usize, m) } else { (12usize, p) }
+            } else { (12usize, p) }
+        } else if let Some(m) = low.find("[[chat_meta") {
+            (11usize, m)
+        } else {
+            out.push_str(&raw[i..]);
+            return out;
+        };
+        let Some(rel_close) = low[tag_end_rel + plen..].find("]]") else {
+            // Unterminated tag: keep the remainder verbatim rather than eat prose.
+            out.push_str(&raw[i..]);
+            return out;
+        };
+        let tag_start = i + tag_end_rel;
+        let tag_close_end = i + tag_end_rel + plen + rel_close + 2;
+        // Leading tag (only whitespace before it): drop the whitespace before
+        // AND after the tag so the message starts cleanly with its content.
+        let only_ws_before = raw[i..tag_start].bytes().all(|c| matches!(c, b'\r' | b'\n' | b' ' | b'\t'));
+        if only_ws_before {
+            let mut k = tag_close_end;
+            while k < b.len() && matches!(b[k], b'\r' | b'\n' | b' ' | b'\t') {
+                k += 1;
+            }
+            i = k;
+        } else {
+            out.push_str(&raw[i..tag_start]);
+            i = tag_close_end;
+        }
+    }
+    out
+}
+
 pub fn format_clean_chat_title(raw: &str) -> String {
     let mut s = clean_push_text(raw, 80);
     let low = s.to_ascii_lowercase();
@@ -4546,7 +4632,7 @@ pub fn strip_thinking_blocks(raw: &str) -> String {
 }
 
 pub fn clean_push_text(raw: &str, max_len: usize) -> String {
-    let stripped = strip_thinking_blocks(raw);
+    let stripped = strip_thinking_blocks(&strip_chat_meta_tags(raw));
     let joined = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = joined.trim_matches(|c| c == '"' || c == '\'' || c == '`');
     if trimmed.chars().count() <= max_len {
@@ -4600,6 +4686,7 @@ pub fn conversation_summary_transcript(
 }
 
 pub fn parse_title_and_summary(raw: &str) -> (String, String) {
+    let raw = strip_chat_meta_tags(raw);
     let mut title = String::new();
     let mut summary = String::new();
     for line in raw.lines() {
