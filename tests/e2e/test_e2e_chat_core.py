@@ -209,9 +209,32 @@ def test_tool_approval_allow_and_deny(page, client):
         MockAgent.reset()
 
 
-def test_ask_user_prompts_in_turn_and_completes_after_answer(page, api_base, logged_in_context):
+def test_ask_user_prompts_in_turn_and_completes_after_answer(page, client):
     """ask_user tool call displays an interactive question card and resumes the turn on submit."""
     from tests.e2e.mock_model import MockAgent, ToolCall
+
+    conv = client.post(
+        "/api/conversations",
+        json={"title": "AskUserE2E", "allow_all_tools": True, "review_file_edits": False},
+    ).json()["conversation"]
+    cid = conv["id"]
+    # Sidebar list is stale for API-created conversations — force a refresh,
+    # select it, and confirm it's the active conversation before scripting.
+    page.fill("#conv-search", "AskUserE2E")
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('#conv-list .conv-item')]
+             .some(x => x.textContent.includes('AskUserE2E'))""",
+        timeout=8000,
+    )
+    page.evaluate(
+        """() => { const el = [...document.querySelectorAll('#conv-list .conv-item')]
+             .find(x => x.textContent.includes('AskUserE2E')); if (el) el.click(); }"""
+    )
+    page.wait_for_function(
+        """() => (document.getElementById('topbar-conv-title')?.textContent || '').includes('AskUserE2E')""",
+        timeout=8000,
+    )
+    page.fill("#conv-search", "")
 
     def ask_script(_prompt, call_idx):
         return [
@@ -237,8 +260,6 @@ def test_ask_user_prompts_in_turn_and_completes_after_answer(page, api_base, log
 
     MockAgent.instances[-1].set_script(ask_script)
     try:
-        page.click("#btn-new-chat")
-        page.wait_for_timeout(200)
         page.fill("#prompt-input", "deploy my service")
         page.click("#btn-send")
 
@@ -258,6 +279,16 @@ def test_ask_user_prompts_in_turn_and_completes_after_answer(page, api_base, log
             "() => !document.querySelector('#approval-dock .question-card')",
             timeout=10000,
         )
+        # Turn continues to a terminal state after the answer lands.
+        import time as _time
+
+        deadline = _time.time() + 20
+        while _time.time() < deadline:
+            if not client.get(f"/api/conversations/{cid}").json().get("running"):
+                break
+            _time.sleep(0.3)
+        else:
+            raise AssertionError("turn never reached a terminal state after question submit")
         _wait_messages_contain(page, "done after tool", 15000)
     finally:
         MockAgent.reset()
