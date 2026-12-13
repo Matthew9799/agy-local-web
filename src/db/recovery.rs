@@ -82,7 +82,7 @@ impl Database {
             }
             c_sub = conn
                 .execute(
-                    "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status = 'running'",
+                    "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status IN ('running', 'queued')",
                     params![now],
                 )
                 .unwrap_or(0);

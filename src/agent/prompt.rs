@@ -49,7 +49,10 @@ impl AgentManager {
         )];
 
         if !subagent_role.is_empty() {
-            sections.push(format!("Your assigned subagent role: {subagent_role}"));
+            sections.push(format!(
+                "Your assigned subagent role: {subagent_role}\n\
+                 You are running as a focused worker delegated by a parent orchestrator. Stay strictly within your assigned scope, verify your findings with tools, and return a concise, concrete, structured report (exact file paths, line numbers, command outputs, and clear recommendations) so the parent agent can synthesize it directly."
+            ));
         }
         if read_only {
             sections.push("READ-ONLY MODE: You must not modify files or execute destructive shell commands.".to_string());
@@ -128,6 +131,19 @@ impl AgentManager {
         );
 
         if subagent_role.is_empty() {
+            if self.subagents_enabled() && self.native_subagents_enabled() {
+                let max_p = self.subagents_max_parallel();
+                sections.push(format!(
+                    "<subagent_orchestration>\n\
+                     Autonomous subagent delegation is enabled (`invoke_subagent`, up to {max_p} parallel workers).\n\
+                     - Delegate self-contained research, codebase exploration, log auditing, or independent module reviews to focused subagents.\n\
+                     - Parallel fan-out: emit multiple `invoke_subagent` calls in the SAME tool-calling turn to run independent workers concurrently (prefer `ReadOnly: true` for parallel researchers/reviewers so they never conflict on file edits).\n\
+                     - Write self-contained prompts: each subagent starts with a fresh context and does NOT see this parent chat, so include exact paths, goals, constraints, and what format to return.\n\
+                     - Give each worker a distinct 2-5 word Title-Case `Role` (e.g., `Backend Security Auditor`, `Frontend State Researcher`, `Build Log Debugger`).\n\
+                     - Synthesize subagent reports into verified action or a unified final answer; do not blindly echo raw worker dumps.\n\
+                     </subagent_orchestration>"
+                ));
+            }
             sections.push(
                 "<file_sharing>\n\
                  You can share downloadable, previewable files directly with the user inside the chat window using the native `share_file` tool.\n\

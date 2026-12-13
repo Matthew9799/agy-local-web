@@ -12,7 +12,7 @@ mod transcript;
 mod workflows_bridge;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,9 +60,11 @@ pub struct AgentManager {
     pub(super) approvals: Mutex<HashMap<String, PendingApproval>>,
     pub(super) pending_questions: Mutex<HashMap<String, PendingQuestion>>,
     pub(super) subagent_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
-    pub(super) subagent_cancels: Mutex<HashMap<String, Arc<Notify>>>,
+    pub(super) subagent_cancels: Mutex<HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>>,
     pub(super) single_slot_subagent_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) held_subagent_locks: Mutex<HashSet<String>>,
+    pub(super) subagent_running_count: AtomicUsize,
+    pub(super) subagent_slot_notify: Arc<Notify>,
     pub(super) workflows_running: Mutex<HashSet<String>>,
     pub(super) workflows_cancelled: Mutex<HashSet<String>>,
     pub(super) term_lru: Mutex<HashMap<String, String>>,
@@ -105,6 +107,8 @@ impl AgentManager {
             subagent_cancels: Mutex::new(HashMap::new()),
             single_slot_subagent_lock: Arc::new(tokio::sync::Mutex::new(())),
             held_subagent_locks: Mutex::new(HashSet::new()),
+            subagent_running_count: AtomicUsize::new(0),
+            subagent_slot_notify: Arc::new(Notify::new()),
             workflows_running: Mutex::new(HashSet::new()),
             workflows_cancelled: Mutex::new(HashSet::new()),
             term_lru: Mutex::new(HashMap::new()),

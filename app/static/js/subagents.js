@@ -23,16 +23,22 @@
   let _orchMaxParallel = 2;
   let _orchActiveCount = 0;
   let _inspectedRunId = null;
+  let _inspectedRun = null;
   let _inspAbort = null;
   let _orchCollapsed = (() => { try { return localStorage.getItem("agy_orch_collapsed") === "1"; } catch { return false; } })();
 
   const ORCH_STATUS_ICON = {
+    queued: iconSvg("clock", "agy-ic-sm agy-ic-muted"),
     running: iconSvg("clock", "agy-ic-sm agy-ic-amber"),
     done: iconSvg("check-circle", "agy-ic-sm agy-ic-green"),
     error: iconSvg("x-circle", "agy-ic-sm agy-ic-red"),
     cancelled: iconSvg("slash", "agy-ic-sm agy-ic-muted"),
     superseded: iconSvg("undo", "agy-ic-sm agy-ic-muted"),
   };
+
+  function isRunActive(r) {
+    return r && (r.status === "running" || r.status === "queued");
+  }
 
   async function loadSubagentSettings() {
     try {
@@ -71,8 +77,14 @@
         const ts = new Date((r.created_at || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
         const roleTag = r.role ? `<span class="agent-role-pill ${roleClass(r.role)}">${escapeHtml(r.role)}</span>` : "";
         const preview = stripMarkdownPreview(r.result || r.error || r.prompt || "", 120);
-        const cancelBtn = st === "running"
+        const metaParts = [ts];
+        const elap = formatElapsed(r.created_at, r.finished_at);
+        if (elap) metaParts.push(elap);
+        if (r.tokens) metaParts.push(formatCompactToks(r.tokens));
+        const cancelBtn = (st === "running" || st === "queued")
           ? `<button class="btn btn-ghost btn-xs" data-subagent-cancel="${escapeHtml(r.id)}">Stop</button>` : "";
+        const retryBtn = (st === "error" || st === "cancelled")
+          ? `<button class="btn btn-ghost btn-xs" data-subagent-retry="${escapeHtml(r.id)}">Retry</button>` : "";
         const inspBtn = `<button class="btn btn-ghost btn-xs" data-subagent-inspect="${escapeHtml(r.id)}">Inspect</button>`;
         return `<div class="session-row">
           <div style="min-width:0; flex:1;">
@@ -81,16 +93,27 @@
               ${roleTag}
               <strong class="truncate">${escapeHtml(r.title || "Subagent")}</strong>
             </div>
-            <div class="muted tiny" style="margin-top:3px;">${escapeHtml(preview)} · ${escapeHtml(ts)}</div>
+            <div class="muted tiny" style="margin-top:3px;">${escapeHtml(preview)} · ${escapeHtml(metaParts.join(" · "))}</div>
           </div>
           <div class="inline-row" style="gap:6px;">
-            <span class="agent-status-pill ${escapeHtml(st)}">${escapeHtml(st)}</span>${inspBtn}${cancelBtn}
+            <span class="agent-status-pill ${escapeHtml(st)}">${escapeHtml(st)}</span>${inspBtn}${retryBtn}${cancelBtn}
           </div>
         </div>`;
       }).join("");
       listEl.querySelectorAll("[data-subagent-cancel]").forEach((b) => b.addEventListener("click", async () => {
         try { await api(`/api/subagents/${b.dataset.subagentCancel}/cancel`, { method: "POST" }); showToast("Subagent stopped"); await loadSubagentRuns(); }
         catch (e) { showToast(`Cancel failed: ${e.message}`); }
+      }));
+      listEl.querySelectorAll("[data-subagent-retry]").forEach((b) => b.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/subagents/${b.dataset.subagentRetry}/retry`, { method: "POST" });
+          showToast("Retrying subagent…");
+          await loadSubagentRuns();
+          if (res?.run?.id) {
+            $("security-modal")?.classList.add("hidden");
+            inspectSubagentRun(res.run.id);
+          }
+        } catch (e) { showToast(`Retry failed: ${e.message}`); }
       }));
       listEl.querySelectorAll("[data-subagent-inspect]").forEach((b) => b.addEventListener("click", () => {
         $("security-modal").classList.add("hidden");
@@ -137,12 +160,37 @@
   }
 
   function orchVisibleRuns(runs) {
-    const active = runs.filter((r) => r.status === "running");
-    const settled = runs.filter((r) => r.status !== "running").slice(0, 10);
+    const active = runs.filter((r) => isRunActive(r));
+    const settled = runs.filter((r) => !isRunActive(r)).slice(0, 10);
     const seen = new Set();
     const out = [];
     for (const r of [...active, ...settled]) { if (!seen.has(r.id)) { seen.add(r.id); out.push(r); } }
     return out.slice(0, 24);
+  }
+
+  function renderInspectorRunsBar() {
+    const bar = $("sub-insp-runs-bar");
+    if (!bar) return;
+    const runs = orchVisibleRuns(_orchRunsCache);
+    if (!runs.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML = runs.map((r) => {
+      const st = r.status || "done";
+      const activeCls = r.id === _inspectedRunId ? " active" : "";
+      const dotTxt = st === "done" ? "✓" : st === "error" ? "!" : "";
+      const label = r.title || r.role || "Subagent";
+      return `<button type="button" class="sub-insp-run-tab${activeCls}" data-insp-switch="${escapeHtml(r.id)}" title="${escapeHtml(label)} (${escapeHtml(st)})">
+        <span class="agent-state-dot ${escapeHtml(st)}">${dotTxt}</span>
+        <span class="truncate">${escapeHtml(label)}</span>
+      </button>`;
+    }).join("");
+    bar.querySelectorAll("[data-insp-switch]").forEach((btn) => {
+      btn.addEventListener("click", () => inspectSubagentRun(btn.dataset.inspSwitch));
+    });
   }
 
   function upsertOrchRun(run) {
@@ -151,21 +199,32 @@
     if (idx >= 0) _orchRunsCache[idx] = run;
     else _orchRunsCache.unshift(run);
     renderOrchBoard();
+    renderInspectorRunsBar();
+    const anyActive = _orchRunsCache.some((r) => isRunActive(r));
+    if (anyActive) { startOrchPoll(); startOrchTick(); } else { stopOrchPoll(); stopOrchTick(); }
+    if (_inspectedRunId && _inspectedRunId === run.id) {
+      _inspectedRun = run;
+      updateInspectorHeader(run);
+    }
   }
 
   async function refreshOrchBoard() {
     const cid = state.activeConvId;
-    if (!cid) { renderOrchBoard(); stopOrchPoll(); stopOrchTick(); return; }
+    if (!cid) { _orchRunsCache = []; renderOrchBoard(); renderInspectorRunsBar(); stopOrchPoll(); stopOrchTick(); return; }
     try {
       const { runs } = await api(`/api/subagents?parent=${encodeURIComponent(cid)}`);
       if (state.activeConvId !== cid) return;
       _orchRunsCache = runs || [];
       renderOrchBoard();
-      const anyRunning = _orchRunsCache.some((r) => r.status === "running");
+      renderInspectorRunsBar();
+      const anyRunning = _orchRunsCache.some((r) => isRunActive(r));
       if (anyRunning) { startOrchPoll(); startOrchTick(); } else { stopOrchPoll(); stopOrchTick(); }
       if (_inspectedRunId) {
         const cur = _orchRunsCache.find((r) => r.id === _inspectedRunId);
-        if (cur) updateInspectorHeader(cur);
+        if (cur) {
+          _inspectedRun = cur;
+          updateInspectorHeader(cur);
+        }
       }
     } catch {}
   }
@@ -174,7 +233,7 @@
     const chip = $("btn-live-agents");
     const lbl = $("live-agents-label");
     if (!chip || !lbl) return;
-    const running = _orchRunsCache.filter((r) => r.status === "running").length;
+    const running = _orchRunsCache.filter((r) => isRunActive(r)).length;
     chip.classList.toggle("hidden", running === 0);
     if (running > 0) {
       lbl.innerHTML = `${running}<span class="live-agents-word"> ${running === 1 ? "agent running" : "agents running"}</span>`;
@@ -240,7 +299,7 @@
     $("btn-sub-insp-open")?.classList.toggle("hidden", !run.child_conversation_id);
     $("btn-sub-insp-synth")?.classList.toggle("hidden", !(st === "done" && run.result));
     $("btn-sub-insp-retry")?.classList.toggle("hidden", !(st === "error" || st === "cancelled"));
-    $("btn-sub-insp-cancel")?.classList.toggle("hidden", st !== "running");
+    $("btn-sub-insp-cancel")?.classList.toggle("hidden", !(st === "running" || st === "queued"));
     $("sub-insp-steer-form")?.classList.toggle("hidden", st !== "running");
   }
 
@@ -257,15 +316,18 @@
     _inspectedRunId = rid;
     $("tools-drawer")?.classList.remove("hidden");
     selectDrawerTab("subagents");
+    renderInspectorRunsBar();
     const bodyEl = $("sub-insp-body");
     if (bodyEl) bodyEl.innerHTML = `<p class="muted small">Loading subagent…</p>`;
     try {
       const data = await api(`/api/subagents/${encodeURIComponent(rid)}`);
       const run = data.run;
+      _inspectedRun = run;
       updateInspectorHeader(run);
+      renderInspectorRunsBar();
       renderInspectorThread(data.messages || []);
       if (focusSteer && run.status === "running") $("sub-insp-steer-input")?.focus();
-      if (run.status === "running" && run.child_conversation_id) {
+      if ((run.status === "running" || run.status === "queued") && run.child_conversation_id) {
         await attachSubagentInspectorStream(run);
       } else {
         const content = run.result || run.error || run.prompt || "(no output yet)";
@@ -282,15 +344,19 @@
     const ac = new AbortController();
     _inspAbort = ac;
     let accText = "";
+    let accThought = "";
     const accTools = [];
     const renderLive = () => {
       if (_inspAbort !== ac) return;
       const toolHtml = accTools.length
-        ? `<div class="muted tiny" style="margin-bottom:8px;">Tools used: ${accTools.map((t) => `<code>${escapeHtml(t)}</code>`).join(" · ")}</div>`
+        ? `<div class="muted tiny" style="margin-bottom:8px;">Tools: ${accTools.map((t) => `<code>${escapeHtml(t.name)}${t.status === "done" ? " ✓" : t.status === "error" ? " !" : "…"}</code>`).join(" · ")}</div>`
+        : "";
+      const thoughtHtml = (!accText && accThought)
+        ? `<div class="sub-insp-thought-box">${escapeHtml(accThought.slice(-420))}</div>`
         : "";
       bodyEl.innerHTML = accText
         ? (toolHtml + renderMarkdown(accText, true))
-        : (toolHtml + `<div class="sub-insp-waiting"><span class="agent-state-dot running"></span><span>${escapeHtml(run.stage || "Subagent is analyzing and executing tools…")}</span></div>`);
+        : (toolHtml + thoughtHtml + `<div class="sub-insp-waiting"><span class="agent-state-dot running"></span><span>${escapeHtml(run.stage || "Subagent is analyzing and executing tools…")}</span></div>`);
       bodyEl.scrollTop = bodyEl.scrollHeight;
     };
     renderLive();
@@ -316,9 +382,28 @@
           if (!ds) continue;
           let p; try { p = JSON.parse(ds); } catch { continue; }
           if (ev === "text" && p.delta) { accText += p.delta; renderLive(); }
-          else if (ev === "tool_call" && p.name) { accTools.push(p.name); renderLive(); }
-          else if (ev === "done" || ev === "error" || ev === "cancelled") {
+          else if (ev === "thought" && p.delta) { accThought += p.delta; renderLive(); }
+          else if (ev === "tool_call" && p.name) {
+            accTools.push({ id: p.id || "", name: p.name, status: "running" });
+            renderLive();
+          } else if (ev === "tool_result" && p.name) {
+            const match = accTools.find((x) => (p.id && x.id === p.id) || (x.name === p.name && x.status === "running"));
+            if (match) match.status = p.status || (p.error ? "error" : "done");
+            renderLive();
+          } else if (ev === "done" || ev === "error" || ev === "cancelled") {
             refreshOrchBoard();
+            if (_inspectedRunId === run.id) {
+              try {
+                const latest = await api(`/api/subagents/${encodeURIComponent(run.id)}`);
+                if (latest?.run && _inspectedRunId === run.id) {
+                  _inspectedRun = latest.run;
+                  updateInspectorHeader(latest.run);
+                  renderInspectorThread(latest.messages || []);
+                  const finalContent = latest.run.result || latest.run.error || accText || "(no output)";
+                  bodyEl.innerHTML = renderMarkdown(finalContent, false);
+                }
+              } catch {}
+            }
             return;
           }
         }
@@ -436,6 +521,8 @@
     refreshSubagentsEnabled,
     getOrchRunsCache: () => _orchRunsCache,
     getInspectedRunId: () => _inspectedRunId,
+    getInspectedRun: () => _inspectedRun,
+    renderInspectorRunsBar,
     isOrchCollapsed: () => _orchCollapsed,
     setOrchCollapsed: (v) => {
       _orchCollapsed = Boolean(v);

@@ -560,7 +560,7 @@
     });
     $("btn-live-agents")?.addEventListener("click", () => {
       const runs = getOrchRunsCache();
-      const runningRun = runs.find((r) => r.status === "running") || runs[0];
+      const runningRun = runs.find((r) => r.status === "running" || r.status === "queued") || runs[0];
       if (runningRun) inspectSubagentRun(runningRun.id);
       else { $("tools-drawer")?.classList.remove("hidden"); selectDrawerTab("subagents"); }
     });
@@ -573,12 +573,13 @@
         const match = getOrchRunsCache().find((r) => r.id === tid);
         if (match) { inspectSubagentRun(match.id); return; }
         for (const m of state.messages) {
-          const t = (m.tools || []).find((x) => x.id === tid);
+          const t = (m.tools || []).find((x) => x.subagent_run_id === tid || x.id === tid);
           if (t) {
-            inspectSubagentRun(t.id);
+            inspectSubagentRun(t.subagent_run_id || t.id);
             return;
           }
         }
+        inspectSubagentRun(tid);
         return;
       }
       const copyBtn = ev.target.closest("[data-sub-copy]");
@@ -599,7 +600,8 @@
     $("btn-back-to-parent")?.addEventListener("click", openParentConversation);
     $("btn-sub-insp-open")?.addEventListener("click", () => {
       const rid = getInspectedRunId();
-      const r = getOrchRunsCache().find((x) => x.id === rid);
+      const cur = Agy.getInspectedRun?.();
+      const r = (cur && cur.id === rid ? cur : null) || getOrchRunsCache().find((x) => x.id === rid);
       if (r?.child_conversation_id) selectConversation(r.child_conversation_id, null, state.activeConvId);
     });
     $("btn-sub-insp-synth")?.addEventListener("click", async () => {

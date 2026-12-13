@@ -136,14 +136,14 @@ impl Database {
         let conn = self.conn();
         if let Some(p) = parent_cid.filter(|s| !s.is_empty()) {
             conn.query_row(
-                "SELECT COUNT(*) FROM subagent_runs WHERE status = 'running' AND parent_conversation_id = ?1",
+                "SELECT COUNT(*) FROM subagent_runs WHERE status IN ('queued', 'running') AND parent_conversation_id = ?1",
                 params![p],
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0) as usize
         } else {
             conn.query_row(
-                "SELECT COUNT(*) FROM subagent_runs WHERE status = 'running'",
+                "SELECT COUNT(*) FROM subagent_runs WHERE status IN ('queued', 'running')",
                 [],
                 |r| r.get::<_, i64>(0),
             )
@@ -227,9 +227,13 @@ impl Database {
             .iter()
             .filter(|r| matches!(r["status"].as_str(), Some("error" | "cancelled")))
             .count();
+        let queued = runs
+            .iter()
+            .filter(|r| r["status"].as_str() == Some("queued"))
+            .count();
         let running = runs
             .iter()
-            .filter(|r| r["status"].as_str() == Some("running"))
+            .filter(|r| matches!(r["status"].as_str(), Some("running" | "queued")))
             .count();
         let tokens: u64 = runs.iter().filter_map(|r| r["tokens"].as_u64()).sum();
         json!({
@@ -237,6 +241,7 @@ impl Database {
             "total": total,
             "done": done,
             "failed": failed,
+            "queued": queued,
             "running": running,
             "tokens": tokens,
             "finished": total > 0 && (done + failed) >= total,

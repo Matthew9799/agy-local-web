@@ -102,4 +102,18 @@ fn test_chat_visibility_present_for_subagents_too() {
         "subagent prompt must also carry the <chat_visibility> block"
     );
     assert!(prompt.contains("Backend Auditor"), "subagent role must still be injected");
+    assert!(
+        prompt.contains("structured report"),
+        "subagent prompt must instruct returning a concise structured report"
+    );
+
+    // When native subagents are enabled, main prompt must carry <subagent_orchestration> guidance.
+    mgr.db.set_setting("subagents_enabled", &serde_json::json!(true)).unwrap();
+    mgr.db.set_setting("native_subagents_enabled", &serde_json::json!(true)).unwrap();
+    let orch_prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+    assert!(
+        orch_prompt.contains("<subagent_orchestration>"),
+        "main prompt must carry <subagent_orchestration> when native subagents are enabled"
+    );
+    assert!(orch_prompt.contains("invoke_subagent"));
 }

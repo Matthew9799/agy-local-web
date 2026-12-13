@@ -700,12 +700,20 @@ impl AgentManager {
                 .or_else(|| args_val["role"].as_str())
                 .unwrap_or("Researcher")
                 .to_string();
-            let sub_model = args_val["Model"].as_str().unwrap_or("").to_string();
+            let sub_model = args_val["Model"]
+                .as_str()
+                .or_else(|| args_val["model"].as_str())
+                .unwrap_or("")
+                .to_string();
             let sub_ws = args_val["Workspace"]
                 .as_str()
+                .or_else(|| args_val["workspace"].as_str())
                 .unwrap_or(&ctx.workspace)
                 .to_string();
-            let sub_ro = args_val["ReadOnly"].as_bool().unwrap_or(false);
+            let sub_ro = args_val["ReadOnly"]
+                .as_bool()
+                .or_else(|| args_val["read_only"].as_bool())
+                .unwrap_or(false);
             return match self.launch_subagent(
                 ctx.cid,
                 &sub_prompt,
@@ -718,24 +726,7 @@ impl AgentManager {
             ) {
                 Ok(run) => {
                     let rid = run["id"].as_str().unwrap_or("").to_string();
-                    loop {
-                        if lock_unpoison(ctx.turn).cancelled {
-                            self.cancel_subagent(&rid);
-                            *track.tool_err = "Cancelled".to_string();
-                            break "Subagent cancelled.".to_string();
-                        }
-                        if let Some(cur) = self.db.subagent_run_get(&rid) {
-                            match cur["status"].as_str().unwrap_or("") {
-                                "done" => break cur["result"].as_str().unwrap_or("").to_string(),
-                                "error" | "cancelled" => {
-                                    *track.tool_err = cur["error"].as_str().unwrap_or("Subagent failed").to_string();
-                                    break track.tool_err.clone();
-                                }
-                                _ => {}
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
+                    self.wait_for_subagent_run(ctx.turn, &rid, track.tool_err).await
                 }
                 Err(e) => {
                     *track.tool_err = e.clone();
@@ -819,6 +810,32 @@ impl AgentManager {
         out
     }
 
+    async fn wait_for_subagent_run(
+        &self,
+        parent_turn: &Arc<Mutex<LiveTurn>>,
+        rid: &str,
+        tool_err: &mut String,
+    ) -> String {
+        loop {
+            if lock_unpoison(parent_turn).cancelled {
+                self.cancel_subagent(rid);
+                *tool_err = "Cancelled".to_string();
+                return "Subagent cancelled.".to_string();
+            }
+            if let Some(cur) = self.db.subagent_run_get(rid) {
+                match cur["status"].as_str().unwrap_or("") {
+                    "done" => return cur["result"].as_str().unwrap_or("").to_string(),
+                    "error" | "cancelled" => {
+                        *tool_err = cur["error"].as_str().unwrap_or("Subagent failed").to_string();
+                        return tool_err.clone();
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     async fn process_step_tool_calls(
         self: &Arc<Self>,
         ctx: &TurnRunCtx<'_>,
@@ -833,8 +850,100 @@ impl AgentManager {
             "tool_calls": step.tool_calls,
         }));
 
+        // Pre-launch all `invoke_subagent` calls in this step concurrently so
+        // parallel delegations truly run in parallel (bounded by subagents_max_parallel).
+        let mut prelaunched_subs: HashMap<usize, (String, usize, f64)> = HashMap::new();
+        if ctx.allow_subagents {
+            let sub_indices: Vec<usize> = step
+                .tool_calls
+                .iter()
+                .enumerate()
+                .filter(|(_, tc)| {
+                    tc["function"]["name"]
+                        .as_str()
+                        .map(|n| n.eq_ignore_ascii_case("invoke_subagent"))
+                        .unwrap_or(false)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !sub_indices.is_empty() {
+                let batch_id = if sub_indices.len() > 1 {
+                    Uuid::new_v4().simple().to_string()[..12].to_string()
+                } else {
+                    String::new()
+                };
+                for idx in sub_indices {
+                    let tc = &step.tool_calls[idx];
+                    let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+                    let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                    let Ok(args_val) = serde_json::from_str::<Value>(args_str) else {
+                        continue;
+                    };
+                    let sub_prompt = args_val["Prompt"]
+                        .as_str()
+                        .or_else(|| args_val["prompt"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if sub_prompt.is_empty() {
+                        continue;
+                    }
+                    let sub_role = args_val["Role"]
+                        .as_str()
+                        .or_else(|| args_val["role"].as_str())
+                        .unwrap_or("Researcher")
+                        .to_string();
+                    let sub_model = args_val["Model"]
+                        .as_str()
+                        .or_else(|| args_val["model"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let sub_ws = args_val["Workspace"]
+                        .as_str()
+                        .or_else(|| args_val["workspace"].as_str())
+                        .unwrap_or(&ctx.workspace)
+                        .to_string();
+                    let sub_ro = args_val["ReadOnly"]
+                        .as_bool()
+                        .or_else(|| args_val["read_only"].as_bool())
+                        .unwrap_or(false);
+                    if let Ok(run) = self.launch_subagent(
+                        ctx.cid,
+                        &sub_prompt,
+                        &sub_role,
+                        &batch_id,
+                        &sub_role,
+                        &sub_model,
+                        &sub_ws,
+                        sub_ro,
+                    ) {
+                        let rid = run["id"].as_str().unwrap_or("").to_string();
+                        let started = now_ts();
+                        let tool_entry_idx = {
+                            let mut g = lock_unpoison(ctx.turn);
+                            g.running_tools += 1;
+                            g.tools.push(json!({
+                                "id": tc_id,
+                                "subagent_run_id": rid,
+                                "name": "invoke_subagent",
+                                "args": args_val,
+                                "status": "running",
+                                "result": "",
+                                "error": "",
+                            }));
+                            let t_idx = g.tools.len() - 1;
+                            let ev_entry = g.tools[t_idx].clone();
+                            g.emit("tool_call", ev_entry);
+                            t_idx
+                        };
+                        prelaunched_subs.insert(idx, (rid, tool_entry_idx, started));
+                    }
+                }
+            }
+        }
+
         let mut step_called_update_steps = false;
-        for tc in &step.tool_calls {
+        for (tc_pos, tc) in step.tool_calls.iter().enumerate() {
             let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
             let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
             let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
@@ -851,7 +960,10 @@ impl AgentManager {
                 ),
             };
 
-            let tool_entry_idx = {
+            let prelaunched = prelaunched_subs.remove(&tc_pos);
+            let tool_entry_idx = if let Some((_, existing_idx, _)) = &prelaunched {
+                *existing_idx
+            } else {
                 let mut g = lock_unpoison(ctx.turn);
                 g.running_tools += 1;
                 g.tools.push(json!({
@@ -868,7 +980,9 @@ impl AgentManager {
                 idx
             };
 
-            let approved = if parse_err.is_some() {
+            let approved = if prelaunched.is_some() {
+                true
+            } else if parse_err.is_some() {
                 false
             } else if (ctx.review_file_edits && is_file_modify_tool(&fn_name))
                 || needs_approval(&ctx.approval_mode, &fn_name)
@@ -881,7 +995,18 @@ impl AgentManager {
             };
 
             let mut tool_err = String::new();
-            let tool_result = if let Some(perr) = parse_err {
+            let mut sub_meta: Option<(String, u64, f64)> = None;
+            let tool_result = if let Some((rid, _, started)) = prelaunched {
+                let res = self.wait_for_subagent_run(ctx.turn, &rid, &mut tool_err).await;
+                let dur = (now_ts() - started).max(0.0);
+                let toks = self
+                    .db
+                    .subagent_run_get(&rid)
+                    .and_then(|r| r["tokens"].as_u64())
+                    .unwrap_or(0);
+                sub_meta = Some((rid, toks, dur));
+                res
+            } else if let Some(perr) = parse_err {
                 tool_err = perr.clone();
                 perr
             } else if !approved {
@@ -902,7 +1027,7 @@ impl AgentManager {
             {
                 let mut g = lock_unpoison(ctx.turn);
                 g.running_tools = g.running_tools.saturating_sub(1);
-                let entry = json!({
+                let mut entry = json!({
                     "id": tc_id,
                     "name": fn_name,
                     "args": args_val,
@@ -910,6 +1035,13 @@ impl AgentManager {
                     "result": tool_result,
                     "error": truncate_chars(&tool_err, 4_000),
                 });
+                if let Some((rid, toks, dur)) = sub_meta {
+                    entry["subagent_run_id"] = json!(rid);
+                    if toks > 0 {
+                        entry["tokens"] = json!(toks);
+                    }
+                    entry["duration_s"] = json!(dur);
+                }
                 if tool_entry_idx < g.tools.len() {
                     g.tools[tool_entry_idx] = entry.clone();
                 }
@@ -1307,7 +1439,9 @@ impl AgentManager {
                 let mut cu = serde_json::Map::new();
                 cu.insert("context_used".to_string(), json!(step.prompt_tokens + step.completion_tokens));
                 let _ = self.db.update_conversation_fields(cid, &cu);
-                lock_unpoison(turn).emit(
+                let mut g = lock_unpoison(turn);
+                g.total_tokens = (total_prompt_tokens + total_completion_tokens).max(0) as u64;
+                g.emit(
                     "usage",
                     json!({
                         "prompt_tokens": step.prompt_tokens,

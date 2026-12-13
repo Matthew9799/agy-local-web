@@ -271,3 +271,86 @@ async fn test_share_file_tool_confinement_sanitization_and_http_security() {
     .expect_err("exceeding max shared files per turn must fail");
     assert!(limit_err.contains("maximum"), "got: {limit_err}");
 }
+
+#[tokio::test]
+async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    env.login().await;
+
+    let c1 = env
+        .db
+        .create_conversation("Parent One", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let c2 = env
+        .db
+        .create_conversation("Parent Two", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid1 = c1["id"].as_str().unwrap();
+    let cid2 = c2["id"].as_str().unwrap();
+
+    // Seed runs under two different parents.
+    let r1 = env
+        .db
+        .subagent_run_create(cid1, "Worker 1", "p1", cid1, "", "researcher", "", "/tmp", "subagent")
+        .unwrap();
+    let _r2 = env
+        .db
+        .subagent_run_create(cid2, "Worker 2", "p2", cid2, "", "reviewer", "", "/tmp", "subagent")
+        .unwrap();
+    let rid1 = r1["id"].as_str().unwrap();
+
+    // 1. GET /api/subagents?parent=<cid1> MUST filter to cid1 only (regression for parent vs parent_cid bug).
+    let (st, list_res, _) = env
+        .request(Method::GET, &format!("/api/subagents?parent={cid1}"), None, true)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let runs = list_res["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "parent query param must filter strictly to cid1: {runs:?}");
+    assert_eq!(runs[0]["id"], rid1);
+
+    // 2. POST /api/conversations/:cid/subagents/batch accepts `tasks` (UI payload) as well as `items`.
+    let (st, batch_res, _) = env
+        .request(
+            Method::POST,
+            &format!("/api/conversations/{cid1}/subagents/batch"),
+            Some(serde_json::json!({
+                "tasks": [
+                    {"title": "T1", "prompt": "inspect A", "role": "researcher", "read_only": true}
+                ]
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "batch endpoint must accept `tasks` key: {batch_res}");
+    assert_eq!(batch_res["runs"].as_array().unwrap().len(), 1);
+    let batch_id = batch_res["batch_id"].as_str().unwrap();
+    let _ = env
+        .request(Method::POST, &format!("/api/subagents/batches/{batch_id}/cancel"), None, true)
+        .await;
+
+    // 3. POST /api/subagents/:rid/steer rejects empty text and persists/returns steering messages.
+    let (st, _, _) = env
+        .request(
+            Method::POST,
+            &format!("/api/subagents/{rid1}/steer"),
+            Some(serde_json::json!({"text": "   "})),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "empty steering text must be rejected");
+
+    let (st, steer_res, _) = env
+        .request(
+            Method::POST,
+            &format!("/api/subagents/{rid1}/steer"),
+            Some(serde_json::json!({"text": "Focus on auth.rs first"})),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let msgs = steer_res["messages"].as_array().expect("steer response must include messages array");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["text"], "Focus on auth.rs first");
+    env.manager.cancel_turn(cid1);
+}

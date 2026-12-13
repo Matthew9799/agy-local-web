@@ -348,3 +348,102 @@ test("obsidian topbar title sync, sidebar compact age / blue dot, and max_parall
     ctx.cleanup();
   }
 });
+
+test("inline invoke_subagent card inspects real subagent_run_id, maps Role pill, and renders inspector runs switcher", async () => {
+  let inspectedUrl = "";
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({
+        conversations: [{ id: "c1", title: "Orch Chat", workspace: "/tmp", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c1": jsonRoute({
+        conversation: { id: "c1", title: "Orch Chat", workspace: "/tmp", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [
+          { id: "u1", role: "user", content: "Audit backend", status: "done" },
+          {
+            id: "a1",
+            role: "assistant",
+            content: "Audit complete.",
+            status: "done",
+            tools: [
+              {
+                id: "call_openai_99",
+                subagent_run_id: "run_real_42",
+                name: "invoke_subagent",
+                args: { Role: "Backend Security Auditor", Prompt: "Check auth routes" },
+                status: "done",
+                result: "All routes secured.",
+                tokens: 1800,
+                duration_s: 4.2,
+              },
+            ],
+            segments: [
+              { type: "tool", tool_id: "call_openai_99" },
+              { type: "text", text: "Audit complete." },
+            ],
+          },
+        ],
+        total_messages: 2,
+        running: false,
+      }),
+      "GET /api/subagents/settings": jsonRoute({ enabled: true, max_parallel: 3, active: 0, native_enabled: true, orchestrator_only: true }),
+      "GET /api/subagents": jsonRoute({
+        runs: [
+          {
+            id: "run_real_42",
+            parent_conversation_id: "c1",
+            child_conversation_id: "child_42",
+            title: "Backend Security Auditor",
+            role: "Backend Security Auditor",
+            prompt: "Check auth routes",
+            status: "done",
+            result: "All routes secured.",
+            tokens: 1800,
+            created_at: 1700000000,
+            finished_at: 1700000004,
+          },
+        ],
+      }),
+      "GET /api/subagents/run_real_42": () => {
+        inspectedUrl = "/api/subagents/run_real_42";
+        return jsonRoute({
+          run: {
+            id: "run_real_42",
+            parent_conversation_id: "c1",
+            child_conversation_id: "child_42",
+            title: "Backend Security Auditor",
+            role: "Backend Security Auditor",
+            prompt: "Check auth routes",
+            status: "done",
+            result: "All routes secured.",
+            tokens: 1800,
+            created_at: 1700000000,
+            finished_at: 1700000004,
+          },
+          messages: [{ role: "user", text: "Check CSRF too" }],
+        })();
+      },
+    },
+  });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    const card = doc.querySelector(".agent-card");
+    assert.ok(card, "expected inline .agent-card");
+    assert.ok(card.querySelector(".agent-role-pill.role-reviewer"), "Auditor Role must map to role-reviewer pill");
+    const inspBtn = card.querySelector("[data-sub-inspect]");
+    assert.equal(inspBtn.dataset.subInspect, "run_real_42", "must target subagent_run_id, not OpenAI tool_call_id");
+
+    inspBtn.click();
+    await ctx.flush(20);
+    assert.equal(inspectedUrl, "/api/subagents/run_real_42");
+    assert.ok(doc.getElementById("sub-insp-body").textContent.includes("All routes secured."));
+    assert.ok(doc.getElementById("sub-insp-thread").textContent.includes("Check CSRF too"));
+    assert.ok(!doc.getElementById("sub-insp-runs-bar").classList.contains("hidden"), "runs switcher bar should render");
+    assert.ok(doc.querySelector(".sub-insp-run-tab.active"), "active run tab should be highlighted");
+  } finally {
+    ctx.cleanup();
+  }
+});

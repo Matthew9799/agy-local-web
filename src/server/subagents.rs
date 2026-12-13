@@ -73,7 +73,7 @@ async fn put_subagent_settings_handler(
 
 #[derive(Deserialize)]
 struct SubagentListQuery {
-    #[serde(default)]
+    #[serde(default, alias = "parent")]
     parent_cid: Option<String>,
     #[serde(default)]
     batch_id: String,
@@ -127,7 +127,11 @@ async fn create_subagent_batch_handler(
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let items = body["items"].as_array().cloned().unwrap_or_default();
+    let items = body["items"]
+        .as_array()
+        .or_else(|| body["tasks"].as_array())
+        .cloned()
+        .unwrap_or_default();
     if items.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Batch items are required"));
     }
@@ -203,7 +207,10 @@ async fn steer_subagent_handler(
     AxumPath(rid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let text = body["text"].as_str().unwrap_or("");
+    let text = body["text"].as_str().unwrap_or("").trim();
+    if text.is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Steering text is required"));
+    }
     let res = st
         .manager
         .steer_subagent(&rid, text)

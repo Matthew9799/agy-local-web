@@ -34,19 +34,31 @@
 
   function buildSubagentCardHtml(t, msgId = "", standalone = true) {
     const a = t.args || {};
-    const typeName = String(a.TypeName || a.role || "agent").toLowerCase();
+    const roleRaw = String(a.Role || a.role || a.TypeName || "worker");
+    const roleLower = roleRaw.toLowerCase();
+    const typeName = String(
+      a.TypeName ||
+      a.role ||
+      (roleLower.includes("research") ? "researcher"
+        : (roleLower.includes("implement") || roleLower.includes("code") || roleLower.includes("edit")) ? "implementer"
+        : (roleLower.includes("review") || roleLower.includes("audit") || roleLower.includes("verify")) ? "reviewer"
+        : (roleLower.includes("plan") || roleLower.includes("architect")) ? "planner"
+        : "worker")
+    ).toLowerCase();
     const roleTitle = a.Role || a.title || (typeName.charAt(0).toUpperCase() + typeName.slice(1));
+    const promptTxt = a.Prompt || a.prompt || "";
+    const inspectId = t.subagent_run_id || t.id;
     const status = t.status || "done";
     const statusIcon = status === "done" ? "✓" : status === "error" ? "!" : status === "cancelled" ? "–" : "";
     const liveSub = status === "running"
-      ? (t.stage || stripMarkdownPreview(a.Prompt || "Working…", 90))
-      : stripMarkdownPreview(a.Prompt || t.result || "", 90);
+      ? (t.stage || stripMarkdownPreview(promptTxt || "Working…", 90))
+      : stripMarkdownPreview(promptTxt || t.result || "", 90);
     const metaItems = [];
     if (t.duration_s) metaItems.push(`${Math.max(1, Math.round(t.duration_s))}s`);
     if (t.tokens) metaItems.push(formatCompactToks(t.tokens));
     const metaHtml = metaItems.length ? `<span class="agent-card-meta">${escapeHtml(metaItems.join(" · "))}</span>` : "";
-    const promptHtml = a.Prompt
-      ? `<div class="agent-task-callout"><div class="agent-task-label">Delegated Task</div>${escapeHtml(a.Prompt)}</div>`
+    const promptHtml = promptTxt
+      ? `<div class="agent-task-callout"><div class="agent-task-label">Delegated Task</div>${escapeHtml(promptTxt)}</div>`
       : "";
     const reportHtml = t.result
       ? `<div class="agent-card-report md-body">${renderMarkdown(t.result, false)}</div>`
@@ -63,14 +75,14 @@
       <details class="${cls}" data-tool-id="${escapeHtml(t.id)}" data-msg-id="${escapeHtml(msgId)}" ${t.truncated ? 'data-truncated="1"' : ""}>
         <summary>
           <span class="agent-state-dot ${escapeHtml(status)}">${statusIcon}</span>
-          <span class="agent-role-pill ${roleClass(typeName)}">${escapeHtml(typeName)}</span>
+          <span class="agent-role-pill ${roleClass(roleRaw)}">${escapeHtml(typeName)}</span>
           <span class="agent-card-main">
             <span class="agent-card-name">${escapeHtml(roleTitle)}</span>
             <span class="agent-card-sub${status === "running" ? " live" : ""}">${escapeHtml(liveSub)}</span>
           </span>
           <span class="agent-card-right">
             ${metaHtml}
-            <button type="button" class="agent-inspect-btn" data-sub-inspect="${escapeHtml(t.id)}" title="Open in Agent Inspector">Inspect</button>
+            <button type="button" class="agent-inspect-btn" data-sub-inspect="${escapeHtml(inspectId)}" title="Open in Agent Inspector">Inspect</button>
             <span class="agent-chevron">›</span>
           </span>
         </summary>
@@ -79,7 +91,7 @@
           ${reportHtml}
           <div class="agent-card-footer">
             ${copyBtn}
-            <button type="button" class="btn btn-ghost btn-xs" data-sub-inspect="${escapeHtml(t.id)}">Open in Inspector ↗</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-sub-inspect="${escapeHtml(inspectId)}">Open in Inspector ↗</button>
           </div>
         </div>
       </details>
