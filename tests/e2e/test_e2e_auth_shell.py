@@ -31,13 +31,15 @@ def test_logout_shows_login_view_and_api_is_locked(logged_out, client, e2e_env):
         "() => !document.getElementById('app-view').classList.contains('hidden')", timeout=10000
     )
     # now sign out via the real button
+    pre_cookies = {c["name"]: c["value"] for c in logged_out.context.cookies()}
+    assert pre_cookies, "expected session cookie after login"
     logged_out.click("#btn-logout")
     logged_out.wait_for_selector("#login-view:not(.hidden)", timeout=8000)
     assert logged_out.is_hidden("#app-view") or logged_out.evaluate(
         "document.getElementById('app-view').classList.contains('hidden')"
     )
     # the old session cookie must be dead server-side
-    r = httpx.get(f"{e2e_env['base_url']}/api/config")
+    r = httpx.get(f"{e2e_env['base_url']}/api/config", cookies=pre_cookies)
     assert r.status_code == 401
 
 
@@ -114,7 +116,7 @@ def test_refresh_status_button_updates_status_page(page):
     page.wait_for_timeout(600)
     # status pill eventually reflects the mocked provider (reachable stub)
     text = page.text_content("#status-primary") or ""
-    assert text and "Checking" not in text or True  # tolerant: any state is acceptable
+    assert text and "Checking" not in text
 
 
 def test_notify_button_toggles_icon(page):

@@ -48,7 +48,7 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
@@ -67,7 +67,8 @@ impl Database {
             db_path: path.to_path_buf(),
             db_dir: path
                 .parent()
-                .unwrap_or_else(|| Path::new("/data"))
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
                 .to_path_buf(),
             session_cache: Mutex::new(HashMap::new()),
         };

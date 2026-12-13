@@ -14,8 +14,13 @@ const MAX_USED_TOTP_ENTRIES: usize = 4096;
 
 static USED_TOTP: OnceLock<Mutex<HashMap<String, f64>>> = OnceLock::new();
 
+static LAST_TOTP_STEP: OnceLock<Mutex<HashMap<String, (i64, f64)>>> = OnceLock::new();
+
 pub(super) fn clear_used_steps() {
     if let Some(m) = USED_TOTP.get() {
+        lock_unpoison(m).clear();
+    }
+    if let Some(m) = LAST_TOTP_STEP.get() {
         lock_unpoison(m).clear();
     }
 }
@@ -63,16 +68,47 @@ pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool
             if constant_time_eq(expected.as_bytes(), clean.as_bytes()) {
                 if consume {
                     let key = format!("{}:{}", tag_short, cand_step);
+                    let last_lock = LAST_TOTP_STEP.get_or_init(|| Mutex::new(HashMap::new()));
+                    let mut last_map = lock_unpoison(last_lock);
+                    last_map.retain(|_, (_, ts)| *ts >= now - 300.0);
+                    if let Some(&(last_step, _)) = last_map.get(tag_short) {
+                        if cand_step <= last_step {
+                            return false;
+                        }
+                    }
+
                     let lock = USED_TOTP.get_or_init(|| Mutex::new(HashMap::new()));
                     let mut map = lock_unpoison(lock);
                     map.retain(|_, ts| *ts >= now - 120.0);
                     if map.contains_key(&key) {
                         return false;
                     }
-                    if map.len() >= MAX_USED_TOTP_ENTRIES {
-                        map.clear();
+                    while map.len() >= MAX_USED_TOTP_ENTRIES {
+                        if let Some(oldest_k) = map
+                            .iter()
+                            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest_k);
+                        } else {
+                            break;
+                        }
                     }
                     map.insert(key, now);
+                    if last_map.len() >= MAX_USED_TOTP_ENTRIES {
+                        if let Some(oldest_k) = last_map
+                            .iter()
+                            .min_by(|a, b| {
+                                a.1 .1
+                                    .partial_cmp(&b.1 .1)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(k, _)| k.clone())
+                        {
+                            last_map.remove(&oldest_k);
+                        }
+                    }
+                    last_map.insert(tag_short.to_string(), (cand_step, now));
                 }
                 return true;
             }

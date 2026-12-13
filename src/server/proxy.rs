@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
+use std::net::{IpAddr, SocketAddr};
+
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{any, get, post};
@@ -15,13 +17,17 @@ use crate::auth::constant_time_eq;
 use crate::config::load_config_cached;
 use crate::providers::{get_provider_upstream, get_unified_status, internal_proxy_token};
 use crate::strata::{ensure_loaded, send_wol, unload_model};
+use crate::util::json_string_map;
 use crate::AppState;
 
 use super::common::{api_err, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/internal/llm/:token/v1/*path", any(internal_llm_proxy_handler))
+        .route(
+            "/internal/llm/:token/v1/*path",
+            any(internal_llm_proxy_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/status", get(status_handler))
         .route("/api/strata/wake", post(strata_wake_handler))
         .route("/api/strata/load", post(strata_load_handler))
@@ -30,13 +36,31 @@ pub(super) fn routes() -> Router<AppState> {
 
 async fn internal_llm_proxy_handler(
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     AxumPath((token, path)): AxumPath<(String, String)>,
+    RawQuery(raw_query): RawQuery,
     method: Method,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiErr> {
+    let canonical_ip: IpAddr = addr.ip().to_canonical();
+    if !canonical_ip.is_loopback() {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Internal LLM proxy only accepts loopback peers",
+        ));
+    }
     if !constant_time_eq(token.as_bytes(), internal_proxy_token().as_bytes()) {
         return Err(api_err(StatusCode::FORBIDDEN, "Invalid proxy token"));
+    }
+    let clean_path = path.trim_start_matches('/');
+    if clean_path.contains("..")
+        || clean_path.contains('\\')
+        || clean_path.contains('?')
+        || clean_path.contains('#')
+        || clean_path.chars().any(|c| c.is_control())
+    {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid proxy path"));
     }
     let cfg = load_config_cached(&st.db);
     let upstream = get_provider_upstream(&cfg);
@@ -45,17 +69,31 @@ async fn internal_llm_proxy_handler(
         .unwrap_or("")
         .trim_end_matches('/')
         .to_string();
-    let target_url = format!("{base}/{}", path.trim_start_matches('/'));
+    let mut target_url = format!("{base}/{clean_path}");
+    if let Some(q) = raw_query.filter(|s| !s.is_empty()) {
+        target_url.push('?');
+        target_url.push_str(&q);
+    }
     let ak = upstream["api_key"].as_str().unwrap_or("");
+    let extra_hdrs = json_string_map(&upstream["extra_headers"]);
 
     let mut last_err = String::from("Upstream unavailable");
     for attempt in 0..3 {
-        let mut req = st.http.request(method.clone(), &target_url).body(body.clone());
+        let mut req = st
+            .manager
+            .http
+            .request(method.clone(), &target_url)
+            .body(body.clone());
         if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
             req = req.header("content-type", ct);
         }
         if !ak.is_empty() && ak != "none" {
             req = req.bearer_auth(ak);
+        }
+        for (hk, hv) in &extra_hdrs {
+            if !hk.is_empty() && !hv.is_empty() {
+                req = req.header(hk, hv);
+            }
         }
         match req.send().await {
             Ok(resp) if resp.status().as_u16() != 503 || attempt == 2 => {
@@ -70,6 +108,12 @@ async fn internal_llm_proxy_handler(
                 let mut r = Response::new(Body::from_stream(stream));
                 *r.status_mut() = st_code;
                 r.headers_mut().insert(header::CONTENT_TYPE, ct);
+                r.headers_mut()
+                    .insert("x-accel-buffering", HeaderValue::from_static("no"));
+                r.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache, no-transform"),
+                );
                 return Ok(r);
             }
             Ok(resp) => {

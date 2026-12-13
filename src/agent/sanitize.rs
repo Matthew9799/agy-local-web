@@ -40,10 +40,11 @@ pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
     loop {
         let low = content.to_ascii_lowercase();
         let Some(open_rel) = low.find("<tool_call>") else { break };
-        let Some(close_rel) = low.find("</tool_call>") else { break };
-        if close_rel + "</tool_call>".len() <= open_rel {
+        let search_from = open_rel + "<tool_call>".len();
+        let Some(close_after) = low[search_from..].find("</tool_call>") else {
             break;
-        }
+        };
+        let close_rel = search_from + close_after;
         let open = floor_char_boundary(&content, open_rel);
         let close = floor_char_boundary(&content, close_rel);
         let end = floor_char_boundary(&content, (close + "</tool_call>".len()).min(content.len()));
@@ -181,6 +182,12 @@ impl StreamMetaParser {
 
             let prefix_byte_len: usize =
                 trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
+            if prefix.ends_with("]]") {
+                let after = &trimmed[prefix_byte_len..];
+                self.buf = after.trim_start_matches(['\r', '\n']).to_string();
+                self.stripped_any = true;
+                continue;
+            }
             if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
                 let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
                 match kind {
@@ -235,12 +242,16 @@ pub fn strip_chat_meta_tags(raw: &str) -> String {
             out.push_str(&raw[i..]);
             return out;
         };
-        let Some(rel_close) = low[tag_end_rel + plen..].find("]]") else {
-            out.push_str(&raw[i..]);
-            return out;
-        };
         let tag_start = i + tag_end_rel;
-        let tag_close_end = i + tag_end_rel + plen + rel_close + 2;
+        let tag_close_end = if low[tag_end_rel..tag_end_rel + plen].ends_with("]]") {
+            tag_start + plen
+        } else {
+            let Some(rel_close) = low[tag_end_rel + plen..].find("]]") else {
+                out.push_str(&raw[i..]);
+                return out;
+            };
+            tag_start + plen + rel_close + 2
+        };
         let only_ws_before = raw[i..tag_start]
             .bytes()
             .all(|c| matches!(c, b'\r' | b'\n' | b' ' | b'\t'));
@@ -380,7 +391,17 @@ pub fn strip_thinking_blocks(raw: &str) -> String {
             }
             continue;
         }
-        match low[i..].find("<think>") {
+        if low[i..].starts_with("</think>") {
+            i += 8;
+            continue;
+        }
+        let next_open = low[i..].find("<think>");
+        let next_close = low[i..].find("</think>");
+        let next = match (next_open, next_close) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next {
             Some(rel) => {
                 out.push_str(&raw[i..i + rel]);
                 i += rel;

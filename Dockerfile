@@ -57,6 +57,7 @@ ENV IN_DOCKER=1 \
     AGY_STATIC_DIR=/opt/agy-local-web/app/static \
     MALLOC_ARENA_MAX=2 \
     MALLOC_CONF="dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1" \
+    _RJEM_MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000" \
     PATH="/opt/mcp-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -94,8 +95,7 @@ RUN mkdir -p /opt/agy-local-web/app/static/vendor /data /data/uploads /workspace
     && curl -fsSL https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js -o /opt/agy-local-web/app/static/vendor/addon-fit.min.js \
     && curl -fsSL https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js -o /opt/agy-local-web/app/static/vendor/highlight.min.js \
     && curl -fsSL https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/styles/github-dark.min.css -o /opt/agy-local-web/app/static/vendor/highlight-dark.min.css \
-    && curl -fsSL https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js -o /opt/agy-local-web/app/static/vendor/mermaid.min.js \
-    && curl -fsSL --retry 2 -o /dev/null https://cdn.jsdelivr.net || true
+    && curl -fsSL https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js -o /opt/agy-local-web/app/static/vendor/mermaid.min.js
 
 VOLUME ["/data", "/workspace"]
 

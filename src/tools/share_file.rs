@@ -1,6 +1,7 @@
 //! Agent-to-user chat file sharing (`share_file` tool) with workspace
 //! confinement, filename sanitization, size/count caps, and immutable snapshots.
 
+use std::io::Read;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -52,10 +53,20 @@ pub fn sanitize_shared_filename(raw: &str) -> Result<String, String> {
         let ext = &cleaned[dot..];
         if ext.len() <= 16 && dot > 0 {
             let stem_max = 120usize.saturating_sub(ext.len());
-            return Ok(format!("{}{}", &cleaned[..stem_max.min(dot)], ext));
+            let stem = cleaned[..stem_max.min(dot)].trim_end_matches('.');
+            if !stem.is_empty() {
+                let out = format!("{stem}{ext}");
+                if !out.contains("..") {
+                    return Ok(out);
+                }
+            }
         }
     }
-    Ok(cleaned[..120].to_string())
+    let clamped = cleaned[..120].trim_matches('.');
+    if clamped.is_empty() || clamped.contains("..") {
+        return Err("Error: invalid filename.".to_string());
+    }
+    Ok(clamped.to_string())
 }
 
 /// Execute the `share_file` tool, returning structured file metadata on success.
@@ -106,7 +117,10 @@ pub fn execute_share_file(
     let (display_name, bytes): (String, Vec<u8>) = if let Some(path_str) = raw_path {
         let resolved =
             resolve_workspace_path(path_str, workspace, allow_outside_reads, false, db_dir)?;
-        let meta = std::fs::metadata(&resolved)
+        let f = std::fs::File::open(&resolved)
+            .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
+        let meta = f
+            .metadata()
             .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
         if !meta.is_file() {
             return Err(format!(
@@ -120,8 +134,16 @@ pub fn execute_share_file(
                 max_bytes / (1024 * 1024)
             ));
         }
-        let data = std::fs::read(&resolved)
+        let mut data = Vec::new();
+        f.take((max_bytes + 1) as u64)
+            .read_to_end(&mut data)
             .map_err(|e| format!("Error: failed reading {}: {e}", resolved.display()))?;
+        if data.len() > max_bytes {
+            return Err(format!(
+                "Error: file exceeds the {} MB sharing limit.",
+                max_bytes / (1024 * 1024)
+            ));
+        }
         let fallback_name = resolved
             .file_name()
             .and_then(|s| s.to_str())
@@ -133,16 +155,33 @@ pub fn execute_share_file(
             "Error: `filename` is required when creating a shared file from `content`.".to_string()
         })?;
         let name = sanitize_shared_filename(fname)?;
-        let data = if encoding == "base64" {
-            let compact: String = content_str
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(compact)
-                .map_err(|e| format!("Error: invalid base64 content: {e}"))?
-        } else {
-            content_str.as_bytes().to_vec()
+        let data = match encoding.as_str() {
+            "base64" => {
+                let max_b64_chars = (max_bytes / 3 + 2) * 4;
+                let non_ws_count = content_str
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .count();
+                if non_ws_count > max_b64_chars {
+                    return Err(format!(
+                        "Error: base64 content exceeds the {} MB sharing limit.",
+                        max_bytes / (1024 * 1024)
+                    ));
+                }
+                let compact: String = content_str
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                base64::engine::general_purpose::STANDARD
+                    .decode(compact)
+                    .map_err(|e| format!("Error: invalid base64 content: {e}"))?
+            }
+            "" | "utf8" | "utf-8" | "text" => content_str.as_bytes().to_vec(),
+            other => {
+                return Err(format!(
+                    "Error: unsupported encoding '{other}' (expected utf8 or base64)."
+                ));
+            }
         };
         if data.len() > max_bytes {
             return Err(format!(

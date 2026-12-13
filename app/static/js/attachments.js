@@ -51,6 +51,7 @@
 
   let _activeUploadViewerUrl = "";
   let _activeUploadViewerName = "";
+  let _uploadViewerSeq = 0;
 
   async function openUploadViewer(fileMeta) {
     const modal = $("upload-viewer-modal");
@@ -60,7 +61,9 @@
     const metaEl = $("uv-meta");
     if (!modal || !body) return;
 
-    const name = fileMeta.name || "Uploaded file";
+    const mySeq = ++_uploadViewerSeq;
+    const isSafeAssetUrl = Agy.isSafeAssetUrl || ((u) => Boolean(u && (u.startsWith("/") && !u.startsWith("//"))));
+    const name = fileMeta.name || fileMeta.original_name || "Uploaded file";
     const info = getUploadBadgeInfo(name);
     if (badgeEl) {
       badgeEl.textContent = info.label;
@@ -69,10 +72,12 @@
     if (titleEl) titleEl.textContent = name;
     if (metaEl) metaEl.textContent = fileMeta.size ? (fileMeta.size >= 1048576 ? (fileMeta.size / 1048576).toFixed(1) + " MB" : Math.ceil(fileMeta.size / 1024) + " KB") : "";
 
-    const storedName = fileMeta.stored_name || (fileMeta.path ? String(fileMeta.path).split("/").pop() : "");
-    const directUrl = fileMeta.url || fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}` : "");
-    const previewEndpoint = fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}/preview` : "");
-    _activeUploadViewerUrl = fileMeta.url || directUrl;
+    const storedName = fileMeta.stored_name || fileMeta.filename || (fileMeta.path ? String(fileMeta.path).split("/").pop() : "");
+    const rawDirectUrl = fileMeta.url || fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}` : "");
+    const directUrl = isSafeAssetUrl(rawDirectUrl) ? rawDirectUrl : "";
+    const rawPreviewEndpoint = fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}/preview` : "");
+    const previewEndpoint = isSafeAssetUrl(rawPreviewEndpoint) ? rawPreviewEndpoint : "";
+    _activeUploadViewerUrl = isSafeAssetUrl(fileMeta.url) ? fileMeta.url : directUrl;
     _activeUploadViewerName = name;
 
     body.innerHTML = '<div class="muted small" style="padding:18px;">Loading file preview…</div>';
@@ -85,11 +90,14 @@
         preview = await api(previewEndpoint);
       } catch {}
     }
+    if (mySeq !== _uploadViewerSeq || modal.classList.contains("hidden")) return;
 
     const isPdf = Boolean(preview?.is_pdf || fileMeta.is_pdf || info.label === "PDF");
     const isImage = Boolean(preview?.is_image || isRasterImg);
-    const dlUrl = fileMeta.url || preview?.url || directUrl;
-    const viewUrl = preview?.inline_url || (isImage ? (fileMeta.preview_url || dlUrl) : dlUrl);
+    const rawDlUrl = fileMeta.url || preview?.url || directUrl;
+    const dlUrl = isSafeAssetUrl(rawDlUrl) ? rawDlUrl : directUrl;
+    const rawViewUrl = preview?.inline_url || (isImage ? (fileMeta.preview_url || dlUrl) : dlUrl);
+    const viewUrl = isSafeAssetUrl(rawViewUrl) ? rawViewUrl : "";
     if (preview?.size && metaEl) {
       metaEl.textContent = formatSharedFileSize(preview.size);
     }
@@ -228,8 +236,10 @@
       const card = document.createElement("div");
       card.className = "attach-chip upload-card";
       const info = getUploadBadgeInfo(a.name);
-      const badgeHtml = (a.is_image && (a.preview_url || a.url))
-        ? `<img class="upload-card-thumb" src="${escapeHtml(a.preview_url || a.url)}" alt="" />`
+      const rawThumb = a.preview_url || a.url || "";
+      const safeThumb = (Agy.isSafeAssetUrl ? Agy.isSafeAssetUrl(rawThumb) : true) ? rawThumb : "";
+      const badgeHtml = (a.is_image && safeThumb)
+        ? `<img class="upload-card-thumb" src="${escapeHtml(safeThumb)}" alt="" />`
         : `<span class="upload-badge ${info.cls}">${escapeHtml(info.label)}</span>`;
       card.innerHTML = `${badgeHtml}<span class="upload-card-name" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span><button type="button" class="upload-card-remove" title="Remove" aria-label="Remove attachment">✕</button>`;
       card.addEventListener("click", (ev) => {
@@ -251,7 +261,20 @@
       fd.append("file", file);
       try {
         const res = await api("/api/uploads", { method: "POST", body: fd });
-        state.attachments.push(res);
+        const items = Array.isArray(res?.files) ? res.files : (res ? [res] : []);
+        for (const item of items) {
+          if (!item || typeof item !== "object") continue;
+          const name = item.name || item.original_name || item.filename || file.name;
+          const text = typeof item.text === "string"
+            ? item.text
+            : (typeof item.extracted_text === "string" ? item.extracted_text : "");
+          state.attachments.push({
+            ...item,
+            name,
+            stored_name: item.stored_name || item.filename || "",
+            text,
+          });
+        }
       } catch (e) { showToast(`Upload failed (${file.name}): ${e.message}`); }
     }
     renderAttachments();

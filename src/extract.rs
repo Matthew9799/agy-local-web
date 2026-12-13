@@ -8,6 +8,9 @@ use regex::Regex;
 use zip::ZipArchive;
 
 const MAX_XML_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_PDF_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn extract_document_text(path: &Path, ext: &str, max_chars: usize) -> String {
     let clean_ext = ext.trim().trim_start_matches('.').to_lowercase();
@@ -20,7 +23,33 @@ pub fn extract_document_text(path: &Path, ext: &str, max_chars: usize) -> String
     }
 }
 
+fn unescape_pdf_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('(') => out.push('('),
+                Some(')') => out.push(')'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if file_size > MAX_PDF_FILE_BYTES {
+        return String::new();
+    }
     if let Ok(doc) = lopdf::Document::load(path) {
         let pages = doc.get_pages();
         let mut page_nums: Vec<u32> = pages.keys().copied().collect();
@@ -34,7 +63,7 @@ fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
                     continue;
                 }
                 let block = format!("--- Page {} ---\n{}", pnum, clean);
-                used += block.len();
+                used += block.chars().count();
                 out_pages.push(block);
                 if used >= max_chars {
                     break;
@@ -61,27 +90,37 @@ fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
     let bt_re = BT_RE.get_or_init(|| Regex::new(r"(?s)BT\s(.*?)\sET").unwrap());
     let str_re = STR_RE.get_or_init(|| Regex::new(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)").unwrap());
     let mut parts = Vec::new();
-    for blk in bt_re.captures_iter(&raw) {
+    let mut used = 0usize;
+    'outer: for blk in bt_re.captures_iter(&raw) {
         for lit in str_re.captures_iter(&blk[1]) {
-            let unesc = lit[1]
-                .replace(r"\(", "(")
-                .replace(r"\)", ")")
-                .replace(r"\n", "\n")
-                .replace(r"\\", "\\");
+            let unesc = unescape_pdf_literal(&lit[1]);
             let t = unesc.trim();
             if !t.is_empty() {
+                used += t.chars().count() + 1;
                 parts.push(t.to_string());
+                if used >= max_chars {
+                    break 'outer;
+                }
             }
         }
     }
     parts.join(" ").chars().take(max_chars).collect()
 }
 
-fn read_zip_string(archive: &mut ZipArchive<std::fs::File>, name: &str) -> Option<String> {
+fn read_zip_string(
+    archive: &mut ZipArchive<std::fs::File>,
+    name: &str,
+    remaining_total: &mut u64,
+) -> Option<String> {
+    if *remaining_total == 0 {
+        return None;
+    }
     let file = archive.by_name(name).ok()?;
-    let mut s = String::new();
-    file.take(MAX_XML_ENTRY_BYTES).read_to_string(&mut s).ok()?;
-    Some(s)
+    let cap = (*remaining_total).min(MAX_XML_ENTRY_BYTES);
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    *remaining_total = remaining_total.saturating_sub(buf.len() as u64);
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn local_name(bytes: &[u8]) -> &[u8] {
@@ -96,7 +135,8 @@ fn collect_numbered_zip_entries(
     prefix: &str,
     suffix: &str,
 ) -> Vec<String> {
-    let mut entries: Vec<String> = (0..zip.len())
+    let limit = zip.len().min(MAX_ZIP_ENTRIES);
+    let mut entries: Vec<String> = (0..limit)
         .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
         .filter(|n| n.starts_with(prefix) && n.ends_with(suffix))
         .collect();
@@ -118,39 +158,44 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
     let Ok(mut zip) = ZipArchive::new(file) else {
         return String::new();
     };
-    let Some(xml) = read_zip_string(&mut zip, "word/document.xml") else {
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
+    let Some(xml) = read_zip_string(&mut zip, "word/document.xml", &mut remaining) else {
         return String::new();
     };
     let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut paras = Vec::new();
-    let mut cur_para = String::new();
-    let mut in_p = false;
-    let mut in_t = false;
+    let mut para_stack: Vec<String> = Vec::new();
+    let mut t_depth: usize = 0;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"p" => {
-                    in_p = true;
-                    cur_para.clear();
-                }
-                b"t" if in_p => in_t = true,
+                b"p" => para_stack.push(String::new()),
+                b"t" if !para_stack.is_empty() => t_depth += 1,
                 _ => {}
             },
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
                 b"p" => {
-                    if !cur_para.trim().is_empty() {
-                        paras.push(cur_para.clone());
+                    if let Some(cur_para) = para_stack.pop() {
+                        if !cur_para.trim().is_empty() {
+                            paras.push(cur_para);
+                        }
                     }
-                    in_p = false;
                 }
-                b"t" => in_t = false,
+                b"t" => t_depth = t_depth.saturating_sub(1),
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_p && in_t => {
+            Ok(Event::Text(t)) if !para_stack.is_empty() && t_depth > 0 => {
                 if let Ok(txt) = t.unescape() {
-                    cur_para.push_str(&txt);
+                    if let Some(top) = para_stack.last_mut() {
+                        top.push_str(&txt);
+                    }
+                }
+            }
+            Ok(Event::CData(c)) if !para_stack.is_empty() && t_depth > 0 => {
+                if let Some(top) = para_stack.last_mut() {
+                    top.push_str(&String::from_utf8_lossy(c.as_ref()));
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -168,14 +213,21 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_si = false;
     let mut in_t = false;
+    let mut rph_depth: usize = 0;
     loop {
         match r.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()) == b"si" && !in_si {
+                    shared.push(String::new());
+                }
+            }
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
                 b"si" => {
                     in_si = true;
                     cur.clear();
                 }
-                b"t" if in_si => in_t = true,
+                b"rPh" if in_si => rph_depth += 1,
+                b"t" if in_si && rph_depth == 0 => in_t = true,
                 _ => {}
             },
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
@@ -183,13 +235,17 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
                     shared.push(cur.clone());
                     in_si = false;
                 }
+                b"rPh" => rph_depth = rph_depth.saturating_sub(1),
                 b"t" => in_t = false,
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_si && in_t => {
+            Ok(Event::Text(t)) if in_si && in_t && rph_depth == 0 => {
                 if let Ok(txt) = t.unescape() {
                     cur.push_str(&txt);
                 }
+            }
+            Ok(Event::CData(c)) if in_si && in_t && rph_depth == 0 => {
+                cur.push_str(&String::from_utf8_lossy(c.as_ref()));
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -208,6 +264,8 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
     let mut cell_val = String::new();
     let mut in_v = false;
     let mut in_is = false;
+    let mut in_t = false;
+    let mut rph_depth: usize = 0;
     loop {
         match r.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
@@ -222,9 +280,9 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
                     }
                 }
                 b"v" => in_v = true,
-                b"is" | b"t" if in_is || local_name(e.name().as_ref()) == b"is" => {
-                    in_is = true;
-                }
+                b"is" => in_is = true,
+                b"rPh" if in_is => rph_depth += 1,
+                b"t" if in_is && rph_depth == 0 => in_t = true,
                 _ => {}
             },
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
@@ -246,13 +304,21 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
                     cur_row.push(resolved);
                 }
                 b"v" => in_v = false,
-                b"is" => in_is = false,
+                b"is" => {
+                    in_is = false;
+                    in_t = false;
+                }
+                b"rPh" => rph_depth = rph_depth.saturating_sub(1),
+                b"t" => in_t = false,
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_v || in_is => {
+            Ok(Event::Text(t)) if (in_v || (in_is && in_t)) && rph_depth == 0 => {
                 if let Ok(txt) = t.unescape() {
                     cell_val.push_str(&txt);
                 }
+            }
+            Ok(Event::CData(c)) if (in_v || (in_is && in_t)) && rph_depth == 0 => {
+                cell_val.push_str(&String::from_utf8_lossy(c.as_ref()));
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -269,7 +335,8 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
     let Ok(mut zip) = ZipArchive::new(file) else {
         return String::new();
     };
-    let shared = read_zip_string(&mut zip, "xl/sharedStrings.xml")
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
+    let shared = read_zip_string(&mut zip, "xl/sharedStrings.xml", &mut remaining)
         .map(|sxml| parse_shared_strings(&sxml))
         .unwrap_or_default();
 
@@ -277,7 +344,7 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
     let mut out_blocks = Vec::new();
     let mut used = 0usize;
     for (sidx, sf) in sheets.iter().enumerate() {
-        let Some(xml) = read_zip_string(&mut zip, sf) else {
+        let Some(xml) = read_zip_string(&mut zip, sf, &mut remaining) else {
             continue;
         };
         let block = parse_worksheet(&xml, sidx + 1, &shared);
@@ -299,10 +366,11 @@ fn extract_pptx_text(path: &Path, max_chars: usize) -> String {
     };
     let slides = collect_numbered_zip_entries(&mut zip, "ppt/slides/slide", ".xml");
 
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
     let mut out_blocks = Vec::new();
     let mut used = 0usize;
     for (idx, sf) in slides.iter().enumerate() {
-        let Some(xml) = read_zip_string(&mut zip, sf) else {
+        let Some(xml) = read_zip_string(&mut zip, sf, &mut remaining) else {
             continue;
         };
         let mut r = Reader::from_str(&xml);

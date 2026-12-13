@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -17,49 +19,81 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 
 use crate::db::Database;
-use crate::util::{decode_b64u_flex, now_ts};
+use crate::util::{decode_b64u_flex, lock_unpoison, now_ts};
 
 const VAPID_KEY_SETTING: &str = "vapid_keys";
 const PUSH_SUBS_SETTING: &str = "push_subscriptions";
-const MAX_AES128GCM_PLAINTEXT: usize = 4096 - 17;
+const MAX_AES128GCM_PLAINTEXT: usize = 4096 - 86 - 17;
+const MAX_PUSH_SUBSCRIPTIONS: usize = 50;
 
-fn valid_subject(sub: Option<&str>) -> String {
-    if let Some(s) = sub.map(str::trim).filter(|s| !s.is_empty()) {
-        let low = s.to_lowercase();
-        if !low.contains("localhost")
-            && !s.contains("127.0.0.1")
-            && (s.starts_with("mailto:") || s.starts_with("https://"))
-        {
-            return s.to_string();
+static VAPID_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static PUSH_SUBS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn extract_host_only(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('[') {
+        if let Some((ip6, _)) = rest.split_once(']') {
+            return ip6.trim().to_ascii_lowercase();
         }
     }
+    if let Some((h, port)) = t.rsplit_once(':') {
+        if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            return h.trim().to_ascii_lowercase();
+        }
+    }
+    t.to_ascii_lowercase()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = extract_host_only(host);
+    clean.is_empty()
+        || clean.contains("localhost")
+        || clean == "127.0.0.1"
+        || clean == "::1"
+        || clean == "0.0.0.0"
+}
+
+fn valid_subject(sub: Option<&str>) -> String {
     if let Ok(env_sub) = std::env::var("AGY_VAPID_SUBJECT") {
         let t = env_sub.trim();
         let low = t.to_lowercase();
         if !t.is_empty()
             && !low.contains("localhost")
             && !t.contains("127.0.0.1")
+            && !t.contains("::1")
             && (t.starts_with("mailto:") || t.starts_with("https://"))
         {
             return t.to_string();
+        }
+    }
+    if let Some(s) = sub.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = s.to_lowercase();
+        if !low.contains("localhost")
+            && !s.contains("127.0.0.1")
+            && !s.contains("::1")
+            && (s.starts_with("mailto:") || s.starts_with("https://"))
+        {
+            return s.to_string();
         }
     }
     "mailto:admin@example.com".to_string()
 }
 
 pub fn ensure_vapid_keys(db: &Database, origin_host: &str) -> Result<Value> {
+    let _guard = lock_unpoison(&VAPID_LOCK);
+    let host_only = extract_host_only(origin_host);
+    let host_usable = !is_loopback_host(&host_only);
     if let Some(mut saved) = db.get_setting(VAPID_KEY_SETTING) {
         if saved["public_key"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
             && saved["private_pem"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
         {
             let cur_sub = saved["subject"].as_str().unwrap_or("");
-            if (cur_sub.contains("localhost") || cur_sub.is_empty())
-                && !origin_host.is_empty()
-                && !origin_host.contains("localhost")
-                && !origin_host.contains("127.0.0.1")
+            if (cur_sub.contains("localhost")
+                || cur_sub.contains("127.0.0.1")
+                || cur_sub.is_empty())
+                && host_usable
             {
-                let host_only = origin_host.split(':').next().unwrap_or(origin_host);
-                saved["subject"] = json!(format!("https://{}", host_only));
+                saved["subject"] = json!(valid_subject(Some(&format!("https://{}", host_only))));
                 let _ = db.set_setting(VAPID_KEY_SETTING, &saved);
             }
             return Ok(saved);
@@ -70,14 +104,8 @@ pub fn ensure_vapid_keys(db: &Database, origin_host: &str) -> Result<Value> {
     let priv_pem = sk.to_pkcs8_pem(LineEnding::LF)?.to_string();
     let pub_pt = sk.public_key().to_encoded_point(false);
     let pub_b64 = B64U.encode(pub_pt.as_bytes());
-    let default_sub = if !origin_host.is_empty()
-        && !origin_host.contains("localhost")
-        && !origin_host.contains("127.0.0.1")
-    {
-        format!(
-            "https://{}",
-            origin_host.split(':').next().unwrap_or(origin_host)
-        )
+    let default_sub = if host_usable {
+        format!("https://{}", host_only)
     } else {
         "mailto:admin@example.com".to_string()
     };
@@ -116,12 +144,37 @@ pub fn add_subscription(
     if endpoint.is_empty() {
         anyhow::bail!("Missing push subscription endpoint");
     }
+    let parsed_ep = reqwest::Url::parse(&endpoint).context("Invalid push subscription URL")?;
+    if parsed_ep.scheme() != "http" && parsed_ep.scheme() != "https" {
+        anyhow::bail!("Unsupported push subscription scheme");
+    }
+    if let Some(h) = parsed_ep.host_str() {
+        if let Ok(ip) = h.trim_matches(['[', ']']).parse::<IpAddr>() {
+            let c = ip.to_canonical();
+            let disallowed = match c {
+                IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
+            };
+            if disallowed {
+                anyhow::bail!("Push endpoint IP address is not allowed");
+            }
+        }
+    } else {
+        anyhow::bail!("Push subscription URL missing host");
+    }
     let p256dh = sub["keys"]["p256dh"].as_str().unwrap_or("").trim().to_string();
     let auth = sub["keys"]["auth"].as_str().unwrap_or("").trim().to_string();
     if p256dh.is_empty() || auth.is_empty() {
         anyhow::bail!("Missing push subscription keys (p256dh / auth)");
     }
+    let ua_pub_bytes = decode_b64u_flex(&p256dh).context("Invalid base64 p256dh key")?;
+    let _ = PublicKey::from_sec1_bytes(&ua_pub_bytes).context("Invalid subscriber p256dh key")?;
+    let auth_bytes = decode_b64u_flex(&auth).context("Invalid base64 auth secret")?;
+    if auth_bytes.len() != 16 {
+        anyhow::bail!("Push auth secret must be 16 bytes");
+    }
     let _ = ensure_vapid_keys(db, origin_host);
+    let _guard = lock_unpoison(&PUSH_SUBS_LOCK);
     let mut subs: Vec<Value> = list_subscriptions(db)
         .into_iter()
         .filter(|s| s["endpoint"].as_str() != Some(&endpoint))
@@ -132,11 +185,16 @@ pub fn add_subscription(
         "user_agent": user_agent.chars().take(120).collect::<String>(),
         "created_at": now_ts(),
     }));
+    if subs.len() > MAX_PUSH_SUBSCRIPTIONS {
+        let excess = subs.len() - MAX_PUSH_SUBSCRIPTIONS;
+        subs.drain(..excess);
+    }
     db.set_setting(PUSH_SUBS_SETTING, &Value::Array(subs.clone()))?;
     Ok(subs)
 }
 
 pub fn remove_subscription(db: &Database, endpoint: &str) -> Vec<Value> {
+    let _guard = lock_unpoison(&PUSH_SUBS_LOCK);
     let subs: Vec<Value> = list_subscriptions(db)
         .into_iter()
         .filter(|s| s["endpoint"].as_str() != Some(endpoint))
@@ -157,6 +215,8 @@ pub fn encrypt_webpush_aes128gcm(
     let ua_pub_bytes = decode_b64u_flex(ua_pub_b64)?;
     let auth_secret = decode_b64u_flex(auth_b64)?;
     let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).context("invalid subscriber p256dh key")?;
+    let ua_pub_uncompressed = ua_pub.to_encoded_point(false);
+    let ua_pub_info = ua_pub_uncompressed.as_bytes();
 
     let eph_sk = EphemeralSecret::random(&mut OsRng);
     let eph_pub_bytes = PublicKey::from(&eph_sk)
@@ -169,9 +229,9 @@ pub fn encrypt_webpush_aes128gcm(
     OsRng.fill_bytes(&mut salt);
 
     let hk_auth = Hkdf::<Sha256>::new(Some(&auth_secret), shared.raw_secret_bytes());
-    let mut key_info = Vec::with_capacity(14 + ua_pub_bytes.len() + eph_pub_bytes.len());
+    let mut key_info = Vec::with_capacity(14 + ua_pub_info.len() + eph_pub_bytes.len());
     key_info.extend_from_slice(b"WebPush: info\x00");
-    key_info.extend_from_slice(&ua_pub_bytes);
+    key_info.extend_from_slice(ua_pub_info);
     key_info.extend_from_slice(&eph_pub_bytes);
     let mut ikm = [0u8; 32];
     hk_auth
@@ -318,8 +378,8 @@ pub async fn send_push(
     let payload = json!({
         "title": title.chars().take(100).collect::<String>(),
         "body": body.chars().take(240).collect::<String>(),
-        "url": url,
-        "tag": tag,
+        "url": url.chars().take(256).collect::<String>(),
+        "tag": tag.chars().take(64).collect::<String>(),
     });
     let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
 
@@ -356,6 +416,7 @@ pub async fn send_push(
 
     let pruned = stale_endpoints.len();
     if !stale_endpoints.is_empty() {
+        let _guard = lock_unpoison(&PUSH_SUBS_LOCK);
         let kept: Vec<Value> = list_subscriptions(db)
             .into_iter()
             .filter(|s| {

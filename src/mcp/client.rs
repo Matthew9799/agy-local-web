@@ -29,8 +29,50 @@ struct RawToolMeta {
 }
 
 const MCP_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
-type PerServerCache = Mutex<HashMap<String, (Instant, String, Vec<RawToolMeta>)>>;
+const MCP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
+const MAX_MCP_MSG_BYTES: usize = 2 * 1024 * 1024;
+type PerServerCache = Mutex<HashMap<String, (Instant, bool, String, Vec<RawToolMeta>)>>;
 static MCP_DISCOVERY_CACHE: OnceLock<PerServerCache> = OnceLock::new();
+static MCP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn mcp_http_client(fallback: &reqwest::Client) -> &reqwest::Client {
+    let _ = fallback;
+    MCP_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+];
+
+fn kill_child_pgid(pid_opt: Option<u32>) {
+    if let Some(pid) = pid_opt {
+        unsafe {
+            let p = pid as i32;
+            if libc::kill(-p, libc::SIGKILL) != 0 {
+                let _ = libc::kill(p, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 fn mcp_discovery_cache() -> &'static PerServerCache {
     MCP_DISCOVERY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -73,6 +115,18 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let mut cmd = Command::new(cmd_str);
+    cmd.env_clear();
+    for key in SAFE_STDIO_ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -86,6 +140,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         }
     }
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
     let mut stdin = child
         .stdin
         .take()
@@ -96,20 +151,48 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         .ok_or_else(|| anyhow::anyhow!("stdout missing"))?;
     let mut lines = BufReader::new(stdout).lines();
 
-    stdin
+    if let Err(e) = stdin
         .write_all(format!("{}\n", initialize_payload()).as_bytes())
-        .await?;
-    stdin.flush().await?;
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        .await
+    {
+        kill_child_pgid(child_pid);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(e.into());
+    }
+    let _ = stdin.flush().await;
+    let init_res = tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(Some(ln)) = lines.next_line().await {
+            if ln.len() > MAX_MCP_MSG_BYTES {
+                anyhow::bail!("MCP initialize response exceeded {} bytes", MAX_MCP_MSG_BYTES);
+            }
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(1) {
-                    break;
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        anyhow::bail!("MCP initialize error: {}", err);
+                    }
+                    return Ok(());
                 }
             }
         }
+        anyhow::bail!("MCP stdio closed during initialize")
     })
     .await;
+    match init_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            kill_child_pgid(child_pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(e);
+        }
+        Err(_) => {
+            kill_child_pgid(child_pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("MCP stdio initialize timeout");
+        }
+    }
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
     stdin.write_all(format!("{}\n", notif).as_bytes()).await?;
@@ -120,6 +203,9 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
 
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         while let Ok(Some(ln)) = lines.next_line().await {
+            if ln.len() > MAX_MCP_MSG_BYTES {
+                anyhow::bail!("MCP stdio response exceeded {} bytes", MAX_MCP_MSG_BYTES);
+            }
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(2) {
                     return Ok(v);
@@ -129,7 +215,9 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         anyhow::bail!("MCP stdio closed without response")
     })
     .await;
+    kill_child_pgid(child_pid);
     let _ = child.kill().await;
+    let _ = child.wait().await;
     match result {
         Ok(inner) => inner,
         Err(_) => anyhow::bail!("MCP stdio timeout"),
@@ -145,43 +233,116 @@ async fn query_http_mcp(
     if url.is_empty() {
         anyhow::bail!("MCP HTTP server missing URL");
     }
-    let init_resp = client
+    let parsed_url = reqwest::Url::parse(url)?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        anyhow::bail!("MCP HTTP server requires http:// or https:// URL");
+    }
+    let http = mcp_http_client(client);
+
+    let init_resp = http
         .post(url)
         .timeout(Duration::from_secs(10))
         .header("Accept", "application/json, text/event-stream")
         .json(&initialize_payload())
         .send()
         .await?;
+    if !init_resp.status().is_success() {
+        anyhow::bail!("MCP HTTP initialize failed (HTTP {})", init_resp.status());
+    }
     let session_id = init_resp
         .headers()
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(String::from);
 
-    let mut post = client
+    let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+    let mut notif_req = http
+        .post(url)
+        .timeout(Duration::from_secs(5))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&notif);
+    if let Some(ref sid) = session_id {
+        notif_req = notif_req.header("Mcp-Session-Id", sid);
+    }
+    let _ = notif_req.send().await;
+
+    let mut post = http
         .post(url)
         .timeout(Duration::from_secs(30))
         .header("Accept", "application/json, text/event-stream")
         .json(&action_payload(request_payload));
-    if let Some(sid) = session_id {
+    if let Some(ref sid) = session_id {
         post = post.header("Mcp-Session-Id", sid);
     }
-    let resp = post.send().await?;
+    let mut resp = post.send().await?;
     if !resp.status().is_success() {
+        if let Some(ref sid) = session_id {
+            let _ = http
+                .delete(url)
+                .timeout(Duration::from_secs(3))
+                .header("Mcp-Session-Id", sid)
+                .send()
+                .await;
+        }
         anyhow::bail!("MCP HTTP error (HTTP {})", resp.status());
     }
-    let text = resp.text().await?;
+    if resp.content_length().unwrap_or(0) > MAX_MCP_MSG_BYTES as u64 {
+        anyhow::bail!("MCP HTTP response too large");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_MCP_MSG_BYTES {
+            anyhow::bail!("MCP HTTP response exceeded {} bytes", MAX_MCP_MSG_BYTES);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if let Some(ref sid) = session_id {
+        let _ = http
+            .delete(url)
+            .timeout(Duration::from_secs(3))
+            .header("Mcp-Session-Id", sid)
+            .send()
+            .await;
+    }
+
+    let text = String::from_utf8_lossy(&body);
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
         return Ok(v);
     }
-    for ln in text.lines() {
-        if let Some(d) = ln.strip_prefix("data:") {
-            if let Ok(v) = serde_json::from_str::<Value>(d.trim()) {
-                if v.get("result").is_some() || v.get("error").is_some() {
-                    return Ok(v);
+    let mut event_data = Vec::new();
+    let mut parsed_fallback = None;
+    for raw_ln in text.lines() {
+        let ln = raw_ln.trim_end_matches('\r');
+        if ln.is_empty() {
+            if !event_data.is_empty() {
+                let payload = event_data.join("\n");
+                event_data.clear();
+                if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+                    if v["id"].as_i64() == Some(2) {
+                        return Ok(v);
+                    }
+                    if (v.get("result").is_some() || v.get("error").is_some()) && parsed_fallback.is_none() {
+                        parsed_fallback = Some(v);
+                    }
                 }
             }
+        } else if let Some(d) = ln.strip_prefix("data:") {
+            event_data.push(d.trim_start());
         }
+    }
+    if !event_data.is_empty() {
+        let payload = event_data.join("\n");
+        if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+            if v["id"].as_i64() == Some(2) {
+                return Ok(v);
+            }
+            if (v.get("result").is_some() || v.get("error").is_some()) && parsed_fallback.is_none() {
+                parsed_fallback = Some(v);
+            }
+        }
+    }
+    if let Some(v) = parsed_fallback {
+        return Ok(v);
     }
     anyhow::bail!("Unparseable MCP HTTP response")
 }
@@ -251,8 +412,13 @@ pub async fn discover_enabled_mcp_tools(
         for (idx, srv) in servers.iter().enumerate() {
             let sid = srv["id"].as_str().unwrap_or("mcp").to_string();
             let fp = mcp_server_fingerprint(srv);
-            if let Some((ts, cached_fp, metas)) = cache.get(&sid) {
-                if cached_fp == &fp && ts.elapsed() < MCP_DISCOVERY_CACHE_TTL {
+            if let Some((ts, ok, cached_fp, metas)) = cache.get(&sid) {
+                let ttl = if *ok {
+                    MCP_DISCOVERY_CACHE_TTL
+                } else {
+                    MCP_NEGATIVE_CACHE_TTL
+                };
+                if cached_fp == &fp && ts.elapsed() < ttl {
                     per_server_raw[idx] = Some(metas.clone());
                     continue;
                 }
@@ -270,25 +436,61 @@ pub async fn discover_enabled_mcp_tools(
         let now = Instant::now();
         for ((idx, sid, fp, _), res_opt) in to_probe.into_iter().zip(results) {
             if let Some(metas) = res_opt {
-                cache.insert(sid, (now, fp, metas.clone()));
+                cache.insert(sid, (now, true, fp, metas.clone()));
                 per_server_raw[idx] = Some(metas);
+            } else {
+                cache.insert(sid, (now, false, fp, Vec::new()));
             }
         }
     }
 
     let mut specs = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut seen_names: HashSet<String> = [
+        "read_file",
+        "view_file",
+        "list_directory",
+        "list_dir",
+        "find_file",
+        "find_by_name",
+        "search_directory",
+        "grep_search",
+        "edit_file",
+        "replace_file_content",
+        "create_file",
+        "write_to_file",
+        "delete_file",
+        "remove_file",
+        "run_command",
+        "command_status",
+        "send_command_input",
+        "update_steps",
+        "get_steps",
+        "share_file",
+        "ask_user",
+        "invoke_subagent",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     for (srv, metas_opt) in servers.into_iter().zip(per_server_raw) {
         let Some(metas) = metas_opt else {
             continue;
         };
         let sid = srv["id"].as_str().unwrap_or("mcp").to_string();
         for meta in metas {
-            let exposed = if seen_names.contains(&meta.remote_name) {
+            let mut exposed = if seen_names.contains(&meta.remote_name) {
                 format!("{}_{}", sid, meta.remote_name)
             } else {
                 meta.remote_name.clone()
             };
+            if seen_names.contains(&exposed) {
+                let base = exposed.clone();
+                let mut n = 2usize;
+                while seen_names.contains(&format!("{base}_{n}")) {
+                    n += 1;
+                }
+                exposed = format!("{base}_{n}");
+            }
             seen_names.insert(exposed.clone());
             specs.push(McpToolSpec {
                 exposed_name: exposed.clone(),
@@ -315,27 +517,38 @@ pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: V
     } else {
         query_stdio_mcp(&spec.server, Some((&spec.remote_name, args))).await
     };
-    match resp_res {
+    let raw_out = match resp_res {
         Ok(v) => {
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                return format!("MCP Error: {}", err);
-            }
-            if let Some(arr) = v["result"]["content"].as_array() {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .filter_map(|item| {
-                        item["text"]
-                            .as_str()
-                            .map(String::from)
-                            .or_else(|| Some(item.to_string()))
-                    })
-                    .collect();
-                if !parts.is_empty() {
-                    return parts.join("\n");
+                format!("Error: MCP: {}", err)
+            } else {
+                let is_err = v["result"]["isError"].as_bool() == Some(true);
+                let body = if let Some(arr) = v["result"]["content"].as_array() {
+                    let parts: Vec<String> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            item["text"]
+                                .as_str()
+                                .map(String::from)
+                                .or_else(|| Some(item.to_string()))
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        parts.join("\n")
+                    } else {
+                        serde_json::to_string_pretty(&v["result"]).unwrap_or_else(|_| v.to_string())
+                    }
+                } else {
+                    serde_json::to_string_pretty(&v["result"]).unwrap_or_else(|_| v.to_string())
+                };
+                if is_err && !body.starts_with("Error") {
+                    format!("Error: MCP: {}", body)
+                } else {
+                    body
                 }
             }
-            serde_json::to_string_pretty(&v["result"]).unwrap_or_else(|_| v.to_string())
         }
-        Err(e) => format!("MCP Error: {}", e),
-    }
+        Err(e) => format!("Error: MCP: {}", e),
+    };
+    crate::tools::truncate_chars(&raw_out, 48_000)
 }

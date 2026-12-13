@@ -55,7 +55,7 @@
   async function loginWithPasskey() {
     if (!window.PublicKeyCredential) { showToast("Passkeys not supported on this browser"); return; }
     $("login-error").classList.add("hidden");
-    const username = $("login-user").value.trim() || "matt";
+    const username = $("login-user").value.trim();
     try {
       const opts = await api("/api/auth/passkey/login/options", {
         method: "POST",
@@ -83,7 +83,7 @@
         method: "POST",
         body: JSON.stringify({ username, challenge_id: challengeId, credential: payload }),
       });
-      state.user = res.username;
+      state.user = res.username || username || "admin";
       await Agy.bootApp();
     } catch (e) {
       if (e.name !== "NotAllowedError") {
@@ -140,6 +140,8 @@
     if (typeof Agy.stopCompactionProgress === "function") Agy.stopCompactionProgress(false);
     if (typeof Agy.stopLogStream === "function") Agy.stopLogStream();
     if (state.abortController) { try { state.abortController.abort(); } catch {} state.abortController = null; }
+    if (typeof Agy.setStreamingUi === "function") Agy.setStreamingUi(false);
+    else state.streaming = false;
     if (state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
   }
 
@@ -154,15 +156,19 @@
     if (_syncPollTimer) clearInterval(_syncPollTimer);
     _syncPollTimer = setInterval(() => {
       if (_sessionEpoch !== myEpoch) return;
-      if (document.visibilityState !== "visible" || state.streaming || !state.activeConvId) return;
-      api(`/api/conversations/${state.activeConvId}/approvals`).then((d) => {
-        if (_sessionEpoch === myEpoch && d && d.running && !state.streaming) Agy.reconnectLiveTurn(state.activeConvId);
+      const pollCid = state.activeConvId;
+      if (document.visibilityState !== "visible" || state.streaming || !pollCid) return;
+      api(`/api/conversations/${pollCid}/approvals`).then((d) => {
+        if (_sessionEpoch === myEpoch && state.activeConvId === pollCid && d && d.running && !state.streaming) {
+          Agy.reconnectLiveTurn(pollCid);
+        }
       }).catch(() => {});
     }, 6000);
   }
 
   function showLogin() {
     teardownApp();
+    Agy.purgeSensitiveClientState?.();
     $("login-view").classList.remove("hidden");
     $("app-view").classList.add("hidden");
     if (window.PublicKeyCredential) $("btn-passkey-login").classList.remove("hidden");

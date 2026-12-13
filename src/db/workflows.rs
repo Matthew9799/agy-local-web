@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use super::row_map::{row_to_object, row_to_wf_template, SqlUpdateBuilder};
+use super::row_map::{row_to_object, row_to_wf_template, row_to_workflow_step, SqlUpdateBuilder};
 use super::{hex10, hex12, now_ts, Database};
 
 impl Database {
@@ -27,18 +27,37 @@ impl Database {
             let stitle: String = s["title"].as_str().unwrap_or("").chars().take(120).collect();
             let sprompt = s["prompt"].as_str().unwrap_or("");
             let level = s["level"].as_i64().unwrap_or(0);
-            let deps_json =
-                serde_json::to_string(&s["depends_on"]).unwrap_or_else(|_| "[]".to_string());
-            let use_sub = s["use_subagent"].as_bool().unwrap_or(false) as i64;
+            let deps_json = if s["depends_on"].is_array() {
+                serde_json::to_string(&s["depends_on"]).unwrap_or_else(|_| "[]".to_string())
+            } else {
+                "[]".to_string()
+            };
+            let use_sub = s["use_subagent"]
+                .as_bool()
+                .or_else(|| s["use_subagent"].as_i64().map(|n| n != 0))
+                .unwrap_or(false) as i64;
             let exec_mode = s["exec"]
                 .as_str()
                 .or_else(|| s["exec_mode"].as_str())
                 .unwrap_or("auto");
             let on_err = s["on_error"].as_str().unwrap_or("stop");
             let max_retries = s["max_retries"].as_i64().unwrap_or(0);
+            let role: String = s["role"].as_str().unwrap_or("").chars().take(60).collect();
+            let model: String = s["model"].as_str().unwrap_or("").chars().take(120).collect();
+            let workspace: String = s["workspace"].as_str().unwrap_or("").chars().take(300).collect();
+            let read_only = s["read_only"]
+                .as_bool()
+                .or_else(|| s["read_only"].as_i64().map(|n| n != 0))
+                .unwrap_or(false) as i64;
+            let conversation: String = s["conversation"]
+                .as_str()
+                .unwrap_or("self")
+                .chars()
+                .take(40)
+                .collect();
             tx.execute(
-                "INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, status, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries)
-                 VALUES (?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, status, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries, role, model, workspace, read_only, conversation)
+                 VALUES (?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     sid,
                     wid,
@@ -50,7 +69,12 @@ impl Database {
                     use_sub,
                     exec_mode,
                     on_err,
-                    max_retries
+                    max_retries,
+                    role,
+                    model,
+                    workspace,
+                    read_only,
+                    conversation
                 ],
             )?;
         }
@@ -136,7 +160,7 @@ impl Database {
         else {
             return Vec::new();
         };
-        stmt.query_map(params![wid], row_to_object)
+        stmt.query_map(params![wid], row_to_workflow_step)
             .ok()
             .map(|r| r.flatten().collect())
             .unwrap_or_default()
@@ -147,7 +171,7 @@ impl Database {
         conn.query_row(
             "SELECT * FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
             params![wid, step_no],
-            row_to_object,
+            row_to_workflow_step,
         )
         .ok()
     }
@@ -177,6 +201,9 @@ impl Database {
                     "started_at = COALESCE(started_at, ?)",
                     rusqlite::types::Value::Real(now),
                 );
+                builder.push_raw("finished_at = ?", rusqlite::types::Value::Null);
+            } else if st == "pending" {
+                builder.push_raw("finished_at = ?", rusqlite::types::Value::Null);
             }
             if matches!(st, "done" | "error" | "cancelled" | "skipped") {
                 builder.push_real("finished_at", now);
@@ -230,17 +257,22 @@ impl Database {
         conn.query_row(
             "SELECT * FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
             params![wid, step_no],
-            row_to_object,
+            row_to_workflow_step,
         )
         .ok()
     }
 
     pub fn workflow_delete(&self, wid: &str) -> bool {
-        let conn = self.conn();
-        let _ = conn.execute("DELETE FROM workflow_steps WHERE workflow_id = ?1", params![wid]);
-        conn.execute("DELETE FROM workflows WHERE id = ?1", params![wid])
-            .unwrap_or(0)
-            > 0
+        let mut conn = self.conn();
+        let Ok(tx) = conn.transaction() else {
+            return false;
+        };
+        let _ = tx.execute("DELETE FROM workflow_steps WHERE workflow_id = ?1", params![wid]);
+        let deleted = tx
+            .execute("DELETE FROM workflows WHERE id = ?1", params![wid])
+            .unwrap_or(0);
+        let _ = tx.commit();
+        deleted > 0
     }
 
     pub fn workflow_stats(&self, wid: &str) -> Value {
@@ -274,6 +306,7 @@ impl Database {
             "failed": failed,
             "running": running,
             "pending": pending,
+            "skipped": skipped,
             "tokens": tokens,
             "finished": total > 0 && (done + failed + skipped) >= total,
         })

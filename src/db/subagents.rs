@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use super::row_map::{row_to_object, SqlUpdateBuilder};
+use super::row_map::{row_to_object, row_to_subagent_run, SqlUpdateBuilder};
 use super::{hex12, now_ts, Database};
 
 impl Database {
@@ -39,13 +39,21 @@ impl Database {
                 source.chars().take(30).collect::<String>()
             ],
         )?;
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_object)
+        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
             .map_err(Into::into)
+    }
+
+    pub fn subagent_run_set_read_only(&self, rid: &str, read_only: bool) {
+        let conn = self.conn();
+        let _ = conn.execute(
+            "UPDATE subagent_runs SET read_only = ?1 WHERE id = ?2",
+            params![read_only as i64, rid],
+        );
     }
 
     pub fn subagent_run_get(&self, rid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_object)
+        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
             .ok()
     }
 
@@ -87,7 +95,7 @@ impl Database {
             "id = ?",
             [rusqlite::types::Value::Text(rid.to_string())],
         );
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_object)
+        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
             .ok()
     }
 
@@ -126,7 +134,7 @@ impl Database {
         let Ok(mut stmt) = conn.prepare(&sql) else {
             return Vec::new();
         };
-        stmt.query_map(rusqlite::params_from_iter(vals), row_to_object)
+        stmt.query_map(rusqlite::params_from_iter(vals), row_to_subagent_run)
             .ok()
             .map(|r| r.flatten().collect())
             .unwrap_or_default()
@@ -201,7 +209,7 @@ impl Database {
             "UPDATE subagent_runs SET messages_json = ?1 WHERE id = ?2",
             params![js, rid],
         );
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_object)
+        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
             .ok()
     }
 
@@ -217,25 +225,37 @@ impl Database {
     }
 
     pub fn subagent_batch_stats(&self, batch_id: &str) -> Value {
-        let runs = self.subagent_runs_list(None, 500, batch_id);
-        let total = runs.len();
-        let done = runs
-            .iter()
-            .filter(|r| r["status"].as_str() == Some("done"))
-            .count();
-        let failed = runs
-            .iter()
-            .filter(|r| matches!(r["status"].as_str(), Some("error" | "cancelled")))
-            .count();
-        let queued = runs
-            .iter()
-            .filter(|r| r["status"].as_str() == Some("queued"))
-            .count();
-        let running = runs
-            .iter()
-            .filter(|r| matches!(r["status"].as_str(), Some("running" | "queued")))
-            .count();
-        let tokens: u64 = runs.iter().filter_map(|r| r["tokens"].as_u64()).sum();
+        let conn = self.conn();
+        let mut total = 0usize;
+        let mut done = 0usize;
+        let mut failed = 0usize;
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        let mut tokens = 0u64;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT status, COUNT(*), COALESCE(SUM(tokens), 0) FROM subagent_runs WHERE batch_id = ?1 GROUP BY status",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![batch_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                for (st, cnt_i, tok_i) in rows.flatten() {
+                    let cnt = cnt_i.max(0) as usize;
+                    total += cnt;
+                    tokens = tokens.saturating_add(tok_i.max(0) as u64);
+                    match st.as_str() {
+                        "done" => done += cnt,
+                        "error" | "cancelled" => failed += cnt,
+                        "queued" => queued += cnt,
+                        "running" => running += cnt,
+                        _ => {}
+                    }
+                }
+            }
+        }
         json!({
             "batch_id": batch_id,
             "total": total,

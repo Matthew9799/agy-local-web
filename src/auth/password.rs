@@ -21,25 +21,73 @@ pub(super) fn clear_secret_cache() {
     }
 }
 
+fn verify_pbkdf2_stored(stored: &str, password: &str) -> bool {
+    if stored.starts_with("pbkdf2_sha256:") || stored.starts_with("pbkdf2_sha256$") {
+        let sep = if stored.starts_with("pbkdf2_sha256:") {
+            ':'
+        } else {
+            '$'
+        };
+        let parts: Vec<&str> = stored.splitn(4, sep).collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        let Ok(iters) = parts[1].parse::<u32>() else {
+            return false;
+        };
+        if !(10_000..=5_000_000).contains(&iters) {
+            return false;
+        }
+        let Ok(salt) = B64.decode(parts[2].as_bytes()) else {
+            return false;
+        };
+        let Ok(expected_dk) = B64.decode(parts[3].as_bytes()) else {
+            return false;
+        };
+        if salt.len() < 16 || expected_dk.len() != 32 {
+            return false;
+        }
+        let mut actual_dk = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iters, &mut actual_dk);
+        return constant_time_eq(&actual_dk, &expected_dk);
+    }
+    constant_time_eq(password.as_bytes(), stored.as_bytes())
+}
+
 fn write_secret_file_0600(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::error!(path = %path.display(), error = %e, "failed to create parent directory for secret file");
+            return;
+        }
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)
         {
-            let _ = f.write_all(content.as_bytes());
-            return;
+            Ok(mut f) => {
+                if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                    tracing::error!(path = %path.display(), error = %e, "failed to enforce 0600 permissions on secret file");
+                }
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    tracing::error!(path = %path.display(), error = %e, "failed to write secret file");
+                }
+            }
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "failed to open secret file with 0600 permissions");
+            }
         }
     }
-    let _ = std::fs::write(path, content);
+    #[cfg(not(unix))]
+    if let Err(e) = std::fs::write(path, content) {
+        tracing::error!(path = %path.display(), error = %e, "failed to write secret file");
+    }
 }
 
 pub(super) fn get_secret(db: &Database) -> Vec<u8> {
@@ -113,36 +161,19 @@ pub fn hash_password(password: &str) -> String {
 
 pub fn verify_password(db: &Database, username: &str, password: &str) -> bool {
     let (expected_user, stored) = get_credentials(db);
-    if !constant_time_eq(username.trim().as_bytes(), expected_user.as_bytes()) {
+    let user_ok = constant_time_eq(username.trim().as_bytes(), expected_user.as_bytes());
+    if !user_ok || stored.is_empty() {
+        // Constant-work dummy PBKDF2 pass to avoid leaking whether username exists via response timing.
+        let mut dummy_dk = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(
+            password.as_bytes(),
+            b"agy-dummy-salt-01",
+            200_000,
+            &mut dummy_dk,
+        );
         return false;
     }
-    if stored.is_empty() {
-        return false;
-    }
-    if stored.starts_with("pbkdf2_sha256:") || stored.starts_with("pbkdf2_sha256$") {
-        let sep = if stored.starts_with("pbkdf2_sha256:") {
-            ':'
-        } else {
-            '$'
-        };
-        let parts: Vec<&str> = stored.splitn(4, sep).collect();
-        if parts.len() != 4 {
-            return false;
-        }
-        let Ok(iters) = parts[1].parse::<u32>() else {
-            return false;
-        };
-        let Ok(salt) = B64.decode(parts[2].as_bytes()) else {
-            return false;
-        };
-        let Ok(expected_dk) = B64.decode(parts[3].as_bytes()) else {
-            return false;
-        };
-        let mut actual_dk = vec![0u8; expected_dk.len()];
-        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iters, &mut actual_dk);
-        return constant_time_eq(&actual_dk, &expected_dk);
-    }
-    constant_time_eq(password.as_bytes(), stored.as_bytes())
+    verify_pbkdf2_stored(&stored, password)
 }
 
 pub fn set_new_password(db: &Database, new_password: &str) -> Result<()> {

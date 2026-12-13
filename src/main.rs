@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cron::Schedule;
+use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use agy_local_web::agent::AgentManager;
@@ -77,19 +78,29 @@ async fn async_main() {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let build_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_else(|_| "5".to_string());
+    let static_dir = default_static_dir();
+    let build_id = std::fs::read_to_string(static_dir.join("BUILD_ID"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_else(|_| "5".to_string())
+        });
 
     let state = AppState {
         db: db.clone(),
         manager: manager.clone(),
         http,
-        static_dir: default_static_dir(),
+        static_dir,
         version: env!("CARGO_PKG_VERSION"),
         build_id,
     };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut bg_handles = Vec::new();
 
     // Resume interrupted workflows & auto-resume notes in background
     {
@@ -103,26 +114,27 @@ async fn async_main() {
     }
 
     // Background 1: Periodic SQLite WAL checkpoint, expired session prune, and
-    // memory sweeps (every 5m). v5.3.7: sweeps bound the in-memory caches that
-    // previously grew without limit under the container's mem_limit — finished
-    // bg commands (bg_tasks), finished LiveTurns, stale session-cache entries,
-    // and the file-backup sets.
+    // memory sweeps (every 5m).
     {
         let db_c = db.clone();
         let mgr_c = manager.clone();
-        tokio::spawn(async move {
+        let mut s_rx = shutdown_rx.clone();
+        bg_handles.push(tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(300));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             iv.tick().await;
             loop {
-                iv.tick().await;
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = s_rx.changed() => break,
+                }
                 db_c.prune_expired_sessions();
                 db_c.prune_session_cache();
                 mgr_c.shell_pool.sweep_bg_tasks();
                 mgr_c.sweep_finished_turns();
-                let _ = backups::sweep_backups(&db_c);
-                // Uploads accumulated forever under AGY_WEB_UPLOAD_DIR; prune
-                // files not touched in 7 days (v5.3.7 leak fix).
-                {
+                let db_bk = db_c.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = backups::sweep_backups(&db_bk);
                     const UPLOAD_MAX_AGE_SECS: f64 = 7.0 * 86400.0;
                     for (dir, max_age) in [
                         (agy_local_web::config::get_upload_dir(), UPLOAD_MAX_AGE_SECS),
@@ -132,36 +144,51 @@ async fn async_main() {
                         ),
                     ] {
                         if let Ok(rd) = std::fs::read_dir(dir) {
-                            let cutoff = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
+                            let cutoff = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
                                 .map(|d| d.as_secs_f64() - max_age)
                                 .unwrap_or(0.0);
                             for e in rd.flatten() {
-                                if let Ok(md) = e.metadata() {
-                                    if let Ok(mt) = md.modified() {
-                                        if mt.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) < cutoff {
-                                            let _ = std::fs::remove_file(e.path());
+                                let p = e.path();
+                                if let Ok(md) = std::fs::symlink_metadata(&p) {
+                                    if md.file_type().is_file() || md.file_type().is_symlink() {
+                                        if let Ok(mt) = md.modified() {
+                                            if mt
+                                                .duration_since(UNIX_EPOCH)
+                                                .map(|d| d.as_secs_f64())
+                                                .unwrap_or(0.0)
+                                                < cutoff
+                                            {
+                                                let _ = std::fs::remove_file(p);
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
+                })
+                .await;
                 db_c.checkpoint_wal();
             }
-        });
+        }));
     }
 
     // Background 2: Strata idle unload monitor (every 60s)
     {
         let db_c = db.clone();
         let mgr_c = manager.clone();
-        tokio::spawn(async move {
+        let http_c = state.http.clone();
+        let mut s_rx = shutdown_rx.clone();
+        bg_handles.push(tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(60));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             iv.tick().await;
             loop {
-                iv.tick().await;
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = s_rx.changed() => break,
+                }
                 if mgr_c.active_turns_count() > 0 {
                     continue;
                 }
@@ -184,33 +211,48 @@ async fn async_main() {
                 if prov_type != "strata" {
                     continue;
                 }
-                let client = reqwest::Client::new();
-                let st = get_full_status_cached(&client, &cfg).await;
-                let has_loaded = st["loaded_models"]
-                    .as_array()
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-                    || st["active_model"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
-                if has_loaded {
-                    let _ = unload_model(&client, &cfg).await;
-                    mgr_c.touch_activity();
+                let st = get_full_status_cached(&http_c, &cfg).await;
+                let has_loaded = st["loaded"].as_bool().unwrap_or(false)
+                    || st["loaded_models"]
+                        .as_array()
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                if has_loaded && mgr_c.active_turns_count() == 0 {
+                    let res = unload_model(&http_c, &cfg).await;
+                    if res["ok"].as_bool() == Some(true) {
+                        mgr_c.touch_activity();
+                        agy_local_web::strata::probe_clear();
+                    }
                 }
             }
-        });
+        }));
     }
 
     // Background 3: Cron schedule evaluator (every 30s)
     {
         let st_c = state.clone();
-        tokio::spawn(async move {
+        let mut s_rx = shutdown_rx.clone();
+        bg_handles.push(tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(30));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             iv.tick().await;
             loop {
-                iv.tick().await;
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = s_rx.changed() => break,
+                }
                 let now_utc = chrono::Utc::now();
                 let now_secs = now_utc.timestamp() as f64;
                 for sched in st_c.db.list_schedules() {
-                    if !sched["enabled"].as_bool().unwrap_or(true) {
+                    let enabled = sched["enabled"]
+                        .as_bool()
+                        .or_else(|| sched["enabled"].as_i64().map(|n| n != 0))
+                        .unwrap_or(true);
+                    if !enabled {
+                        continue;
+                    }
+                    let sid = sched["id"].as_str().unwrap_or("");
+                    if agy_local_web::server::schedule_inflight(sid) {
                         continue;
                     }
                     let expr = sched["cron_expr"]
@@ -234,36 +276,49 @@ async fn async_main() {
                         .as_f64()
                         .or_else(|| sched["last_run"].as_f64())
                         .unwrap_or(0.0);
-                    // v5.3.7: skip schedules whose trigger is currently in flight
-                    // (execute_schedule_trigger claims an in-flight marker), on top
-                    // of the pre-execution last_run_at write — belt and suspenders
-                    // against duplicate cron execution.
-                    if agy_local_web::server::schedule_inflight(sched["id"].as_str().unwrap_or("")) {
-                        continue;
-                    }
-                    let window_start = chrono::DateTime::from_timestamp(
-                        ((now_secs - 60.0).max(last_run + 1.0)) as i64,
-                        0,
-                    )
-                    .unwrap_or(now_utc);
-                    if let Some(next) = parsed.after(&window_start).next() {
-                        if next <= now_utc && now_secs - last_run >= 55.0 {
-                            let st_run = st_c.clone();
-                            let sched_c = sched.clone();
-                            tokio::spawn(async move {
-                                execute_schedule_trigger(&st_run, &sched_c).await;
-                            });
+                    let stored_next = sched["next_run_at"].as_f64().filter(|&x| x > 0.0);
+                    let due = if let Some(nr) = stored_next {
+                        nr <= now_secs && now_secs - last_run >= 55.0
+                    } else {
+                        let window_start = chrono::DateTime::from_timestamp(
+                            ((now_secs - 60.0).max(last_run + 1.0)) as i64,
+                            0,
+                        )
+                        .unwrap_or(now_utc);
+                        parsed
+                            .after(&window_start)
+                            .next()
+                            .map(|next| next <= now_utc && now_secs - last_run >= 55.0)
+                            .unwrap_or(false)
+                    };
+                    if due {
+                        if let Some(next_dt) = parsed.after(&now_utc).next() {
+                            if let Some(upd) = json!({"next_run_at": next_dt.timestamp() as f64}).as_object() {
+                                let _ = st_c.db.update_schedule_fields(sid, upd);
+                            }
+                        }
+                        let st_run = st_c.clone();
+                        let sched_c = sched.clone();
+                        tokio::spawn(async move {
+                            execute_schedule_trigger(&st_run, &sched_c).await;
+                        });
+                    } else if stored_next.is_none() {
+                        if let Some(next_dt) = parsed.after(&now_utc).next() {
+                            if let Some(upd) = json!({"next_run_at": next_dt.timestamp() as f64}).as_object() {
+                                let _ = st_c.db.update_schedule_fields(sid, upd);
+                            }
                         }
                     }
                 }
             }
-        });
+        }));
     }
 
     let app = build_router(state);
     let port: u16 = std::env::var("PORT")
         .ok()
-        .and_then(|p| p.parse().ok())
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
         .unwrap_or(8090);
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let addr: SocketAddr = format!("{host}:{port}")
@@ -283,6 +338,10 @@ async fn async_main() {
     .await
     .expect("server error");
 
+    let _ = shutdown_tx.send(true);
+    for h in bg_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    }
     db.checkpoint_wal();
 }
 
@@ -292,8 +351,14 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            s.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
         }
     };
     #[cfg(not(unix))]

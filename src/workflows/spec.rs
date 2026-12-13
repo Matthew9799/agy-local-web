@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use regex::{NoExpand, Regex};
@@ -75,7 +75,11 @@ fn normalize_single_step(i: usize, raw: &Value) -> Result<Value, String> {
     } else {
         title_raw.chars().take(MAX_TITLE_LEN).collect()
     };
-    let level = obj.get("level").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+    let level = obj
+        .get("level")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, MAX_STEPS as i64);
     let conversation = obj
         .get("conversation")
         .and_then(|v| v.as_str())
@@ -253,7 +257,11 @@ pub fn compute_levels(steps: &[Value]) -> Vec<Vec<usize>> {
         }
         visiting[idx] = true;
         let deps = parse_deps(&steps[idx]);
-        let hint = steps[idx].get("level").and_then(|v| v.as_i64()).unwrap_or(0);
+        let hint = steps[idx]
+            .get("level")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .clamp(0, MAX_STEPS as i64);
         let max_dep = deps
             .into_iter()
             .filter(|&d| d >= 1 && d <= steps.len())
@@ -261,31 +269,24 @@ pub fn compute_levels(steps: &[Value]) -> Vec<Vec<usize>> {
             .max()
             .unwrap_or(-1);
         visiting[idx] = false;
-        let val = hint.max(max_dep + 1);
+        let val = hint.max(max_dep.saturating_add(1));
         memo[idx] = Some(val);
         val
     }
 
     let mut memo = vec![None; n];
     let mut visiting = vec![false; n];
-    let mut eff = Vec::with_capacity(n);
+    let mut by_lvl: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
-        eff.push(calc_depth(i, steps, &mut memo, &mut visiting));
+        let lvl = calc_depth(i, steps, &mut memo, &mut visiting).max(0);
+        by_lvl.entry(lvl).or_default().push(i);
     }
 
-    let max_lvl = *eff.iter().max().unwrap_or(&-1);
-    let mut out = Vec::new();
-    for lvl in 0..=max_lvl {
-        let idxs: Vec<usize> = (0..n).filter(|&i| eff[i] == lvl).collect();
-        if !idxs.is_empty() {
-            out.push(idxs);
-        }
-    }
-    out
+    by_lvl.into_values().collect()
 }
 
 pub fn interpolate(prompt: &str, results: &HashMap<String, (String, f64)>) -> String {
-    if !prompt.contains("{{prev") {
+    if !prompt.contains("{{") {
         return prompt.to_string();
     }
     static RE_PREV: OnceLock<Regex> = OnceLock::new();

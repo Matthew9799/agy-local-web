@@ -321,6 +321,7 @@
     if (bodyEl) bodyEl.innerHTML = `<p class="muted small">Loading subagent…</p>`;
     try {
       const data = await api(`/api/subagents/${encodeURIComponent(rid)}`);
+      if (_inspectedRunId !== rid) return;
       const run = data.run;
       _inspectedRun = run;
       updateInspectorHeader(run);
@@ -331,10 +332,13 @@
         await attachSubagentInspectorStream(run);
       } else {
         const content = run.result || run.error || run.prompt || "(no output yet)";
-        if (bodyEl) bodyEl.innerHTML = renderMarkdown(content, false);
+        if (bodyEl) {
+          bodyEl.innerHTML = renderMarkdown(content, false);
+          Agy.enhanceRenderedMarkdown?.(bodyEl);
+        }
       }
     } catch (e) {
-      if (bodyEl) bodyEl.innerHTML = `<p class="muted small">Failed to inspect: ${escapeHtml(e.message)}</p>`;
+      if (_inspectedRunId === rid && bodyEl) bodyEl.innerHTML = `<p class="muted small">Failed to inspect: ${escapeHtml(e.message)}</p>`;
     }
   }
 
@@ -346,8 +350,10 @@
     let accText = "";
     let accThought = "";
     const accTools = [];
+    let renderTimer = null;
     const renderLive = () => {
-      if (_inspAbort !== ac) return;
+      renderTimer = null;
+      if (_inspAbort !== ac || _inspectedRunId !== run.id) return;
       const toolHtml = accTools.length
         ? `<div class="muted tiny" style="margin-bottom:8px;">Tools: ${accTools.map((t) => `<code>${escapeHtml(t.name)}${t.status === "done" ? " ✓" : t.status === "error" ? " !" : "…"}</code>`).join(" · ")}</div>`
         : "";
@@ -359,57 +365,50 @@
         : (toolHtml + thoughtHtml + `<div class="sub-insp-waiting"><span class="agent-state-dot running"></span><span>${escapeHtml(run.stage || "Subagent is analyzing and executing tools…")}</span></div>`);
       bodyEl.scrollTop = bodyEl.scrollHeight;
     };
+    const scheduleLiveRender = () => {
+      if (renderTimer) return;
+      renderTimer = setTimeout(renderLive, 60);
+    };
     renderLive();
     try {
       const res = await fetch(`/api/conversations/${encodeURIComponent(run.child_conversation_id)}/stream`, { credentials: "same-origin", signal: ac.signal });
+      if (res.status === 401) { Agy.showLogin?.(); return; }
       if (!res.ok || !res.body) return;
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf("\n\n")) !== -1) {
-          const frame = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          let ev = "message", ds = "";
-          for (const ln of frame.split("\n")) {
-            if (ln.startsWith("event:")) ev = ln.slice(6).trim();
-            else if (ln.startsWith("data:")) ds += ln.slice(5).trim();
+      await Agy.readSseFrames(res, async (ev, ds) => {
+        let p; try { p = JSON.parse(ds); } catch { return; }
+        if (ev === "text" && p.delta) { accText += p.delta; scheduleLiveRender(); }
+        else if (ev === "thought" && p.delta) { accThought += p.delta; scheduleLiveRender(); }
+        else if (ev === "tool_call" && p.name) {
+          accTools.push({ id: p.id || "", name: p.name, status: "running" });
+          scheduleLiveRender();
+        } else if (ev === "tool_result" && p.name) {
+          const match = accTools.find((x) => (p.id && x.id === p.id) || (x.name === p.name && x.status === "running"));
+          if (match) match.status = p.status || (p.error ? "error" : "done");
+          scheduleLiveRender();
+        } else if (ev === "done" || ev === "error" || ev === "cancelled") {
+          if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+          refreshOrchBoard();
+          if (_inspectedRunId === run.id) {
+            try {
+              const latest = await api(`/api/subagents/${encodeURIComponent(run.id)}`);
+              if (latest?.run && _inspectedRunId === run.id) {
+                _inspectedRun = latest.run;
+                updateInspectorHeader(latest.run);
+                renderInspectorThread(latest.messages || []);
+                const finalContent = latest.run.result || latest.run.error || accText || "(no output)";
+                bodyEl.innerHTML = renderMarkdown(finalContent, false);
+                Agy.enhanceRenderedMarkdown?.(bodyEl);
+              }
+            } catch {}
           }
-          if (!ds) continue;
-          let p; try { p = JSON.parse(ds); } catch { continue; }
-          if (ev === "text" && p.delta) { accText += p.delta; renderLive(); }
-          else if (ev === "thought" && p.delta) { accThought += p.delta; renderLive(); }
-          else if (ev === "tool_call" && p.name) {
-            accTools.push({ id: p.id || "", name: p.name, status: "running" });
-            renderLive();
-          } else if (ev === "tool_result" && p.name) {
-            const match = accTools.find((x) => (p.id && x.id === p.id) || (x.name === p.name && x.status === "running"));
-            if (match) match.status = p.status || (p.error ? "error" : "done");
-            renderLive();
-          } else if (ev === "done" || ev === "error" || ev === "cancelled") {
-            refreshOrchBoard();
-            if (_inspectedRunId === run.id) {
-              try {
-                const latest = await api(`/api/subagents/${encodeURIComponent(run.id)}`);
-                if (latest?.run && _inspectedRunId === run.id) {
-                  _inspectedRun = latest.run;
-                  updateInspectorHeader(latest.run);
-                  renderInspectorThread(latest.messages || []);
-                  const finalContent = latest.run.result || latest.run.error || accText || "(no output)";
-                  bodyEl.innerHTML = renderMarkdown(finalContent, false);
-                }
-              } catch {}
-            }
-            return;
-          }
+          return false;
         }
-      }
+      });
     } catch (e) {
       if (e.name !== "AbortError") { /* ignore transient disconnect */ }
+    } finally {
+      if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+      if (_inspAbort === ac) _inspAbort = null;
     }
   }
 
@@ -431,15 +430,19 @@
       <input class="input-text orch-row-prompt" placeholder="Scoped prompt for this worker…" value="${escapeHtml(prompt)}" />
       <button type="button" class="btn btn-ghost btn-xs orch-row-del" title="Remove task">✕</button>`;
     row.querySelector(".orch-row-del").addEventListener("click", () => row.remove());
-    $("orch-batch-rows").appendChild(row);
+    const rowsBox = $("orch-batch-rows");
+    if (!rowsBox) return;
+    rowsBox.appendChild(row);
     row.querySelector(".orch-row-prompt").focus();
   }
 
   function openOrchBatchPop() {
     if (!state.activeConvId) { showToast("Open a conversation first"); return; }
     const pop = $("orch-batch-pop");
+    const rowsBox = $("orch-batch-rows");
+    if (!pop || !rowsBox) return;
     if (!pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
-    $("orch-batch-rows").innerHTML = "";
+    rowsBox.innerHTML = "";
     orchBatchRow(); orchBatchRow();
     pop.classList.remove("hidden");
   }
@@ -456,7 +459,7 @@
     if (!tasks.length) { showToast("Add at least one task prompt"); return; }
     try {
       const res = await api(`/api/conversations/${state.activeConvId}/subagents/batch`, { method: "POST", body: JSON.stringify({ tasks }) });
-      $("orch-batch-pop").classList.add("hidden");
+      $("orch-batch-pop")?.classList.add("hidden");
       showToast(`Batch launched: ${res.runs.length} workers`);
       refreshOrchBoard();
     } catch (e) { showToast(`Batch launch failed: ${e.message}`); }

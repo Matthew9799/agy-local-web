@@ -106,7 +106,50 @@ async fn patch_schedule_handler(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let map = body.as_object().cloned().unwrap_or_default();
+    if st.db.get_schedule(&sid).is_none() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
+    }
+    let Some(raw) = body.as_object() else {
+        return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
+    };
+    let mut map = serde_json::Map::new();
+    for k in ["name", "prompt", "workspace", "backend", "persona_id"] {
+        if let Some(v) = raw.get(k) {
+            if let Some(s) = v.as_str() {
+                map.insert(k.to_string(), json!(s));
+            }
+        }
+    }
+    if let Some(en) = raw.get("enabled").and_then(|v| v.as_bool()) {
+        map.insert("enabled".to_string(), json!(en));
+    }
+    if let Some(cron_v) = raw.get("cron_expr").or_else(|| raw.get("cron")) {
+        let Some(cron_str) = cron_v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(api_err(StatusCode::BAD_REQUEST, "Invalid cron expression"));
+        };
+        let full = if cron_str.split_whitespace().count() == 5 {
+            format!("0 {cron_str}")
+        } else {
+            cron_str.to_string()
+        };
+        if full.parse::<Schedule>().is_err() {
+            return Err(api_err(StatusCode::BAD_REQUEST, "Invalid cron expression"));
+        }
+        map.insert("cron_expr".to_string(), json!(cron_str));
+    }
+    if let Some(steps_val) = raw.get("steps") {
+        let arr = steps_val
+            .as_array()
+            .ok_or_else(|| api_err(StatusCode::UNPROCESSABLE_ENTITY, "steps must be an array"))?;
+        let norm = if arr.is_empty() {
+            Vec::new()
+        } else {
+            normalize_spec(arr).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?
+        };
+        let sj = serde_json::to_string(&norm)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        map.insert("steps_json".to_string(), json!(sj));
+    }
     let Some(sched) = st.db.update_schedule_fields(&sid, &map) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
     };
@@ -132,6 +175,9 @@ async fn run_schedule_handler(
     let Some(sched) = st.db.get_schedule(&sid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
     };
+    if schedule_inflight(&sid) {
+        return Ok(Json(json!({"ok": true, "triggered": false, "already_running": true})));
+    }
     let st_c = st.clone();
     tokio::spawn(async move {
         execute_schedule_trigger(&st_c, &sched).await;
@@ -165,7 +211,7 @@ async fn list_automation_runs_handler(
     State(st): State<AppState>,
     Query(q): Query<RunListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"runs": st.db.list_schedule_runs(q.schedule_id.as_deref(), q.limit)})))
+    Ok(Json(json!({"runs": st.db.list_schedule_runs(q.schedule_id.as_deref(), q.limit.clamp(1, 500))})))
 }
 
 pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
@@ -202,10 +248,26 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
         "medium",
     );
     let Ok(c) = conv else {
+        if !run_id.is_empty() {
+            let mut ru = serde_json::Map::new();
+            ru.insert("status".to_string(), json!("error"));
+            ru.insert("finished_at".to_string(), json!(now_ts()));
+            ru.insert("output".to_string(), json!("Failed to create schedule conversation"));
+            st.db.update_schedule_run(&run_id, &ru);
+        }
         return;
     };
     let cid = c["id"].as_str().unwrap_or("").to_string();
     let prompt = sched["prompt"].as_str().unwrap_or("");
+    let steps: Vec<Value> = sched["steps"]
+        .as_array()
+        .cloned()
+        .or_else(|| {
+            sched["steps_json"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+        })
+        .unwrap_or_default();
     let start_ts = now_ts();
     {
         let mut su = serde_json::Map::new();
@@ -215,12 +277,37 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
         st.db.update_schedule_fields(sid, &su);
     }
     let mut status = "done".to_string();
-    if !prompt.is_empty() {
+    let mut workflow_id_opt: Option<String> = None;
+    if !steps.is_empty() {
+        match st.db.workflow_create(&cid, sname, &steps) {
+            Ok(wf) => {
+                let wid = wf["id"].as_str().unwrap_or("").to_string();
+                if !wid.is_empty() {
+                    workflow_id_opt = Some(wid.clone());
+                    crate::workflows::run_workflow(st.manager.clone(), st.db.clone(), wid.clone(), false).await;
+                    if let Some(wf_after) = st.db.workflow_get(&wid) {
+                        status = wf_after["status"].as_str().unwrap_or("done").to_string();
+                    }
+                }
+            }
+            Err(_) => {
+                status = "error".to_string();
+            }
+        }
+    } else if !prompt.is_empty() {
         let (queued, handle) = st.manager.start_or_queue(&cid, prompt);
         if queued {
             status = "queued".to_string();
         } else if let Some(h) = handle {
             let _ = h.await;
+            let msgs = st.db.get_messages(&cid);
+            if let Some(last_asst) = msgs.iter().rev().find(|m| m["role"].as_str() == Some("assistant")) {
+                match last_asst["status"].as_str() {
+                    Some("error") => status = "error".to_string(),
+                    Some("cancelled") => status = "cancelled".to_string(),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -229,6 +316,9 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
     su.insert("last_run_at".to_string(), json!(now));
     su.insert("last_status".to_string(), json!(status));
     su.insert("last_conversation_id".to_string(), json!(cid));
+    if let Some(ref wid) = workflow_id_opt {
+        su.insert("workflow_id".to_string(), json!(wid));
+    }
     st.db.update_schedule_fields(sid, &su);
 
     if !run_id.is_empty() {

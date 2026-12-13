@@ -1,5 +1,6 @@
 //! Conversation titles, turn push notifications, usage file polling, and SSE frame helpers.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -48,11 +49,23 @@ impl AgentManager {
                 return;
             }
         }
+        struct SummaryInflightGuard {
+            mgr: Arc<AgentManager>,
+            cid: String,
+        }
+        impl Drop for SummaryInflightGuard {
+            fn drop(&mut self) {
+                lock_unpoison(&self.mgr.summary_inflight).remove(&self.cid);
+            }
+        }
         let this = self.clone();
         let cid_s = cid.to_string();
         tokio::spawn(async move {
+            let _guard = SummaryInflightGuard {
+                mgr: this.clone(),
+                cid: cid_s.clone(),
+            };
             let _ = this.refresh_conversation_summary(&cid_s, force).await;
-            lock_unpoison(&this.summary_inflight).remove(&cid_s);
         });
     }
 
@@ -232,14 +245,19 @@ impl AgentManager {
             .unwrap_or(0);
         let gkey = get_gemini_api_key(&self.db);
         let status = get_unified_status(&self.http, &cfg, &gkey).await;
-        let native_max = status["context_size"]
+        let native_max = status["context_native"]
             .as_i64()
+            .or_else(|| status["context_size"].as_i64())
             .or_else(|| status["strata"]["context_size"].as_i64())
             .unwrap_or(131072);
 
         let mut tokens_used = saved_ctx_used;
         let live_ctx = get_live_context(&self.http, &cfg).await;
-        if let Some(used) = live_ctx.get("tokens_used").and_then(|v| v.as_i64()) {
+        if let Some(used) = live_ctx
+            .get("context_used")
+            .or_else(|| live_ctx.get("tokens_used"))
+            .and_then(|v| v.as_i64())
+        {
             if used > 0 {
                 tokens_used = used;
             }
@@ -337,12 +355,22 @@ pub fn draft_tool_action_summary(prompt: &str, tool_call: &Value) -> String {
 
 pub fn read_last_usage() -> Option<(u64, Value)> {
     let path = usage_log_path();
-    let meta = std::fs::metadata(&path).ok()?;
-    let bytes = std::fs::read(&path).ok()?;
-    let start = bytes.len().saturating_sub(8192);
-    let text = String::from_utf8_lossy(&bytes[start..]);
-    let last_line = text.lines().rev().find(|l| !l.trim().is_empty())?;
-    let val = serde_json::from_str::<Value>(last_line).ok()?;
+    let mut file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    let start = len.saturating_sub(8192);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(8192).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let val = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())?;
     let mtime = meta
         .modified()
         .ok()

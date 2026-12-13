@@ -12,10 +12,13 @@ mod share_file;
 mod shell;
 
 pub use ask_user::{format_ask_user_answer_result, parse_ask_user_args};
-pub use diff::{build_file_diff_entry, compute_approval_diff, read_text_snapshot};
+pub use diff::{
+    build_file_diff_entry, compute_approval_diff, compute_approval_diff_with_policy,
+    read_text_snapshot,
+};
 pub use fs::execute_sync_fs_tool;
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};
-pub use path::{extract_file_path_from_args, resolve_workspace_path};
+pub use path::{canonicalize_partial_strict, extract_file_path_from_args, resolve_workspace_path};
 pub use plan_steps::{
     apply_step_operations, auto_start_first_step, auto_start_next_pending_step, finalize_steps,
     format_plan_status, format_plan_sync_reminder, is_complete_step_status, normalize_step_status,

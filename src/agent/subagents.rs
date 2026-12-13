@@ -83,14 +83,27 @@ impl AgentManager {
             .db
             .get_conversation(parent_cid)
             .ok_or_else(|| "Parent conversation not found".to_string())?;
-        let ws = if !workspace.is_empty() {
-            workspace.to_string()
+        let parent_ws = parent["workspace"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(get_default_workspace);
+        let parent_allow_outside = parent["allow_outside_reads"].as_bool().unwrap_or(false);
+        let ws = if !workspace.trim().is_empty() {
+            if !parent_allow_outside {
+                crate::tools::resolve_workspace_path(
+                    workspace.trim(),
+                    &parent_ws,
+                    false,
+                    false,
+                    Some(self.db.db_dir()),
+                )
+                .map(|p| p.display().to_string())?
+            } else {
+                workspace.trim().to_string()
+            }
         } else {
-            parent["workspace"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(get_default_workspace)
+            parent_ws
         };
         let eff_title = if !title.is_empty() {
             title.to_string()
@@ -141,6 +154,8 @@ impl AgentManager {
             )
             .map_err(|e| e.to_string())?;
         let rid = run["id"].as_str().unwrap_or("").to_string();
+        self.db.subagent_run_set_read_only(&rid, read_only);
+        let run = self.db.subagent_run_get(&rid).unwrap_or(run);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
@@ -220,6 +235,9 @@ impl AgentManager {
             if cancel_flag.load(Ordering::SeqCst) {
                 return None;
             }
+            let notified = self.subagent_slot_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let cur = self.subagent_running_count.load(Ordering::SeqCst);
             if cur < limit {
                 if self
@@ -246,7 +264,7 @@ impl AgentManager {
                 self.emit_subagent_update_to_parent(parent_cid, rid);
             }
             tokio::select! {
-                _ = self.subagent_slot_notify.notified() => {}
+                _ = &mut notified => {}
                 _ = cancel_notify.notified() => {
                     if cancel_flag.load(Ordering::SeqCst) {
                         return None;
@@ -269,6 +287,47 @@ impl AgentManager {
         cancel_flag: Arc<AtomicBool>,
         notify: Arc<Notify>,
     ) {
+        struct SubagentCleanupGuard {
+            mgr: Arc<AgentManager>,
+            rid: String,
+            child_cid: String,
+            counted_active: bool,
+            inserted_turns: Vec<Arc<Mutex<LiveTurn>>>,
+            relay: Option<tokio::task::JoinHandle<()>>,
+        }
+        impl Drop for SubagentCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(r) = self.relay.take() {
+                    r.abort();
+                }
+                if self.counted_active {
+                    let mut cnt = lock_unpoison(&self.mgr.active_turns);
+                    *cnt = cnt.saturating_sub(1);
+                }
+                lock_unpoison(&self.mgr.held_subagent_locks).remove(&self.rid);
+                lock_unpoison(&self.mgr.subagent_tasks).remove(&self.rid);
+                lock_unpoison(&self.mgr.subagent_cancels).remove(&self.rid);
+                if !self.inserted_turns.is_empty() {
+                    let mut turns = lock_unpoison(&self.mgr.turns);
+                    if let Some(cur) = turns.get(&self.child_cid) {
+                        if self.inserted_turns.iter().any(|t| Arc::ptr_eq(cur, t)) {
+                            turns.remove(&self.child_cid);
+                        }
+                    }
+                }
+                lock_unpoison(&self.mgr.queues).remove(&self.child_cid);
+            }
+        }
+
+        let mut cleanup = SubagentCleanupGuard {
+            mgr: self.clone(),
+            rid: rid.clone(),
+            child_cid: child_cid.clone(),
+            counted_active: false,
+            inserted_turns: Vec::new(),
+            relay: None,
+        };
+
         if cancel_flag.load(Ordering::SeqCst) {
             self.finish_cancelled_subagent(&rid, &parent_cid);
             return;
@@ -321,51 +380,109 @@ impl AgentManager {
             .subagent_run_update(&rid, Some("running"), None, None, Some("running"), None);
         self.emit_subagent_update_to_parent(&parent_cid, &rid);
 
-        let gen = {
-            let mut gens = lock_unpoison(&self.turn_gens);
-            let n = gens.get(&child_cid).copied().unwrap_or(0) + 1;
-            gens.insert(child_cid.clone(), n);
-            n
-        };
-        let turn = Arc::new(Mutex::new(LiveTurn::new(&child_cid, gen, &prompt, false)));
-        lock_unpoison(&self.turns).insert(child_cid.clone(), turn.clone());
-        let inserted_turn = turn.clone();
+        {
+            let mut cnt = lock_unpoison(&self.active_turns);
+            *cnt += 1;
+            cleanup.counted_active = true;
+        }
 
-        let turn_cancel = lock_unpoison(&turn).cancel_notify.clone();
-        let turn_for_relay = turn.clone();
-        let flag_for_relay = cancel_flag.clone();
-        let relay = tokio::spawn(async move {
-            loop {
-                if flag_for_relay.load(Ordering::SeqCst) {
-                    lock_unpoison(&turn_for_relay).cancelled = true;
-                    turn_cancel.notify_waiters();
-                    break;
-                }
-                notify.notified().await;
+        let mut cur_prompt = prompt;
+        let mut final_err = String::new();
+        let mut total_tokens = 0u64;
+
+        let (final_cancelled, out_text) = loop {
+            let gen = {
+                let mut gens = lock_unpoison(&self.turn_gens);
+                let n = gens.get(&child_cid).copied().unwrap_or(0) + 1;
+                gens.insert(child_cid.clone(), n);
+                n
+            };
+            let turn = Arc::new(Mutex::new(LiveTurn::new(&child_cid, gen, &cur_prompt, false)));
+            lock_unpoison(&self.turns).insert(child_cid.clone(), turn.clone());
+            cleanup.inserted_turns.push(turn.clone());
+
+            let turn_cancel = lock_unpoison(&turn).cancel_notify.clone();
+            let turn_for_relay = turn.clone();
+            let flag_for_relay = cancel_flag.clone();
+            let notify_c = notify.clone();
+            if let Some(old_relay) = cleanup.relay.take() {
+                old_relay.abort();
             }
-        });
+            cleanup.relay = Some(tokio::spawn(async move {
+                loop {
+                    if flag_for_relay.load(Ordering::SeqCst) {
+                        lock_unpoison(&turn_for_relay).cancelled = true;
+                        turn_cancel.notify_waiters();
+                        break;
+                    }
+                    notify_c.notified().await;
+                }
+            }));
 
-        Box::pin(self.execute_single_turn(
-            &child_cid,
-            &turn,
-            &prompt,
-            false,
-            if model.is_empty() { None } else { Some(model.as_str()) },
-            read_only,
-            &role,
-            &rid,
-        ))
-        .await;
-        relay.abort();
+            Box::pin(self.execute_single_turn(
+                &child_cid,
+                &turn,
+                &cur_prompt,
+                false,
+                if model.is_empty() { None } else { Some(model.as_str()) },
+                read_only,
+                &role,
+                &rid,
+            ))
+            .await;
 
-        let (turn_cancelled, out_text, total_tokens) = {
-            let g = lock_unpoison(&turn);
-            (g.cancelled, g.content.clone(), g.total_tokens)
+            if let Some(r) = cleanup.relay.take() {
+                r.abort();
+            }
+            self.touch_activity();
+
+            let (turn_cancelled, turn_out, turn_toks, assist_id) = {
+                let g = lock_unpoison(&turn);
+                (
+                    g.cancelled,
+                    g.content.clone(),
+                    g.total_tokens,
+                    g.assistant_msg_id.clone(),
+                )
+            };
+            total_tokens = total_tokens.saturating_add(turn_toks);
+            let cancelled_now = turn_cancelled || cancel_flag.load(Ordering::SeqCst);
+
+            let msg_status = if !assist_id.is_empty() {
+                self.db
+                    .get_messages(&child_cid)
+                    .into_iter()
+                    .find(|m| m["id"].as_str() == Some(assist_id.as_str()))
+                    .and_then(|m| m["status"].as_str().map(String::from))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if msg_status == "error" {
+                final_err = turn_out.clone();
+                break (cancelled_now, turn_out);
+            }
+            if cancelled_now {
+                break (true, turn_out);
+            }
+            let next_steer = {
+                let mut qs = lock_unpoison(&self.queues);
+                let item = qs.get_mut(&child_cid).and_then(|q| q.pop_front());
+                if qs.get(&child_cid).map(|q| q.is_empty()).unwrap_or(false) {
+                    qs.remove(&child_cid);
+                }
+                item
+            };
+            if let Some((next_p, _)) = next_steer {
+                cur_prompt = next_p;
+            } else {
+                break (false, turn_out);
+            }
         };
-        let cancelled = turn_cancelled || cancel_flag.load(Ordering::SeqCst);
-        let status = if cancelled {
+
+        let status = if final_cancelled {
             "cancelled"
-        } else if out_text.starts_with("Error:") {
+        } else if !final_err.is_empty() {
             "error"
         } else {
             "done"
@@ -375,7 +492,7 @@ impl AgentManager {
             Some(status),
             if status == "done" { Some(&out_text) } else { None },
             if status == "error" {
-                Some(&out_text)
+                Some(&final_err)
             } else if status == "cancelled" {
                 Some("Cancelled by user")
             } else {
@@ -385,17 +502,7 @@ impl AgentManager {
             if total_tokens > 0 { Some(total_tokens) } else { None },
         );
 
-        lock_unpoison(&self.held_subagent_locks).remove(&rid);
-        lock_unpoison(&self.subagent_tasks).remove(&rid);
-        lock_unpoison(&self.subagent_cancels).remove(&rid);
-
         self.emit_subagent_update_to_parent(&parent_cid, &rid);
-        {
-            let mut turns = lock_unpoison(&self.turns);
-            if turns.get(&child_cid).map(|t| Arc::ptr_eq(t, &inserted_turn)).unwrap_or(false) {
-                turns.remove(&child_cid);
-            }
-        }
     }
 
     fn finish_cancelled_subagent(&self, rid: &str, parent_cid: &str) {

@@ -46,8 +46,12 @@ const BUILTIN_TEMPLATES: &[(&str, &str, &str)] = &[
 ];
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
-    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({})", table)) else {
-        return;
+    let mut stmt = match conn.prepare(&format!("PRAGMA table_info({})", table)) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("schema table_info failed for {table}: {e}");
+            return;
+        }
     };
     let exists = stmt
         .query_map([], |r| r.get::<_, String>(1))
@@ -55,10 +59,12 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
         .map(|rows| rows.flatten().any(|c| c == column))
         .unwrap_or(false);
     if !exists {
-        let _ = conn.execute(
+        if let Err(e) = conn.execute(
             &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, ddl),
             [],
-        );
+        ) {
+            tracing::warn!("schema migration failed adding {table}.{column}: {e}");
+        }
     }
 }
 
@@ -256,6 +262,12 @@ impl Database {
         ensure_column(&conn, "subagent_runs", "model", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "subagent_runs", "workspace", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "subagent_runs", "source", "TEXT NOT NULL DEFAULT 'orchestrator'");
+        ensure_column(&conn, "subagent_runs", "read_only", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "workflow_steps", "role", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "workflow_steps", "model", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "workflow_steps", "workspace", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "workflow_steps", "read_only", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "workflow_steps", "conversation", "TEXT NOT NULL DEFAULT 'self'");
 
         ensure_column(&conn, "conversations", "mcp_servers_json", "TEXT NOT NULL DEFAULT '[]'");
         ensure_column(&conn, "conversations", "backend", "TEXT NOT NULL DEFAULT 'strata'");
@@ -271,26 +283,39 @@ impl Database {
         ensure_column(&conn, "messages", "segments_json", "TEXT NOT NULL DEFAULT '[]'");
         ensure_column(&conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0");
 
+        use rusqlite::OptionalExtension;
         let migrated: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params!["allow_all_tools_default_migrated"],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()?;
         if migrated.is_none() {
-            let _ = conn.execute(
+            conn.execute(
                 "UPDATE conversations SET allow_all_tools = 0 WHERE allow_all_tools = 1",
                 [],
-            );
-            let _ = conn.execute(
+            )?;
+            conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
                 params!["allow_all_tools_default_migrated", "true"],
-            );
+            )?;
         }
 
         ensure_column(&conn, "schedules", "workflow_id", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "schedules", "steps_json", "TEXT NOT NULL DEFAULT '[]'");
+
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_subagent_runs_child ON subagent_runs(child_conversation_id);
+            CREATE INDEX IF NOT EXISTS idx_subagent_runs_batch ON subagent_runs(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_subagent_runs_status ON subagent_runs(status);
+            CREATE INDEX IF NOT EXISTS idx_conversations_pinned_updated ON conversations(pinned, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_streaming ON messages(status) WHERE status = 'streaming';
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at DESC);
+            "#,
+        )?;
 
         let now = now_ts();
         for (pid, pname, pinstr) in BUILTIN_PERSONAS {

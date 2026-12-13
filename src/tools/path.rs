@@ -1,5 +1,7 @@
 //! Tool argument path extraction and workspace-confined path resolution.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -17,10 +19,12 @@ const PATH_ARG_KEYS: &[&str] = &[
 ];
 
 pub(crate) fn extract_raw_path(args: &Value) -> Option<&str> {
-    PATH_ARG_KEYS
-        .iter()
-        .find_map(|k| args.get(*k).and_then(|v| v.as_str()).map(str::trim))
-        .filter(|s| !s.is_empty())
+    PATH_ARG_KEYS.iter().find_map(|k| {
+        args.get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
@@ -33,53 +37,104 @@ pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+#[derive(Clone)]
+enum PathSeg {
+    Root,
+    Prefix(OsString),
+    Cur,
+    Parent,
+    Normal(OsString),
 }
 
-fn canonicalize_partial(target: &Path) -> Result<PathBuf, String> {
-    if target.exists() {
-        return std::fs::canonicalize(target).map_err(|e| format!("Error resolving path: {e}"));
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = target;
-    while !cur.exists() {
-        match cur.components().next_back() {
-            Some(Component::Normal(seg)) => tail.push(seg.to_os_string()),
-            Some(Component::ParentDir) => tail.push(std::ffi::OsString::from("..")),
-            Some(Component::CurDir) => {}
-            _ => break,
-        }
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
-            _ => break,
-        }
-    }
-    let base = if cur.exists() {
-        std::fs::canonicalize(cur).map_err(|e| format!("Error resolving path: {e}"))?
+fn path_to_segs(path: &Path) -> Vec<PathSeg> {
+    path.components()
+        .map(|c| match c {
+            Component::RootDir => PathSeg::Root,
+            Component::Prefix(p) => PathSeg::Prefix(p.as_os_str().to_os_string()),
+            Component::CurDir => PathSeg::Cur,
+            Component::ParentDir => PathSeg::Parent,
+            Component::Normal(s) => PathSeg::Normal(s.to_os_string()),
+        })
+        .collect()
+}
+
+/// Strictly resolve existing components and any symlinks (including dangling
+/// symlinks) while lexically resolving non-existent trailing segments.
+pub fn canonicalize_partial_strict(target: &Path) -> Result<PathBuf, String> {
+    let abs = if target.is_absolute() {
+        target.to_path_buf()
     } else {
-        PathBuf::new()
+        std::env::current_dir()
+            .map_err(|e| format!("Error resolving current directory: {e}"))?
+            .join(target)
     };
-    let mut combined = base;
-    for comp in tail.into_iter().rev() {
-        combined.push(comp);
+
+    let mut queue: VecDeque<PathSeg> = path_to_segs(&abs).into_iter().collect();
+    let mut resolved = PathBuf::new();
+    let mut missing_depth: usize = 0;
+    let mut hops: usize = 0;
+
+    while let Some(seg) = queue.pop_front() {
+        match seg {
+            PathSeg::Root => {
+                resolved.push(Component::RootDir.as_os_str());
+            }
+            PathSeg::Prefix(p) => {
+                resolved.push(p);
+            }
+            PathSeg::Cur => {}
+            PathSeg::Parent => {
+                if missing_depth > 0 {
+                    resolved.pop();
+                    missing_depth -= 1;
+                } else if !matches!(
+                    resolved.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    resolved.pop();
+                }
+            }
+            PathSeg::Normal(s) => {
+                if missing_depth > 0 {
+                    resolved.push(&s);
+                    missing_depth += 1;
+                    continue;
+                }
+                resolved.push(&s);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            hops += 1;
+                            if hops > 40 {
+                                return Err(
+                                    "Error resolving path: too many levels of symbolic links."
+                                        .to_string(),
+                                );
+                            }
+                            let link = std::fs::read_link(&resolved)
+                                .map_err(|e| format!("Error resolving symlink: {e}"))?;
+                            let link_segs = path_to_segs(&link);
+                            if link.is_absolute() {
+                                resolved.clear();
+                            } else {
+                                resolved.pop();
+                            }
+                            for ls in link_segs.into_iter().rev() {
+                                queue.push_front(ls);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_depth = 1;
+                    }
+                    Err(e) => {
+                        return Err(format!("Error resolving path: {e}"));
+                    }
+                }
+            }
+        }
     }
-    Ok(lexical_normalize(&combined))
+    Ok(resolved)
 }
 
 pub fn extract_file_path_from_args(args: &Value, workspace: &str) -> Option<PathBuf> {
@@ -90,7 +145,7 @@ pub fn extract_file_path_from_args(args: &Value, workspace: &str) -> Option<Path
     } else {
         PathBuf::from(workspace).join(p)
     };
-    Some(canonicalize_partial(&full).unwrap_or(full))
+    Some(canonicalize_partial_strict(&full).unwrap_or(full))
 }
 
 pub fn resolve_workspace_path(
@@ -105,15 +160,17 @@ pub fn resolve_workspace_path(
         return Err("Error: path is required.".to_string());
     }
     let p = expand_tilde(trimmed);
-    let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
+    let ws_root = canonicalize_partial_strict(Path::new(workspace))?;
     let target = if p.is_absolute() { p } else { ws_root.join(p) };
-    let resolved = canonicalize_partial(&target)?;
+    let resolved = canonicalize_partial_strict(&target)?;
 
-    if !for_write && !allow_outside_reads {
+    if !allow_outside_reads {
         let mut allowed = vec![ws_root.clone()];
-        if let Some(sk_dir) = skills_dir {
-            if let Ok(sk) = std::fs::canonicalize(get_shared_skills_dir(sk_dir)) {
-                allowed.push(sk);
+        if !for_write {
+            if let Some(sk_dir) = skills_dir {
+                if let Ok(sk) = std::fs::canonicalize(get_shared_skills_dir(sk_dir)) {
+                    allowed.push(sk);
+                }
             }
         }
         if !allowed.iter().any(|root| resolved.starts_with(root)) {

@@ -23,7 +23,7 @@
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 85;
+  z-index: 75;
   display: inline-flex;
   align-items: center;
   gap: 8px;

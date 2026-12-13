@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::params;
 use serde_json::Value;
 
-use super::row_map::{row_to_object, SqlUpdateBuilder};
+use super::row_map::{row_to_object, row_to_schedule, SqlUpdateBuilder};
 use super::{hex10, hex12, now_ts, Database};
 
 impl Database {
@@ -11,7 +11,7 @@ impl Database {
         let Ok(mut stmt) = conn.prepare("SELECT * FROM schedules ORDER BY created_at ASC") else {
             return Vec::new();
         };
-        stmt.query_map([], row_to_object)
+        stmt.query_map([], row_to_schedule)
             .ok()
             .map(|r| r.flatten().collect())
             .unwrap_or_default()
@@ -19,7 +19,7 @@ impl Database {
 
     pub fn get_schedule(&self, sid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_object)
+        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_schedule)
             .ok()
     }
 
@@ -57,7 +57,7 @@ impl Database {
                 steps_json
             ],
         )?;
-        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_object)
+        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_schedule)
             .map_err(Into::into)
     }
 
@@ -101,21 +101,29 @@ impl Database {
             return self.get_schedule(sid);
         }
         let conn = self.conn();
-        let _ = builder.execute(
+        if let Err(e) = builder.execute(
             &conn,
             "schedules",
             "id = ?",
             [rusqlite::types::Value::Text(sid.to_string())],
-        );
-        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_object)
+        ) {
+            tracing::warn!("update_schedule_fields failed for {sid}: {e}");
+        }
+        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_schedule)
             .ok()
     }
 
     pub fn delete_schedule(&self, sid: &str) -> bool {
-        let conn = self.conn();
-        conn.execute("DELETE FROM schedules WHERE id = ?1", params![sid])
-            .unwrap_or(0)
-            > 0
+        let mut conn = self.conn();
+        let Ok(tx) = conn.transaction() else {
+            return false;
+        };
+        let _ = tx.execute("DELETE FROM schedule_runs WHERE schedule_id = ?1", params![sid]);
+        let count = tx
+            .execute("DELETE FROM schedules WHERE id = ?1", params![sid])
+            .unwrap_or(0);
+        let _ = tx.commit();
+        count > 0
     }
 
     pub fn create_schedule_run(
@@ -167,12 +175,14 @@ impl Database {
             return;
         }
         let conn = self.conn();
-        let _ = builder.execute(
+        if let Err(e) = builder.execute(
             &conn,
             "schedule_runs",
             "id = ?",
             [rusqlite::types::Value::Text(run_id.to_string())],
-        );
+        ) {
+            tracing::warn!("update_schedule_run failed for {run_id}: {e}");
+        }
     }
 
     pub fn list_schedule_runs(&self, schedule_id: Option<&str>, limit: usize) -> Vec<Value> {

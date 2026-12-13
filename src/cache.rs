@@ -35,9 +35,9 @@ pub fn cache_set(key: &str, value: Value, ttl_seconds: f64) {
     };
     let ttl = Duration::from_secs_f64(secs);
     let mut g = lock_unpoison(map());
-    if g.len() > MAX_CACHE_ENTRIES {
+    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(key) {
         g.retain(|_, (exp, _)| *exp >= now);
-        if g.len() > MAX_CACHE_ENTRIES {
+        if g.len() >= MAX_CACHE_ENTRIES {
             let mut order: Vec<(Instant, String)> =
                 g.iter().map(|(k, (exp, _))| (*exp, k.clone())).collect();
             order.sort_by_key(|(exp, _)| *exp);

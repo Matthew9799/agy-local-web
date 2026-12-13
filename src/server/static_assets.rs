@@ -1,5 +1,7 @@
 //! Public PWA assets, static asset fallback, health, and build metadata routes.
 
+use std::path::{Component, Path};
+
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -28,16 +30,38 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/build", get(build_handler))
 }
 
+fn validate_static_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.contains("..") || rel == "BUILD_ID" {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+}
+
 fn serve_static_rel(
     state: &AppState,
     rel: &str,
     cache_control: &str,
     extra_headers: &[(&str, &str)],
 ) -> Response {
+    if !validate_static_rel(rel) {
+        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    }
     let disk_path = state.static_dir.join(rel);
-    let bytes_opt = std::fs::read(&disk_path)
-        .ok()
-        .or_else(|| StaticAssets::get(rel).map(|f| f.data.into_owned()));
+    let disk_bytes = if let (Ok(base_canon), Ok(file_canon)) = (
+        std::fs::canonicalize(&state.static_dir),
+        std::fs::canonicalize(&disk_path),
+    ) {
+        if file_canon.starts_with(&base_canon) && file_canon.is_file() {
+            std::fs::read(&file_canon).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let bytes_opt = disk_bytes.or_else(|| StaticAssets::get(rel).map(|f| f.data.into_owned()));
     let Some(bytes) = bytes_opt else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
@@ -87,7 +111,7 @@ async fn static_handler(
     AxumPath(path): AxumPath<String>,
 ) -> Response {
     let rel = path.trim_start_matches('/');
-    if rel.contains("..") {
+    if !validate_static_rel(rel) {
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
     let cc = if rel.starts_with("vendor/") {

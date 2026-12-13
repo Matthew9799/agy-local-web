@@ -231,9 +231,12 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
 
   const fakeStorage = {
     _m: new Map(),
+    get length() { return this._m.size; },
+    key(i) { return Array.from(this._m.keys())[i] ?? null; },
     getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },
     setItem(k, v) { this._m.set(k, String(v)); },
     removeItem(k) { this._m.delete(k); },
+    clear() { this._m.clear(); },
   };
 
   const fakeNavigator = {

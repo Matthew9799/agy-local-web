@@ -58,8 +58,10 @@ pub fn slugify_chars(raw: &str, allow_dot: bool, max_len: usize) -> String {
             prev_dash = true;
         }
     }
-    let trimmed = out.trim_matches(|c| c == '-' || (allow_dot && c == '.'));
-    trimmed.chars().take(max_len).collect()
+    let capped: String = out.chars().take(max_len).collect();
+    capped
+        .trim_matches(|c| c == '-' || c == '_' || (allow_dot && c == '.'))
+        .to_string()
 }
 
 /// Lowercase ASCII slugifier allowing `[a-z0-9_-]`.

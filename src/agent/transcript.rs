@@ -53,13 +53,19 @@ impl AgentManager {
     }
 
     pub(super) async fn perform_compaction(&self, cid: &str, upstream: &Value) {
-        let msgs = self.db.get_messages(cid);
+        let msgs: Vec<Value> = self
+            .db
+            .get_messages(cid)
+            .into_iter()
+            .filter(|m| m["status"].as_str() != Some("streaming"))
+            .collect();
         let Some(last_id) = msgs.last().and_then(|m| m["id"].as_str()).map(str::to_string) else {
             return;
         };
         let root_id: Option<String> = msgs
             .iter()
-            .find(|m| m["role"].as_str() == Some("user"))
+            .find(|m| m["role"].as_str() == Some("user") && m["hidden"].as_i64().unwrap_or(0) == 0)
+            .or_else(|| msgs.iter().find(|m| m["role"].as_str() == Some("user")))
             .and_then(|m| m["id"].as_str().map(str::to_string));
         let mut exclude = HashSet::new();
         if let Some(ref rid) = root_id {
@@ -81,7 +87,7 @@ impl AgentManager {
             }
         }
         for m in &msgs {
-            if m["role"].as_str() != Some("user") {
+            if m["role"].as_str() != Some("user") || m["hidden"].as_i64().unwrap_or(0) != 0 {
                 continue;
             }
             if root_id.as_deref() == m["id"].as_str() {
@@ -139,9 +145,16 @@ impl AgentManager {
         if messages.len() <= body_start + 4 {
             return;
         }
-        let mut split_at = messages.len().saturating_sub(4);
-        while split_at < messages.len() && messages[split_at]["role"].as_str() == Some("tool") {
-            split_at += 1;
+        let orig_split = messages.len().saturating_sub(4);
+        let mut split_at = orig_split;
+        while split_at > body_start && messages[split_at]["role"].as_str() == Some("tool") {
+            split_at -= 1;
+        }
+        if split_at == body_start && messages[split_at]["role"].as_str() == Some("tool") {
+            split_at = orig_split;
+            while split_at < messages.len() && messages[split_at]["role"].as_str() == Some("tool") {
+                split_at += 1;
+            }
         }
         if split_at >= messages.len() || split_at <= body_start {
             return;
@@ -321,13 +334,15 @@ pub fn extract_preserved_user_messages(middle: &[Value]) -> Vec<String> {
 fn strip_preserved_user_messages_block(content: &str) -> String {
     if let (Some(start), Some(end)) = (
         content.find("<preserved_user_messages>"),
-        content.find("</preserved_user_messages>"),
+        content.rfind("</preserved_user_messages>"),
     ) {
-        let after = end + "</preserved_user_messages>".len();
-        if after <= content.len() {
-            return format!("{}{}", content[..start].trim(), content[after..].trim())
-                .trim()
-                .to_string();
+        if end >= start {
+            let after = end + "</preserved_user_messages>".len();
+            if after <= content.len() {
+                return format!("{}{}", content[..start].trim(), content[after..].trim())
+                    .trim()
+                    .to_string();
+            }
         }
     }
     content.trim().to_string()
@@ -695,16 +710,14 @@ pub fn build_resume_history_capped(
         ((effective_budget as f64) * chars_per_tok).round().max(4000.0) as usize
     };
     let anchor_head = capped
-        && msgs.len() > 1
-        && msgs[0]["role"].as_str() == Some("assistant")
-        && msgs[0]["content"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("[COMPACTED STATE SNAPSHOT]");
-    let mut selected_rev = Vec::new();
-    let mut used_chars = 0usize;
-
-    for m in msgs.iter().rev() {
+        && msgs.iter().take(2).any(|m| {
+            m["role"].as_str() == Some("assistant")
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("[COMPACTED STATE SNAPSHOT]")
+        });
+    let format_msg_block = |m: &Value| -> String {
         let role = if m["role"].as_str() == Some("user") {
             "USER"
         } else {
@@ -743,12 +756,69 @@ pub fn build_resume_history_capped(
         if !content.is_empty() {
             parts.push(content.to_string());
         }
-        let block = parts.join("\n");
+        parts.join("\n")
+    };
+
+    let pin_count = if capped {
+        let mut n = 0usize;
+        if root_msg.is_some() && !msgs.is_empty() {
+            n += 1;
+        }
+        if msgs
+            .get(n)
+            .map(|m| {
+                m["role"].as_str() == Some("assistant")
+                    && m["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("[COMPACTED STATE SNAPSHOT]")
+            })
+            .unwrap_or(false)
+        {
+            n += 1;
+        }
+        n
+    } else {
+        0
+    };
+
+    let mut pinned_blocks: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    for m in &msgs[..pin_count] {
+        let block = format_msg_block(m);
+        if used_chars + block.len() + 4 <= max_chars {
+            used_chars += block.len() + 4;
+            pinned_blocks.push(block);
+        } else if pinned_blocks.is_empty() && max_chars > 0 {
+            let is_snap = m["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("[COMPACTED STATE SNAPSHOT]");
+            let clipped = if is_snap {
+                let mut start = block.len().saturating_sub(max_chars);
+                while start < block.len() && !block.is_char_boundary(start) {
+                    start += 1;
+                }
+                block[start..].to_string()
+            } else {
+                truncate_chars(&block, max_chars)
+            };
+            used_chars += clipped.len() + 4;
+            pinned_blocks.push(clipped);
+        }
+    }
+
+    let mut selected_rev = Vec::new();
+    for m in msgs[pin_count..].iter().rev() {
+        let block = format_msg_block(m);
         if used_chars + block.len() + 4 > max_chars {
-            if selected_rev.is_empty() && max_chars > 0 {
+            if pinned_blocks.is_empty() && selected_rev.is_empty() && max_chars > 0 {
                 if anchor_head {
                     let keep = max_chars.min(block.len());
-                    let start = block.len() - keep;
+                    let mut start = block.len().saturating_sub(keep);
+                    while start < block.len() && !block.is_char_boundary(start) {
+                        start += 1;
+                    }
                     selected_rev.push(block[start..].to_string());
                 } else {
                     selected_rev.push(truncate_chars(&block, max_chars));
@@ -760,7 +830,8 @@ pub fn build_resume_history_capped(
         selected_rev.push(block);
     }
 
-    let selected: Vec<String> = selected_rev.into_iter().rev().collect();
+    let mut selected = pinned_blocks;
+    selected.extend(selected_rev.into_iter().rev());
     let count = selected.len();
     let omitted = total_for_omission.saturating_sub(count);
     let omit_note = if omitted > 0 {
@@ -792,7 +863,17 @@ pub fn build_bookkeeping_messages(turn_messages: &[Value], final_reply: &str) ->
             .map(|c| c.trim() == trimmed)
             .unwrap_or(false);
         if !last_is_same_reply {
-            out.push(json!({"role": "assistant", "content": final_reply}));
+            let merge_prev_bare_assistant = out
+                .last()
+                .map(|m| m["role"].as_str() == Some("assistant") && m.get("tool_calls").is_none())
+                .unwrap_or(false);
+            if merge_prev_bare_assistant {
+                if let Some(last) = out.last_mut() {
+                    *last = json!({"role": "assistant", "content": final_reply});
+                }
+            } else {
+                out.push(json!({"role": "assistant", "content": final_reply}));
+            }
         }
     }
     out.push(json!({"role": "user", "content": PUSH_SUMMARY_BOOKKEEPING_ASK}));

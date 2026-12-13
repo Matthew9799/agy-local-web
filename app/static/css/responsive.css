@@ -37,6 +37,7 @@
   }
   .composer-box { gap: 5px; padding: 6px 8px; }
   .ctx-meter { min-width: 110px; }
+  .conv-item .conv-actions { display: inline-flex; opacity: 1; position: static; transform: none; background: transparent; border: none; padding: 0; }
   .conv-actions { opacity: 1; }
   .stream-banner,
   .queue-banner,

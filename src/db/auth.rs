@@ -69,17 +69,18 @@ impl Database {
             let v = Value::Object(row);
             let revoked = v["revoked"].as_i64().unwrap_or(0) != 0;
             let exp = v["expires_at"].as_f64().unwrap_or(0.0);
+            let mut cache = self.session_cache();
+            if cache.len() >= 2048 && !cache.contains_key(sid) {
+                cache.retain(|_, (ts, _)| ts.elapsed().as_secs_f64() < 60.0);
+            }
             if revoked || exp < now {
-                drop(conn);
-                self.session_cache()
-                    .insert(sid.to_string(), (Instant::now(), None));
+                cache.insert(sid.to_string(), (Instant::now(), None));
                 return None;
             }
             let _ = conn.execute("UPDATE sessions SET last_seen = ?1 WHERE id = ?2", params![now, sid]);
+            cache.insert(sid.to_string(), (Instant::now(), Some(v.clone())));
             v
         };
-        self.session_cache()
-            .insert(sid.to_string(), (Instant::now(), Some(val.clone())));
         Some(val)
     }
 
@@ -99,24 +100,36 @@ impl Database {
     }
 
     pub fn revoke_session(&self, sid: &str) -> bool {
-        let changed = {
-            let conn = self.conn();
-            conn.execute("UPDATE sessions SET revoked = 1 WHERE id = ?1", params![sid])
-                .unwrap_or(0)
-        };
+        let conn = self.conn();
+        let changed = conn
+            .execute("UPDATE sessions SET revoked = 1 WHERE id = ?1", params![sid])
+            .unwrap_or(0);
         self.invalidate_session_cache(Some(sid));
         changed > 0
     }
 
+    pub fn revoke_session_for_user(&self, sid: &str, username: &str) -> bool {
+        let conn = self.conn();
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET revoked = 1 WHERE id = ?1 AND username = ?2",
+                params![sid, username],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            self.invalidate_session_cache(Some(sid));
+        }
+        changed > 0
+    }
+
     pub fn revoke_other_sessions(&self, username: &str, keep_sid: &str) -> usize {
-        let changed = {
-            let conn = self.conn();
-            conn.execute(
+        let conn = self.conn();
+        let changed = conn
+            .execute(
                 "UPDATE sessions SET revoked = 1 WHERE username = ?1 AND id != ?2 AND revoked = 0",
                 params![username, keep_sid],
             )
-            .unwrap_or(0)
-        };
+            .unwrap_or(0);
         self.invalidate_session_cache(None);
         changed
     }
@@ -132,7 +145,7 @@ impl Database {
 
     pub fn prune_session_cache(&self) {
         let mut cache = self.session_cache();
-        cache.retain(|_, (ts, _)| ts.elapsed().as_secs_f64() < 3600.0);
+        cache.retain(|_, (ts, _)| ts.elapsed().as_secs_f64() < 60.0);
     }
 
     pub fn add_passkey(
@@ -153,7 +166,7 @@ impl Database {
         };
         let conn = self.conn();
         conn.execute(
-            "INSERT OR REPLACE INTO passkeys (id, username, name, public_key, sign_count, transports_json, created_at, last_used_at)
+            "INSERT INTO passkeys (id, username, name, public_key, sign_count, transports_json, created_at, last_used_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
             params![cred_id, username, clean_name, public_key, sign_count as i64, tj, now],
         )?;
@@ -181,16 +194,28 @@ impl Database {
 
     pub fn update_passkey_usage(&self, cred_id: &str, sign_count: u64) {
         let conn = self.conn();
-        let _ = conn.execute(
+        if let Err(e) = conn.execute(
             "UPDATE passkeys SET sign_count = ?1, last_used_at = ?2 WHERE id = ?3",
             params![sign_count as i64, now_ts(), cred_id],
-        );
+        ) {
+            tracing::error!(cred_id, error = %e, "failed to update passkey sign_count");
+        }
     }
 
     pub fn delete_passkey(&self, cred_id: &str) -> bool {
         let conn = self.conn();
         conn.execute("DELETE FROM passkeys WHERE id = ?1", params![cred_id])
             .unwrap_or(0)
+            > 0
+    }
+
+    pub fn delete_passkey_for_user(&self, cred_id: &str, username: &str) -> bool {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM passkeys WHERE id = ?1 AND username = ?2",
+            params![cred_id, username],
+        )
+        .unwrap_or(0)
             > 0
     }
 }

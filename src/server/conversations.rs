@@ -140,32 +140,37 @@ async fn get_conv_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
     let mut page = st.db.get_messages_page(&cid, q.limit.unwrap_or(100), q.before_id.as_deref());
-    if let Some((amid, live_c, live_t, live_tools, live_segs)) = st.manager.live_turn_msg_overlay(&cid) {
-        if let Some(msgs) = page.get_mut("messages").and_then(|v| v.as_array_mut()) {
-            let target = msgs.iter_mut().rev().find(|m| {
-                (!amid.is_empty() && m["id"].as_str() == Some(&amid))
-                    || m["status"].as_str() == Some("streaming")
-            });
-            if let Some(m) = target {
-                if let Some(o) = m.as_object_mut() {
-                    o.insert("content".to_string(), json!(live_c));
-                    o.insert("thoughts".to_string(), json!(live_t));
-                    o.insert("tools".to_string(), json!(live_tools));
-                    o.insert("segments".to_string(), json!(live_segs));
-                    o.insert("status".to_string(), json!("streaming"));
+    let is_latest_page = q.before_id.as_deref().unwrap_or("").is_empty();
+    if is_latest_page {
+        if let Some((amid, live_c, live_t, live_tools, live_segs)) =
+            st.manager.live_turn_msg_overlay(&cid)
+        {
+            if let Some(msgs) = page.get_mut("messages").and_then(|v| v.as_array_mut()) {
+                let target = msgs.iter_mut().rev().find(|m| {
+                    (!amid.is_empty() && m["id"].as_str() == Some(&amid))
+                        || m["status"].as_str() == Some("streaming")
+                });
+                if let Some(m) = target {
+                    if let Some(o) = m.as_object_mut() {
+                        o.insert("content".to_string(), json!(live_c));
+                        o.insert("thoughts".to_string(), json!(live_t));
+                        o.insert("tools".to_string(), json!(live_tools));
+                        o.insert("segments".to_string(), json!(live_segs));
+                        o.insert("status".to_string(), json!("streaming"));
+                    }
+                } else {
+                    msgs.push(json!({
+                        "id": if amid.is_empty() { "a-live" } else { &amid },
+                        "conversation_id": cid,
+                        "role": "assistant",
+                        "content": live_c,
+                        "thoughts": live_t,
+                        "tools": live_tools,
+                        "segments": live_segs,
+                        "usage": {},
+                        "status": "streaming",
+                    }));
                 }
-            } else {
-                msgs.push(json!({
-                    "id": if amid.is_empty() { "a-live" } else { &amid },
-                    "conversation_id": cid,
-                    "role": "assistant",
-                    "content": live_c,
-                    "thoughts": live_t,
-                    "tools": live_tools,
-                    "segments": live_segs,
-                    "usage": {},
-                    "status": "streaming",
-                }));
             }
         }
     }
@@ -285,6 +290,10 @@ async fn regen_conv_handler(
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let conv_lock = st.manager.conv_lock(&cid);
+    let Ok(_guard) = conv_lock.try_lock() else {
+        return Err(api_err(StatusCode::CONFLICT, "Conversation is currently running"));
+    };
     if st.manager.is_running(&cid) {
         return Err(api_err(StatusCode::CONFLICT, "Conversation is currently running"));
     }
@@ -372,7 +381,42 @@ fn build_turn_sse_response(turn_opt: Option<Arc<Mutex<LiveTurn>>>, req_gen: Opti
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let terminal_opt = {
+                                let g = lock_unpoison(&turn);
+                                if g.done {
+                                    g.history
+                                        .iter()
+                                        .rev()
+                                        .find(|(ev, _)| matches!(ev.as_str(), "done" | "error" | "cancelled"))
+                                        .cloned()
+                                        .or_else(|| {
+                                            Some((
+                                                "done".to_string(),
+                                                json!({
+                                                    "content": g.content,
+                                                    "thinking": g.thinking,
+                                                    "tools": g.tools,
+                                                    "steps": g.steps,
+                                                    "file_changes": g.file_changes,
+                                                    "shared_files": g.shared_files,
+                                                }),
+                                            ))
+                                        })
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((ev, val)) = terminal_opt {
+                                yield Ok(
+                                    axum::response::sse::Event::default()
+                                        .event(ev)
+                                        .data(val.to_string()),
+                                );
+                                break;
+                            }
+                            continue;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -400,11 +444,16 @@ async fn chat_handler(
         .as_bool()
         .or_else(|| body["compact"].as_bool())
         .unwrap_or(false);
-    let mut prompt_text = if force_compact && !raw_prompt.starts_with(COMPACT_MARKER) {
-        format!("{COMPACT_MARKER}{raw_prompt}")
-    } else {
-        raw_prompt
-    };
+    let mut prompt_text = raw_prompt
+        .strip_prefix(COMPACT_MARKER)
+        .map(|s| s.to_string())
+        .unwrap_or(raw_prompt);
+    let had_compact_prefix = force_compact
+        || body["prompt"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .unwrap_or("")
+            .starts_with(COMPACT_MARKER);
     if let Some(ref_ids) = body["context_conversation_ids"].as_array() {
         let mut seen = std::collections::HashSet::new();
         let mut blocks = Vec::new();
@@ -426,6 +475,9 @@ async fn chat_handler(
     }
     if prompt_text.trim().is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Prompt is required"));
+    }
+    if had_compact_prefix {
+        prompt_text = format!("{COMPACT_MARKER}{prompt_text}");
     }
     let (queued, _) = st.manager.start_or_queue(&cid, &prompt_text);
     if queued {

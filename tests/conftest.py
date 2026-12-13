@@ -9,7 +9,9 @@ a local pytest run never touches the live `/data` volume.
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +19,7 @@ from pathlib import Path
 # Isolate DATA_DIR before any test module imports app helpers so the live
 # /data volume is never touched.
 _TEST_DATA = Path(tempfile.mkdtemp(prefix="agy_web_test_"))
+atexit.register(shutil.rmtree, _TEST_DATA, True)
 os.environ["AGY_DATA_DIR"] = str(_TEST_DATA)
 os.environ["AGY_WEB_DB_PATH"] = str(_TEST_DATA / "agy_local.db")
 os.environ["AGY_WEB_UPLOAD_DIR"] = str(_TEST_DATA / "uploads")

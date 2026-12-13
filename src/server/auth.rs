@@ -14,7 +14,7 @@ use crate::agent::get_gemini_api_key;
 use crate::auth::{
     begin_passkey_login, begin_passkey_registration, build_totp_uri, check_login_rate_limit,
     clear_login_failures, complete_passkey_login, complete_passkey_registration,
-    create_session_token, extract_cookie, generate_totp_secret, get_client_ip,
+    create_session_token, extract_session_token, generate_totp_secret, get_client_ip,
     get_default_username, get_totp_secret, is_totp_enabled, record_login_failure, render_qr_svg,
     set_new_password, verify_password, verify_session_token, verify_totp_code, SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -60,8 +60,19 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/auth/passkey/register/verify", post(passkey_reg_complete_handler))
 }
 
+fn cookie_secure_suffix() -> &'static str {
+    let origin_https = std::env::var("AGY_WEB_ORIGIN")
+        .map(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
+        .unwrap_or(false);
+    if env_truthy("AGY_FORCE_SECURE_COOKIE") || origin_https {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
 fn set_session_cookie_header(token: &str) -> HeaderValue {
-    let secure = if env_truthy("AGY_FORCE_SECURE_COOKIE") { "; Secure" } else { "" };
+    let secure = cookie_secure_suffix();
     let val = format!(
         "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}{secure}"
     );
@@ -69,8 +80,9 @@ fn set_session_cookie_header(token: &str) -> HeaderValue {
 }
 
 fn clear_session_cookie_header() -> HeaderValue {
+    let secure = cookie_secure_suffix();
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"
     ))
     .unwrap()
 }
@@ -96,7 +108,13 @@ async fn login_handler(
             format!("Too many failed login attempts. Try again in {wait}s."),
         ));
     }
-    if !verify_password(&st.db, &body.username, &body.password) {
+    let uname = body.username.trim().to_string();
+    let pw = body.password.clone();
+    let db_chk = st.db.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &uname, &pw))
+        .await
+        .unwrap_or(false);
+    if !pw_ok {
         record_login_failure(&ip);
         return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
     }
@@ -120,13 +138,14 @@ async fn login_handler(
         }
     }
     clear_login_failures(&ip);
+    let clean_user = body.username.trim();
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let (token, _sid) = create_session_token(&st.db, &body.username, &ip, ua)
+    let (token, _sid) = create_session_token(&st.db, clean_user, &ip, ua)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut resp = Json(json!({
         "ok": true,
-        "username": body.username,
+        "username": clean_user,
         "totp_enabled": is_totp_enabled(&st.db),
     }))
     .into_response();
@@ -136,7 +155,7 @@ async fn login_handler(
 }
 
 async fn logout_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(tok) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+    if let Some(tok) = extract_session_token(&headers) {
         if let Some(sess) = verify_session_token(&st.db, Some(&tok)) {
             let sid = sess_sid(&sess);
             if !sid.is_empty() {
@@ -188,11 +207,12 @@ async fn list_sessions_handler(
 }
 
 async fn revoke_session_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    if !st.db.revoke_session(&sid) {
+    let user = sess_user(&sess);
+    if !st.db.revoke_session_for_user(&sid, user) {
         return Err(api_err(StatusCode::NOT_FOUND, "Session not found"));
     }
     Ok(Json(json!({"ok": true})))
@@ -217,17 +237,38 @@ struct ChangePwReq {
 async fn change_password_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<ChangePwReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
-    if !verify_password(&st.db, user, &body.current_password) {
+    let ip = get_client_ip(&headers, &addr.ip().to_string());
+    if let Err(wait) = check_login_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed attempts. Try again in {wait}s."),
+        ));
+    }
+    let user = sess_user(&sess).to_string();
+    let cur_pw = body.current_password.clone();
+    let db_chk = st.db.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user, &cur_pw))
+        .await
+        .unwrap_or(false);
+    if !pw_ok {
+        record_login_failure(&ip);
         return Err(api_err(StatusCode::UNAUTHORIZED, "Current password incorrect"));
     }
     if body.new_password.len() < 8 {
         return Err(api_err(StatusCode::BAD_REQUEST, "New password must be at least 8 characters"));
     }
-    set_new_password(&st.db, &body.new_password)
+    clear_login_failures(&ip);
+    let new_pw = body.new_password.clone();
+    let db_set = st.db.clone();
+    tokio::task::spawn_blocking(move || set_new_password(&db_set, &new_pw))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let user = sess_user(&sess);
     let cur = sess_sid(&sess);
     st.db.revoke_other_sessions(user, cur);
     Ok(Json(json!({"ok": true})))
@@ -244,6 +285,12 @@ async fn totp_setup_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    if is_totp_enabled(&st.db) {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "2FA is already enabled; disable it first.",
+        ));
+    }
     let user = sess_user(&sess);
     let secret = generate_totp_secret();
     let _ = st.db.set_setting("totp_pending_secret", &json!(secret));
@@ -260,8 +307,23 @@ struct TotpCodeReq {
 async fn totp_enable_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<TotpCodeReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    if is_totp_enabled(&st.db) {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "2FA is already enabled; disable it first.",
+        ));
+    }
+    let ip = get_client_ip(&headers, &addr.ip().to_string());
+    if let Err(wait) = check_login_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed 2FA attempts. Try again in {wait}s."),
+        ));
+    }
     let pending = st
         .db
         .get_setting("totp_pending_secret")
@@ -271,8 +333,10 @@ async fn totp_enable_handler(
         return Err(api_err(StatusCode::BAD_REQUEST, "Run /api/auth/totp/setup first"));
     }
     if !verify_totp_code(&pending, &body.code, 1, true) {
+        record_login_failure(&ip);
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid verification code"));
     }
+    clear_login_failures(&ip);
     let _ = st.db.set_setting("totp_secret", &json!(pending));
     let _ = st.db.set_setting("totp_enabled", &json!(true));
     let _ = st.db.delete_setting("totp_pending_secret");
@@ -292,23 +356,39 @@ struct TotpDisableReq {
 async fn totp_disable_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<TotpDisableReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let ip = get_client_ip(&headers, &addr.ip().to_string());
+    if let Err(wait) = check_login_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed attempts. Try again in {wait}s."),
+        ));
+    }
+    let user = sess_user(&sess).to_string();
     let pw = if !body.current_password.is_empty() {
-        &body.current_password
+        body.current_password.clone()
     } else {
-        &body.password
+        body.password.clone()
     };
-    if !verify_password(&st.db, user, pw) {
+    let db_chk = st.db.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user, &pw))
+        .await
+        .unwrap_or(false);
+    if !pw_ok {
+        record_login_failure(&ip);
         return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid password"));
     }
     if is_totp_enabled(&st.db) && !body.code.trim().is_empty() {
         let sec = get_totp_secret(&st.db);
         if !verify_totp_code(&sec, &body.code, 1, true) {
+            record_login_failure(&ip);
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid 2FA code"));
         }
     }
+    clear_login_failures(&ip);
     let _ = st.db.set_setting("totp_enabled", &json!(false));
     let _ = st.db.delete_setting("totp_secret");
     Ok(Json(json!({"ok": true, "enabled": false, "totp_enabled": false})))
@@ -346,11 +426,12 @@ async fn passkey_reg_complete_handler(
 }
 
 async fn delete_passkey_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cred_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    if !st.db.delete_passkey(&cred_id) {
+    let user = sess_user(&sess);
+    if !st.db.delete_passkey_for_user(&cred_id, user) {
         return Err(api_err(StatusCode::NOT_FOUND, "Passkey not found"));
     }
     Ok(Json(json!({"ok": true})))
@@ -358,13 +439,22 @@ async fn delete_passkey_handler(
 
 async fn passkey_login_begin_handler(
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let ip = get_client_ip(&headers, &addr.ip().to_string());
+    if let Err(wait) = check_login_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many login attempts. Try again in {wait}s."),
+        ));
+    }
     let user = body
         .as_ref()
         .and_then(|b| b["username"].as_str())
-        .map(str::to_string)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(get_default_username);
     let res = begin_passkey_login(&st.db, &user, &headers)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -386,7 +476,8 @@ async fn passkey_login_complete_handler(
     }
     let user = body["username"]
         .as_str()
-        .map(str::to_string)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(get_default_username);
     let challenge_id = body["challenge_id"].as_str().unwrap_or(&user);
     let cred = body.get("credential").unwrap_or(&body);

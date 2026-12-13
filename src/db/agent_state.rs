@@ -17,7 +17,13 @@ impl Database {
     }
 
     pub fn agent_note_set(&self, cid: &str, note: &str) -> Result<Value> {
-        let clean: String = note.trim().chars().take(64000).collect();
+        let trimmed = note.trim();
+        let total = trimmed.chars().count();
+        let clean: String = if total > 64000 {
+            trimmed.chars().skip(total - 64000).collect()
+        } else {
+            trimmed.to_string()
+        };
         let now = now_ts();
         let conn = self.conn();
         conn.execute(
@@ -64,7 +70,7 @@ impl Database {
     }
 
     pub fn plan_steps_set(&self, cid: &str, steps: &[Value]) -> Result<()> {
-        let payload = serde_json::to_string(steps).unwrap_or_else(|_| "[]".to_string());
+        let payload = serde_json::to_string(steps)?;
         let conn = self.conn();
         conn.execute(
             "INSERT INTO plan_steps (conversation_id, steps_json, updated_at) VALUES (?1, ?2, ?3)

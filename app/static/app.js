@@ -164,13 +164,33 @@
 
     document.addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+        if (!state.user || $("app-view")?.classList.contains("hidden")) return;
         ev.preventDefault();
         if ($("cmd-palette").classList.contains("hidden")) openPalette();
         else closePalette();
       } else if (ev.key === "Escape") {
-        closePalette();
-        $("templates-popover").classList.add("hidden");
-        $("security-modal").classList.add("hidden");
+        const slashPop = $("slash-popover");
+        if (slashPop && !slashPop.classList.contains("hidden")) { hideSlashPopover(); return; }
+        const diffModal = $("diff-review-modal");
+        if (diffModal && !diffModal.classList.contains("hidden")) { closeDiffReviewModal(); return; }
+        const uvModal = $("upload-viewer-modal");
+        if (uvModal && !uvModal.classList.contains("hidden")) { uvModal.classList.add("hidden"); return; }
+        const palette = $("cmd-palette");
+        if (palette && !palette.classList.contains("hidden")) { closePalette(); return; }
+        const modelSheet = $("model-sheet-modal");
+        if (modelSheet && !modelSheet.classList.contains("hidden")) { modelSheet.classList.add("hidden"); return; }
+        const wfModal = $("workflow-modal");
+        if (wfModal && !wfModal.classList.contains("hidden")) { wfModal.classList.add("hidden"); return; }
+        const subModal = $("subagent-spawn-modal");
+        if (subModal && !subModal.classList.contains("hidden")) { subModal.classList.add("hidden"); return; }
+        const secModal = $("security-modal");
+        if (secModal && !secModal.classList.contains("hidden")) { secModal.classList.add("hidden"); return; }
+        const wfPop = $("workflow-list-pop");
+        if (wfPop && !wfPop.classList.contains("hidden")) { wfPop.classList.add("hidden"); return; }
+        const tplPop = $("templates-popover");
+        if (tplPop && !tplPop.classList.contains("hidden")) { tplPop.classList.add("hidden"); return; }
+        const orchPop = $("orch-batch-pop");
+        if (orchPop && !orchPop.classList.contains("hidden")) { orchPop.classList.add("hidden"); return; }
       }
     });
 
@@ -194,7 +214,7 @@
           method: "POST",
           body: JSON.stringify({ username: $("login-user").value, password: $("login-pass").value, totp_code: $("login-totp").value.trim() || null }),
         });
-        state.user = res.username;
+        state.user = res.username || $("login-user").value.trim() || "admin";
         $("login-totp").value = "";
         $("login-totp-wrap").classList.add("hidden");
         await bootApp();
@@ -240,6 +260,9 @@
       if (gap > 8) {
         setUserScrolledUp(true);
         state.autoScroll = false;
+      } else {
+        setUserScrolledUp(false);
+        state.autoScroll = true;
       }
       updateJumpButton();
     }, { passive: true });
@@ -264,12 +287,6 @@
 
     $("btn-logout").addEventListener("click", async () => {
       await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-      try {
-        localStorage.removeItem("agy_boot_cache");
-        localStorage.removeItem("agy_boot_cache_v1");
-        localStorage.removeItem("agy_last_cid");
-        try { sessionStorage.removeItem("agy_tab_cid"); } catch {}
-      } catch {}
       try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}
       showLogin();
     });
@@ -393,11 +410,7 @@
       setDrawerMaximized(false);
       $("prompt-input")?.focus();
     });
-    $("btn-pill-stop")?.addEventListener("click", async () => {
-      if (state.activeConvId) {
-        try { await api(`/api/conversations/${state.activeConvId}/cancel`, { method: "POST" }); } catch {}
-      }
-    });
+    $("btn-pill-stop")?.addEventListener("click", () => { cancelActiveTurn(); });
     (() => {
       const pill = $("floating-agent-pill");
       if (!pill) return;
@@ -676,11 +689,6 @@
       const anyExpanded = files.some((el) => !el.classList.contains("is-collapsed"));
       files.forEach((el) => el.classList.toggle("is-collapsed", anyExpanded));
     });
-    document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && $("diff-review-modal") && !$("diff-review-modal").classList.contains("hidden")) {
-        closeDiffReviewModal();
-      }
-    });
     $("btn-wf-add")?.addEventListener("click", () => wfRow());
     $("btn-wf-launch")?.addEventListener("click", launchWorkflow);
     $("btn-workflows")?.addEventListener("click", () => {
@@ -720,6 +728,8 @@
         renderMcpList();
         renderMcpTable();
         $("mcp-add-form").reset();
+        $("mcp-new-stdio-fields")?.classList.remove("hidden");
+        $("mcp-new-http-fields")?.classList.add("hidden");
         $("mcp-add-panel").classList.add("hidden");
         showToast(`Saved MCP server "${body.name}"`);
       } catch (e) { showToast(e.message, 4500); }
@@ -941,22 +951,18 @@
             try { reader.cancel(); } catch {}
           }
         } else {
-          api(`/api/conversations/${state.activeConvId}/approvals`).then((d) => {
-            if (d && d.running && !state.streaming) reconnectLiveTurn(state.activeConvId);
+          const visCid = state.activeConvId;
+          api(`/api/conversations/${visCid}/approvals`).then((d) => {
+            if (state.activeConvId === visCid && d && d.running && !state.streaming) reconnectLiveTurn(visCid);
           }).catch(() => {});
         }
       }
     });
 
-    $("btn-stop").addEventListener("click", async () => {
-      settleActiveCancelledUi();
-      if (state.activeConvId) {
-        await api(`/api/conversations/${state.activeConvId}/cancel`, { method: "POST" }).catch(() => {});
-        state.turnGen += 1;
-        refreshLiveContext(true);
-      }
-      if (state.abortController) state.abortController.abort();
-      showToast("Generation cancelled");
+    $("btn-stop").addEventListener("click", () => { cancelActiveTurn(); });
+    window.addEventListener("beforeunload", () => {
+      try { if (state.user) saveBootCache(); } catch {}
+      teardownApp();
     });
     $("btn-toggle-live-thought")?.addEventListener("click", () => {
       const peek = $("stream-thought-peek");
@@ -970,6 +976,20 @@
         peek.scrollTop = peek.scrollHeight;
       }
     });
+  }
+
+  async function cancelActiveTurn() {
+    settleActiveCancelledUi();
+    const cid = state.activeConvId;
+    if (cid) {
+      await api(`/api/conversations/${cid}/cancel`, { method: "POST" }).catch(() => {});
+      if (state.activeConvId === cid) {
+        state.turnGen += 1;
+        refreshLiveContext(true);
+      }
+    }
+    if (state.abortController) state.abortController.abort();
+    showToast("Generation cancelled");
   }
 
   async function bootApp() {
@@ -1014,11 +1034,6 @@
     refreshStatus();
     startAppPolls();
     refreshPushSubscriptionState();
-
-    window.addEventListener("beforeunload", () => {
-      try { saveBootCache(); } catch {}
-      teardownApp();
-    }, { once: true });
   }
 
   async function init() {
@@ -1032,6 +1047,7 @@
     } catch { showLogin(); }
   }
 
+  Agy.cancelActiveTurn = cancelActiveTurn;
   Agy.bootApp = bootApp;
   init();
 })();

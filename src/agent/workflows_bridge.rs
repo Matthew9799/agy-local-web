@@ -61,7 +61,7 @@ impl AgentManager {
         if !rid.is_empty() {
             if let Some(run) = self.db.subagent_run_get(rid) {
                 if run["status"].as_str() == Some("running") {
-                    let _ = self.steer_subagent(rid, trimmed);
+                    self.steer_subagent(rid, trimmed)?;
                     let clip: String = trimmed.chars().take(2000).collect();
                     self.db.workflow_step_update(
                         wf_id, step_no, None, None, None, None, None, None, None, None, Some(&clip),
@@ -87,6 +87,9 @@ impl AgentManager {
         wf_id: &str,
         step_no: i64,
     ) -> Result<Value, String> {
+        if self.is_workflow_running(wf_id) {
+            return Err("Workflow is currently running".to_string());
+        }
         let st = self
             .db
             .workflow_step_get(wf_id, step_no)
@@ -109,7 +112,7 @@ impl AgentManager {
         );
         if let Some(wf) = self.db.workflow_get(wf_id) {
             if !self.is_workflow_running(wf_id)
-                && matches!(wf["status"].as_str(), Some("done" | "error" | "cancelled" | "running"))
+                && matches!(wf["status"].as_str(), Some("done" | "error" | "cancelled"))
             {
                 self.db.workflow_update(wf_id, Some("running"), None, None);
                 let mgr_c = self.clone();
@@ -149,9 +152,20 @@ impl AgentManager {
                         self.cancel_subagent(rid);
                     }
                 }
+                if let Some(child_cid) = s["child_conversation_id"].as_str() {
+                    if !child_cid.is_empty() {
+                        self.cancel_turn(child_cid);
+                    }
+                }
             }
         }
-        json!({"workflow": self.db.workflow_get(wf_id)})
+        let wf_opt = self.db.workflow_get(wf_id);
+        if let Some(ref wf) = wf_opt {
+            if let Some(pcid) = wf["parent_conversation_id"].as_str() {
+                self.emit_workflow_event(pcid, json!({"workflow": wf}));
+            }
+        }
+        json!({"workflow": wf_opt})
     }
 
     pub async fn launch_workflow_template(

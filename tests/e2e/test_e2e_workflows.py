@@ -362,11 +362,16 @@ def test_workflow_template_bar_and_list_panel(page, client):
     assert card.query_selector("[data-wf-tpl-sched]"), "schedule action missing"
     assert card.query_selector("[data-wf-tpl-del]"), "delete action missing"
 
-    # "+ New" in the templates section resets the builder to a blank plan
+    # "+ New" in the templates section hides the popover and opens the builder on a blank plan
     page.click("#btn-wf-tpl-new")
-    page.wait_for_timeout(300)
+    page.wait_for_selector("#workflow-modal:not(.hidden)", timeout=5000)
+    assert page.evaluate("document.getElementById('workflow-list-pop').classList.contains('hidden')")
     assert page.evaluate("document.getElementById('wf-title').value") == "", "New cleared the title"
     assert page.evaluate("document.getElementById('wf-template-select').value") == "", "New cleared the selection"
+    page.click("#btn-wf-cancel")
+    page.wait_for_timeout(200)
+    page.evaluate("document.getElementById('btn-workflows').click()")
+    page.wait_for_selector("#workflow-list-pop:not(.hidden)", timeout=5000)
     page.click("#btn-wf-list-close")
 
     # --- API leg: launch the template into a conversation --------------------

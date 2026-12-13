@@ -47,6 +47,42 @@ fn detect_json_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"(?is)<tool_call>\s*\{[^}]*"name"\s*:\s*"([^"]+)""#).unwrap())
 }
 
+fn fenced_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut open: Option<(usize, char, usize)> = None;
+    let mut pos = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let trimmed = chunk.trim_start();
+        let lead = trimmed.chars().next();
+        if matches!(lead, Some('`') | Some('~')) {
+            let fc = lead.unwrap();
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= 3 {
+                if let Some((start, open_ch, open_len)) = open {
+                    if fc == open_ch && count >= open_len && trimmed[count..].trim().is_empty() {
+                        ranges.push((start, pos + chunk.len()));
+                        open = None;
+                    }
+                } else {
+                    open = Some((pos, fc, count));
+                }
+            }
+        }
+        pos += chunk.len();
+    }
+    if let Some((start, _, _)) = open {
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+fn find_fence_end(ranges: &[(usize, usize)], pos: usize) -> Option<usize> {
+    ranges
+        .iter()
+        .find(|&&(s, e)| pos >= s && pos < e)
+        .map(|&(_, e)| e)
+}
+
 /// Parse complete leaked `<tool_call>...</tool_call>` blocks (both Qwen/Hermes XML
 /// `<function=name><parameter=k>v</parameter>...</function>` and JSON `{"name": ..., "arguments": ...}`)
 /// when an upstream server's XML parser choked on large/nested arguments and leaked them into `text`.
@@ -59,6 +95,7 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
         return (text.to_string(), Vec::new());
     }
 
+    let fences = fenced_code_ranges(text);
     let mut recovered: Vec<Value> = Vec::new();
     let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
@@ -71,7 +108,10 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
     let boundary_close_rx = boundary_close_re();
 
     loop {
-        let rem_low = text[cursor..].to_ascii_lowercase();
+        if cursor >= text.len() {
+            break;
+        }
+        let rem_low = &low_all[cursor..];
         let next_match = match (rem_low.find("<tool_call>"), rem_low.find("<function=")) {
             (Some(tc), Some(f)) => {
                 if tc <= f {
@@ -87,6 +127,10 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
         let Some((blk_start, is_tc_wrapped)) = next_match else {
             break;
         };
+        if let Some(fence_end) = find_fence_end(&fences, blk_start) {
+            cursor = fence_end;
+            continue;
+        }
         let after_open = blk_start + if is_tc_wrapped { "<tool_call>".len() } else { 0 };
         let fallback_advance =
             blk_start + if is_tc_wrapped { "<tool_call>".len() } else { "<function=".len() };
@@ -99,8 +143,8 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
             let mut de = serde_json::Deserializer::from_str(tail_trim).into_iter::<Value>();
             if let Some(Ok(val)) = de.next() {
                 let after_json = after_open + trim_offset + de.byte_offset();
-                if let Some(rel_end) = text[after_json..].to_ascii_lowercase().find("</tool_call>") {
-                    let blk_end = after_json + rel_end + "</tool_call>".len();
+                if let Some(tc_m) = tc_close_rx.find(&text[after_json..]) {
+                    let blk_end = after_json + tc_m.end();
                     if let Some(name) =
                         val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
                     {
@@ -160,6 +204,11 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
                 "Edits"
                     | "ReplacementChunks"
                     | "steps"
+                    | "operations"
+                    | "ops"
+                    | "questions"
+                    | "Questions"
+                    | "arguments"
                     | "tasks"
                     | "Overwrite"
                     | "Append"
@@ -254,16 +303,33 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
 }
 
 pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
-    let low = text.to_ascii_lowercase();
+    let fences = fenced_code_ranges(text);
+    let outside = if fences.is_empty() {
+        text.to_string()
+    } else {
+        let mut s = String::with_capacity(text.len());
+        let mut prev = 0usize;
+        for (start, end) in fences {
+            if start > prev {
+                s.push_str(&text[prev..start]);
+            }
+            prev = end;
+        }
+        if prev < text.len() {
+            s.push_str(&text[prev..]);
+        }
+        s
+    };
+    let low = outside.to_ascii_lowercase();
     let has_tc = low.contains("<tool_call>");
     let has_fn_param = low.contains("<function=") && low.contains("<parameter=");
     if !has_tc && !has_fn_param {
         return None;
     }
-    if let Some(m) = detect_fn_re().captures_iter(text).last() {
+    if let Some(m) = detect_fn_re().captures_iter(&outside).last() {
         return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
     }
-    if let Some(m) = detect_json_re().captures_iter(text).last() {
+    if let Some(m) = detect_json_re().captures_iter(&outside).last() {
         return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
     }
     Some("tool".to_string())

@@ -151,13 +151,14 @@
       const speed = last && last.usage.predicted_per_second ? `${Number(last.usage.predicted_per_second).toFixed(1)} tok/s` : "n/a";
       const barFill = Math.round((Math.min(100, Number(pct)) / 100) * 30);
       const bar = "[" + "█".repeat(barFill) + "░".repeat(30 - barFill) + `] ${pct}%`;
+      const thresh = Number(state.compactionThreshold || state.connection?.compaction_token_threshold || 96000);
       const lines = [
         `Usage:      ${bar}`,
         `Prompt:     ${used.toLocaleString()} / ${ctx.toLocaleString()} tokens`,
         `KV Cache:   ${cache}`,
         `Speed:      ${speed}`,
         `Messages:   ${state.messages.length} in current conversation`,
-        `Compaction: auto at 96,000 tokens`,
+        `Compaction: auto at ${thresh.toLocaleString()} tokens`,
       ];
       appendTerminalOutput("/context", lines.join("\n"), `${pct}%`);
       return true;
@@ -305,15 +306,19 @@
     const cid = state.activeConvId;
 
     if (state.streaming) {
-      const res = await api(`/api/conversations/${cid}/chat`, {
-        method: "POST",
-        body: JSON.stringify({ prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }),
-      });
-      if (res && res.queued) {
-        state.queue = res.queue || [];
-        if (res.gen != null) state.turnGen = Number(res.gen);
-        renderQueueBanner();
-        showToast("Follow-up queued");
+      try {
+        const res = await api(`/api/conversations/${cid}/chat`, {
+          method: "POST",
+          body: JSON.stringify({ prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }),
+        });
+        if (res && res.queued) {
+          state.queue = res.queue || [];
+          if (res.gen != null) state.turnGen = Number(res.gen);
+          renderQueueBanner();
+          showToast("Follow-up queued");
+        }
+      } catch (e) {
+        showToast(`Steer/queue failed: ${e.message}`, 4500);
       }
       return;
     }
@@ -364,10 +369,16 @@
           try {
             asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = [];
             const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
-            if (asstRow.isConnected) { asstRow.replaceWith(freshRow); }
+            if (asstRow && asstRow.isConnected) {
+              asstRow.replaceWith(freshRow);
+            } else if (state.activeConvId === cid) {
+              $("empty-state")?.classList.add("hidden");
+              $("messages")?.appendChild(freshRow);
+            }
             asstRow = freshRow;
             asstRow.dataset.replaced = "1";
             const r2 = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+            if (r2.status === 401) { Agy.showLogin(); return; }
             if (r2.ok && r2.body) {
               term = await consumeSseResponse(r2, cid, asstMsg, null, asstRow);
               if (term === "idle" || term === "stale") {

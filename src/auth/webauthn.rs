@@ -21,11 +21,20 @@ use crate::util::{decode_b64u_flex, lock_unpoison, now_ts};
 const CHALLENGE_TTL_SECONDS: f64 = 300.0;
 const MAX_CHALLENGES: usize = 512;
 
-type WebauthnChal = (Vec<u8>, f64);
-static WEBAUTHN_CHALS: OnceLock<Mutex<HashMap<String, WebauthnChal>>> = OnceLock::new();
+#[derive(Clone)]
+struct WebauthnChal {
+    chal: Vec<u8>,
+    username: String,
+    ts: f64,
+}
+static WEBAUTHN_REG_CHALS: OnceLock<Mutex<HashMap<String, WebauthnChal>>> = OnceLock::new();
+static WEBAUTHN_AUTH_CHALS: OnceLock<Mutex<HashMap<String, WebauthnChal>>> = OnceLock::new();
 
 pub(super) fn clear_challenges() {
-    if let Some(m) = WEBAUTHN_CHALS.get() {
+    if let Some(m) = WEBAUTHN_REG_CHALS.get() {
+        lock_unpoison(m).clear();
+    }
+    if let Some(m) = WEBAUTHN_AUTH_CHALS.get() {
         lock_unpoison(m).clear();
     }
 }
@@ -64,12 +73,16 @@ pub fn get_rp_info(headers: &HeaderMap) -> (String, String) {
             return (rp_id, t.to_string());
         }
     }
-    let host = headers
+    let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost")
-        .trim()
-        .to_string();
+        .trim();
+    let host = if raw_host.is_empty() {
+        "localhost".to_string()
+    } else {
+        raw_host.to_string()
+    };
     let rp_id = extract_host_only(&host);
     let proto = if is_loopback_request(headers) {
         "http"
@@ -91,37 +104,52 @@ fn is_loopback_request(headers: &HeaderMap) -> bool {
     )
 }
 
-fn store_challenge(key: &str, chal: Vec<u8>) {
+fn store_challenge_in(
+    store: &OnceLock<Mutex<HashMap<String, WebauthnChal>>>,
+    key: &str,
+    chal: Vec<u8>,
+    username: &str,
+) {
     let now = now_ts();
-    let lock = WEBAUTHN_CHALS.get_or_init(|| Mutex::new(HashMap::new()));
+    let lock = store.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock_unpoison(lock);
-    map.retain(|_, (_, ts)| now - *ts <= CHALLENGE_TTL_SECONDS);
+    map.retain(|_, c| now - c.ts <= CHALLENGE_TTL_SECONDS);
     if map.len() >= MAX_CHALLENGES {
         if let Some(oldest_key) = map
             .iter()
-            .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| a.1.ts.partial_cmp(&b.1.ts).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(k, _)| k.clone())
         {
             map.remove(&oldest_key);
         }
     }
-    map.insert(key.to_string(), (chal, now));
+    map.insert(
+        key.to_string(),
+        WebauthnChal {
+            chal,
+            username: username.to_string(),
+            ts: now,
+        },
+    );
 }
 
-fn pop_challenge(key: &str) -> Option<Vec<u8>> {
-    let lock = WEBAUTHN_CHALS.get_or_init(|| Mutex::new(HashMap::new()));
-    let (chal, ts) = lock_unpoison(lock).remove(key)?;
-    if now_ts() - ts > CHALLENGE_TTL_SECONDS {
+fn pop_challenge_in(
+    store: &OnceLock<Mutex<HashMap<String, WebauthnChal>>>,
+    key: &str,
+) -> Option<WebauthnChal> {
+    let lock = store.get_or_init(|| Mutex::new(HashMap::new()));
+    let entry = lock_unpoison(lock).remove(key)?;
+    if now_ts() - entry.ts > CHALLENGE_TTL_SECONDS {
         return None;
     }
-    Some(chal)
+    Some(entry)
 }
 
 pub fn begin_passkey_registration(db: &Database, username: &str, headers: &HeaderMap) -> Value {
     let (rp_id, _) = get_rp_info(headers);
     let mut chal = [0u8; 32];
     OsRng.fill_bytes(&mut chal);
-    store_challenge(&format!("reg:{}", username), chal.to_vec());
+    store_challenge_in(&WEBAUTHN_REG_CHALS, &format!("reg:{}", username), chal.to_vec(), username);
 
     let existing = db.list_passkeys(username);
     let exclude: Vec<Value> = existing
@@ -168,8 +196,15 @@ fn cbor_map_get_str<'a>(map: &'a [(CborVal, CborVal)], key_str: &str) -> Option<
     })
 }
 
-fn validate_cose_key(cose_bytes: &[u8]) -> Result<()> {
-    let cose_val: CborVal = ciborium::de::from_reader(cose_bytes)?;
+enum ParsedCoseKey {
+    Es256(P256Vk),
+    EdDsa(EdVk),
+}
+
+fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(ParsedCoseKey, usize)> {
+    let mut cursor = std::io::Cursor::new(cose_bytes);
+    let cose_val: CborVal = ciborium::de::from_reader(&mut cursor)?;
+    let consumed = cursor.position() as usize;
     let cose_map = match cose_val {
         CborVal::Map(m) => m,
         _ => anyhow::bail!("Invalid COSE key"),
@@ -178,8 +213,22 @@ fn validate_cose_key(cose_bytes: &[u8]) -> Result<()> {
         Some(CborVal::Integer(i)) => i128::from(*i),
         _ => anyhow::bail!("Missing COSE kty"),
     };
+    let alg = cbor_map_get(&cose_map, 3).and_then(|v| match v {
+        CborVal::Integer(i) => Some(i128::from(*i)),
+        _ => None,
+    });
+    let crv = cbor_map_get(&cose_map, -1).and_then(|v| match v {
+        CborVal::Integer(i) => Some(i128::from(*i)),
+        _ => None,
+    });
     match kty {
         2 => {
+            if alg != Some(-7) {
+                anyhow::bail!("Unsupported EC2 COSE alg ({alg:?})");
+            }
+            if crv != Some(1) {
+                anyhow::bail!("Unsupported EC2 COSE crv ({crv:?})");
+            }
             let x = match cbor_map_get(&cose_map, -2) {
                 Some(CborVal::Bytes(b)) if b.len() == 32 => b.as_slice(),
                 _ => anyhow::bail!("Invalid EC2 P-256 X coord"),
@@ -189,21 +238,34 @@ fn validate_cose_key(cose_bytes: &[u8]) -> Result<()> {
                 _ => anyhow::bail!("Invalid EC2 P-256 Y coord"),
             };
             let pt = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-            if p256::PublicKey::from_encoded_point(&pt).is_none().into() {
-                anyhow::bail!("Invalid P-256 public key");
-            }
+            let pk = p256::PublicKey::from_encoded_point(&pt)
+                .into_option()
+                .ok_or_else(|| anyhow::anyhow!("Invalid P-256 public key"))?;
+            Ok((ParsedCoseKey::Es256(P256Vk::from(pk)), consumed))
         }
         1 => {
+            if alg != Some(-8) {
+                anyhow::bail!("Unsupported OKP COSE alg ({alg:?})");
+            }
+            if crv != Some(6) {
+                anyhow::bail!("Unsupported OKP COSE crv ({crv:?})");
+            }
             let x = match cbor_map_get(&cose_map, -2) {
                 Some(CborVal::Bytes(b)) if b.len() == 32 => b.as_slice(),
                 _ => anyhow::bail!("Invalid OKP Ed25519 X coord"),
             };
             let arr: [u8; 32] = x.try_into()?;
-            EdVk::from_bytes(&arr).map_err(|e| anyhow::anyhow!("Invalid Ed25519 key: {}", e))?;
+            let vk = EdVk::from_bytes(&arr)
+                .map_err(|e| anyhow::anyhow!("Invalid Ed25519 key: {}", e))?;
+            Ok((ParsedCoseKey::EdDsa(vk), consumed))
         }
         _ => anyhow::bail!("Unsupported passkey algorithm (kty={})", kty),
     }
-    Ok(())
+}
+
+fn validate_cose_key(cose_bytes: &[u8]) -> Result<usize> {
+    let (_, consumed) = parse_cose_public_key(cose_bytes)?;
+    Ok(consumed)
 }
 
 fn check_client_data(
@@ -215,6 +277,9 @@ fn check_client_data(
     let cd: Value = serde_json::from_slice(client_data_bytes)?;
     if cd["type"].as_str() != Some(expected_type) {
         anyhow::bail!("Unexpected clientData type");
+    }
+    if cd.get("crossOrigin").and_then(|v| v.as_bool()) == Some(true) {
+        anyhow::bail!("Cross-origin WebAuthn request rejected");
     }
     let chal_str = cd["challenge"]
         .as_str()
@@ -237,8 +302,9 @@ pub fn complete_passkey_registration(
     credential: &Value,
     headers: &HeaderMap,
 ) -> Result<Value> {
-    let expected_chal = pop_challenge(&format!("reg:{}", username))
-        .ok_or_else(|| anyhow::anyhow!("Registration challenge expired; try again."))?;
+    let expected_chal = pop_challenge_in(&WEBAUTHN_REG_CHALS, &format!("reg:{}", username))
+        .ok_or_else(|| anyhow::anyhow!("Registration challenge expired; try again."))?
+        .chal;
     let (rp_id, origin) = get_rp_info(headers);
 
     let cd_b64 = credential["response"]["clientDataJSON"]
@@ -278,11 +344,15 @@ pub fn complete_passkey_registration(
         anyhow::bail!("Truncated credentialId in authData");
     }
     let cred_id_bytes = &auth_data[55..55 + cred_len];
-    let cose_key_bytes = &auth_data[55 + cred_len..];
-    if cose_key_bytes.is_empty() {
+    let cose_rest = &auth_data[55 + cred_len..];
+    if cose_rest.is_empty() {
         anyhow::bail!("Missing COSE public key");
     }
-    validate_cose_key(cose_key_bytes)?;
+    let cose_len = validate_cose_key(cose_rest)?;
+    if (flags & 0x80) == 0 && cose_len != cose_rest.len() {
+        anyhow::bail!("Unexpected trailing bytes after COSE public key");
+    }
+    let cose_key_bytes = &cose_rest[..cose_len];
 
     let cred_id_b64u = B64U.encode(cred_id_bytes);
     let pub_key_b64u = B64U.encode(cose_key_bytes);
@@ -320,7 +390,7 @@ pub fn begin_passkey_login(db: &Database, username: &str, headers: &HeaderMap) -
     let mut chal_id_b = [0u8; 12];
     OsRng.fill_bytes(&mut chal_id_b);
     let chal_id = hex::encode(chal_id_b);
-    store_challenge(&format!("auth:{}", chal_id), chal.to_vec());
+    store_challenge_in(&WEBAUTHN_AUTH_CHALS, &format!("auth:{}", chal_id), chal.to_vec(), username);
 
     let allow: Vec<Value> = creds
         .iter()
@@ -347,8 +417,12 @@ pub fn complete_passkey_login(
     credential: &Value,
     headers: &HeaderMap,
 ) -> Result<String> {
-    let expected_chal = pop_challenge(&format!("auth:{}", challenge_id))
+    let chal_entry = pop_challenge_in(&WEBAUTHN_AUTH_CHALS, &format!("auth:{}", challenge_id))
         .ok_or_else(|| anyhow::anyhow!("Login challenge expired; try again."))?;
+    if !chal_entry.username.is_empty() && chal_entry.username != username {
+        anyhow::bail!("Login challenge user mismatch.");
+    }
+    let expected_chal = chal_entry.chal;
     let cred_id = credential["id"].as_str().unwrap_or("");
     let stored = db
         .get_passkey(cred_id)
@@ -376,64 +450,35 @@ pub fn complete_passkey_login(
     let new_sign_count =
         u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]) as u64;
     let prev_sign_count = stored["sign_count"].as_u64().unwrap_or(0);
-    if prev_sign_count > 0 && new_sign_count > 0 && new_sign_count <= prev_sign_count {
+    if (prev_sign_count > 0 || new_sign_count > 0) && new_sign_count <= prev_sign_count {
         anyhow::bail!("Passkey counter regression");
     }
 
     let sig_bytes = decode_b64u_flex(resp["signature"].as_str().unwrap_or(""))?;
     let pub_key_bytes = decode_b64u_flex(stored["public_key"].as_str().unwrap_or(""))?;
-    let cose_val: CborVal = ciborium::de::from_reader(pub_key_bytes.as_slice())?;
-    let cose_map = match cose_val {
-        CborVal::Map(m) => m,
-        _ => anyhow::bail!("Invalid COSE key"),
-    };
-    let kty = match cbor_map_get(&cose_map, 1) {
-        Some(CborVal::Integer(i)) => i128::from(*i),
-        _ => anyhow::bail!("Missing COSE kty"),
-    };
+    let (parsed_key, _) = parse_cose_public_key(&pub_key_bytes)?;
 
     let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
     signed_msg.extend_from_slice(&auth_data);
     signed_msg.extend_from_slice(&Sha256::digest(&cd_bytes));
 
-    if kty == 2 {
-        let x = match cbor_map_get(&cose_map, -2) {
-            Some(CborVal::Bytes(b)) if b.len() == 32 => b.as_slice(),
-            _ => anyhow::bail!("Invalid or missing EC2 P-256 X coord"),
-        };
-        let y = match cbor_map_get(&cose_map, -3) {
-            Some(CborVal::Bytes(b)) if b.len() == 32 => b.as_slice(),
-            _ => anyhow::bail!("Invalid or missing EC2 P-256 Y coord"),
-        };
-        let pt = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-        let pk = p256::PublicKey::from_encoded_point(&pt)
-            .into_option()
-            .ok_or_else(|| anyhow::anyhow!("Invalid P-256 public key"))?;
-        let vk = P256Vk::from(pk);
-        let sig = P256Sig::from_der(&sig_bytes)
-            .or_else(|_| P256Sig::from_slice(&sig_bytes))
-            .map_err(|e| anyhow::anyhow!("Invalid ES256 signature: {}", e))?;
-        vk.verify(&signed_msg, &sig)
-            .map_err(|_| anyhow::anyhow!("Signature verification failed"))?;
-    } else if kty == 1 {
-        let x = match cbor_map_get(&cose_map, -2) {
-            Some(CborVal::Bytes(b)) => b.as_slice(),
-            _ => anyhow::bail!("Missing OKP X coord"),
-        };
-        let x_arr: [u8; 32] = x
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Invalid Ed25519 key len"))?;
-        let vk =
-            EdVk::from_bytes(&x_arr).map_err(|e| anyhow::anyhow!("Invalid Ed25519 key: {}", e))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Invalid EdDSA sig len"))?;
-        let sig = EdSig::from_bytes(&sig_arr);
-        vk.verify(&signed_msg, &sig)
-            .map_err(|_| anyhow::anyhow!("EdDSA verification failed"))?;
-    } else {
-        anyhow::bail!("Unsupported passkey algorithm (kty={})", kty);
+    match parsed_key {
+        ParsedCoseKey::Es256(vk) => {
+            let sig = P256Sig::from_der(&sig_bytes)
+                .or_else(|_| P256Sig::from_slice(&sig_bytes))
+                .map_err(|e| anyhow::anyhow!("Invalid ES256 signature: {}", e))?;
+            vk.verify(&signed_msg, &sig)
+                .map_err(|_| anyhow::anyhow!("Signature verification failed"))?;
+        }
+        ParsedCoseKey::EdDsa(vk) => {
+            let sig_arr: [u8; 64] = sig_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Invalid EdDSA sig len"))?;
+            let sig = EdSig::from_bytes(&sig_arr);
+            vk.verify(&signed_msg, &sig)
+                .map_err(|_| anyhow::anyhow!("EdDSA verification failed"))?;
+        }
     }
 
     db.update_passkey_usage(cred_id, new_sign_count);

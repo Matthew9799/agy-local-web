@@ -1,27 +1,75 @@
 //! Synchronous workspace filesystem tool handlers and tool execution dispatcher.
 
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::diff::apply_edits_to_text;
-use super::path::{extract_raw_path, resolve_workspace_path};
+use super::path::{expand_tilde, extract_raw_path, resolve_workspace_path};
 use super::shell::ShellPool;
 use super::truncate_chars;
 
 const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WALK_ENTRIES: usize = 25_000;
 
 fn walk_workspace_filtered(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
     WalkDir::new(root)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let n = e.file_name().to_string_lossy();
             !matches!(n.as_ref(), ".git" | "node_modules" | "target" | "__pycache__")
         })
         .flatten()
+        .take(MAX_WALK_ENTRIES)
+}
+
+fn parse_pos_line(args: &Value, keys: &[&str], default: usize) -> usize {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if let Some(n) = v.as_i64() {
+                return if n >= 1 { n as usize } else { 1 };
+            }
+            if let Some(s) = v.as_str() {
+                if let Ok(n) = s.trim().parse::<i64>() {
+                    return if n >= 1 { n as usize } else { 1 };
+                }
+            }
+        }
+    }
+    default
+}
+
+fn glob_match_ci(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti, mut star, mut match_ti) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn read_file_tool(
@@ -35,37 +83,40 @@ fn read_file_tool(
         Ok(p) => p,
         Err(e) => return e,
     };
-    if !rp.is_file() {
+    let Ok(f) = std::fs::File::open(&rp) else {
         return format!("Error: file not found: {}", rp.display());
-    }
-    if let Ok(meta) = std::fs::metadata(&rp) {
-        if meta.len() > MAX_READ_FILE_BYTES {
-            return format!(
-                "Error: {} exceeds maximum readable file size ({} bytes).",
-                rp.display(),
-                MAX_READ_FILE_BYTES
-            );
-        }
-    }
-    let s_line = args
-        .get("StartLine")
-        .or_else(|| args.get("start_line"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1)
-        .max(1) as usize;
-    let mut e_line = args
-        .get("EndLine")
-        .or_else(|| args.get("end_line"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or((s_line + 399) as i64) as usize;
-    if e_line < s_line {
-        e_line = s_line + 399;
-    }
-    e_line = e_line.min(s_line + 799);
-
-    let Ok(bytes) = std::fs::read(&rp) else {
+    };
+    let Ok(meta) = f.metadata() else {
         return format!("Error reading {}", rp.display());
     };
+    if !meta.is_file() {
+        return format!("Error: not a regular file: {}", rp.display());
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
+        return format!(
+            "Error: {} exceeds maximum readable file size ({} bytes).",
+            rp.display(),
+            MAX_READ_FILE_BYTES
+        );
+    }
+    let s_line = parse_pos_line(args, &["StartLine", "start_line"], 1);
+    let mut e_line = parse_pos_line(args, &["EndLine", "end_line"], s_line.saturating_add(399));
+    if e_line < s_line {
+        e_line = s_line.saturating_add(399);
+    }
+    e_line = e_line.min(s_line.saturating_add(799));
+
+    let mut bytes = Vec::new();
+    if f.take(MAX_READ_FILE_BYTES + 1).read_to_end(&mut bytes).is_err() {
+        return format!("Error reading {}", rp.display());
+    }
+    if bytes.len() as u64 > MAX_READ_FILE_BYTES {
+        return format!(
+            "Error: {} exceeds maximum readable file size ({} bytes).",
+            rp.display(),
+            MAX_READ_FILE_BYTES
+        );
+    }
     let text = String::from_utf8_lossy(&bytes);
     let mut total = 0usize;
     let mut out = String::new();
@@ -147,18 +198,24 @@ fn find_file_tool(
         .or_else(|| args.get("pattern"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim()
-        .trim_start_matches('*')
-        .trim_end_matches('*')
-        .to_ascii_lowercase();
+        .trim();
+    let has_glob = pat.contains('*') || pat.contains('?');
+    let pat_low = pat.to_ascii_lowercase();
     let rp = match resolve_workspace_path(raw_dir, workspace, allow_outside_reads, false, db_dir) {
         Ok(p) => p,
         Err(e) => return e,
     };
     let mut found = Vec::new();
     for entry in walk_workspace_filtered(&rp) {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if pat.is_empty() || name.contains(&pat) {
+        let name = entry.file_name().to_string_lossy();
+        let matched = if pat_low.is_empty() {
+            true
+        } else if has_glob {
+            glob_match_ci(&pat_low, &name)
+        } else {
+            name.to_ascii_lowercase().contains(&pat_low)
+        };
+        if matched {
             found.push(entry.path().display().to_string());
             if found.len() >= 200 {
                 break;
@@ -200,12 +257,16 @@ fn search_directory_tool(
         if !entry.file_type().is_file() {
             continue;
         }
-        if entry.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let Ok(f) = std::fs::File::open(entry.path()) else {
             continue;
         };
+        if f.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if f.take(1_000_001).read_to_end(&mut bytes).is_err() || bytes.len() > 1_000_000 {
+            continue;
+        }
         if bytes.contains(&0) {
             continue;
         }
@@ -238,9 +299,14 @@ fn search_directory_tool(
     }
 }
 
-fn edit_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> String {
+fn edit_file_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
     let raw = extract_raw_path(args).unwrap_or("");
-    let rp = match resolve_workspace_path(raw, workspace, true, true, db_dir) {
+    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, true, db_dir) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -257,9 +323,14 @@ fn edit_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> Strin
     format!("Updated {}", rp.display())
 }
 
-fn create_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> String {
+fn create_file_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
     let raw = extract_raw_path(args).unwrap_or("");
-    let rp = match resolve_workspace_path(raw, workspace, true, true, db_dir) {
+    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, true, db_dir) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -279,9 +350,6 @@ fn create_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> Str
         .or_else(|| args.get("overwrite"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    if rp.exists() && !overwrite && !append {
-        return format!("Error: {} already exists and Overwrite is false.", rp.display());
-    }
     if let Some(parent) = rp.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -291,6 +359,18 @@ fn create_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> Str
             .append(true)
             .open(&rp)
             .and_then(|mut f| f.write_all(content.as_bytes()))
+    } else if !overwrite {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&rp)
+        {
+            Ok(mut f) => f.write_all(content.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return format!("Error: {} already exists and Overwrite is false.", rp.display());
+            }
+            Err(e) => Err(e),
+        }
     } else {
         std::fs::write(&rp, content)
     };
@@ -300,9 +380,47 @@ fn create_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> Str
     }
 }
 
-fn delete_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> String {
+fn delete_file_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
     let raw = extract_raw_path(args).unwrap_or("");
-    let rp = match resolve_workspace_path(raw, workspace, true, true, db_dir) {
+    let expanded = expand_tilde(raw.trim());
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        PathBuf::from(workspace).join(expanded)
+    };
+    // If deleting a symlink in the workspace, unlink ONLY the symlink after checking parent confinement.
+    if let Ok(md) = std::fs::symlink_metadata(&candidate) {
+        if md.file_type().is_symlink() {
+            let Some(parent) = candidate.parent() else {
+                return "Error: invalid delete path.".to_string();
+            };
+            let Some(fname) = candidate.file_name() else {
+                return "Error: invalid delete path.".to_string();
+            };
+            let parent_str = parent.to_string_lossy();
+            let resolved_parent = match resolve_workspace_path(
+                &parent_str,
+                workspace,
+                allow_outside_reads,
+                true,
+                db_dir,
+            ) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let link_path = resolved_parent.join(fname);
+            return match std::fs::remove_file(&link_path) {
+                Ok(()) => format!("Deleted {}", link_path.display()),
+                Err(e) => format!("Error deleting {}: {e}", link_path.display()),
+            };
+        }
+    }
+    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, true, db_dir) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -346,21 +464,21 @@ pub fn execute_sync_fs_tool(
             if read_only {
                 ("Error: read-only mode prevents editing files.".to_string(), None)
             } else {
-                (edit_file_tool(args, workspace, db_dir), None)
+                (edit_file_tool(args, workspace, allow_outside_reads, db_dir), None)
             }
         }
         "write_to_file" | "create_file" => {
             if read_only {
                 ("Error: read-only mode prevents writing files.".to_string(), None)
             } else {
-                (create_file_tool(args, workspace, db_dir), None)
+                (create_file_tool(args, workspace, allow_outside_reads, db_dir), None)
             }
         }
         "delete_file" | "remove_file" => {
             if read_only {
                 ("Error: read-only mode prevents deleting files.".to_string(), None)
             } else {
-                (delete_file_tool(args, workspace, db_dir), None)
+                (delete_file_tool(args, workspace, allow_outside_reads, db_dir), None)
             }
         }
         "run_command" => {

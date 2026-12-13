@@ -56,7 +56,7 @@ fn open_pty_pair() -> std::io::Result<PtyFds> {
 }
 
 fn dup_owned_fd(raw: RawFd) -> std::io::Result<OwnedFd> {
-    let duped = unsafe { libc::dup(raw) };
+    let duped = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -118,6 +118,7 @@ fn spawn_pty_child(fds: PtyFds, workdir: &str, default_ws: &str) -> std::io::Res
     if Path::new(workdir).is_dir() {
         cmd.current_dir(workdir);
     }
+    cmd.kill_on_drop(true);
     cmd.env("TERM", "xterm-256color")
         .stdin(Stdio::from(stdin_fd))
         .stdout(Stdio::from(stdout_fd))
@@ -146,17 +147,22 @@ async fn write_pty_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) {
         };
         match guard.try_io(|inner| {
             let fd = inner.get_ref().as_raw_fd();
-            let rc = unsafe {
-                libc::write(
-                    fd,
-                    bytes[written..].as_ptr() as *const libc::c_void,
-                    bytes.len() - written,
-                )
-            };
-            if rc < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(rc as usize)
+            loop {
+                let rc = unsafe {
+                    libc::write(
+                        fd,
+                        bytes[written..].as_ptr() as *const libc::c_void,
+                        bytes.len() - written,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(rc as usize);
             }
         }) {
             Ok(Ok(0)) | Ok(Err(_)) => break,
@@ -166,6 +172,37 @@ async fn write_pty_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) {
     }
 }
 
+fn drain_utf8_stream(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    while !pending.is_empty() {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
+                        out.push_str(s);
+                    }
+                }
+                if let Some(bad_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    pending.drain(..valid + bad_len);
+                } else {
+                    if valid > 0 {
+                        pending.drain(..valid);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut child: Child) {
     let master_raw = async_master.get_ref().as_raw_fd();
     let (ws_tx, mut ws_rx) = ws.split();
@@ -173,27 +210,42 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
 
     let master_read = async_master.clone();
     let tx_read = ws_tx.clone();
-    let pump = tokio::spawn(async move {
+    let mut pump = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
+        let mut utf8_pending: Vec<u8> = Vec::with_capacity(8);
         loop {
             let Ok(mut guard) = master_read.readable().await else {
                 break;
             };
             match guard.try_io(|inner| {
                 let fd = inner.get_ref().as_raw_fd();
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
+                loop {
+                    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(n as usize);
                 }
             }) {
-                Ok(Ok(0)) => break,
+                Ok(Ok(0)) => {
+                    if !utf8_pending.is_empty() {
+                        let tail = String::from_utf8_lossy(&utf8_pending).into_owned();
+                        let _ = tx_read.lock().await.send(Message::Text(tail)).await;
+                    }
+                    break;
+                }
                 Ok(Ok(n)) => {
-                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let mut sender = tx_read.lock().await;
-                    if sender.send(Message::Text(text)).await.is_err() {
-                        break;
+                    utf8_pending.extend_from_slice(&buf[..n]);
+                    let text = drain_utf8_stream(&mut utf8_pending);
+                    if !text.is_empty() {
+                        let mut sender = tx_read.lock().await;
+                        if sender.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 Ok(Err(_)) => break,
@@ -203,50 +255,81 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
         let _ = tx_read.lock().await.close().await;
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Text(txt) => {
-                if txt.starts_with('{') && txt.contains("\"resize\"") {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                        if v.get("type").and_then(|t| t.as_str()) == Some("resize") {
-                            let cols = v
-                                .get("cols")
-                                .and_then(|c| c.as_u64())
-                                .unwrap_or(80)
-                                .clamp(20, 300) as u16;
-                            let rows = v
-                                .get("rows")
-                                .and_then(|r| r.as_u64())
-                                .unwrap_or(24)
-                                .clamp(5, 120) as u16;
-                            set_winsize(master_raw, cols, rows);
-                            continue;
+    let mut pump_finished = false;
+    loop {
+        tokio::select! {
+            _ = &mut pump => {
+                pump_finished = true;
+                break;
+            }
+            next = ws_rx.next() => {
+                let Some(Ok(msg)) = next else {
+                    break;
+                };
+                match msg {
+                    Message::Text(txt) => {
+                        if txt.starts_with('{') && txt.contains("\"resize\"") {
+                            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                if v.get("type").and_then(|t| t.as_str()) == Some("resize") {
+                                    let cols = v
+                                        .get("cols")
+                                        .and_then(|c| c.as_u64())
+                                        .unwrap_or(80)
+                                        .clamp(20, 300) as u16;
+                                    let rows = v
+                                        .get("rows")
+                                        .and_then(|r| r.as_u64())
+                                        .unwrap_or(24)
+                                        .clamp(5, 120) as u16;
+                                    set_winsize(master_raw, cols, rows);
+                                    continue;
+                                }
+                            }
                         }
+                        write_pty_all(&async_master, txt.as_bytes()).await;
                     }
+                    Message::Binary(bin) => {
+                        write_pty_all(&async_master, &bin).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                write_pty_all(&async_master, txt.as_bytes()).await;
             }
-            Message::Binary(bin) => {
-                write_pty_all(&async_master, &bin).await;
-            }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
-    pump.abort();
-    let _ = pump.await;
-    if let Some(pid) = child.id() {
+    if !pump_finished {
+        pump.abort();
+        let _ = pump.await;
+    }
+    let child_pid = child.id();
+    drop(async_master);
+    if let Some(pid) = child_pid {
         unsafe {
             let pgid = libc::getpgid(pid as i32);
             if pgid > 0 {
+                libc::killpg(pgid, libc::SIGHUP);
                 libc::killpg(pgid, libc::SIGTERM);
             } else {
+                libc::kill(pid as i32, libc::SIGHUP);
                 libc::kill(pid as i32, libc::SIGTERM);
             }
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-        let _ = child.kill().await;
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .is_ok();
+        if !exited {
+            unsafe {
+                let pgid = libc::getpgid(pid as i32);
+                if pgid > 0 {
+                    libc::killpg(pgid, libc::SIGKILL);
+                } else {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
     }
 }
 

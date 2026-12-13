@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 
-use super::path::{expand_tilde, extract_raw_path};
+use super::path::{expand_tilde, extract_raw_path, resolve_workspace_path};
 
 pub fn read_text_snapshot(path: &Path, max_bytes: usize) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
@@ -37,6 +37,9 @@ pub(crate) fn apply_edits_to_text(
         args.get("Target").and_then(|v| v.as_str()),
         args.get("Replacement").and_then(|v| v.as_str()),
     ) {
+        if tgt.is_empty() {
+            return Err("Error: Target cannot be empty.");
+        }
         if !old_text.contains(tgt) {
             return Err("Error: Target text not found in file.");
         }
@@ -46,6 +49,9 @@ pub(crate) fn apply_edits_to_text(
         args.get("TargetContent").and_then(|v| v.as_str()),
         args.get("ReplacementContent").and_then(|v| v.as_str()),
     ) {
+        if tgt.is_empty() {
+            return Err("Error: TargetContent cannot be empty.");
+        }
         if !old_text.contains(tgt) {
             return Err("Error: TargetContent not found in file.");
         }
@@ -211,10 +217,39 @@ pub fn build_file_diff_entry(
 }
 
 pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> String {
+    compute_approval_diff_inner(tool_name, args, workspace, None)
+}
+
+pub fn compute_approval_diff_with_policy(
+    tool_name: &str,
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
+    compute_approval_diff_inner(
+        tool_name,
+        args,
+        workspace,
+        Some((allow_outside_reads, db_dir)),
+    )
+}
+
+fn compute_approval_diff_inner(
+    tool_name: &str,
+    args: &Value,
+    workspace: &str,
+    policy: Option<(bool, Option<&Path>)>,
+) -> String {
     let Some(raw_path) = extract_raw_path(args) else {
         return String::new();
     };
-    let p = {
+    let p = if let Some((allow_outside_reads, db_dir)) = policy {
+        match resolve_workspace_path(raw_path, workspace, allow_outside_reads, true, db_dir) {
+            Ok(rp) => rp,
+            Err(_) => return String::new(),
+        }
+    } else {
         let b = expand_tilde(raw_path);
         if b.is_absolute() {
             b

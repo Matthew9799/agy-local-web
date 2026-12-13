@@ -5,19 +5,35 @@
   const { iconSvg, escapeHtml, showToast, loadScriptOnce, scheduleIdle } = Agy;
 
   function formatInline(s) {
-    let t = escapeHtml(s);
+    const clean = String(s ?? "").replace(/\u0000/g, "");
+    let t = escapeHtml(clean);
     const inlineCodes = [];
+    const inlineLinks = [];
     t = t.replace(/`([^`\n]+)`/g, (_, code) => {
       const idx = inlineCodes.length;
       inlineCodes.push(`<code>${code}</code>`);
       return `\u0000ICODE${idx}\u0000`;
     });
-    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-    t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-    t = t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-    t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-    t = t.replace(/(^|[^a-zA-Z0-9_])_([^_\n]+)_(?=[^a-zA-Z0-9_]|$)/g, "$1<em>$2</em>");
-    t = t.replace(/\u0000ICODE(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)]);
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+      const idx = inlineLinks.length;
+      inlineLinks.push({ label, url });
+      return `\u0000ILINK${idx}\u0000`;
+    });
+    const formatEmphasis = (input) => {
+      let res = input.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      res = res.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+      res = res.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+      res = res.replace(/(^|[^a-zA-Z0-9_])_([^_\n]+)_(?=[^a-zA-Z0-9_]|$)/g, "$1<em>$2</em>");
+      return res;
+    };
+    t = formatEmphasis(t);
+    t = t.replace(/\u0000ILINK(\d+)\u0000/g, (_, idx) => {
+      const item = inlineLinks[Number(idx)];
+      if (!item) return "";
+      const renderedLabel = formatEmphasis(item.label).replace(/\u0000ICODE(\d+)\u0000/g, (__, cIdx) => inlineCodes[Number(cIdx)] ?? "");
+      return `<a href="${item.url}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`;
+    });
+    t = t.replace(/\u0000ICODE(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)] ?? "");
     return t;
   }
 
@@ -58,7 +74,7 @@
     if (!md) return "";
     const codeBlocks = [];
     const leakedToolBlocks = [];
-    let raw = String(md).replace(/\r\n/g, "\n");
+    let raw = String(md).replace(/\u0000/g, "").replace(/\r\n/g, "\n");
     if (streaming) {
       // Auto-close trailing unclosed fenced code block so streaming code doesn't flicker as headings/lists
       const fenceCount = (raw.match(/^```/gm) || []).length;
@@ -169,11 +185,13 @@
     if (mermaidNodes.length) {
       const runMermaid = () => {
         if (!window.mermaid) return;
+        const liveNodes = mermaidNodes.filter((n) => n.isConnected && !n.dataset.processed);
+        if (!liveNodes.length) return;
         if (!window.__mermaidInit) {
           window.mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" });
           window.__mermaidInit = true;
         }
-        window.mermaid.run({ nodes: mermaidNodes }).catch(() => {});
+        window.mermaid.run({ nodes: liveNodes }).catch(() => {});
       };
       if (window.mermaid) runMermaid();
       else loadScriptOnce("/static/vendor/mermaid.min.js").then(runMermaid).catch(() => {});

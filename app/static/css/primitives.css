@@ -91,6 +91,10 @@
 }
 .input-sm { padding: 5px 8px; font-size: 12px; }
 .input-text:focus, .input-select:focus { outline: none; border-color: var(--accent); }
+.btn:focus-visible, .icon-btn:focus-visible, .agy-icon-btn:focus-visible, .conv-act-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 /* Brand Orb & Logo */
 .brand-row { display: flex; align-items: center; gap: 12px; }

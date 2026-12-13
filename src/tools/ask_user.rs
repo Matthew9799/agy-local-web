@@ -150,6 +150,27 @@ pub fn parse_ask_user_args(args: &Value) -> Result<(String, Vec<Value>), String>
     if questions.is_empty() {
         return Err("Error: ask_user requires at least one non-empty question.".to_string());
     }
+    let mut seen_ids = std::collections::HashSet::new();
+    for (idx, q) in questions.iter_mut().enumerate() {
+        let base_id = q["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("q")
+            .to_string();
+        let mut unique = base_id.clone();
+        if !seen_ids.insert(unique.clone()) {
+            let mut n = idx + 1;
+            loop {
+                unique = format!("{base_id}_{n}");
+                if seen_ids.insert(unique.clone()) {
+                    break;
+                }
+                n += 1;
+            }
+            q["id"] = json!(unique);
+        }
+    }
     Ok((title, questions))
 }
 
@@ -167,7 +188,12 @@ pub fn format_ask_user_answer_result(questions: &[Value], submission: &Value) ->
             Some(Value::Array(arr)) => arr
                 .iter()
                 .find(|a| a["id"].as_str() == Some(qid))
-                .or_else(|| arr.get(idx)),
+                .or_else(|| {
+                    arr.get(idx).filter(|a| {
+                        let aid = a["id"].as_str().unwrap_or("");
+                        aid.is_empty() || aid == qid
+                    })
+                }),
             Some(Value::Object(map)) => map.get(qid),
             _ => None,
         };
@@ -192,7 +218,12 @@ pub fn format_ask_user_answer_result(questions: &[Value], submission: &Value) ->
                     .unwrap_or("")
                     .trim()
                     .to_string();
-            } else if let Some(s) = e.get("answer").or_else(|| e.get("text")).and_then(|v| v.as_str()) {
+            } else if let Some(s) = e
+                .get("custom_text")
+                .or_else(|| e.get("answer"))
+                .or_else(|| e.get("text"))
+                .and_then(|v| v.as_str())
+            {
                 custom_text = s.trim().to_string();
             }
         }

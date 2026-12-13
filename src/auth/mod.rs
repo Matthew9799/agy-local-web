@@ -24,7 +24,10 @@ pub use password::{
     ensure_initial_credentials, get_default_username, hash_password, initial_password_path,
     set_new_password, verify_password,
 };
-pub use session::{create_session_token, extract_cookie, require_session, verify_session_token};
+pub use session::{
+    create_session_token, extract_cookie, extract_session_token, require_session,
+    verify_session_token,
+};
 pub use totp::{
     build_totp_uri, generate_totp_secret, get_totp_secret, is_totp_enabled, render_qr_svg,
     verify_totp_code,
@@ -45,23 +48,47 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn canonical_ip_str(raw: &str) -> String {
+    let t = raw.trim();
+    if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+        return ip.to_canonical().to_string();
+    }
+    t.to_string()
+}
+
 fn is_trusted_proxy(host: &str) -> bool {
-    if matches!(host, "127.0.0.1" | "::1" | "localhost") {
+    let norm = canonical_ip_str(host);
+    if matches!(norm.as_str(), "127.0.0.1" | "::1" | "localhost") {
         return true;
     }
-    env_csv("AGY_TRUSTED_PROXIES").iter().any(|x| x == host)
+    env_csv("AGY_TRUSTED_PROXIES")
+        .iter()
+        .any(|x| canonical_ip_str(x) == norm)
 }
 
 pub fn get_client_ip(headers: &HeaderMap, peer_ip: &str) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if peer_ip.is_empty() || is_trusted_proxy(peer_ip) {
-            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return first.to_string();
+    let norm_peer = canonical_ip_str(peer_ip);
+    if !norm_peer.is_empty() && is_trusted_proxy(&norm_peer) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let hops: Vec<String> = xff
+                .split(',')
+                .map(canonical_ip_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            // Walk right-to-left skipping trusted proxy hops so a client-supplied
+            // leftmost X-Forwarded-For entry cannot spoof its IP for rate limiting.
+            for hop in hops.iter().rev() {
+                if !is_trusted_proxy(hop) {
+                    return hop.clone();
+                }
+            }
+            if let Some(first) = hops.first() {
+                return first.clone();
             }
         }
     }
-    if !peer_ip.is_empty() {
-        peer_ip.to_string()
+    if !norm_peer.is_empty() {
+        norm_peer
     } else {
         "unknown".to_string()
     }
@@ -95,17 +122,29 @@ pub fn check_login_rate_limit(ip: &str) -> Result<(), u64> {
 }
 
 pub fn record_login_failure(ip: &str) {
+    const MAX_RATE_LIMIT_IPS: usize = 4096;
     let lock = RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock_unpoison(lock);
     let now = Instant::now();
-    map.entry(ip.to_string()).or_default().push_back(now);
-    if map.len() > 512 {
+    if map.len() >= MAX_RATE_LIMIT_IPS && !map.contains_key(ip) {
         map.retain(|_, q| {
             q.back()
                 .map(|t| now.duration_since(*t).as_secs_f64() <= LOGIN_WINDOW_SECONDS)
                 .unwrap_or(false)
         });
+        while map.len() >= MAX_RATE_LIMIT_IPS {
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
     }
+    map.entry(ip.to_string()).or_default().push_back(now);
 }
 
 pub fn clear_login_failures(ip: &str) {

@@ -14,6 +14,7 @@
   } = Agy;
 
   let _wfPollTimer = null;
+  let _wfPollInFlight = false;
   let _wfCache = [];
   let _wfOpenWid = null;
   let _wfTplCache = [];
@@ -51,7 +52,7 @@
               <span class="wf-step-st">${escapeHtml(s.status)}${s.error ? ` — ${escapeHtml(String(s.error).slice(0, 60))}` : ""}</span>
               ${s.steer_text ? `<span class="wf-step-steered" title="Steering sent: ${escapeHtml(String(s.steer_text).slice(0, 120))}">${iconSvg("message", "agy-ic-xs agy-ic-accent")}</span>` : ""}
               ${s.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-steer-step="${escapeHtml(wf.id)}:${s.step_no}" title="Steer this running step">${iconSvg("message", "agy-ic-xs")}Steer</button>` : ""}
-              ${s.status === "error" || s.status === "cancelled" ? `<button class="btn btn-ghost btn-xs" data-wf-retry-step="${wf.id}:${s.step_no}">↻</button>` : ""}
+              ${s.status === "error" || s.status === "cancelled" ? `<button class="btn btn-ghost btn-xs" data-wf-retry-step="${escapeHtml(wf.id)}:${s.step_no}">↻</button>` : ""}
             </div>`).join("")
         : "";
       return `
@@ -64,7 +65,7 @@
             <span>${st.done ?? 0}/${st.total ?? (steps || []).length} steps</span>
             ${st.running ? `<span>${st.running} running</span>` : ""}
             ${st.failed ? `<span>${st.failed} failed</span>` : ""}
-            ${st.tokens ? `<span>${formatCompactToks(st.tokens)} tok</span>` : ""}
+            ${st.tokens ? `<span>${escapeHtml(formatCompactToks(st.tokens))}</span>` : ""}
           </div>
           ${stepRows}
           <div class="wf-card-actions">
@@ -87,6 +88,8 @@
   }
 
   async function refreshWorkflowPanel() {
+    if (!state.user || _wfPollInFlight) return;
+    _wfPollInFlight = true;
     try {
       const { workflows } = await api("/api/workflows");
       const list = workflows || [];
@@ -99,12 +102,17 @@
       if (!$("workflow-list-pop")?.classList.contains("hidden")) renderWorkflowList();
       const anyRunning = _wfCache.some((w) => w.workflow?.status === "running");
       if (anyRunning) startWorkflowPoll(); else stopWorkflowPoll();
-    } catch {}
+    } catch {} finally {
+      _wfPollInFlight = false;
+    }
   }
 
   function startWorkflowPoll() {
     if (_wfPollTimer) return;
-    _wfPollTimer = setInterval(refreshWorkflowPanel, 2500);
+    _wfPollTimer = setInterval(() => {
+      if (!state.user || document.visibilityState !== "visible") return;
+      refreshWorkflowPanel();
+    }, 2500);
   }
   function stopWorkflowPoll() {
     if (_wfPollTimer) { clearInterval(_wfPollTimer); _wfPollTimer = null; }
@@ -318,9 +326,8 @@
     const btn = ev.target.closest("#btn-wf-tpl-load, #btn-wf-tpl-save, #btn-wf-tpl-schedule, #btn-wf-tpl-del, #btn-wf-tpl-new");
     if (!btn) return;
     if (btn.id === "btn-wf-tpl-new") {
-      $("wf-rows").innerHTML = "";
-      wfRow(); wfRow();
-      $("wf-title").value = "";
+      $("workflow-list-pop")?.classList.add("hidden");
+      openWorkflowModal();
       $("wf-template-select").value = "";
       $("wf-title").focus();
       return;

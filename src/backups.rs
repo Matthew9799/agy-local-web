@@ -8,12 +8,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
-use uuid::Uuid;
+use sha2::{Digest, Sha256};
 
 use crate::db::Database;
-use crate::util::{mtime_secs, now_ts};
+use crate::util::{lock_unpoison, mtime_secs, now_ts};
+
+static LEDGER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn ledger_lock() -> &'static Mutex<()> {
+    LEDGER_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Backups newer than this are never auto-pruned (undo grace window).
 const PRUNE_AFTER_SECS: f64 = 24.0 * 3600.0;
@@ -47,9 +54,42 @@ pub fn backups_root() -> PathBuf {
     std::env::temp_dir().join("agy_file_backups")
 }
 
+pub fn backups_root_for_db(db: &Database) -> PathBuf {
+    if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join("file_backups");
+        }
+    }
+    if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
+        let t = raw.trim();
+        if !t.is_empty() {
+            let p = Path::new(t);
+            if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                return parent.join("file_backups");
+            }
+        }
+    }
+    db.db_dir().join("file_backups")
+}
+
+fn short_hash(input: &str, hex_len: usize) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    let d = h.finalize();
+    let full = hex::encode(d);
+    full.chars().take(hex_len).collect()
+}
+
 /// Set directory for one conversation turn (created lazily on first backup).
 pub fn turn_set_dir(cid: &str, turn_id: &str) -> PathBuf {
     backups_root()
+        .join(safe_component(cid))
+        .join(safe_component(turn_id))
+}
+
+fn turn_set_dir_for_db(db: &Database, cid: &str, turn_id: &str) -> PathBuf {
+    backups_root_for_db(db)
         .join(safe_component(cid))
         .join(safe_component(turn_id))
 }
@@ -68,8 +108,8 @@ fn safe_component(raw: &str) -> String {
     if cleaned.is_empty() {
         "conv".to_string()
     } else if cleaned.len() > 96 {
-        let prefix: String = cleaned.chars().take(96).collect();
-        format!("{prefix}{}", &Uuid::new_v4().simple().to_string()[..6])
+        let prefix: String = cleaned.chars().take(88).collect();
+        format!("{prefix}_{}", short_hash(&cleaned, 7))
     } else {
         cleaned
     }
@@ -82,9 +122,17 @@ pub fn path_component(path: &Path) -> String {
         .chars()
         .map(|c| if c == '/' || c == '\\' { '%' } else { c })
         .collect();
-    if flat.chars().count() > 180 {
-        let prefix: String = flat.chars().take(150).collect();
-        format!("{prefix}{}", &Uuid::new_v4().simple().to_string()[..8])
+    if flat.len() > 180 || flat.chars().count() > 160 {
+        let mut bytes = 0usize;
+        let prefix: String = flat
+            .chars()
+            .take(150)
+            .take_while(|c| {
+                bytes += c.len_utf8();
+                bytes <= 180
+            })
+            .collect();
+        format!("{prefix}{}", short_hash(&flat, 8))
     } else {
         flat
     }
@@ -127,7 +175,7 @@ pub fn record_backup(
         (None, None) => return None,
     };
 
-    let set_dir = turn_set_dir(cid, turn_id);
+    let set_dir = turn_set_dir_for_db(db, cid, turn_id);
     if std::fs::create_dir_all(&set_dir).is_err() {
         return None;
     }
@@ -136,7 +184,7 @@ pub fn record_backup(
     let orig_path = set_dir.join(format!("{name}.orig"));
 
     // Copy original bytes once per file per turn so multiple edits preserve the pre-turn state.
-    if matches!(op, "delete" | "edit" | "overwrite") && !orig_path.exists() {
+    if matches!(op, "delete" | "edit" | "overwrite" | "append") && !orig_path.exists() {
         if let Some(text) = pre_text {
             let _ = std::fs::write(&orig_path, text.as_bytes());
         } else if target.is_file() {
@@ -160,6 +208,7 @@ pub fn record_backup(
         serde_json::to_string_pretty(&entry).unwrap_or_default(),
     );
 
+    let _lg = lock_unpoison(ledger_lock());
     let mut ledger = load_ledger(db);
     let set_dir_str = set_dir.display().to_string();
     let existing = ledger.iter().position(|e| {
@@ -208,10 +257,12 @@ pub fn purge_set(cid: &str, turn_id: &str) -> bool {
 /// confirmed by a newer user message in the conversation (or parent conversation).
 pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
     let now = now_ts();
+    let _lg = lock_unpoison(ledger_lock());
     let mut ledger = load_ledger(db);
     if ledger.is_empty() {
         return Vec::new();
     }
+    let orig_len = ledger.len();
     ledger.retain(|e| e.get("set_dir").is_some());
 
     let mut confirm_cids: HashSet<String> = HashSet::new();
@@ -233,8 +284,13 @@ pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
 
     let mut stale = Vec::new();
     let mut kept = Vec::new();
+    let mut dropped_ghosts = false;
     for entry in ledger {
         let dir = PathBuf::from(entry["set_dir"].as_str().unwrap_or(""));
+        if !dir.is_dir() {
+            dropped_ghosts = true;
+            continue;
+        }
         let created = entry["created_at"].as_f64().unwrap_or(0.0);
         let cid = entry["cid"].as_str().unwrap_or("");
         let parent = entry["parent_cid"].as_str().unwrap_or("");
@@ -242,7 +298,7 @@ pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
         let own_confirmed = last_user_msg.get(cid).copied().unwrap_or(0.0) > created;
         let parent_confirmed =
             !parent.is_empty() && last_user_msg.get(parent).copied().unwrap_or(0.0) > created;
-        if dir.is_dir() && age >= PRUNE_AFTER_SECS && (own_confirmed || parent_confirmed) {
+        if age >= PRUNE_AFTER_SECS && (own_confirmed || parent_confirmed) {
             stale.push(StaleSet {
                 set_dir: dir,
                 created_at: created,
@@ -252,7 +308,7 @@ pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
         }
     }
 
-    if !stale.is_empty() {
+    if !stale.is_empty() || dropped_ghosts || kept.len() != orig_len {
         let _ = db.set_setting(LEDGER_KEY, &Value::Array(kept));
     }
     stale.sort_by(|a, b| {
@@ -278,12 +334,16 @@ pub fn prune_stale_sets(stale: &[StaleSet]) -> usize {
 pub fn sweep_backups(db: &Database) -> usize {
     let mut removed = prune_stale_sets(&collect_stale_sets(db));
 
-    let root = backups_root();
+    let root = backups_root_for_db(db);
     let Ok(conv_dirs) = std::fs::read_dir(&root) else {
         return removed;
     };
     for conv in conv_dirs.flatten() {
-        let Ok(sets) = std::fs::read_dir(conv.path()) else {
+        let conv_path = conv.path();
+        if !conv_path.is_dir() {
+            continue;
+        }
+        let Ok(sets) = std::fs::read_dir(&conv_path) else {
             continue;
         };
         let mut set_dirs: Vec<(f64, PathBuf)> = sets
@@ -296,6 +356,10 @@ pub fn sweep_backups(db: &Database) -> usize {
                 Some((mtime_secs(&meta), e.path()))
             })
             .collect();
+        if set_dirs.is_empty() {
+            let _ = std::fs::remove_dir(&conv_path);
+            continue;
+        }
         if set_dirs.len() <= MAX_SETS_PER_CONV {
             continue;
         }
@@ -308,17 +372,19 @@ pub fn sweep_backups(db: &Database) -> usize {
                 removed += 1;
             }
         }
+        let _ = std::fs::remove_dir(&conv_path);
     }
     removed
 }
 
 /// Drop every backup set for one conversation.
 pub fn purge_conversation(db: &Database, cid: &str) -> usize {
-    let root = backups_root().join(safe_component(cid));
+    let root = backups_root_for_db(db).join(safe_component(cid));
     let mut removed = 0;
     if root.is_dir() && std::fs::remove_dir_all(&root).is_ok() {
         removed += 1;
     }
+    let _lg = lock_unpoison(ledger_lock());
     if let Some(Value::Array(ledger)) = db.get_setting(LEDGER_KEY) {
         let kept: Vec<Value> = ledger
             .into_iter()
@@ -331,7 +397,7 @@ pub fn purge_conversation(db: &Database, cid: &str) -> usize {
 
 /// Human-readable summary of pending backup sets (for the ops API / debug).
 pub fn backup_status(db: &Database) -> Value {
-    let root = backups_root();
+    let root = backups_root_for_db(db);
     let ledger = load_ledger(db);
     let mut dirs_on_disk = 0usize;
     let mut bytes_on_disk = 0u64;
@@ -365,6 +431,7 @@ pub fn backup_status(db: &Database) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn safe_component_blocks_traversal() {

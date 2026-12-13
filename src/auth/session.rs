@@ -54,8 +54,12 @@ pub fn verify_session_token(db: &Database, token: Option<&str>) -> Option<Value>
     if exp < now_ts() as u64 {
         return None;
     }
-    if let Some(sid) = payload["sid"].as_str().filter(|s| !s.is_empty()) {
-        db.touch_session(sid)?;
+    let sid = payload["sid"].as_str().filter(|s| !s.is_empty())?;
+    let db_sess = db.touch_session(sid)?;
+    if let Some(tok_user) = payload["u"].as_str() {
+        if db_sess["username"].as_str() != Some(tok_user) {
+            return None;
+        }
     }
     Some(payload)
 }
@@ -75,14 +79,18 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-#[allow(clippy::result_unit_err)]
-pub fn require_session(db: &Database, headers: &HeaderMap) -> Result<Value, ()> {
-    let tok = extract_cookie(headers, SESSION_COOKIE_NAME).or_else(|| {
+pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    extract_cookie(headers, SESSION_COOKIE_NAME).or_else(|| {
         headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .map(|s| s.trim().to_string())
-    });
+    })
+}
+
+#[allow(clippy::result_unit_err)]
+pub fn require_session(db: &Database, headers: &HeaderMap) -> Result<Value, ()> {
+    let tok = extract_session_token(headers);
     verify_session_token(db, tok.as_deref()).ok_or(())
 }

@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::path::{Component, Path, PathBuf};
+use std::io::Read;
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -17,9 +18,11 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::auth::get_rp_info;
 use crate::config::{get_default_workspace, get_default_workspaces, get_log_dir};
 use crate::db::Database;
 use crate::pty::handle_terminal_ws;
+use crate::tools::canonicalize_partial_strict;
 use crate::util::env_truthy;
 use crate::AppState;
 
@@ -33,7 +36,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/docker/containers/:name/restart", post(docker_restart_handler))
         .route("/api/files", get(list_files_handler))
         .route("/api/files/read", get(read_file_handler))
-        .route("/api/files/write", put(write_file_handler))
+        .route("/api/files/write", put(write_file_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/git/diff", get(git_diff_handler))
         .route("/api/logs/sources", get(logs_sources_handler))
         .route("/api/logs/stream", get(logs_stream_handler))
@@ -45,11 +48,55 @@ struct TermWsQuery {
     cwd: String,
 }
 
+fn check_ws_origin(headers: &HeaderMap) -> Result<(), ApiErr> {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !sfs.trim().eq_ignore_ascii_case("same-origin") {
+            return Err(api_err(StatusCode::FORBIDDEN, "Cross-site WebSocket rejected"));
+        }
+    }
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(api_err(StatusCode::FORBIDDEN, "Missing WebSocket Origin"));
+    };
+    let origin_norm = origin.trim_end_matches('/').to_ascii_lowercase();
+    if let Ok(pinned) = std::env::var("AGY_WEB_ORIGIN") {
+        let p = pinned.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !p.is_empty() {
+            if origin_norm == p {
+                return Ok(());
+            }
+            return Err(api_err(StatusCode::FORBIDDEN, "Origin mismatch"));
+        }
+    }
+    let (_, expected) = get_rp_info(headers);
+    let host_hdr = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost")
+        .trim()
+        .to_ascii_lowercase();
+    let expected_http = format!("http://{host_hdr}");
+    let expected_https = format!("https://{host_hdr}");
+    if origin_norm == expected.to_ascii_lowercase()
+        || origin_norm == expected_http
+        || origin_norm == expected_https
+    {
+        return Ok(());
+    }
+    Err(api_err(StatusCode::FORBIDDEN, "WebSocket Origin mismatch"))
+}
+
 async fn terminal_ws_handler(
     _auth: AuthSession,
+    headers: HeaderMap,
     Query(q): Query<TermWsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiErr> {
+    check_ws_origin(&headers)?;
     Ok(ws.on_upgrade(move |socket| handle_terminal_ws(socket, q.cwd)))
 }
 
@@ -131,55 +178,6 @@ struct PathQuery {
     path: String,
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn canonicalize_partial(target: &Path) -> PathBuf {
-    if target.exists() {
-        return std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    }
-    let mut tail = Vec::new();
-    let mut cur = target;
-    while !cur.exists() {
-        match cur.components().next_back() {
-            Some(Component::Normal(seg)) => tail.push(seg.to_os_string()),
-            Some(Component::ParentDir) => tail.push(std::ffi::OsString::from("..")),
-            Some(Component::CurDir) => {}
-            _ => break,
-        }
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
-            _ => break,
-        }
-    }
-    let base = if cur.exists() {
-        std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf())
-    } else {
-        PathBuf::new()
-    };
-    let mut combined = base;
-    for comp in tail.into_iter().rev() {
-        combined.push(comp);
-    }
-    lexical_normalize(&combined)
-}
-
 fn confine_files_path(db: &Database, raw: &str, for_write: bool) -> Result<PathBuf, ApiErr> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -213,7 +211,8 @@ fn confine_files_path(db: &Database, raw: &str, for_write: bool) -> Result<PathB
     if let Ok(c) = std::fs::canonicalize(crate::skills::get_shared_skills_dir(db.db_dir())) {
         allowed.push(c);
     }
-    let resolved = canonicalize_partial(&p);
+    let resolved = canonicalize_partial_strict(&p)
+        .map_err(|_| api_err(StatusCode::FORBIDDEN, "Refusing unresolvable path"))?;
     if !allowed.iter().any(|root| resolved.starts_with(root)) {
         let detail = if for_write {
             format!("Refusing to write outside the configured workspaces: {}", resolved.display())
@@ -284,22 +283,37 @@ async fn read_file_handler(
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiErr> {
     let p = files_confine(&st.db, q.path.trim(), false)?;
-    if !p.is_file() {
-        return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
-    }
-    let meta = std::fs::metadata(&p)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if meta.len() > 2_000_000 {
-        return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>2MB)"));
-    }
-    let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if bytes.contains(&0) {
-        return Ok(Json(json!({"path": p.display().to_string(), "binary": true, "content": ""})));
-    }
+    let p_c = p.clone();
+    let (binary, content) = tokio::task::spawn_blocking(move || -> Result<(bool, String), ApiErr> {
+        let f = std::fs::File::open(&p_c).map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !meta.is_file() {
+            return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
+        }
+        const MAX_READ: usize = 2_000_000;
+        if meta.len() > MAX_READ as u64 {
+            return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>2MB)"));
+        }
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        f.take((MAX_READ + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if bytes.len() > MAX_READ {
+            return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>2MB)"));
+        }
+        if bytes.contains(&0) {
+            return Ok((true, String::new()));
+        }
+        Ok((false, String::from_utf8_lossy(&bytes).into_owned()))
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(json!({
         "path": p.display().to_string(),
-        "binary": false,
-        "content": String::from_utf8_lossy(&bytes),
+        "binary": binary,
+        "content": content,
     })))
 }
 
@@ -346,18 +360,34 @@ async fn git_diff_handler(
             .display()
             .to_string()
     };
-    let status_out = Command::new("git")
-        .args(["-C", &ws, "status", "--short"])
-        .output()
-        .await;
-    let diff_out = Command::new("git")
-        .args(["-C", &ws, "diff"])
-        .output()
-        .await;
+    let status_out = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("git")
+            .args(["-C", &ws, "status", "--short"])
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let diff_out = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("git").args(["-C", &ws, "diff"]).output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let cap_utf8 = |b: &[u8]| -> String {
+        let slice = if b.len() > 2 * 1024 * 1024 {
+            &b[..2 * 1024 * 1024]
+        } else {
+            b
+        };
+        String::from_utf8_lossy(slice).into_owned()
+    };
     Ok(Json(json!({
         "workspace": ws,
-        "status": status_out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default(),
-        "diff": diff_out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default(),
+        "status": status_out.map(|o| cap_utf8(&o.stdout)).unwrap_or_default(),
+        "diff": diff_out.map(|o| cap_utf8(&o.stdout)).unwrap_or_default(),
     })))
 }
 
@@ -437,7 +467,8 @@ async fn logs_stream_handler(
         } else if let Some(fname) = src.strip_prefix("file:") {
             let p = confine_log_path(fname)?;
             Command::new("tail")
-                .args(["-n", &tail.to_string(), "-f", &p.display().to_string()])
+                .args(["-n", &tail.to_string(), "-f", "--"])
+                .arg(&p)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -445,17 +476,54 @@ async fn logs_stream_handler(
         } else {
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid log source"));
         };
-    let child = spawned.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let sse = async_stream::stream! {
-        let mut child = child;
-        if let Some(stdout) = child.stdout.take() {
+    let mut child = spawned.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(128);
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
             let mut r = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = r.next_line().await {
-                yield Ok::<_, Infallible>(
-                    axum::response::sse::Event::default()
-                        .event("log")
-                        .data(json!({"line": line}).to_string())
-                );
+                if tx_out.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut r = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                if tx_err.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+    let sse = async_stream::stream! {
+        let mut child = child;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                    yield Ok::<_, Infallible>(
+                        axum::response::sse::Event::default()
+                            .event("ping")
+                            .data("{}")
+                    );
+                }
+                maybe_line = rx.recv() => {
+                    match maybe_line {
+                        Some(line) => {
+                            yield Ok::<_, Infallible>(
+                                axum::response::sse::Event::default()
+                                    .event("log")
+                                    .data(json!({"line": line}).to_string())
+                            );
+                        }
+                        None => break,
+                    }
+                }
             }
         }
         let _ = child.kill().await;

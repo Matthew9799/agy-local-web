@@ -81,6 +81,7 @@
     defaultReasoningLevel: "",
     liveModelName: "",
     availableModels: [],
+    compactionThreshold: 96000,
     queue: [],
     turnGen: 0,
     streaming: false,
@@ -177,6 +178,132 @@
         tag: `turn-${state.activeConvId || "local"}`,
       });
     }
+  }
+
+  function isSafeAssetUrl(raw) {
+    const u = String(raw || "").trim();
+    if (!u) return false;
+    if (u.startsWith("/") && !u.startsWith("//")) return true;
+    try {
+      const parsed = new URL(u, window.location?.origin || "http://localhost");
+      return (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.origin === (window.location?.origin || parsed.origin)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async function readSseFrames(res, onFrame, opts = {}) {
+    if (!res) return;
+    if (res.status === 401) {
+      Agy.showLogin?.();
+      return;
+    }
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    opts.onReader?.(reader);
+    const decoder = new TextDecoder();
+    let buf = "";
+    const dispatchFrame = async (rawFrame) => {
+      let evName = "message";
+      const dataLines = [];
+      for (const rawLine of rawFrame.split("\n")) {
+        const line = rawLine.replace(/\r$/, "");
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) evName = line.slice(6).trim() || "message";
+        else if (line.startsWith("data:")) {
+          let val = line.slice(5);
+          if (val.startsWith(" ")) val = val.slice(1);
+          dataLines.push(val);
+        }
+      }
+      if (!dataLines.length) return;
+      return onFrame(evName, dataLines.join("\n"));
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      opts.onBytes?.();
+      buf += decoder.decode(value, { stream: true });
+      buf = buf.replace(/\r\n/g, "\n");
+      const parts = buf.split("\n\n");
+      buf = parts.pop() || "";
+      for (const frame of parts) {
+        if (frame.trim()) {
+          const keepGoing = await dispatchFrame(frame);
+          if (keepGoing === false) return;
+        }
+      }
+    }
+    buf += decoder.decode();
+    buf = buf.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (buf.trim()) {
+      for (const frame of buf.split("\n\n")) {
+        if (frame.trim()) {
+          const keepGoing = await dispatchFrame(frame);
+          if (keepGoing === false) return;
+        }
+      }
+    }
+  }
+
+  function purgeSensitiveClientState() {
+    try {
+      localStorage.removeItem("agy_boot_cache");
+      localStorage.removeItem("agy_boot_cache_v1");
+      localStorage.removeItem("agy_last_cid");
+      const keys = [];
+      if (typeof localStorage.key === "function") {
+        for (let i = 0; i < (localStorage.length || 0); i += 1) {
+          const k = localStorage.key(i);
+          if (k) keys.push(k);
+        }
+      }
+      for (const k of keys) {
+        if (k.startsWith("agy_draft_") || k.startsWith("agy_fc_")) {
+          localStorage.removeItem(k);
+        }
+      }
+    } catch {}
+    try { sessionStorage.removeItem("agy_tab_cid"); } catch {}
+
+    state.user = null;
+    state.totpEnabled = false;
+    state.geminiConfigured = false;
+    state.conversations = [];
+    state.activeConvId = null;
+    state.messages = [];
+    state.queue = [];
+    state.artifacts = [];
+    state.attachments = [];
+    state.contextConversations = [];
+    state.profiles = [];
+    state.mcpCatalog = [];
+    state.availableModels = [];
+    state.liveModelName = "";
+    state.connection = null;
+    state.previewText = "";
+    state.previewPath = "";
+    state.previewChunk = null;
+    state.activeArtifact = null;
+
+    if ($("conv-list")) $("conv-list").innerHTML = "";
+    const msgBox = $("messages");
+    if (msgBox) msgBox.querySelectorAll(".msg-row, .load-earlier-btn").forEach((n) => n.remove());
+    $("empty-state")?.classList.remove("hidden");
+    if ($("attach-chips")) $("attach-chips").innerHTML = "";
+    if ($("artifacts-list")) $("artifacts-list").innerHTML = "";
+    const dock = $("approval-dock");
+    if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
+    const qb = $("queue-banner");
+    if (qb) qb.classList.add("hidden");
+    const ob = $("orch-board");
+    if (ob) ob.classList.add("hidden");
+    const wf = $("btn-workflows");
+    if (wf) wf.classList.add("hidden");
+    if ($("prompt-input")) $("prompt-input").value = "";
   }
 
   async function api(path, opts = {}) {
@@ -285,6 +412,9 @@
     playChime,
     notifyTurnDone,
     api,
+    isSafeAssetUrl,
+    readSseFrames,
+    purgeSensitiveClientState,
     escapeHtml,
     loadScriptOnce,
     loadCssOnce,

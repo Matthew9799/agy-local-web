@@ -93,7 +93,21 @@ impl ThinkingLoopDetector {
         let text = self.buf.as_str();
         let n = text.len();
         let max_p = self.max_cycle.min(n / 3);
-        if n < self.min_cycle * 3 || max_p < self.min_cycle {
+        if n < 120 || n < self.min_cycle * 3 || max_p < self.min_cycle {
+            return None;
+        }
+        let mut distinct_chars = [0u8; 2];
+        let mut distinct_n = 0usize;
+        for b in text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            if distinct_n == 0 || (distinct_n == 1 && distinct_chars[0] != b) {
+                distinct_chars[distinct_n] = b;
+                distinct_n += 1;
+                if distinct_n >= 2 {
+                    break;
+                }
+            }
+        }
+        if distinct_n < 2 {
             return None;
         }
         let bytes = text.as_bytes();
@@ -116,34 +130,15 @@ impl ThinkingLoopDetector {
             }
             let covered = (run + 1) * p;
             let coverage = covered as f64 / n as f64;
-            let span_start = (i + p as isize).max(0) as usize;
-            let body = &bytes[span_start..span_start + covered];
-            let mut phases = 0usize;
-            for o in 0..p {
-                let seg = &body[o.min(body.len())..];
-                if seg.len() < 2 {
-                    continue;
-                }
-                let first = seg[0];
-                if seg.iter().step_by(p).all(|&c| c == first) {
-                    phases += 1;
-                }
-            }
-            let phase_bonus = if phases <= 1 {
-                0.8
-            } else if phases == 2 {
-                0.9
-            } else {
-                1.0
-            };
-            let confidence = (coverage * phase_bonus).min(1.0);
+            let confidence = coverage.min(1.0);
+            let sample_start = floor_char_boundary(text, n - p);
             let cand = LoopScanInfo {
                 cycle: p,
                 repeats: run + 1,
                 coverage: (coverage * 1000.0).round() / 1000.0,
-                phases,
+                phases: p,
                 confidence: (confidence * 1000.0).round() / 1000.0,
-                sample: text[n - p..].chars().take(80).collect(),
+                sample: text[sample_start..].chars().take(80).collect(),
             };
             let better = match &best {
                 None => true,

@@ -61,7 +61,11 @@ impl AgentManager {
         let pid = conv["persona_id"].as_str().unwrap_or("");
         if !pid.is_empty() {
             if let Some(p) = self.db.get_persona(pid) {
-                let sp = p["system_prompt"].as_str().unwrap_or("").trim();
+                let sp = p["instructions"]
+                    .as_str()
+                    .or_else(|| p["system_prompt"].as_str())
+                    .unwrap_or("")
+                    .trim();
                 if !sp.is_empty() {
                     sections.push(sp.to_string());
                 }

@@ -103,6 +103,7 @@
     if (name === "diff") loadGitDiff();
     if (name === "logs") loadLogSources();
     if (name === "artifacts") loadArtifacts();
+    if (name === "subagents") Agy.loadSubagentRuns?.();
   }
 
   async function loadAutomationsHub() {
@@ -361,13 +362,24 @@
     } catch (e) { showToast(e.message); }
   }
 
+  function isPreviewPartialChunk() {
+    return Boolean(
+      state.previewChunk &&
+      (state.previewChunk.hasMore || Number(state.previewChunk.offsetLine || 1) > 1)
+    );
+  }
+
   function setFileEditMode(editing) {
-    $("preview-content").classList.toggle("hidden", editing);
-    $("preview-editor").classList.toggle("hidden", !editing);
-    $("btn-preview-edit").classList.toggle("hidden", editing || state.previewBinary);
-    $("btn-preview-save").classList.toggle("hidden", !editing);
-    $("btn-preview-cancel").classList.toggle("hidden", !editing);
-    if (editing) {
+    if (editing && isPreviewPartialChunk()) {
+      showToast("Load the full file before editing to avoid truncating lines", 4000);
+      return;
+    }
+    $("preview-content")?.classList.toggle("hidden", editing);
+    $("preview-editor")?.classList.toggle("hidden", !editing);
+    $("btn-preview-edit")?.classList.toggle("hidden", editing || state.previewBinary || isPreviewPartialChunk());
+    $("btn-preview-save")?.classList.toggle("hidden", !editing);
+    $("btn-preview-cancel")?.classList.toggle("hidden", !editing);
+    if (editing && $("preview-editor")) {
       $("preview-editor").value = state.previewText;
       $("preview-editor").focus();
     }
@@ -375,6 +387,10 @@
 
   async function saveEditedFile() {
     if (!state.previewPath) return;
+    if (isPreviewPartialChunk()) {
+      showToast("Refusing to save partial chunk — load the full file first", 4500);
+      return;
+    }
     const content = $("preview-editor").value;
     try {
       await api("/api/files/write", { method: "PUT", body: JSON.stringify({ path: state.previewPath, content }) });
@@ -428,8 +444,10 @@
 
   async function loadGitDiff() {
     const ws = getSelectedWorkspace();
-    $("diff-path").textContent = ws;
+    const diffPath = $("diff-path");
+    if (diffPath) diffPath.textContent = ws;
     const view = $("diff-view");
+    if (!view) return;
     view.innerHTML = '<div class="muted small">Loading git diff…</div>';
     try {
       const data = await api(`/api/git/diff?path=${encodeURIComponent(ws)}`);
@@ -453,7 +471,7 @@
 
   async function loadLogSources() {
     const sel = $("log-source-select");
-    if (sel.options.length > 0) return;
+    if (!sel || sel.options.length > 0) return;
     try {
       const data = await api("/api/logs/sources");
       sel.innerHTML = "";
@@ -466,41 +484,37 @@
 
   function stopLogStream() {
     if (state.logAbort) { state.logAbort.abort(); state.logAbort = null; }
-    $("btn-log-toggle").textContent = "Stream";
+    const btn = $("btn-log-toggle");
+    if (btn) btn.textContent = "Stream";
   }
 
   async function toggleLogStream() {
     if (state.logAbort) { stopLogStream(); return; }
-    const src = $("log-source-select").value;
-    if (!src) return;
+    const sel = $("log-source-select");
     const out = $("log-output");
+    if (!sel || !out) return;
+    const src = sel.value;
+    if (!src) return;
     out.textContent = "";
     const ac = new AbortController();
     state.logAbort = ac;
-    $("btn-log-toggle").textContent = "Stop";
+    const toggleBtn = $("btn-log-toggle");
+    if (toggleBtn) toggleBtn.textContent = "Stop";
     try {
       const res = await fetch(`/api/logs/stream?source=${encodeURIComponent(src)}&tail=120`, { credentials: "same-origin", signal: ac.signal });
+      if (res.status === 401) { Agy.showLogin?.(); return; }
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
       const lines = [];
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const frames = buf.split("\n\n");
-        buf = frames.pop() || "";
-        for (const f of frames) {
-          const dataLine = f.split("\n").find((l) => l.startsWith("data:"));
-          if (!dataLine) continue;
-          try { lines.push(JSON.parse(dataLine.slice(5).trim()).line ?? ""); if (lines.length > 500) lines.shift(); } catch {}
-        }
-        out.textContent = lines.join("\n");
-        out.scrollTop = out.scrollHeight;
-      }
+      await Agy.readSseFrames(res, (_evName, dataStr) => {
+        try {
+          lines.push(JSON.parse(dataStr).line ?? "");
+          if (lines.length > 500) lines.shift();
+          out.textContent = lines.join("\n");
+          out.scrollTop = out.scrollHeight;
+        } catch {}
+      });
     } catch (e) { if (e.name !== "AbortError") out.textContent += `\n[Stream error: ${e.message}]`; }
-    finally { stopLogStream(); }
+    finally { if (state.logAbort === ac) stopLogStream(); }
   }
 
   async function loadArtifacts() {
@@ -508,6 +522,7 @@
     const data = await api(url);
     state.artifacts = data.artifacts || [];
     const list = $("artifacts-list");
+    if (!list) return;
     list.innerHTML = "";
     if (!state.artifacts.length) {
       list.innerHTML = '<div class="muted small">No artifacts saved yet. Click "Save Artifact" on any assistant reply.</div>';

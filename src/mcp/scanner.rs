@@ -86,13 +86,19 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
                 low.as_str(),
                 "mcp.json" | ".mcp.json" | "mcp_servers.json" | "mcp-config.json"
             ) {
-                if let Ok(raw) = std::fs::read_to_string(fp) {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                        discovered.extend(import_mcp_json_config(
-                            &parsed,
-                            &fp.to_string_lossy(),
-                            false,
-                        ));
+                if let Ok(f) = std::fs::File::open(fp) {
+                    if f.metadata().map(|m| m.len()).unwrap_or(0) <= 1_048_576 {
+                        let mut buf = Vec::new();
+                        if f.take(1_048_576 + 1).read_to_end(&mut buf).is_ok() && buf.len() <= 1_048_576 {
+                            let raw = String::from_utf8_lossy(&buf);
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                                discovered.extend(import_mcp_json_config(
+                                    &parsed,
+                                    &fp.to_string_lossy(),
+                                    false,
+                                ));
+                            }
+                        }
                     }
                 }
             } else if low.contains("mcp")
@@ -124,8 +130,17 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
         }
     }
 
+    let mut unique_discovered = Vec::new();
+    let mut seen_scan_ids = HashSet::new();
+    for item in discovered {
+        let sid = item["id"].as_str().unwrap_or("").to_string();
+        if seen_scan_ids.insert(sid) {
+            unique_discovered.push(item);
+        }
+    }
+
     let mut added = Vec::new();
-    for item in &discovered {
+    for item in &unique_discovered {
         let sid = item["id"].as_str().unwrap_or("");
         let sp = item["source_path"].as_str().unwrap_or("");
         if !existing_ids.contains(sid) && (sp.is_empty() || !existing_paths.contains(sp)) {
@@ -143,7 +158,7 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
 
     json!({
         "scanned_dirs": scan_list,
-        "found_count": discovered.len(),
+        "found_count": unique_discovered.len(),
         "added_count": added.len(),
         "added": added,
         "servers": existing,

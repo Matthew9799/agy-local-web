@@ -13,6 +13,15 @@
     _ctxPill = { cid: cid || "", source: "none", rank: -1, used: 0, ctx: 0, ts: 0, band: "", width: -1 };
     _ctxPillWasEstimated = false;
     _ctxPillBandSet = false;
+    const fill = $("context-bar-fill");
+    const label = $("context-label");
+    const meter = $("context-meter");
+    if (fill) {
+      fill.style.width = "0%";
+      fill.classList.remove("ctx-green", "ctx-yellow", "ctx-red");
+    }
+    if (label) label.textContent = "0 / 256k (0%)";
+    if (meter) meter.title = "Context window usage";
     Agy.syncUsageRings?.(0, "");
   }
 

@@ -63,7 +63,7 @@ pub fn default_config() -> Value {
     json!({
         "provider": {
             "type": "llama_cpp",
-            "base_url": "http://host.docker.internal:8080/v1",
+            "base_url": "",
             "api_key": "",
             "model": "auto",
             "extra_headers": {},
@@ -95,7 +95,7 @@ pub fn default_config() -> Value {
         },
         "agent": {
             "lightweight": true,
-            "allow_all_tools": true,
+            "allow_all_tools": false,
             "compaction_token_threshold": 96000,
             "system_instructions": Value::Null,
             "tool_usage_guidance": true
@@ -261,19 +261,12 @@ pub fn rewrite_loopback_for_docker(url: &str) -> String {
     if !in_docker() || url.is_empty() {
         return url.to_string();
     }
-    for (scheme, host) in [
-        ("http://", "127.0.0.1"),
-        ("http://", "localhost"),
-        ("https://", "127.0.0.1"),
-        ("https://", "localhost"),
-    ] {
-        if let Some(rest) = url.strip_prefix(scheme) {
-            if let Some(after_host) = rest.strip_prefix(host) {
-                if after_host.is_empty()
-                    || matches!(after_host.as_bytes()[0], b':' | b'/' | b'?' | b'#')
-                {
-                    return format!("{scheme}host.docker.internal{after_host}");
-                }
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            if (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
+                && parsed.set_host(Some("host.docker.internal")).is_ok()
+            {
+                return parsed.to_string();
             }
         }
     }
@@ -413,7 +406,10 @@ fn apply_env_layer(cfg: &mut Value, has_legacy_file: bool) {
     if let Some(h) = non_empty_env("STRATA_HOST") {
         cfg["desktop"]["host"] = json!(h);
     }
-    if let Some(p) = non_empty_env("STRATA_PORT").and_then(|s| s.parse::<u64>().ok()) {
+    if let Some(p) = non_empty_env("STRATA_PORT")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&p| (1..=65535).contains(&p))
+    {
         cfg["desktop"]["port"] = json!(p);
     }
     if let Some(m) = non_empty_env("STRATA_MAC") {
@@ -476,7 +472,11 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
     {
         cfg["desktop"]["host"] = json!(sh.trim());
     }
-    if let Some(sp) = saved.get("strata_port").and_then(|v| v.as_u64()) {
+    if let Some(sp) = saved
+        .get("strata_port")
+        .and_then(|v| v.as_u64())
+        .filter(|&p| (1..=65535).contains(&p))
+    {
         cfg["desktop"]["port"] = json!(sp);
     }
     if let Some(mac) = saved.get("strata_mac").and_then(|v| v.as_str()) {

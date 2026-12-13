@@ -25,6 +25,8 @@ use crate::tools::ShellPool;
 use crate::util::now_ts;
 
 pub use live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval, PendingQuestion};
+
+pub type SubagentCancelEntry = (Arc<AtomicBool>, Arc<Notify>);
 pub use llm::get_gemini_api_key;
 pub use loop_detector::{
     LoopScanInfo, ThinkingLoopDetector, LOOP_DETECTION_COOLDOWN_SECS, LOOP_DETECTION_MAX_CYCLE,
@@ -60,7 +62,7 @@ pub struct AgentManager {
     pub(super) approvals: Mutex<HashMap<String, PendingApproval>>,
     pub(super) pending_questions: Mutex<HashMap<String, PendingQuestion>>,
     pub(super) subagent_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
-    pub(super) subagent_cancels: Mutex<HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>>,
+    pub(super) subagent_cancels: Mutex<HashMap<String, SubagentCancelEntry>>,
     pub(super) single_slot_subagent_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) held_subagent_locks: Mutex<HashSet<String>>,
     pub(super) subagent_running_count: AtomicUsize,

@@ -41,7 +41,7 @@ Load these on-demand skills from `.agents/skills/` for multi-step workflows:
 - **No Python backend:** FastAPI was removed in v5.0.0. Python exists only for `tests/test_ui.py`, `tests/e2e/`, and `scripts/capture_readme_screenshots.py`. Do not add runtime Python server dependencies.
 - **Static assets are embedded AND disk-backed:** `src/server/static_assets.rs` reads `AGY_STATIC_DIR` on disk first and falls back to `rust-embed` (`app/static/`). Rebuild Rust (`cargo build --release`) when shipping binary/Docker updates.
 - **E2E static coverage gate:** `tests/e2e/test_e2e_coverage.py` parses `app/static/index.html` for every interactive control `id` (`button`, `input`, `select`, `textarea`, `form`) and fails CI if any control lacks coverage in `tests/e2e/test_e2e_*.py` (or a documented entry in `EXCLUDED`).
-- **Cache-buster lockstep:** `tests/test_ui.py` asserts exact version parity (`?v=76` / `agy-local-v76`) across `index.html`, `sw.js`, and `tests/test_ui.py`. Update all three if adding/renaming assets or bumping the cache version.
+- **Cache-buster lockstep:** `tests/test_ui.py` asserts exact version parity (`?v=82` / `agy-local-v82`) across `index.html`, `sw.js`, and `tests/test_ui.py`. Update all three if adding/renaming assets or bumping the cache version.
 - **Strict CSP:** `src/server/middleware.rs` enforces `script-src 'self'`. Never introduce inline `<script>` tags or `on*=` attributes in HTML or JS templates.
 - **Version sync:** Release versions must match across `Cargo.toml`, `Cargo.lock`, and the `org.opencontainers.image.version` label in `Dockerfile`.
 - **Never commit runtime artifacts:** Leave `.env`, `data/`, `target/`, `reports/`, `coverage/`, and `app/static/BUILD_ID` untracked/ignored.

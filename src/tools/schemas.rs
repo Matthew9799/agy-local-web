@@ -308,7 +308,7 @@ pub fn builtin_tool_schemas(
         ));
     }
 
-    if !delegate_only {
+    if !read_only && !delegate_only {
         for mt in mcp_tools {
             tools.push(mt.openai_schema.clone());
         }

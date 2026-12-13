@@ -146,29 +146,20 @@ pub async fn http_json(
 
 pub(crate) fn extract_url_host_port(url: &str) -> (String, u16) {
     let t = url.trim();
-    let is_https = t.starts_with("https://");
-    let rest = t
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let default_port = if is_https { 443 } else { 80 };
-    if let Some(v6_rest) = authority.strip_prefix('[') {
-        if let Some((ip6, tail)) = v6_rest.split_once(']') {
-            let port = tail
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(default_port);
-            return (format!("[{ip6}]"), port);
-        }
+    if t.is_empty() {
+        return (String::new(), 80);
     }
-    if let Some((h, p)) = authority.rsplit_once(':') {
-        if !h.contains(':') {
-            if let Ok(pn) = p.parse::<u16>() {
-                return (h.to_string(), pn);
-            }
-        }
+    let candidate = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("http://{t}")
+    };
+    if let Ok(parsed) = reqwest::Url::parse(&candidate) {
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        return (host, port);
     }
-    (authority.to_string(), default_port)
+    (String::new(), 80)
 }
 
 pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
@@ -203,34 +194,53 @@ pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
     }
     let mut sent_to = Vec::new();
     let mut errors = Vec::new();
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        let _ = sock.set_broadcast(true);
-        for target in broadcasts {
-            let dest = format!("{}:9", target.trim());
-            match dest.parse::<SocketAddr>().ok().map(|sa| sock.send_to(&pkt, sa)) {
-                Some(Ok(_)) => sent_to.push(dest),
-                Some(Err(e)) => errors.push(format!("{}: {}", target, e)),
-                None => match sock.send_to(&pkt, &dest) {
-                    Ok(_) => sent_to.push(dest),
-                    Err(e) => errors.push(format!("{}: {}", target, e)),
-                },
+    match UdpSocket::bind("0.0.0.0:0") {
+        Ok(sock) => {
+            if let Err(e) = sock.set_broadcast(true) {
+                errors.push(format!("set_broadcast: {e}"));
+            }
+            for target in broadcasts {
+                let t = target.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let dest = if t.parse::<SocketAddr>().is_ok() {
+                    t.to_string()
+                } else if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+                    SocketAddr::new(ip, 9).to_string()
+                } else {
+                    format!("{t}:9")
+                };
+                match dest.parse::<SocketAddr>() {
+                    Ok(sa) => match sock.send_to(&pkt, sa) {
+                        Ok(_) => sent_to.push(dest),
+                        Err(e) => errors.push(format!("{target}: {e}")),
+                    },
+                    Err(e) => errors.push(format!("{target}: invalid target ({e})")),
+                }
             }
         }
+        Err(e) => errors.push(format!("udp_bind: {e}")),
     }
     if sent_to.is_empty() {
-        if let Ok(st) = Command::new("wakeonlan")
+        match Command::new("wakeonlan")
             .arg(&canonical_mac)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
         {
-            if st.success() {
-                sent_to.push("wakeonlan-cli".to_string());
-            }
+            Ok(st) if st.success() => sent_to.push("wakeonlan-cli".to_string()),
+            Ok(st) => errors.push(format!("wakeonlan exited with {st}")),
+            Err(e) => errors.push(format!("wakeonlan: {e}")),
         }
     }
-    Ok(json!({"mac": canonical_mac, "sent_to": sent_to, "errors": errors}))
+    Ok(json!({
+        "ok": !sent_to.is_empty(),
+        "mac": canonical_mac,
+        "sent_to": sent_to,
+        "errors": errors,
+    }))
 }
 
 pub async fn send_wol(cfg: &Value) -> Result<Value> {
@@ -425,18 +435,23 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
         }
     }
     if c_sl == 200 {
-        if let Some(first) = sl_opt
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        {
-            if let Some(np) = first["n_prompt_tokens"].as_u64().filter(|&n| n > 0) {
-                ctx_used = Some(np);
-            } else if let Some(np) = first["next_token"]["n_past"].as_u64().filter(|&n| n > 0) {
-                ctx_used = Some(np);
+        if let Some(slots) = sl_opt.as_ref().and_then(|v| v.as_array()) {
+            let best_slot = slots
+                .iter()
+                .find(|s| s["is_processing"].as_bool().unwrap_or(false))
+                .or_else(|| slots.first());
+            for slot in slots {
+                let np = slot["n_prompt_tokens"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .or_else(|| slot["next_token"]["n_past"].as_u64().filter(|&n| n > 0))
+                    .or_else(|| slot["n_past"].as_u64().filter(|&n| n > 0));
+                if let Some(val) = np {
+                    ctx_used = Some(ctx_used.map(|prev| prev.max(val)).unwrap_or(val));
+                }
             }
             if ctx_native.is_none() {
-                ctx_native = first["n_ctx"].as_u64();
+                ctx_native = best_slot.and_then(|s| s["n_ctx"].as_u64());
             }
         }
     }
@@ -488,6 +503,9 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
     .await;
     if lcode == 401 || lcode == 403 {
         anyhow::bail!("Strata rejected API key on load (HTTP {}: {})", lcode, lraw);
+    }
+    if lcode != 0 && !(200..300).contains(&lcode) {
+        anyhow::bail!("Strata load failed (HTTP {}: {})", lcode, lraw);
     }
     if lcode == 200 {
         if let Some(obj) = lobj {
@@ -567,6 +585,9 @@ pub async fn resolve_proxy_url(cfg: &Value, preferred_mode: Option<&str>) -> Res
     }
     if tcp_reachable(&lms_url, 1500).await {
         return Ok((lms_url, "lms-proxy".to_string()));
+    }
+    if mode == "auto" && tcp_reachable(&direct_url, 1500).await {
+        return Ok((direct_url, "direct".to_string()));
     }
     anyhow::bail!("Proxies unreachable ({}, {})", lms2_url, lms_url);
 }

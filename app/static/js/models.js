@@ -251,7 +251,9 @@
       state.connection = res.connection;
       Agy.populateConnectionForm?.(res.connection);
       Agy.applyProviderChrome?.(res.connection.type, res.connection.label);
-      Agy.refreshStatus?.();
+      await Agy.refreshStatus?.();
+      syncComposerModelChip();
+      renderModelSheetList();
       showToast(`Switched to "${res.profile_name}"`);
     } catch (e) {
       showToast(e.message, 4500);
@@ -272,6 +274,9 @@
     if (cfgData.profiles) state.profiles = cfgData.profiles;
     if (cfgData.connection) {
       state.connection = cfgData.connection;
+      if (cfgData.connection.compaction_token_threshold) {
+        state.compactionThreshold = Number(cfgData.connection.compaction_token_threshold);
+      }
       Agy.applyProviderChrome?.(cfgData.connection.type, cfgData.connection.label);
     }
     if (cfgData.mcp_servers) state.mcpCatalog = cfgData.mcp_servers;
@@ -286,6 +291,7 @@
     renderTemplates();
     Agy.renderMcpList?.();
     renderProfilesUi();
+    syncComposerModelChip();
   }
 
   async function loadConfig() {
@@ -309,6 +315,7 @@
 
     const entries = [];
     const primaryName = state.liveModelName || (state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "") || state.connection?.label || "Primary Local Model";
+    const activeIsPrimary = activeBackend !== "gemini" && (!activeModel || activeModel === "auto" || activeModel === primaryName);
     entries.push({
       key: "primary:auto",
       name: primaryName.split("/").pop().replace(/\.gguf$/i, ""),
@@ -316,7 +323,7 @@
       model: "auto",
       brandHint: state.connection?.type || "strata",
       badge: state.connection?.label || "Local",
-      active: activeBackend !== "gemini" && (!activeModel || activeModel === "auto"),
+      active: activeIsPrimary,
     });
 
     for (const mid of (state.availableModels || []).slice(0, 10)) {
@@ -332,6 +339,7 @@
       });
     }
 
+    const activeProfileId = state.connection?.active_profile_id || "";
     for (const prof of state.profiles || []) {
       entries.push({
         key: `profile:${prof.id}`,
@@ -340,7 +348,7 @@
         profileId: prof.id,
         brandHint: prof.type || "",
         badge: prof.name,
-        active: false,
+        active: Boolean(activeProfileId && prof.id === activeProfileId),
       });
     }
 

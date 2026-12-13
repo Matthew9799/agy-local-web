@@ -91,7 +91,7 @@ async fn list_subagents_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let runs = st
         .db
-        .subagent_runs_list(q.parent_cid.as_deref(), q.limit, &q.batch_id);
+        .subagent_runs_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.batch_id);
     Ok(Json(json!({"runs": runs})))
 }
 
@@ -135,6 +135,21 @@ async fn create_subagent_batch_handler(
     if items.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Batch items are required"));
     }
+    if items.len() > 25 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Batch cannot exceed 25 subagent items",
+        ));
+    }
+    let has_non_empty = items
+        .iter()
+        .any(|it| !it["prompt"].as_str().unwrap_or("").trim().is_empty());
+    if !has_non_empty {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "At least one batch item must include a non-empty prompt",
+        ));
+    }
     let mp = body["max_parallel"]
         .as_u64()
         .map(|n| n as usize)
@@ -152,7 +167,7 @@ async fn list_batches_handler(
     State(st): State<AppState>,
     Query(q): Query<SubagentListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"batches": st.db.subagent_batches_list(q.parent_cid.as_deref(), q.limit)})))
+    Ok(Json(json!({"batches": st.db.subagent_batches_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500))})))
 }
 
 async fn get_batch_handler(

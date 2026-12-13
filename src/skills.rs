@@ -51,9 +51,16 @@ fn parse_frontmatter(raw: &str) -> (BTreeMap<String, String>, String) {
     for line in cap[1].lines() {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_lowercase();
-            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            let trimmed = v.trim();
+            let val = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+            {
+                &trimmed[1..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
             if !key.is_empty() {
-                meta.insert(key, val);
+                meta.insert(key, val.to_string());
             }
         }
     }
@@ -160,11 +167,27 @@ pub fn list_skills(db: &Database) -> Vec<SharedSkill> {
     out
 }
 
+fn resolve_skill_target(root: &Path, name: &str) -> Result<(String, PathBuf)> {
+    let trimmed = name.trim();
+    if !trimmed.is_empty()
+        && !trimmed.starts_with('.')
+        && !trimmed.contains(['/', '\\'])
+        && !trimmed.contains("..")
+    {
+        if let Some(p) = skill_file_for_slug(root, trimmed) {
+            return Ok((trimmed.to_string(), p));
+        }
+    }
+    let slug = slugify_skill(name)?;
+    let p = skill_file_for_slug(root, &slug)
+        .ok_or_else(|| anyhow::anyhow!("Skill not found"))?;
+    Ok((slug, p))
+}
+
 pub fn get_skill(db: &Database, name: &str) -> Option<SharedSkill> {
-    let slug = slugify_skill(name).ok()?;
     let root = get_shared_skills_dir(db.db_dir());
-    let path = skill_file_for_slug(&root, &slug)?;
-    read_skill_entry(&slug, &path, &disabled_set(db))
+    let (key, path) = resolve_skill_target(&root, name).ok()?;
+    read_skill_entry(&key, &path, &disabled_set(db))
 }
 
 pub fn save_skill(
@@ -204,36 +227,39 @@ pub fn save_skill(
 }
 
 pub fn set_skill_enabled(db: &Database, name: &str, enabled: bool) -> Option<SharedSkill> {
-    let slug = slugify_skill(name).ok()?;
     let root = get_shared_skills_dir(db.db_dir());
-    let path = skill_file_for_slug(&root, &slug)?;
+    let (key, path) = resolve_skill_target(&root, name).ok()?;
     let mut disabled = disabled_set(db);
     if enabled {
-        disabled.remove(&slug.to_lowercase());
+        disabled.remove(&key.to_lowercase());
     } else {
-        disabled.insert(slug.to_lowercase());
+        disabled.insert(key.to_lowercase());
     }
     let _ = save_disabled_set(db, &disabled);
-    read_skill_entry(&slug, &path, &disabled)
+    read_skill_entry(&key, &path, &disabled)
 }
 
 pub fn delete_skill(db: &Database, name: &str) -> bool {
-    let Ok(slug) = slugify_skill(name) else {
+    let root = get_shared_skills_dir(db.db_dir());
+    let target_name = if let Ok((key, _)) = resolve_skill_target(&root, name) {
+        key
+    } else if let Ok(slug) = slugify_skill(name) {
+        slug
+    } else {
         return false;
     };
-    let root = get_shared_skills_dir(db.db_dir());
     let mut deleted = false;
-    let skill_dir = root.join(&slug);
+    let skill_dir = root.join(&target_name);
     if skill_dir.is_dir() && std::fs::remove_dir_all(&skill_dir).is_ok() {
         deleted = true;
     }
-    let flat = root.join(format!("{}.md", slug));
+    let flat = root.join(format!("{}.md", target_name));
     if flat.is_file() && std::fs::remove_file(&flat).is_ok() {
         deleted = true;
     }
     if deleted {
         let mut disabled = disabled_set(db);
-        disabled.remove(&slug.to_lowercase());
+        disabled.remove(&target_name.to_lowercase());
         let _ = save_disabled_set(db, &disabled);
     }
     deleted
@@ -250,7 +276,9 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
         format!("Shared skills folder: {}", root.display()),
         "The following user-defined shared skills apply across all projects and workspaces:".to_string(),
     ];
-    let mut used: usize = lines.iter().map(|s| s.chars().count()).sum();
+    let closing = "</shared_skills>";
+    let budget = max_chars.saturating_sub(closing.len() + 2);
+    let mut used: usize = lines.iter().map(|s| s.chars().count() + 1).sum();
     for sk in skills {
         let header = format!("\n## Skill: {} — {} ({})", sk.name, sk.description, sk.path);
         let body = if sk.content.chars().count() > 2500 {
@@ -264,16 +292,21 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
         } else {
             format!("{}\n{}", header, body)
         };
-        let block_chars = block.chars().count();
-        if used + block_chars > max_chars {
+        let block_chars = block.chars().count() + 1;
+        if used + block_chars > budget {
             let summary = format!("\n- {} ({}): {}", sk.name, sk.path, sk.description);
-            used += summary.chars().count();
-            lines.push(summary);
+            let sum_chars = summary.chars().count() + 1;
+            if used + sum_chars <= budget {
+                used += sum_chars;
+                lines.push(summary);
+            } else {
+                break;
+            }
             continue;
         }
         used += block_chars;
         lines.push(block);
     }
-    lines.push("</shared_skills>".to_string());
+    lines.push(closing.to_string());
     lines.join("\n")
 }

@@ -12,16 +12,16 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/css/tokens.css?v=81" />
-  <link rel="stylesheet" href="/static/css/primitives.css?v=81" />
-  <link rel="stylesheet" href="/static/css/layout.css?v=81" />
-  <link rel="stylesheet" href="/static/css/chat.css?v=81" />
-  <link rel="stylesheet" href="/static/css/markdown.css?v=81" />
-  <link rel="stylesheet" href="/static/css/activity.css?v=81" />
-  <link rel="stylesheet" href="/static/css/composer.css?v=81" />
-  <link rel="stylesheet" href="/static/css/drawer.css?v=81" />
-  <link rel="stylesheet" href="/static/css/modals.css?v=81" />
-  <link rel="stylesheet" href="/static/css/responsive.css?v=81" />
+  <link rel="stylesheet" href="/static/css/tokens.css?v=82" />
+  <link rel="stylesheet" href="/static/css/primitives.css?v=82" />
+  <link rel="stylesheet" href="/static/css/layout.css?v=82" />
+  <link rel="stylesheet" href="/static/css/chat.css?v=82" />
+  <link rel="stylesheet" href="/static/css/markdown.css?v=82" />
+  <link rel="stylesheet" href="/static/css/activity.css?v=82" />
+  <link rel="stylesheet" href="/static/css/composer.css?v=82" />
+  <link rel="stylesheet" href="/static/css/drawer.css?v=82" />
+  <link rel="stylesheet" href="/static/css/modals.css?v=82" />
+  <link rel="stylesheet" href="/static/css/responsive.css?v=82" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -511,15 +511,15 @@
   </div>
 
   <!-- Command Palette (Ctrl+K) -->
-  <div id="cmd-palette" class="modal-overlay hidden">
+  <div id="cmd-palette" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="palette-card">
-      <input id="palette-input" class="palette-input" type="text" placeholder="Type a command, conversation, workspace, or tool…" autocomplete="off" />
+      <input id="palette-input" class="palette-input" type="text" placeholder="Type a command, conversation, workspace, or tool…" autocomplete="off" aria-label="Command palette search" />
       <div id="palette-list" class="palette-list"></div>
     </div>
   </div>
 
   <!-- Settings & Security Modal -->
-  <div id="security-modal" class="modal-overlay hidden">
+  <div id="security-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Settings and security">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
         <h3>Settings <span id="settings-build-badge" class="badge badge-indigo" title="Running build">…</span></h3>
@@ -964,7 +964,7 @@
   </div>
 
   <!-- Workflow builder modal: deterministic 1..n agent plans -->
-  <div id="workflow-modal" class="modal-overlay hidden">
+  <div id="workflow-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="New Workflow">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
         <h3>⧉ New Workflow</h3>
@@ -1160,21 +1160,21 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/js/core.js?v=81" defer></script>
-  <script src="/static/js/markdown.js?v=81" defer></script>
-  <script src="/static/js/auth.js?v=81" defer></script>
-  <script src="/static/js/context-pill.js?v=81" defer></script>
-  <script src="/static/js/models.js?v=81" defer></script>
-  <script src="/static/js/conversations.js?v=81" defer></script>
-  <script src="/static/js/attachments.js?v=81" defer></script>
-  <script src="/static/js/tools-ui.js?v=81" defer></script>
-  <script src="/static/js/messages.js?v=81" defer></script>
-  <script src="/static/js/streaming.js?v=81" defer></script>
-  <script src="/static/js/composer.js?v=81" defer></script>
-  <script src="/static/js/drawers.js?v=81" defer></script>
-  <script src="/static/js/subagents.js?v=81" defer></script>
-  <script src="/static/js/workflows.js?v=81" defer></script>
-  <script src="/static/js/settings.js?v=81" defer></script>
-  <script src="/static/app.js?v=81" defer></script>
+  <script src="/static/js/core.js?v=82" defer></script>
+  <script src="/static/js/markdown.js?v=82" defer></script>
+  <script src="/static/js/auth.js?v=82" defer></script>
+  <script src="/static/js/context-pill.js?v=82" defer></script>
+  <script src="/static/js/models.js?v=82" defer></script>
+  <script src="/static/js/conversations.js?v=82" defer></script>
+  <script src="/static/js/attachments.js?v=82" defer></script>
+  <script src="/static/js/tools-ui.js?v=82" defer></script>
+  <script src="/static/js/messages.js?v=82" defer></script>
+  <script src="/static/js/streaming.js?v=82" defer></script>
+  <script src="/static/js/composer.js?v=82" defer></script>
+  <script src="/static/js/drawers.js?v=82" defer></script>
+  <script src="/static/js/subagents.js?v=82" defer></script>
+  <script src="/static/js/workflows.js?v=82" defer></script>
+  <script src="/static/js/settings.js?v=82" defer></script>
+  <script src="/static/app.js?v=82" defer></script>
 </body>
 </html>

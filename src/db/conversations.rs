@@ -68,10 +68,11 @@ impl Database {
              ORDER BY pinned DESC, updated_at DESC"
                 .to_string()
         } else {
-            "SELECT DISTINCT c.* FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
+            "SELECT DISTINCT c.* FROM conversations c
+             LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
              WHERE c.title NOT LIKE '[Subagent] %'
                AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
-               AND (c.title LIKE ?1 OR c.workspace LIKE ?1 OR m.content LIKE ?1)
+               AND (c.title LIKE ?1 ESCAPE '\\' OR c.workspace LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\')
              ORDER BY c.pinned DESC, c.updated_at DESC"
                 .to_string()
         };
@@ -81,7 +82,11 @@ impl Database {
         let rows = if q.is_empty() {
             stmt.query_map([], row_to_conv)
         } else {
-            let like = format!("%{}%", q);
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let like = format!("%{}%", escaped);
             stmt.query_map(params![like], row_to_conv)
         };
         rows.ok().map(|r| r.flatten().collect()).unwrap_or_default()
@@ -110,7 +115,9 @@ impl Database {
                     }
                 }
                 "reasoning_level" => {
-                    builder.push_str("reasoning_level", sanitize_reasoning_level(v.as_str()));
+                    if let Some(s) = v.as_str() {
+                        builder.push_str("reasoning_level", sanitize_reasoning_level(Some(s)));
+                    }
                 }
                 "lightweight"
                 | "allow_all_tools"
@@ -121,7 +128,7 @@ impl Database {
                         builder.push_i64(k, b as i64);
                     }
                 }
-                "mcp_servers" => {
+                "mcp_servers" if v.is_array() => {
                     let js = serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string());
                     builder.push_str("mcp_servers_json", js);
                 }
@@ -149,23 +156,55 @@ impl Database {
     }
 
     pub fn delete_conversation(&self, cid: &str) -> bool {
-        let conn = self.conn();
-        let count = conn
-            .execute("DELETE FROM conversations WHERE id = ?1", params![cid])
-            .unwrap_or(0);
-        let _ = conn.execute(
-            "DELETE FROM agent_resume_notes WHERE conversation_id = ?1",
-            params![cid],
-        );
-        let _ = conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![cid]);
-        let _ = conn.execute(
-            "DELETE FROM settings WHERE key = ?1",
-            params![format!("compaction_anchor:{}", cid)],
-        );
-        let _ = conn.execute(
-            "DELETE FROM settings WHERE key = ?1",
-            params![format!("live_transcript:{}", cid)],
-        );
+        let mut conn = self.conn();
+        let Ok(tx) = conn.transaction() else {
+            return false;
+        };
+        let mut cids_to_del = vec![cid.to_string()];
+        let mut idx = 0;
+        while idx < cids_to_del.len() && cids_to_del.len() < 512 {
+            let cur = cids_to_del[idx].clone();
+            idx += 1;
+            if let Ok(mut stmt) = tx.prepare(
+                "SELECT DISTINCT child_conversation_id FROM subagent_runs WHERE parent_conversation_id = ?1 AND child_conversation_id != ''",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![cur], |r| r.get::<_, String>(0)) {
+                    for child in rows.flatten() {
+                        if !cids_to_del.contains(&child) {
+                            cids_to_del.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        for target in &cids_to_del {
+            let _ = tx.execute(
+                "DELETE FROM workflow_steps WHERE workflow_id IN (SELECT id FROM workflows WHERE parent_conversation_id = ?1)",
+                params![target],
+            );
+            let _ = tx.execute(
+                "DELETE FROM agent_resume_notes WHERE conversation_id = ?1",
+                params![target],
+            );
+            let _ = tx.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![target]);
+            let _ = tx.execute(
+                "DELETE FROM settings WHERE key IN (?1, ?2)",
+                params![
+                    format!("compaction_anchor:{}", target),
+                    format!("live_transcript:{}", target)
+                ],
+            );
+        }
+        let mut count = 0usize;
+        for target in cids_to_del.iter().rev() {
+            let c = tx
+                .execute("DELETE FROM conversations WHERE id = ?1", params![target])
+                .unwrap_or(0);
+            if target == cid {
+                count = c;
+            }
+        }
+        let _ = tx.commit();
         count > 0
     }
 
@@ -262,7 +301,6 @@ impl Database {
 
     pub fn build_conversation_context_snippet(&self, cid: &str, max_chars: usize) -> Option<Value> {
         let conv = self.get_conversation(cid)?;
-        let msgs = self.get_messages(cid);
         let mut parts = vec![
             format!("Title: {}", conv["title"].as_str().unwrap_or("")),
             format!("Workspace: {}", conv["workspace"].as_str().unwrap_or("")),
@@ -281,31 +319,41 @@ impl Database {
                 ));
             }
         }
+        let header = parts.join("\n");
+        let msg_budget = max_chars.saturating_sub(header.chars().count() + 5);
+        let msgs: Vec<(String, String)> = {
+            let conn = self.conn();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT role, content FROM messages WHERE conversation_id = ?1 AND hidden = 0 AND role IN ('user', 'assistant') ORDER BY created_at DESC, rowid DESC",
+            ) else {
+                return None;
+            };
+            stmt.query_map(params![cid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .ok()
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+        };
         let mut blocks = Vec::new();
         let mut used = 0usize;
-        for m in msgs.iter().rev() {
-            if m["hidden"].as_i64().unwrap_or(0) != 0 {
-                continue;
-            }
-            let role = m["role"].as_str().unwrap_or("");
-            if !matches!(role, "user" | "assistant") {
-                continue;
-            }
-            let txt = m["content"].as_str().unwrap_or("").trim();
+        for (role, content) in msgs {
+            let txt = content.trim();
             if txt.is_empty() {
                 continue;
             }
             let block = format!("{}: {}", role.to_uppercase(), txt);
-            let block_len = block.chars().count();
-            if used + block_len > max_chars && !blocks.is_empty() {
+            let sep_len = if blocks.is_empty() { 0 } else { 2 };
+            let block_len = block.chars().count() + sep_len;
+            if used + block_len > msg_budget && !blocks.is_empty() {
                 break;
             }
             blocks.push(block);
             used += block_len;
         }
         blocks.reverse();
-        let mut full = parts.join("\n");
-        if !blocks.is_empty() {
+        let mut full = header;
+        if !blocks.is_empty() && msg_budget > 0 {
             full.push_str("\n---\n");
             full.push_str(&blocks.join("\n\n"));
         }

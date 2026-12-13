@@ -41,18 +41,20 @@ impl Database {
         let tj = serde_json::to_string(tools)?;
         let uj = serde_json::to_string(usage)?;
         let sj = serde_json::to_string(segments)?;
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![mid, cid, role, content, thoughts, tj, uj, sj, hidden as i64, status, now],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
             params![now, cid],
         )?;
-        conn.query_row("SELECT * FROM messages WHERE id = ?1", params![mid], row_to_msg)
-            .map_err(Into::into)
+        let row = tx.query_row("SELECT * FROM messages WHERE id = ?1", params![mid], row_to_msg)?;
+        tx.commit()?;
+        Ok(row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,7 +102,9 @@ impl Database {
 
     pub fn get_messages(&self, cid: &str) -> Vec<Value> {
         let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC") else {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        ) else {
             return Vec::new();
         };
         stmt.query_map(params![cid], row_to_msg)
@@ -144,7 +148,7 @@ impl Database {
         let conn = self.conn();
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, conversation_id, role, content, '' AS thoughts, '[]' AS tools_json, '{}' AS usage_json, '[]' AS segments_json, status, created_at
-             FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+             FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         ) else {
             return Vec::new();
         };
@@ -168,7 +172,7 @@ impl Database {
             .unwrap_or(0);
         if limit == 0 {
             let Ok(mut stmt) = conn.prepare(
-                "SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at ASC",
+                "SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at ASC, rowid ASC",
             ) else {
                 return json!({"messages": [], "total_messages": 0, "has_more": false, "oldest_id": Value::Null});
             };
@@ -201,13 +205,7 @@ impl Database {
                     .map(|r| r.flatten().collect())
                     .unwrap_or_default()
             } else {
-                let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
-                    return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
-                };
-                stmt.query_map(params![cid, lim + 1], row_to_msg)
-                    .ok()
-                    .map(|r| r.flatten().collect())
-                    .unwrap_or_default()
+                return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
             }
         } else {
             let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
@@ -243,48 +241,60 @@ impl Database {
     }
 
     pub fn delete_last_turn(&self, cid: &str) -> Option<String> {
-        let mut msgs: Vec<Value> = self
-            .get_messages(cid)
-            .into_iter()
-            .filter(|m| m["hidden"].as_i64().unwrap_or(0) == 0)
-            .collect();
+        let mut conn = self.conn();
+        let tx = conn.transaction().ok()?;
+        let mut msgs: Vec<(String, String, String, f64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, role, content, created_at, rowid FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at ASC, rowid ASC",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map(params![cid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .ok()?;
+            rows.flatten().collect()
+        };
         if msgs.is_empty() {
             return None;
         }
         let mut to_del = Vec::new();
         let mut prompt = None;
-        let mut last_del_ts = 0f64;
-        if msgs.last().and_then(|m| m["role"].as_str()) == Some("assistant") {
-            let m = msgs.pop().unwrap();
-            if let Some(id) = m["id"].as_str() {
-                to_del.push(id.to_string());
-            }
-            last_del_ts = m["created_at"].as_f64().unwrap_or(0.0);
+        let mut turn_start: Option<(f64, i64)> = None;
+        if msgs.last().map(|m| m.1.as_str()) == Some("assistant") {
+            let (id, _role, _content, ts, rid) = msgs.pop()?;
+            to_del.push(id);
+            turn_start = Some((ts, rid));
         }
-        if msgs.last().and_then(|m| m["role"].as_str()) == Some("user") {
-            let m = msgs.pop().unwrap();
-            prompt = m["content"].as_str().map(String::from);
-            if let Some(id) = m["id"].as_str() {
-                to_del.push(id.to_string());
-            }
-            last_del_ts = last_del_ts.max(m["created_at"].as_f64().unwrap_or(0.0));
+        if msgs.last().map(|m| m.1.as_str()) == Some("user") {
+            let (id, _role, content, ts, rid) = msgs.pop()?;
+            prompt = Some(content);
+            to_del.push(id);
+            turn_start = Some((ts, rid));
         }
         if !to_del.is_empty() {
-            let conn = self.conn();
             for mid in &to_del {
-                let _ = conn.execute("DELETE FROM messages WHERE id = ?1", params![mid]);
+                let _ = tx.execute("DELETE FROM messages WHERE id = ?1", params![mid]);
             }
-            if last_del_ts > 0.0 {
-                let _ = conn.execute(
-                    "DELETE FROM messages WHERE conversation_id = ?1 AND hidden = 1 AND created_at >= ?2",
-                    params![cid, last_del_ts],
+            if let Some((cts, rid)) = turn_start {
+                let _ = tx.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?1 AND hidden = 1 AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))",
+                    params![cid, cts, rid],
                 );
             }
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "DELETE FROM settings WHERE key = ?1",
                 params![format!("live_transcript:{}", cid)],
             );
         }
+        let _ = tx.commit();
         prompt
     }
 }

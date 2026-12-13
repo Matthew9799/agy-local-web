@@ -151,6 +151,53 @@ pub(super) fn row_to_wf_template(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(Value::Object(map))
 }
 
+fn normalize_bool_field(map: &mut serde_json::Map<String, Value>, key: &str, default: bool) {
+    if let Some(v) = map.get(key) {
+        let b = v
+            .as_bool()
+            .or_else(|| v.as_i64().map(|n| n != 0))
+            .unwrap_or(default);
+        map.insert(key.to_string(), json!(b));
+    }
+}
+
+pub(super) fn row_to_schedule(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut map = row_to_map(row)?;
+    normalize_bool_field(&mut map, "enabled", true);
+    let raw = map
+        .get("steps_json")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| "[]".to_string());
+    map.insert(
+        "steps".to_string(),
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!([])),
+    );
+    Ok(Value::Object(map))
+}
+
+pub(super) fn row_to_workflow_step(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut map = row_to_map(row)?;
+    normalize_bool_field(&mut map, "use_subagent", false);
+    normalize_bool_field(&mut map, "read_only", false);
+    let raw = map
+        .get("depends_on_json")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| "[]".to_string());
+    map.insert(
+        "depends_on".to_string(),
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!([])),
+    );
+    Ok(Value::Object(map))
+}
+
+pub(super) fn row_to_subagent_run(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut map = row_to_map(row)?;
+    normalize_bool_field(&mut map, "read_only", false);
+    Ok(Value::Object(map))
+}
+
 pub(super) struct SqlUpdateBuilder {
     fields: Vec<String>,
     vals: Vec<rusqlite::types::Value>,

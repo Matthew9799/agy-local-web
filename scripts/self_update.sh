@@ -42,7 +42,10 @@ log() { echo "[$(date -u '+%F %T')] $*" >> "$LOG"; }
 
 # --- 0. Single-instance lock --------------------------------------------------
 # Non-blocking: if another self-update is already in flight, exit quietly.
-exec 9>"$LOCK" 2>/dev/null || true
+if ! exec 9>"$LOCK"; then
+  log "FATAL: unable to open lock file $LOCK"
+  exit 1
+fi
 if ! flock -n 9; then
   log "self-update skipped: another self-update is already running (pid held on $LOCK)"
   exit 0
@@ -50,14 +53,14 @@ fi
 
 log "self-update started (pid $$)"
 
-health_json() { curl -s -m 3 http://127.0.0.1:8090/api/health 2>/dev/null || true; }
+health_json() { curl -fsS -m 3 http://127.0.0.1:8090/api/health 2>/dev/null || true; }
 health_field() {
-  health_json | python3 -c "import sys,json
+  health_json | python3 -c 'import sys,json
 try:
     d=json.load(sys.stdin)
-    print(d.get('$1',''))
+    print(d.get(sys.argv[1], ""))
 except Exception:
-    print('probe-failed')" 2>/dev/null || echo "probe-failed"
+    print("probe-failed")' "$1" 2>/dev/null || echo "probe-failed"
 }
 
 # --- 1. Wait for idle: no active agent turns for 2 consecutive checks --------
@@ -104,6 +107,7 @@ else
 fi
 
 BUILD_LOG="$LOG_DIR/self-update-build.log"
+: > "$BUILD_LOG" 2>/dev/null || true
 # Stamp build identity into the tree so it is baked into the image (COPY app
 # includes app/static/BUILD_ID) and served by /api/build. Also log it so the
 # self-update log itself records which build was deployed.
@@ -115,7 +119,7 @@ log "build_id=$BUILD_ID_VALUE"
 # (registry pull flakes, momentary network loss), not code errors.
 build_ok=0
 for attempt in 1 2; do
-  if timeout 900 docker compose build >> "$BUILD_LOG" 2>&1; then
+  if timeout 900 docker compose build >> "$BUILD_LOG" 2>&1 9>&-; then
     build_ok=1
     break
   fi
@@ -130,36 +134,32 @@ fi
 log "build succeeded"
 
 # --- 3. Recreate container ------------------------------------------------------
-if ! timeout 120 docker compose up -d >> "$LOG" 2>&1; then
+if ! timeout 120 docker compose up -d >> "$LOG" 2>&1 9>&-; then
   log "FATAL: docker compose up failed"
   exit 1
 fi
 log "container recreated"
 
 # --- 4. Health verification -----------------------------------------------------
-# Wait for the NEW container to answer. `docker compose up -d` returns once
-# the new container has STARTED, but the old container's port binding can
-# linger for a few seconds, so a 200 immediately after recreate may still be
-# the OLD container. Strategy: (a) wait until the port goes silent at least
-# once — proof the old container died — then (b) require a 200. Bounded
-# fallback: if the port never blips (very fast recreate, no visible gap),
-# accept 3 consecutive 200s ~15s apart as authoritative.
+# Wait for the NEW container to answer with our stamped build_id.
+# Bounded fallback: if the health endpoint responds continuously and never
+# reports a differing build_id (e.g. stripped build field), accept 3 consecutive
+# matching/200 checks.
 ok=0
 saw_silence=0
 post_blip_200=0
 streak=0
 for i in $(seq 1 60); do  # up to 5 min
-  body=$(health_json)
-  if [ -n "$body" ]; then
+  live_bid=$(health_field build_id)
+  if [ "$live_bid" = "$BUILD_ID_VALUE" ]; then
+    ok=1
+    break
+  elif [ "$live_bid" != "probe-failed" ]; then
     streak=$((streak + 1))
-    # A 200 AFTER a silence blip is the new container answering.
-    if [ "$saw_silence" = "1" ]; then
+    if [ "$saw_silence" = "1" ] && [ -z "$live_bid" ]; then
       post_blip_200=$((post_blip_200 + 1))
       [ "$post_blip_200" -ge 2 ] && { ok=1; break; }
-    fi
-    # Bounded fallback: no visible gap at all — three consecutive 200s
-    # (~15s apart) mean the old binding is long gone.
-    if [ "$streak" -ge 3 ]; then
+    elif [ -z "$live_bid" ] && [ "$streak" -ge 3 ]; then
       ok=1
       break
     fi

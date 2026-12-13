@@ -23,10 +23,16 @@ pub fn is_read_only_tool(name: &str) -> bool {
 }
 
 pub fn is_file_modify_tool(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["write", "edit", "replace", "delete", "patch", "create_file", "remove_file"]
-        .iter()
-        .any(|k| n.contains(k))
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "write_to_file"
+            | "create_file"
+            | "edit_file"
+            | "replace_file_content"
+            | "delete_file"
+            | "remove_file"
+            | "patch_file"
+    )
 }
 
 /// v5.1.4: classify a file-modifying tool call for backup recording.
@@ -71,8 +77,24 @@ pub fn needs_approval(approval_mode: &str, tool_name: &str) -> bool {
     if approval_mode.eq_ignore_ascii_case("yolo") {
         return false;
     }
-    if is_file_modify_tool(tool_name) {
+    let low = tool_name.to_ascii_lowercase();
+    if is_file_modify_tool(&low) {
         return true;
     }
-    matches!(tool_name.to_ascii_lowercase().as_str(), "run_command" | "send_command_input")
+    !matches!(
+        low.as_str(),
+        "view_file"
+            | "read_file"
+            | "list_dir"
+            | "list_directory"
+            | "find_by_name"
+            | "find_file"
+            | "grep_search"
+            | "search_directory"
+            | "command_status"
+            | "update_steps"
+            | "get_steps"
+            | "share_file"
+            | "ask_user"
+    )
 }

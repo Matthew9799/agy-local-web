@@ -141,8 +141,14 @@ pub fn parse_step_operations(args: &Value) -> Vec<StepOp> {
         let index = obj
             .get("index")
             .or_else(|| obj.get("Index"))
-            .and_then(|v| v.as_u64())
-            .map(|n| n.saturating_sub(1) as usize);
+            .and_then(|v| v.as_i64())
+            .map(|n| {
+                if n >= 1 {
+                    (n - 1) as usize
+                } else {
+                    usize::MAX
+                }
+            });
         let title = obj
             .get("title")
             .or_else(|| obj.get("Title"))
@@ -167,8 +173,28 @@ pub fn parse_step_operations(args: &Value) -> Vec<StepOp> {
 
 /// v5.3.0: apply the parsed row operations to the current plan, deterministically.
 pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>, Option<String>) {
-    let full_card =
-        !ops.is_empty() && ops.iter().all(|o| o.index.is_none() && o.kind == StepOpKind::Update);
+    let find_by_title = |rows: &[Value], title: &str| -> Option<usize> {
+        let needle = title.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        rows.iter()
+            .position(|r| r["title"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(needle))
+    };
+
+    let single_title_match = ops.len() == 1
+        && !existing.is_empty()
+        && ops[0].index.is_none()
+        && ops[0].kind == StepOpKind::Update
+        && ops[0]
+            .title
+            .as_deref()
+            .and_then(|t| find_by_title(existing, t))
+            .is_some();
+
+    let full_card = !ops.is_empty()
+        && !single_title_match
+        && ops.iter().all(|o| o.index.is_none() && o.kind == StepOpKind::Update);
     if full_card {
         let mut rows = Vec::new();
         for o in ops {
@@ -188,21 +214,16 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
     let mut notes: Vec<String> = Vec::new();
     let mut last_activated: Option<usize> = None;
 
-    let find_by_title = |rows: &[Value], title: &str| -> Option<usize> {
-        let needle = title.trim();
-        if needle.is_empty() {
-            return None;
-        }
-        rows.iter()
-            .position(|r| r["title"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(needle))
-    };
-
     for o in ops {
         match o.kind {
             StepOpKind::Add => {
                 let title = o.title.clone().unwrap_or_default();
                 if title.is_empty() {
                     notes.push("Add skipped: missing title.".to_string());
+                    continue;
+                }
+                if o.index == Some(usize::MAX) {
+                    notes.push("Add skipped: index must be >= 1 (1-based).".to_string());
                     continue;
                 }
                 let status = o.status.clone().unwrap_or_else(|| "pending".to_string());
@@ -236,6 +257,10 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
                     notes.push("Update skipped: missing index (1-based).".to_string());
                     continue;
                 };
+                if i == usize::MAX {
+                    notes.push("Update skipped: index must be >= 1 (1-based).".to_string());
+                    continue;
+                }
                 if i >= rows.len() {
                     notes.push(format!(
                         "Update skipped: index {} out of range (plan has {} rows).",
@@ -273,6 +298,10 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
                     notes.push("Delete skipped: missing index (1-based).".to_string());
                     continue;
                 };
+                if i == usize::MAX {
+                    notes.push("Delete skipped: index must be >= 1 (1-based).".to_string());
+                    continue;
+                }
                 if i < rows.len() {
                     rows.remove(i);
                     last_activated = match last_activated {

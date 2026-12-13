@@ -161,9 +161,11 @@
   }
 
   let _compactionTimer = null;
+  let _compactionHideTimer = null;
   let _compactionMode = null;
   function stopCompactionProgress(completed = false, summaryLabel = "") {
     if (_compactionTimer) { clearInterval(_compactionTimer); _compactionTimer = null; }
+    if (_compactionHideTimer) { clearTimeout(_compactionHideTimer); _compactionHideTimer = null; }
     _compactionMode = null;
     const banner = $("compaction-banner");
     const streamBanner = $("stream-banner");
@@ -175,7 +177,8 @@
       if (fill) fill.style.width = "100%";
       if (etaEl) etaEl.textContent = "Done";
       if (summaryLabel && txt) txt.textContent = summaryLabel;
-      setTimeout(() => {
+      _compactionHideTimer = setTimeout(() => {
+        _compactionHideTimer = null;
         banner.classList.add("hidden");
         if (state.streaming && streamBanner) streamBanner.classList.remove("hidden");
       }, 1500);
@@ -187,6 +190,7 @@
 
   function startCompactionProgress(detail, etaSecs = 20, mode = "auto") {
     if (_compactionTimer) { clearInterval(_compactionTimer); _compactionTimer = null; }
+    if (_compactionHideTimer) { clearTimeout(_compactionHideTimer); _compactionHideTimer = null; }
     _compactionMode = mode;
     const banner = $("compaction-banner");
     const streamBanner = $("stream-banner");
@@ -820,41 +824,28 @@
       scrollToBottom(false);
     };
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
+    let reader = null;
     let firstFramePending = Boolean(resetOnFirstFrame);
     let lastByteMs = Date.now();
     Agy.setLastSseByteMs(lastByteMs);
-    Agy.setActiveStreamReader(reader);
     const staleWatchdog = setInterval(() => {
-      if (Date.now() - lastByteMs > 16000) {
+      if (reader && Date.now() - lastByteMs > 16000) {
         try { reader.cancel(); } catch {}
       }
     }, 4000);
 
     try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        lastByteMs = Date.now();
-        Agy.setLastSseByteMs(lastByteMs);
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split("\n\n");
-        buf = parts.pop() || "";
-        for (const frame of parts) {
-          let evName = "message";
-          let dataStr = "";
-          for (const line of frame.split("\n")) {
-            if (line.startsWith("event:")) evName = line.slice(6).trim();
-            else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-          }
-          if (!dataStr) continue;
+      await Agy.readSseFrames(
+        res,
+        (evName, dataStr) => {
           let payload = {};
-          try { payload = JSON.parse(dataStr); } catch { continue; }
+          try { payload = JSON.parse(dataStr); } catch { return; }
           if (firstFramePending) {
             firstFramePending = false;
-            try { resetOnFirstFrame(); } catch {}
+            try {
+              const nextRow = resetOnFirstFrame();
+              if (nextRow) asstRow = nextRow;
+            } catch {}
           }
 
           if (evName === "idle") {
@@ -1036,9 +1027,10 @@
               }
             }
           } else if (evName === "tool_call") {
+            const isStepsTool = String(payload.name || "").toLowerCase() === "update_steps";
             if (!asstMsg.tools.some((t) => t.id === payload.id)) {
               asstMsg.tools.push(payload);
-              appendToolNode(payload);
+              if (!isStepsTool) appendToolNode(payload);
             }
             if (isSubagentTool(payload)) {
               const wrapEl = getLiveWrap();
@@ -1050,11 +1042,14 @@
                 stopCompactionProgress(false);
                 $("compaction-banner").classList.add("hidden");
               }
-              const argHint = summarizeToolArgs(payload.name, payload.args);
-              const td = describeActivityTool({ ...payload, status: "running" });
-              setLiveActivity([td.verb, td.target].filter(Boolean).join(" ").trim() || `Running ${payload.name}`, argHint);
+              if (!isStepsTool) {
+                const argHint = summarizeToolArgs(payload.name, payload.args);
+                const td = describeActivityTool({ ...payload, status: "running" });
+                setLiveActivity([td.verb, td.target].filter(Boolean).join(" ").trim() || `Running ${payload.name}`, argHint);
+              }
             }
           } else if (evName === "tool_result") {
+            const isStepsTool = String(payload.name || "").toLowerCase() === "update_steps";
             let idx = payload.id ? asstMsg.tools.findIndex((t) => t.id === payload.id) : -1;
             if (idx < 0) {
               for (let k = asstMsg.tools.length - 1; k >= 0; k--) {
@@ -1066,10 +1061,10 @@
             }
             if (idx >= 0) {
               asstMsg.tools[idx] = { ...asstMsg.tools[idx], ...payload };
-              patchToolNode(asstMsg.tools[idx]);
+              if (!isStepsTool) patchToolNode(asstMsg.tools[idx]);
             } else {
               asstMsg.tools.push(payload);
-              appendToolNode(payload);
+              if (!isStepsTool) appendToolNode(payload);
             }
             if (isSubagentTool(payload)) {
               const wrapEl = getLiveWrap();
@@ -1156,8 +1151,18 @@
             settleLiveUi("cancelled");
             showToast("Generation stopped");
           }
+        },
+        {
+          onReader: (r) => {
+            reader = r;
+            Agy.setActiveStreamReader(r);
+          },
+          onBytes: () => {
+            lastByteMs = Date.now();
+            Agy.setLastSseByteMs(lastByteMs);
+          },
         }
-      }
+      );
     } finally {
       clearInterval(staleWatchdog);
       if (Agy.getActiveStreamReader() === reader) Agy.setActiveStreamReader(null);
@@ -1206,13 +1211,22 @@
         }
         let resetArmed = false;
         const resetOnFirstFrame = () => {
-          if (resetArmed) return;
+          if (resetArmed) return null;
           resetArmed = true;
           asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
           const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
-          if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
+          if (asstRow && asstRow.isConnected) {
+            asstRow.replaceWith(freshRow);
+            asstRow = freshRow;
+          } else if (state.activeConvId === cid) {
+            $("empty-state")?.classList.add("hidden");
+            $("messages")?.appendChild(freshRow);
+            asstRow = freshRow;
+          }
+          return freshRow;
         };
         const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+        if (res.status === 401) { Agy.showLogin(); return; }
         if (res.ok && res.body) {
           term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
         }

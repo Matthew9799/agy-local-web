@@ -84,7 +84,7 @@ async fn list_workflows_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let mut items = st
         .db
-        .workflows_list(q.parent_cid.as_deref(), q.limit, &q.status);
+        .workflows_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.status);
     for w in &mut items {
         if let Some(wid) = w["id"].as_str().map(str::to_string) {
             let stats = st.db.workflow_stats(&wid);
@@ -159,6 +159,10 @@ async fn delete_workflow_handler(
     State(st): State<AppState>,
     AxumPath(wid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    if st.db.workflow_get(&wid).is_none() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
+    }
+    let _ = st.manager.cancel_workflow(&wid).await;
     if !st.db.workflow_delete(&wid) {
         return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
     }

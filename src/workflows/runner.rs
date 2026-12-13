@@ -86,7 +86,7 @@ async fn run_levels(
                 continue;
             };
             let st = step_row["status"].as_str().unwrap_or("");
-            if matches!(st, "done" | "skipped") {
+            if matches!(st, "done" | "skipped" | "error" | "cancelled") {
                 continue;
             }
             let deps = parse_deps(step_row);
@@ -205,6 +205,9 @@ async fn run_levels(
         }
     }
 
+    if mgr.is_workflow_cancelled(wf_id) {
+        return;
+    }
     finish_workflow(mgr, db, wf_id, &parent_cid, "done", notify_parent);
 }
 
@@ -220,9 +223,14 @@ async fn run_step(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, idx:
         .and_then(|w| w["parent_conversation_id"].as_str().map(str::to_string))
         .unwrap_or_default();
 
+    let dep_set: HashSet<i64> = parse_deps(&s).into_iter().map(|d| d as i64).collect();
     let mut prev_results = HashMap::new();
     for st in &steps {
-        if st["status"].as_str() == Some("done") && st["id"].as_str() != Some(&step_id) {
+        let st_no = st["step_no"].as_i64().unwrap_or(0);
+        if st["status"].as_str() == Some("done")
+            && st["id"].as_str() != Some(&step_id)
+            && (dep_set.is_empty() || dep_set.contains(&st_no))
+        {
             prev_results.insert(
                 st["id"].as_str().unwrap_or("").to_string(),
                 (
@@ -293,6 +301,23 @@ async fn run_step(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, idx:
             );
             return true;
         }
+        if outcome["status"].as_str() == Some("cancelled") || mgr.is_workflow_cancelled(wf_id) {
+            db.workflow_step_update(
+                wf_id,
+                step_no,
+                Some("cancelled"),
+                None,
+                Some("Workflow cancelled"),
+                None,
+                None,
+                Some(attempt),
+                None,
+                None,
+                Some("cancelled"),
+            );
+            db.workflow_update(wf_id, Some("cancelled"), None, None);
+            return false;
+        }
         last_err = outcome["error"]
             .as_str()
             .unwrap_or("step failed")
@@ -342,7 +367,15 @@ async fn exec_step(
         .as_str()
         .or_else(|| s["exec"].as_str())
         .unwrap_or("auto");
-    let mut use_sub = s["use_subagent"].as_bool().unwrap_or(false) && exec_mode != "direct";
+    let use_sub_flag = s["use_subagent"]
+        .as_bool()
+        .or_else(|| s["use_subagent"].as_i64().map(|n| n != 0))
+        .unwrap_or(false);
+    let mut use_sub = (use_sub_flag || exec_mode == "subagent") && exec_mode != "direct";
+    let read_only_flag = s["read_only"]
+        .as_bool()
+        .or_else(|| s["read_only"].as_i64().map(|n| n != 0))
+        .unwrap_or(false);
     let step_no = s["step_no"].as_i64().unwrap_or(1);
     if use_sub && !mgr.subagents_enabled() {
         db.workflow_step_update(
@@ -370,14 +403,27 @@ async fn exec_step(
             s["role"].as_str().unwrap_or(""),
             s["model"].as_str().unwrap_or(""),
             s["workspace"].as_str().unwrap_or(""),
-            s["read_only"].as_bool().unwrap_or(false),
+            read_only_flag,
         ) {
             Ok(run) => {
                 let rid = run["id"].as_str().unwrap_or("").to_string();
+                db.workflow_step_update(
+                    wf_id,
+                    step_no,
+                    None,
+                    None,
+                    None,
+                    Some(&rid),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 loop {
                     if mgr.is_workflow_cancelled(wf_id) {
                         mgr.cancel_subagent(&rid);
-                        return json!({"status": "error", "error": "Workflow cancelled while subagent ran"});
+                        return json!({"status": "cancelled", "error": "Workflow cancelled while subagent ran"});
                     }
                     let Some(cur) = db.subagent_run_get(&rid) else {
                         return json!({"status": "error", "error": "Subagent run vanished"});
@@ -393,7 +439,7 @@ async fn exec_step(
                         }
                         st @ ("error" | "cancelled") => {
                             return json!({
-                                "status": "error",
+                                "status": st,
                                 "error": cur["error"].as_str().filter(|x| !x.is_empty()).unwrap_or(st),
                                 "run_id": rid,
                             });
@@ -431,6 +477,14 @@ async fn exec_step(
         None,
         None,
     );
+    let pre_msgs = db.get_messages(&cid);
+    let pre_last_id = pre_msgs
+        .last()
+        .and_then(|m| m["id"].as_str().map(String::from));
+    let pre_last_ts = pre_msgs
+        .last()
+        .and_then(|m| m["created_at"].as_f64())
+        .unwrap_or(0.0);
     let (queued, handle) = mgr.start_or_queue(&cid, prompt);
     if queued {
         return json!({"status": "error", "error": "Conversation turn was queued instead of started (race)"});
@@ -443,6 +497,14 @@ async fn exec_step(
     let mut last_text = String::new();
     let mut last_err = String::new();
     for m in msgs.iter().rev() {
+        if let Some(ref pid) = pre_last_id {
+            if m["id"].as_str() == Some(pid.as_str()) {
+                break;
+            }
+        }
+        if m["created_at"].as_f64().unwrap_or(0.0) < pre_last_ts {
+            break;
+        }
         if m["role"].as_str() != Some("assistant") {
             continue;
         }

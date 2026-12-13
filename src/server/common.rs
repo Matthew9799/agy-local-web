@@ -50,14 +50,7 @@ pub(super) fn json_extra_headers(v: &Value) -> BTreeMap<String, String> {
 }
 
 pub(super) fn origin_host_from_headers(headers: &HeaderMap) -> String {
-    headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost")
-        .split(':')
-        .next()
-        .unwrap_or("localhost")
-        .to_string()
+    crate::auth::get_rp_info(headers).0
 }
 
 pub(super) fn sse_response<S>(stream: S) -> Response

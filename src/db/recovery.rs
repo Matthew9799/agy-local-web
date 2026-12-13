@@ -10,97 +10,108 @@ impl Database {
         let mut settled_plans: Vec<String> = Vec::new();
         let (c_sub, c_sched, c_sruns, c_msg);
         {
-            let conn = self.conn();
-            let mut streaming_rows = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, conversation_id, content, created_at FROM messages WHERE status = 'streaming' ORDER BY created_at ASC",
-            ) {
-                if let Ok(iter) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, f64>(3)?,
-                    ))
-                }) {
-                    for row in iter.flatten() {
-                        streaming_rows.push(row);
+            let mut conn = self.conn();
+            let tx_res = conn.transaction();
+            if let Ok(tx) = tx_res {
+                let mut streaming_rows = Vec::new();
+                if let Ok(mut stmt) = tx.prepare(
+                    "SELECT id, conversation_id, content, created_at FROM messages WHERE status = 'streaming' ORDER BY created_at DESC, rowid DESC",
+                ) {
+                    if let Ok(iter) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, f64>(3)?,
+                        ))
+                    }) {
+                        for row in iter.flatten() {
+                            streaming_rows.push(row);
+                        }
                     }
                 }
-            }
-            let mut seen = std::collections::HashSet::new();
-            for (mid, cid, content, cts) in streaming_rows {
-                if !seen.insert(cid.clone()) {
-                    continue;
-                }
-                let user_prompt: String = conn
-                    .query_row(
-                        "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' AND created_at <= ?2 ORDER BY created_at DESC LIMIT 1",
-                        params![cid, cts],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_default();
-                let partial = content.trim().chars().take(4000).collect::<String>();
-                if let Ok(rows) = self.plan_steps_get_inner(&conn, &cid) {
-                    if !rows.is_empty()
-                        && rows.iter().any(|s| {
-                            !crate::tools::is_complete_step_status(
-                                s["status"].as_str().unwrap_or(""),
-                            )
-                        })
-                    {
-                        let settled: Vec<Value> = rows
-                            .iter()
-                            .map(|s| {
-                                let st = s["status"].as_str().unwrap_or("pending");
-                                if st == "in_progress" || st == "pending" {
-                                    json!({"title": s["title"].as_str().unwrap_or(""), "status": "failed"})
-                                } else {
-                                    s.clone()
-                                }
+                let mut seen = std::collections::HashSet::new();
+                for (mid, cid, content, cts) in streaming_rows {
+                    if let Err(e) = self.settle_message_steps_segment(&tx, &mid) {
+                        tracing::warn!("failed settling message steps segment {mid}: {e}");
+                    }
+                    if !seen.insert(cid.clone()) {
+                        continue;
+                    }
+                    let user_prompt: String = tx
+                        .query_row(
+                            "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' AND created_at <= ?2 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                            params![cid, cts],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default();
+                    let partial = content.trim().chars().take(4000).collect::<String>();
+                    if let Ok(rows) = self.plan_steps_get_inner(&tx, &cid) {
+                        if !rows.is_empty()
+                            && rows.iter().any(|s| {
+                                !crate::tools::is_complete_step_status(
+                                    s["status"].as_str().unwrap_or(""),
+                                )
                             })
-                            .collect();
-                        let _ = conn.execute(
-                            "INSERT INTO plan_steps (conversation_id, steps_json, updated_at) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(conversation_id) DO UPDATE SET steps_json = excluded.steps_json, updated_at = excluded.updated_at",
-                            params![
-                                cid,
-                                serde_json::to_string(&settled).unwrap_or_else(|_| "[]".to_string()),
-                                now
-                            ],
-                        );
-                        settled_plans.push(cid.clone());
+                        {
+                            let settled: Vec<Value> = rows
+                                .iter()
+                                .map(|s| {
+                                    let st = s["status"].as_str().unwrap_or("pending");
+                                    if !crate::tools::is_complete_step_status(st) {
+                                        json!({"title": s["title"].as_str().unwrap_or(""), "status": "failed"})
+                                    } else {
+                                        s.clone()
+                                    }
+                                })
+                                .collect();
+                            let _ = tx.execute(
+                                "INSERT INTO plan_steps (conversation_id, steps_json, updated_at) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(conversation_id) DO UPDATE SET steps_json = excluded.steps_json, updated_at = excluded.updated_at",
+                                params![
+                                    cid,
+                                    serde_json::to_string(&settled).unwrap_or_else(|_| "[]".to_string()),
+                                    now
+                                ],
+                            );
+                            settled_plans.push(cid.clone());
+                        }
                     }
+                    interrupted.push(json!({
+                        "conversation_id": cid,
+                        "message_id": mid,
+                        "user_prompt": user_prompt.chars().take(4000).collect::<String>(),
+                        "partial_content": partial,
+                    }));
                 }
-                let _ = self.settle_message_steps_segment(&conn, &mid);
-                interrupted.push(json!({
-                    "conversation_id": cid,
-                    "message_id": mid,
-                    "user_prompt": user_prompt.chars().take(4000).collect::<String>(),
-                    "partial_content": partial,
-                }));
+                c_sub = tx
+                    .execute(
+                        "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status IN ('running', 'queued')",
+                        params![now],
+                    )
+                    .unwrap_or(0);
+                c_sched = tx
+                    .execute(
+                        "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'",
+                        [],
+                    )
+                    .unwrap_or(0);
+                c_sruns = tx
+                    .execute(
+                        "UPDATE schedule_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
+                        params![now],
+                    )
+                    .unwrap_or(0);
+                c_msg = tx
+                    .execute("UPDATE messages SET status = 'error' WHERE status = 'streaming'", [])
+                    .unwrap_or(0);
+                let _ = tx.commit();
+            } else {
+                c_sub = 0;
+                c_sched = 0;
+                c_sruns = 0;
+                c_msg = 0;
             }
-            c_sub = conn
-                .execute(
-                    "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status IN ('running', 'queued')",
-                    params![now],
-                )
-                .unwrap_or(0);
-            c_sched = conn
-                .execute(
-                    "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'",
-                    [],
-                )
-                .unwrap_or(0);
-            c_sruns = conn
-                .execute(
-                    "UPDATE schedule_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
-                    params![now],
-                )
-                .unwrap_or(0);
-            c_msg = conn
-                .execute("UPDATE messages SET status = 'error' WHERE status = 'streaming'", [])
-                .unwrap_or(0);
         }
         for item in &interrupted {
             if let Some(cid) = item["conversation_id"].as_str() {
@@ -182,7 +193,7 @@ impl Database {
                             .get("status")
                             .and_then(|v| v.as_str())
                             .unwrap_or("pending");
-                        if st == "in_progress" || st == "pending" {
+                        if !crate::tools::is_complete_step_status(st) {
                             row["status"] = json!("failed");
                             changed = true;
                         }

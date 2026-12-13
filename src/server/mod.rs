@@ -42,7 +42,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(workspace::routes())
         .merge(schedules::routes())
         .merge(ops::routes())
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(CompressionLayer::new().compress_when(compress_pred))
         .layer(axum_mw::from_fn(middleware::security_headers_mw))
         .with_state(state)

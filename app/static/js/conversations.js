@@ -54,6 +54,14 @@
       const st = await api("/api/status");
       state.geminiConfigured = Boolean(st.gemini_configured);
       if (st.model) state.liveModelName = String(st.model);
+      if (Array.isArray(st.models) && st.models.length) {
+        state.availableModels = st.models.map((x) => String(x)).filter(Boolean);
+      } else if (st.model) {
+        state.availableModels = [String(st.model)];
+      }
+      if (st.compaction_token_threshold) {
+        state.compactionThreshold = Number(st.compaction_token_threshold);
+      }
       if (Array.isArray(st.reasoning_levels) && st.reasoning_levels.length) {
         state.reasoningLevels = st.reasoning_levels.map((x) => String(x).toLowerCase());
       } else {
@@ -250,6 +258,13 @@
   }
 
   async function createNewConversation() {
+    _selectConvSeq += 1;
+    if (state.abortController) { state.abortController.abort(); state.abortController = null; }
+    Agy.setStreamingUi?.(false);
+    const dock = $("approval-dock");
+    if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
+    _activeParentConvId = null;
+    $("child-parent-banner")?.classList.add("hidden");
     const data = await api("/api/conversations", {
       method: "POST",
       body: JSON.stringify({
@@ -272,10 +287,15 @@
     state.messages = [];
     state.queue = [];
     state.artifacts = [];
+    state.hasMoreMessages = false;
+    state.oldestMsgId = null;
+    state.totalMessages = 0;
+    state.promptHistoryIdx = -1;
     renderConversations();
     Agy.renderMessages();
     renderQueueBanner();
     $("active-workspace-pill").textContent = conv.workspace;
+    Agy.syncComposerModelChip?.();
     Agy.updateContextPillFromMessages();
     saveBootCache();
     Agy.refreshLiveContext(true);
@@ -346,7 +366,7 @@
 
   function saveBootCache() {
     try {
-      if (!state.activeConvId || !state.conversations.length) {
+      if (!state.user || !state.activeConvId || !state.conversations.length) {
         localStorage.removeItem("agy_boot_cache_v1");
         return;
       }
@@ -475,14 +495,18 @@
         data = await api(`/api/conversations/${cid}?limit=25`);
       } catch (e) {
         if (mySeq !== _selectConvSeq) return;
-        state.conversations = state.conversations.filter((x) => x.id !== cid);
-        renderConversations();
-        if (state.conversations.length > 0) {
-          await selectConversation(state.conversations[0].id);
+        if (e?.status === 404) {
+          state.conversations = state.conversations.filter((x) => x.id !== cid);
+          renderConversations();
+          if (state.conversations.length > 0) {
+            await selectConversation(state.conversations[0].id);
+          } else {
+            clearActiveConversationState();
+          }
+          showToast(e?.message || "Conversation not found", 4000);
         } else {
-          clearActiveConversationState();
+          showToast(e?.message || "Failed to load conversation", 4000);
         }
-        showToast(e?.message || "Conversation not found", 4000);
         return;
       }
     }

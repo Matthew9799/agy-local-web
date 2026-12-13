@@ -1,14 +1,20 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
 use crate::config::{get_default_workspaces, get_scripts_dir, in_docker, which_exists};
 use crate::db::Database;
-use crate::util::{env_truthy, json_string_map, slugify};
+use crate::util::{env_truthy, json_string_map, lock_unpoison, slugify};
 
 const REGISTRY_KEY: &str = "mcp_registry";
 const SCAN_DIRS_KEY: &str = "mcp_scan_dirs";
+static REGISTRY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn reg_lock() -> &'static Mutex<()> {
+    REGISTRY_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub fn default_scan_dirs() -> Vec<String> {
     let mut dirs = Vec::new();
@@ -261,6 +267,7 @@ pub fn save_servers(db: &Database, servers: &[Value]) -> Vec<Value> {
 }
 
 pub fn upsert_server(db: &Database, raw: &Value) -> Value {
+    let _g = lock_unpoison(reg_lock());
     let item = normalize_server(raw);
     let sid = item["id"].as_str().unwrap_or("");
     let mut servers = list_servers(db);
@@ -274,6 +281,7 @@ pub fn upsert_server(db: &Database, raw: &Value) -> Value {
 }
 
 pub fn set_server_enabled(db: &Database, sid: &str, enabled: bool) -> Option<Value> {
+    let _g = lock_unpoison(reg_lock());
     let mut servers = list_servers(db);
     let mut target = None;
     for s in &mut servers {
@@ -290,6 +298,7 @@ pub fn set_server_enabled(db: &Database, sid: &str, enabled: bool) -> Option<Val
 }
 
 pub fn delete_server(db: &Database, sid: &str) -> bool {
+    let _g = lock_unpoison(reg_lock());
     let servers = list_servers(db);
     let orig_len = servers.len();
     let kept: Vec<Value> = servers
@@ -345,10 +354,16 @@ pub fn import_mcp_json_config(data: &Value, source_path: &str, auto_enable: bool
                     "Imported JSON".to_string()
                 }
             });
+        let transport = obj
+            .get("transport")
+            .or_else(|| obj.get("type"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if has_url { "http" } else { "stdio" });
         imported.push(normalize_server(&json!({
             "id": k,
             "name": obj.get("name").and_then(|v| v.as_str()).unwrap_or(k),
-            "transport": if has_url { "http" } else { "stdio" },
+            "transport": transport,
             "command": obj.get("command").and_then(|v| v.as_str()).unwrap_or(""),
             "args": obj.get("args").cloned().unwrap_or_else(|| json!([])),
             "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(""),

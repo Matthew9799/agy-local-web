@@ -1,5 +1,7 @@
 //! LLM connection/profile settings, application configuration, Web Push, and MCP registry routes.
 
+use std::net::IpAddr;
+
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post, put};
@@ -14,11 +16,12 @@ use crate::config::{
 };
 use crate::mcp::{
     delete_server, get_scan_dirs, import_mcp_json_config, invalidate_mcp_discovery_cache,
-    list_servers, save_servers, scan_directories, set_scan_dirs, set_server_enabled, upsert_server,
+    list_servers, save_servers, scan_directories, set_scan_dirs, upsert_server,
 };
 use crate::providers::{get_provider_upstream, list_provider_models};
 use crate::push::{add_subscription, get_public_key, remove_subscription, send_push};
 use crate::strata::{resolve_proxy_url, strata_base_url};
+use crate::util::env_truthy;
 use crate::AppState;
 
 use super::common::{api_err, json_extra_headers, origin_host_from_headers, ApiErr, AuthSession};
@@ -62,17 +65,20 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/mcp/scan", post(scan_mcp_handler))
 }
 
+fn is_sensitive_header_name(k: &str) -> bool {
+    let low = k.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "cookie", "pass"]
+        .iter()
+        .any(|p| low.contains(p))
+}
+
 fn redact_extra_headers(hdrs: &Value) -> Value {
     let mut out = serde_json::Map::new();
     if let Some(obj) = hdrs.as_object() {
         for (k, v) in obj {
-            let low = k.to_ascii_lowercase();
-            let sensitive = ["auth", "key", "token", "secret", "cookie", "pass"]
-                .iter()
-                .any(|p| low.contains(p));
             out.insert(
                 k.clone(),
-                json!(if sensitive {
+                json!(if is_sensitive_header_name(k) {
                     "***".to_string()
                 } else {
                     v.as_str().unwrap_or("").to_string()
@@ -81,6 +87,123 @@ fn redact_extra_headers(hdrs: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+fn redact_mcp_server(mut srv: Value) -> Value {
+    if let Some(env_obj) = srv.get_mut("env").and_then(|v| v.as_object_mut()) {
+        for (k, v) in env_obj.iter_mut() {
+            if is_sensitive_header_name(k) && !v.as_str().unwrap_or("").is_empty() {
+                *v = json!(MASKED_SECRET);
+            }
+        }
+    }
+    srv
+}
+
+fn restore_masked_mcp_env(srv: &mut Value, prev: Option<&Value>) {
+    let Some(prev_env) = prev.and_then(|p| p.get("env")).and_then(|v| v.as_object()) else {
+        return;
+    };
+    if let Some(env_obj) = srv.get_mut("env").and_then(|v| v.as_object_mut()) {
+        for (k, v) in env_obj.iter_mut() {
+            if matches!(v.as_str(), Some(MASKED_SECRET | "***")) {
+                if let Some(orig) = prev_env.get(k) {
+                    *v = orig.clone();
+                } else {
+                    *v = json!("");
+                }
+            }
+        }
+    }
+}
+
+fn is_disallowed_ip(ip: IpAddr, block_private: bool) -> bool {
+    let c = ip.to_canonical();
+    match c {
+        IpAddr::V4(v4) => {
+            if v4.is_link_local() || v4.is_unspecified() {
+                return true;
+            }
+            if block_private && (v4.is_loopback() || v4.is_private() || v4.is_multicast()) {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            if is_link_local || v6.is_unspecified() {
+                return true;
+            }
+            if block_private && (v6.is_loopback() || is_ula || v6.is_multicast()) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn validate_outbound_url(raw: &str, require_https: bool, block_private: bool) -> Result<(), ApiErr> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "Invalid URL"))?;
+    let scheme = parsed.scheme();
+    if require_https {
+        if scheme != "https" {
+            return Err(api_err(StatusCode::BAD_REQUEST, "HTTPS URL is required"));
+        }
+    } else if scheme != "http" && scheme != "https" {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "URL must use http or https scheme",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(api_err(StatusCode::BAD_REQUEST, "URL missing host"));
+    };
+    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if block_private && (host_low == "localhost" || host_low.ends_with(".localhost") || host_low.ends_with(".local")) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Refusing local/private endpoint URL",
+        ));
+    }
+    if let Ok(ip) = host_low.parse::<IpAddr>() {
+        if is_disallowed_ip(ip, block_private) {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Endpoint IP address is not allowed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let u = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port = u.port_or_known_default()?;
+    Some((u.scheme().to_ascii_lowercase(), host, port))
+}
+
+fn restore_masked_headers(new_val: &mut Value, prev_headers: &Value, same_origin: bool) {
+    let Some(obj) = new_val.as_object_mut() else {
+        return;
+    };
+    let prev_obj = prev_headers.as_object();
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for k in keys {
+        let is_masked = matches!(obj.get(&k).and_then(|v| v.as_str()), Some("***" | MASKED_SECRET));
+        if is_masked {
+            if same_origin {
+                if let Some(orig) = prev_obj.and_then(|p| p.get(&k)) {
+                    obj.insert(k, orig.clone());
+                    continue;
+                }
+            }
+            obj.remove(&k);
+        }
+    }
 }
 
 pub(crate) fn redact_connection_secrets(val: &mut Value) {
@@ -94,6 +217,10 @@ pub(crate) fn redact_connection_secrets(val: &mut Value) {
         .unwrap_or(false);
     if top_has {
         obj.insert("api_key".to_string(), json!(MASKED_SECRET));
+    }
+    if let Some(eh) = obj.get("extra_headers").filter(|v| v.is_object()) {
+        let red = redact_extra_headers(eh);
+        obj.insert("extra_headers".to_string(), red);
     }
     let nested_has = if let Some(conn) = obj.get_mut("connection") {
         redact_connection_secrets(conn);
@@ -164,17 +291,53 @@ async fn put_connection_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let mut obj = body.as_object().cloned().unwrap_or_default();
+    let new_base = obj
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !new_base.is_empty() {
+        validate_outbound_url(&new_base, false, false)?;
+    }
+    let prev_cfg = load_config(&st.db);
+    let prev_up = get_provider_upstream(&prev_cfg);
+    let prev_base = prev_up["base_url"].as_str().unwrap_or("").trim();
+    let same_origin = if new_base.is_empty() || prev_base.is_empty() {
+        true
+    } else {
+        url_origin(&new_base) == url_origin(prev_base)
+    };
+
+    let prev = st.db.get_setting("llm_connection");
     let clear_key = obj.remove("clear_api_key").and_then(|v| v.as_bool()).unwrap_or(false);
+    let key_sent = obj.get("api_key").and_then(|v| v.as_str());
+    let key_omitted_or_masked = !obj.contains_key("api_key")
+        || key_sent == Some(MASKED_SECRET)
+        || obj.get("api_key").map(|v| v.is_null()).unwrap_or(false);
     if clear_key {
         obj.insert("api_key".to_string(), json!(""));
-    } else if obj.get("api_key").and_then(|v| v.as_str()) == Some(MASKED_SECRET)
-        || obj.get("api_key").map(|v| v.is_null()).unwrap_or(false)
-    {
-        if let Some(prev) = st.db.get_setting("llm_connection") {
-            obj.insert("api_key".to_string(), prev["api_key"].clone());
+    } else if key_omitted_or_masked {
+        if same_origin {
+            if let Some(ref p) = prev {
+                if let Some(pk) = p.get("api_key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    obj.insert("api_key".to_string(), json!(pk));
+                } else {
+                    obj.remove("api_key");
+                }
+            } else {
+                obj.remove("api_key");
+            }
         } else {
             obj.remove("api_key");
         }
+    }
+    if let Some(eh) = obj.get_mut("extra_headers") {
+        let prev_eh = prev
+            .as_ref()
+            .and_then(|p| p.get("extra_headers"))
+            .unwrap_or(&prev_up["extra_headers"]);
+        restore_masked_headers(eh, prev_eh, same_origin);
     }
     let val = Value::Object(obj);
     let _ = st.db.set_setting("llm_connection", &val);
@@ -211,20 +374,55 @@ async fn test_connection_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let mut cfg = load_config(&st.db);
+    let prev_up = get_provider_upstream(&cfg);
+    let prev_base = prev_up["base_url"].as_str().unwrap_or("").trim().to_string();
+    let mut same_origin = true;
     if let Some(obj) = body.as_object() {
+        if let Some(new_base) = obj.get("base_url").and_then(|v| v.as_str()).map(str::trim) {
+            if !new_base.is_empty() {
+                validate_outbound_url(new_base, false, false)?;
+                if !prev_base.is_empty() {
+                    same_origin = url_origin(new_base) == url_origin(&prev_base);
+                }
+            }
+        }
         if let Some(prov) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+            if !same_origin {
+                if !obj
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty() && s != MASKED_SECRET)
+                    .unwrap_or(false)
+                {
+                    prov.insert("api_key".to_string(), json!(""));
+                }
+                if !obj.contains_key("extra_headers") {
+                    prov.insert("extra_headers".to_string(), json!({}));
+                }
+            }
             for (k, v) in obj {
+                if k == "api_key" && v.as_str() == Some(MASKED_SECRET) {
+                    if !same_origin {
+                        prov.insert("api_key".to_string(), json!(""));
+                    }
+                    continue;
+                }
                 prov.insert(k.clone(), v.clone());
+            }
+            if let Some(eh) = prov.get_mut("extra_headers") {
+                restore_masked_headers(eh, &prev_up["extra_headers"], same_origin);
             }
         }
     }
     let up = get_provider_upstream(&cfg);
     let extra_hdrs = json_extra_headers(&up["extra_headers"]);
+    let raw_key = up["api_key"].as_str().unwrap_or("");
+    let eff_key = if raw_key == MASKED_SECRET { "" } else { raw_key };
     let res = list_provider_models(
         &st.http,
         up["type"].as_str().unwrap_or(""),
         up["base_url"].as_str().unwrap_or(""),
-        up["api_key"].as_str().unwrap_or(""),
+        eff_key,
         &extra_hdrs,
         5.0,
     )
@@ -299,10 +497,23 @@ async fn save_profile_handler(
         o.insert("name".to_string(), json!(name));
         if let Some(k) = top_restored {
             o.insert("api_key".to_string(), k);
+        } else if o.get("api_key").and_then(|v| v.as_str()) == Some(MASKED_SECRET) {
+            o.remove("api_key");
         }
-        if let Some(k) = nested_restored {
-            if let Some(conn_obj) = o.get_mut("connection").and_then(|v| v.as_object_mut()) {
+        if let Some(conn_obj) = o.get_mut("connection").and_then(|v| v.as_object_mut()) {
+            if let Some(k) = nested_restored {
                 conn_obj.insert("api_key".to_string(), k);
+            } else if conn_obj.get("api_key").and_then(|v| v.as_str()) == Some(MASKED_SECRET) {
+                conn_obj.remove("api_key");
+            }
+            if let Some(eh) = conn_obj.get_mut("extra_headers") {
+                let prev_eh = existing_prof
+                    .as_ref()
+                    .and_then(|ep| ep.get("connection").and_then(|c| c.get("extra_headers")))
+                    .or_else(|| stored_conn.as_ref().and_then(|sc| sc.get("extra_headers")))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                restore_masked_headers(eh, &prev_eh, true);
             }
         }
     }
@@ -409,7 +620,7 @@ async fn get_config_handler(
         "workspaces": workspaces,
         "default_workspace": get_default_workspace(),
         "host_exec": host_exec_available(),
-        "mcp_servers": list_servers(&st.db),
+        "mcp_servers": list_servers(&st.db).into_iter().map(redact_mcp_server).collect::<Vec<_>>(),
         "personas": st.db.list_personas(),
         "templates": st.db.list_templates(),
         "idle_unload_minutes": idle_unload,
@@ -486,6 +697,9 @@ async fn push_subscribe_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let ep = body["endpoint"].as_str().unwrap_or("").trim();
+    let insecure_ok = env_truthy("AGY_ALLOW_INSECURE_PUSH");
+    validate_outbound_url(ep, !insecure_ok, !insecure_ok)?;
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
     let host = origin_host_from_headers(&headers);
     let subs = add_subscription(&st.db, &body, ua, &host)
@@ -526,8 +740,9 @@ async fn list_mcp_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
     Ok(Json(json!({
-        "servers": list_servers(&st.db),
+        "servers": servers,
         "scan_dirs": get_scan_dirs(&st.db),
     })))
 }
@@ -535,11 +750,16 @@ async fn list_mcp_handler(
 async fn add_mcp_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let srv = upsert_server(&st.db, &body);
+    if let Some(sid) = body["id"].as_str().map(str::to_string) {
+        let prev = list_servers(&st.db).into_iter().find(|s| s["id"].as_str() == Some(&sid));
+        restore_masked_mcp_env(&mut body, prev.as_ref());
+    }
+    let srv = redact_mcp_server(upsert_server(&st.db, &body));
     invalidate_mcp_discovery_cache();
-    Ok(Json(json!({"ok": true, "server": srv, "servers": list_servers(&st.db)})))
+    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    Ok(Json(json!({"ok": true, "server": srv, "servers": servers})))
 }
 
 async fn patch_mcp_handler(
@@ -548,25 +768,29 @@ async fn patch_mcp_handler(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    if let Some(enabled) = body["enabled"].as_bool() {
-        if let Some(srv) = set_server_enabled(&st.db, &sid, enabled) {
-            invalidate_mcp_discovery_cache();
-            return Ok(Json(json!({"ok": true, "server": srv, "servers": list_servers(&st.db)})));
-        }
-    }
     let mut servers = list_servers(&st.db);
     let Some(pos) = servers.iter().position(|s| s["id"].as_str() == Some(&sid)) else {
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
     };
+    let prev = servers[pos].clone();
     if let (Some(dst), Some(src)) = (servers[pos].as_object_mut(), body.as_object()) {
         for (k, v) in src {
+            if k == "id" {
+                continue;
+            }
             dst.insert(k.clone(), v.clone());
         }
     }
-    let updated = servers[pos].clone();
+    restore_masked_mcp_env(&mut servers[pos], Some(&prev));
     let saved = save_servers(&st.db, &servers);
+    let updated = saved
+        .iter()
+        .find(|s| s["id"].as_str() == Some(&sid))
+        .cloned()
+        .unwrap_or_else(|| servers[pos].clone());
     invalidate_mcp_discovery_cache();
-    Ok(Json(json!({"ok": true, "server": updated, "servers": saved})))
+    let safe_servers: Vec<Value> = saved.into_iter().map(redact_mcp_server).collect();
+    Ok(Json(json!({"ok": true, "server": redact_mcp_server(updated), "servers": safe_servers})))
 }
 
 async fn delete_mcp_handler(
@@ -578,7 +802,8 @@ async fn delete_mcp_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
     }
     invalidate_mcp_discovery_cache();
-    Ok(Json(json!({"ok": true, "servers": list_servers(&st.db)})))
+    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    Ok(Json(json!({"ok": true, "servers": servers})))
 }
 
 async fn import_mcp_handler(
@@ -598,7 +823,14 @@ async fn import_mcp_handler(
         upsert_server(&st.db, srv);
     }
     invalidate_mcp_discovery_cache();
-    Ok(Json(json!({"ok": true, "imported": imported, "imported_count": imported.len(), "servers": list_servers(&st.db)})))
+    let safe_imported: Vec<Value> = imported.into_iter().map(redact_mcp_server).collect();
+    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    Ok(Json(json!({
+        "ok": true,
+        "imported": safe_imported,
+        "imported_count": safe_imported.len(),
+        "servers": servers,
+    })))
 }
 
 async fn set_mcp_scan_dirs_handler(
@@ -619,7 +851,11 @@ async fn scan_mcp_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(scan_directories(&st.db, None, 3)))
+    let db = st.db.clone();
+    let out = tokio::task::spawn_blocking(move || scan_directories(&db, None, 3))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
 }
 
 #[cfg(test)]

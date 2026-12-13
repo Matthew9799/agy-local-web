@@ -107,6 +107,23 @@
           latestSharedFiles = seg.files;
           continue;
         }
+        if (seg.type === "tools" && Array.isArray(seg.tools)) {
+          for (const t of seg.tools) {
+            if (!t) continue;
+            if (String(t.name || "").toLowerCase() === "update_steps") continue;
+            if (isSubagentTool(t)) {
+              pendingSubs.push(t);
+              continue;
+            }
+            flushSubGroup();
+            toolCount += 1;
+            if (t.status === "running") anyActive = true;
+            const tmp = document.createElement("div");
+            tmp.innerHTML = buildToolCardHtml(t, m.id || "").trim();
+            if (tmp.firstElementChild) actList.appendChild(tmp.firstElementChild);
+          }
+          continue;
+        }
         if (seg.type === "tool") {
           const t = toolMap.get(seg.tool_id);
           if (t && String(t.name || "").toLowerCase() === "update_steps") continue;

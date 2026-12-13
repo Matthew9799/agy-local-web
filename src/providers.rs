@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
 use base64::Engine;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::cache::{cache_get, cache_set};
 use crate::config::provider_presets;
@@ -23,7 +24,11 @@ pub fn internal_proxy_token() -> &'static str {
 }
 
 pub fn get_internal_proxy_base_url() -> String {
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8090".to_string());
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8090);
     format!(
         "http://127.0.0.1:{}/internal/llm/{}/v1",
         port,
@@ -48,17 +53,17 @@ pub fn clean_model_display_name(raw: &str) -> String {
     if t.is_empty() {
         return String::new();
     }
-    let is_gguf = t.len() >= 5 && t[t.len() - 5..].eq_ignore_ascii_case(".gguf");
-    let looks_like_file_path = t.contains('\\')
-        || t.starts_with('/')
-        || (t.len() >= 3 && t.as_bytes()[1] == b':')
-        || is_gguf;
+    let tb = t.as_bytes();
+    let is_gguf = tb.len() >= 5 && tb[tb.len() - 5..].eq_ignore_ascii_case(b".gguf");
+    let win_drive = tb.len() >= 3 && tb[0].is_ascii_alphabetic() && tb[1] == b':';
+    let looks_like_file_path = t.contains('\\') || t.starts_with('/') || win_drive || is_gguf;
     if !looks_like_file_path {
         return t.to_string();
     }
     let base = t.rsplit(['/', '\\']).next().unwrap_or(t).trim();
-    if base.len() > 5 && base[base.len() - 5..].eq_ignore_ascii_case(".gguf") {
-        base[..base.len() - 5].to_string()
+    let bb = base.as_bytes();
+    if bb.len() > 5 && bb[bb.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+        base[..bb.len() - 5].to_string()
     } else {
         base.to_string()
     }
@@ -234,25 +239,27 @@ async fn probe_llama_cpp_props(
     acc: &mut ProbeAccum,
 ) {
     if let Ok(pr) = send_probe_get(client, &format!("{}/props", root), api_key, extra_headers, timeout).await {
-        if pr.status().is_success() {
+        if pr.status() == reqwest::StatusCode::OK {
             if let Ok(pdata) = pr.json::<Value>().await {
-                let n_ctx = pdata["default_generation_settings"]["n_ctx"]
-                    .as_u64()
-                    .or_else(|| pdata["n_ctx"].as_u64());
-                if n_ctx.unwrap_or(0) > 0 {
-                    acc.context_native = n_ctx;
-                }
-                if let Some(alias) = pdata["model_alias"]
-                    .as_str()
-                    .or_else(|| pdata["model_path"].as_str())
-                {
-                    let clean = clean_model_display_name(alias);
-                    if !clean.is_empty() && !acc.models.contains(&clean) {
-                        acc.models.insert(0, clean);
+                if pdata.is_object() {
+                    let n_ctx = pdata["default_generation_settings"]["n_ctx"]
+                        .as_u64()
+                        .or_else(|| pdata["n_ctx"].as_u64());
+                    if n_ctx.unwrap_or(0) > 0 {
+                        acc.context_native = n_ctx;
                     }
-                }
-                if acc.http_status == 0 {
-                    acc.http_status = 200;
+                    if let Some(alias) = pdata["model_alias"]
+                        .as_str()
+                        .or_else(|| pdata["model_path"].as_str())
+                    {
+                        let clean = clean_model_display_name(alias);
+                        if !clean.is_empty() && !acc.models.contains(&clean) {
+                            acc.models.insert(0, clean);
+                        }
+                    }
+                    if acc.http_status == 0 {
+                        acc.http_status = 200;
+                    }
                 }
             }
         }
@@ -336,10 +343,10 @@ pub async fn list_provider_models(
     };
 
     probe_openai_models(client, &norm_base, api_key, extra_headers, timeout, &mut acc).await;
-    if (ptype == "llama_cpp" || ptype == "openai_compat" || acc.models.is_empty()) && !acc.auth_error {
+    if ptype == "llama_cpp" && !acc.auth_error {
         probe_llama_cpp_props(client, root, api_key, extra_headers, timeout, &mut acc).await;
     }
-    if (ptype == "ollama" || acc.models.is_empty()) && !acc.auth_error {
+    if (ptype == "ollama" || (ptype != "llama_cpp" && acc.models.is_empty())) && !acc.auth_error {
         probe_ollama_tags(client, root, api_key, extra_headers, timeout, &mut acc).await;
     }
 
@@ -435,13 +442,27 @@ async fn openai_compat_status(client: &reqwest::Client, ptype: &str, up: &Value)
 pub async fn get_unified_status(client: &reqwest::Client, cfg: &Value, gemini_key: &str) -> Value {
     let up = get_provider_upstream(cfg);
     let ptype = up["type"].as_str().unwrap_or("llama_cpp");
-    let has_ak = !up["api_key"].as_str().unwrap_or("").is_empty() || !gemini_key.is_empty();
+    let mut fp = Sha256::new();
+    fp.update(up["api_key"].as_str().unwrap_or("").as_bytes());
+    fp.update(b"|");
+    fp.update(gemini_key.as_bytes());
+    fp.update(b"|");
+    fp.update(serde_json::to_string(&up["extra_headers"]).unwrap_or_default().as_bytes());
+    fp.update(b"|");
+    fp.update(cfg["strata"]["api_key"].as_str().unwrap_or("").as_bytes());
+    fp.update(b"|");
+    fp.update(cfg["desktop"]["host"].as_str().unwrap_or("").as_bytes());
+    fp.update(b"|");
+    fp.update(cfg["desktop"]["port"].as_u64().unwrap_or(1234).to_string().as_bytes());
+    fp.update(b"|");
+    fp.update(cfg["proxy"]["mode"].as_str().unwrap_or("").as_bytes());
+    let fp_hex = hex::encode(fp.finalize());
     let ckey = format!(
         "prov_status:{}|{}|{}|{}",
         ptype,
         up["base_url"].as_str().unwrap_or(""),
         up["model"].as_str().unwrap_or(""),
-        has_ak
+        &fp_hex[..16]
     );
     if let Some(hit) = cache_get(&ckey) {
         return hit;
