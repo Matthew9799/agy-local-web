@@ -17,57 +17,64 @@ pub fn builtin_tool_schemas(
     read_only: bool,
     enable_subagents: bool,
     enable_ask_user: bool,
+    orchestrator_only: bool,
     mcp_tools: &[crate::mcp::McpToolSpec],
 ) -> Vec<Value> {
-    let mut tools = vec![
-        fn_schema(
-            "read_file",
-            "Read a slice of lines from a file (up to 800 lines per read). Also accepts alias view_file.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path to read (workspace-relative or absolute)"},
-                    "StartLine": {"type": "integer", "description": "1-based start line (default 1)"},
-                    "EndLine": {"type": "integer", "description": "1-based inclusive end line (default 400)"}
-                },
-                "required": ["path"]
-            }),
-        ),
-        fn_schema(
-            "list_directory",
-            "List immediate entries in a directory sorted with subdirectories first.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "DirectoryPath": {"type": "string", "description": "Directory path to list (defaults to workspace root)"}
-                }
-            }),
-        ),
-        fn_schema(
-            "find_file",
-            "Search for files/directories by substring or filename glob under a root path.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "SearchDirectory": {"type": "string", "description": "Root directory to search"},
-                    "Pattern": {"type": "string", "description": "Filename pattern / substring"}
-                },
-                "required": ["Pattern"]
-            }),
-        ),
-        fn_schema(
-            "search_directory",
-            "Grep text or regex across files under a directory.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "SearchPath": {"type": "string", "description": "Directory or file path to search"},
-                    "Query": {"type": "string", "description": "Search pattern or regex"},
-                    "MatchPerLine": {"type": "boolean"}
-                },
-                "required": ["Query"]
-            }),
-        ),
+    let delegate_only = orchestrator_only && enable_subagents;
+    let mut tools = Vec::new();
+    if !delegate_only {
+        tools.extend([
+            fn_schema(
+                "read_file",
+                "Read a slice of lines from a file (up to 800 lines per read). Also accepts alias view_file.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path to read (workspace-relative or absolute)"},
+                        "StartLine": {"type": "integer", "description": "1-based start line (default 1)"},
+                        "EndLine": {"type": "integer", "description": "1-based inclusive end line (default 400)"}
+                    },
+                    "required": ["path"]
+                }),
+            ),
+            fn_schema(
+                "list_directory",
+                "List immediate entries in a directory sorted with subdirectories first.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "DirectoryPath": {"type": "string", "description": "Directory path to list (defaults to workspace root)"}
+                    }
+                }),
+            ),
+            fn_schema(
+                "find_file",
+                "Search for files/directories by substring or filename glob under a root path.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "SearchDirectory": {"type": "string", "description": "Root directory to search"},
+                        "Pattern": {"type": "string", "description": "Filename pattern / substring"}
+                    },
+                    "required": ["Pattern"]
+                }),
+            ),
+            fn_schema(
+                "search_directory",
+                "Grep text or regex across files under a directory.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "SearchPath": {"type": "string", "description": "Directory or file path to search"},
+                        "Query": {"type": "string", "description": "Search pattern or regex"},
+                        "MatchPerLine": {"type": "boolean"}
+                    },
+                    "required": ["Query"]
+                }),
+            ),
+        ]);
+    }
+    tools.extend([
         fn_schema(
             "update_steps",
             "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed off the CURRENT plan by 1-based `index` (`add` / `update` / `delete`). An index-less `update` list replaces the whole plan (full-card form). CALL THIS LIVE AT EVERY STAGE TRANSITION — ideally IN PARALLEL with the next stage's first tool call (adds zero extra turns) — never defer step updates to the end of the turn. Work sequentially through the single `in_progress` step; do not jump ahead to later steps without updating the card first. Marking the current step `done` automatically starts the next `pending` step as `in_progress`, and the tool result echoes back the full numbered plan with 1-based indexes.",
@@ -111,7 +118,7 @@ pub fn builtin_tool_schemas(
                 "required": []
             }),
         ),
-    ];
+    ]);
 
     if enable_ask_user {
         tools.push(fn_schema(
@@ -190,7 +197,7 @@ pub fn builtin_tool_schemas(
         ));
     }
 
-    if !read_only {
+    if !read_only && !delegate_only {
         tools.extend([
             fn_schema(
                 "edit_file",
@@ -301,8 +308,10 @@ pub fn builtin_tool_schemas(
         ));
     }
 
-    for mt in mcp_tools {
-        tools.push(mt.openai_schema.clone());
+    if !delegate_only {
+        for mt in mcp_tools {
+            tools.push(mt.openai_schema.clone());
+        }
     }
 
     tools

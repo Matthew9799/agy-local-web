@@ -74,7 +74,9 @@ impl AgentManager {
         workspace: &str,
         read_only: bool,
     ) -> Result<Value, String> {
-        if !self.subagents_enabled() {
+        if self.subagents_max_parallel() == 0
+            || (!self.subagents_enabled() && !self.native_subagents_enabled())
+        {
             return Err("Subagents are disabled in settings".to_string());
         }
         let parent = self
@@ -102,6 +104,10 @@ impl AgentManager {
         } else {
             parent["model"].as_str().unwrap_or("")
         };
+        let parent_mcps: Vec<String> = parent["mcp_servers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         let child_conv = self
             .db
             .create_conversation(
@@ -115,7 +121,7 @@ impl AgentManager {
                 true,
                 true,
                 false,
-                &[],
+                &parent_mcps,
                 "medium",
             )
             .map_err(|e| e.to_string())?;
@@ -413,7 +419,9 @@ impl AgentManager {
         items: &[Value],
         _max_parallel: usize,
     ) -> Result<Value, String> {
-        if !self.subagents_enabled() {
+        if self.subagents_max_parallel() == 0
+            || (!self.subagents_enabled() && !self.native_subagents_enabled())
+        {
             return Err("Subagents are disabled in settings".to_string());
         }
         let batch_id = Uuid::new_v4().simple().to_string()[..12].to_string();

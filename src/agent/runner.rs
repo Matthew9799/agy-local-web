@@ -1323,9 +1323,15 @@ impl AgentManager {
             .map(|t| (t.exposed_name.clone(), t.clone()))
             .collect();
 
-        let allow_subagents =
-            subagent_run_id.is_empty() && self.subagents_enabled() && self.native_subagents_enabled();
-        let tool_schemas = builtin_tool_schemas(read_only, allow_subagents, subagent_run_id.is_empty(), &mcp_tools);
+        let allow_subagents = subagent_run_id.is_empty() && self.native_subagents_enabled();
+        let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
+        let tool_schemas = builtin_tool_schemas(
+            read_only,
+            allow_subagents,
+            subagent_run_id.is_empty(),
+            orchestrator_only,
+            &mcp_tools,
+        );
 
         let run_ctx = TurnRunCtx {
             cid,

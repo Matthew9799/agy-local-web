@@ -131,11 +131,16 @@ impl AgentManager {
         );
 
         if subagent_role.is_empty() {
-            if self.subagents_enabled() && self.native_subagents_enabled() {
+            if self.native_subagents_enabled() {
                 let max_p = self.subagents_max_parallel();
+                let orch_only_line = if self.orchestrator_only_enabled() {
+                    "\n- ORCHESTRATOR-ONLY MODE IS ACTIVE: You do NOT have direct file, shell, or MCP tools. You MUST delegate all codebase reading, editing, shell commands, and web/MCP research to subagents via `invoke_subagent` (they have full tool access), then coalesce and verify their results."
+                } else {
+                    ""
+                };
                 sections.push(format!(
                     "<subagent_orchestration>\n\
-                     Autonomous subagent delegation is enabled (`invoke_subagent`, up to {max_p} parallel workers).\n\
+                     Autonomous subagent delegation is enabled (`invoke_subagent`, up to {max_p} parallel workers).{orch_only_line}\n\
                      - Delegate self-contained research, codebase exploration, log auditing, or independent module reviews to focused subagents.\n\
                      - Parallel fan-out: emit multiple `invoke_subagent` calls in the SAME tool-calling turn to run independent workers concurrently (prefer `ReadOnly: true` for parallel researchers/reviewers so they never conflict on file edits).\n\
                      - Write self-contained prompts: each subagent starts with a fresh context and does NOT see this parent chat, so include exact paths, goals, constraints, and what format to return.\n\

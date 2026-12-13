@@ -148,9 +148,9 @@
         ? "Disabled (0 slots)"
         : (activeEffective ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled");
       $("subagents-badge").className = `badge ${activeEffective ? "badge-indigo" : ""}`;
-      state.subagentsEnabled = Boolean(res.enabled && res.max_parallel > 0);
+      state.subagentsEnabled = Boolean((res.enabled || res.native_enabled) && res.max_parallel > 0);
       updateSubagentBadge();
-      if (res.enabled) refreshOrchBoard();
+      if (state.subagentsEnabled) refreshOrchBoard();
       setTimeout(() => { statusEl.textContent = ""; }, 2500);
     } catch (e) {
       statusEl.textContent = `Save failed: ${e.message}`;
@@ -485,7 +485,7 @@
   async function refreshSubagentsEnabled() {
     try {
       const s = await api("/api/subagents/settings");
-      state.subagentsEnabled = Boolean(s.enabled);
+      state.subagentsEnabled = Boolean((s.enabled || s.native_enabled) && (s.max_parallel ?? 2) > 0);
       _orchMaxParallel = Number(s.max_parallel ?? 2);
       _orchActiveCount = Number(s.active ?? 0);
       updateSubagentBadge();

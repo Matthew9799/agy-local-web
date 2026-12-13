@@ -107,13 +107,30 @@ fn test_chat_visibility_present_for_subagents_too() {
         "subagent prompt must instruct returning a concise structured report"
     );
 
-    // When native subagents are enabled, main prompt must carry <subagent_orchestration> guidance.
-    mgr.db.set_setting("subagents_enabled", &serde_json::json!(true)).unwrap();
+    // When native subagents are enabled (even if background API toggle subagents_enabled is false!),
+    // main prompt must carry <subagent_orchestration> guidance and orchestrator-only mode must strip direct tools.
+    mgr.db.set_setting("subagents_enabled", &serde_json::json!(false)).unwrap();
     mgr.db.set_setting("native_subagents_enabled", &serde_json::json!(true)).unwrap();
+    mgr.db.set_setting("subagents_orchestrator_only", &serde_json::json!(true)).unwrap();
     let orch_prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
     assert!(
         orch_prompt.contains("<subagent_orchestration>"),
-        "main prompt must carry <subagent_orchestration> when native subagents are enabled"
+        "main prompt must carry <subagent_orchestration> when native_subagents_enabled is true"
     );
     assert!(orch_prompt.contains("invoke_subagent"));
+    assert!(
+        orch_prompt.contains("ORCHESTRATOR-ONLY MODE IS ACTIVE"),
+        "orchestrator-only directive must appear when subagents_orchestrator_only is true"
+    );
+
+    let orch_tools = agy_local_web::tools::builtin_tool_schemas(false, true, true, true, &[]);
+    let names: Vec<&str> = orch_tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"invoke_subagent"), "orchestrator-only must expose invoke_subagent: {names:?}");
+    assert!(names.contains(&"update_steps"), "orchestrator-only must keep update_steps: {names:?}");
+    assert!(names.contains(&"share_file"), "orchestrator-only must keep share_file: {names:?}");
+    assert!(!names.contains(&"read_file"), "orchestrator-only must strip read_file: {names:?}");
+    assert!(!names.contains(&"run_command"), "orchestrator-only must strip run_command: {names:?}");
 }
