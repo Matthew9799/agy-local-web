@@ -444,6 +444,18 @@
         : (Array.isArray(a.steps) ? `${a.steps.length} steps` : "task plan");
       return { verb: running ? "Updating plan" : "Updated plan", icon: iconSvg("list-checks", "agy-ic-xs agy-ic-blue"), target: count, lineRange: "" };
     }
+    if (n === "ask_user") {
+      const firstQ = Array.isArray(a.questions) && a.questions[0]
+        ? (a.questions[0].question || a.questions[0])
+        : (a.question || a.title || "user input");
+      const label = String(a.title || firstQ || "user input").trim();
+      return {
+        verb: running ? "Asking user" : "Asked user",
+        icon: iconSvg("help-circle", "agy-ic-xs agy-ic-accent"),
+        target: label.slice(0, 72),
+        lineRange: "",
+      };
+    }
     if (n.includes("search_web") || n.includes("web_search") || n.includes("searxng")) {
       const q = String(a.query || a.Query || a.q || "").trim();
       return { verb: running ? "Searching web" : "Searched web", icon: iconSvg("globe", "agy-ic-xs agy-ic-blue"), target: (q || "web").slice(0, 72), lineRange: "" };
@@ -485,14 +497,31 @@
     };
   }
 
+  function formatAskUserDetailHtml(t) {
+    let parsed = null;
+    try { parsed = t.result ? JSON.parse(t.result) : null; } catch {}
+    if (!parsed || typeof parsed !== "object" || !parsed.status) return "";
+    if (parsed.status === "answered" && Array.isArray(parsed.answers)) {
+      const rows = parsed.answers.map((ans) => {
+        const qTxt = escapeHtml(String(ans.question || ans.id || "Question"));
+        const aTxt = escapeHtml(String(ans.answer || "(no answer)"));
+        return `<div class="question-record-row"><div class="question-record-q">${qTxt}</div><div class="question-record-a">${aTxt}</div></div>`;
+      }).join("");
+      return `<div class="question-record-list">${rows}</div>`;
+    }
+    return `<div class="muted tiny" style="margin-top:4px;">Status: ${escapeHtml(String(parsed.status))}${parsed.note ? ` — ${escapeHtml(String(parsed.note))}` : ""}</div>`;
+  }
+
   function formatActivityToolRowHtml(t, msgId = "") {
     if (isSubagentTool(t)) return buildSubagentCardHtml(t, msgId, true);
     const a = t.args || {};
     const status = t.status || "done";
     const { verb, icon, target, lineRange } = describeActivityTool(t);
+    const isAskUser = String(t.name || "").toLowerCase() === "ask_user";
+    const askHtml = isAskUser ? formatAskUserDetailHtml(t) : "";
     const argsJson = JSON.stringify(a, null, 2);
     const truncNote = t.truncated ? ` <span class="muted tiny">(preview of ${Math.round((t.full_size || 0) / 1024)} KB)</span>` : "";
-    const resHtml = t.result ? `<div class="muted tiny" style="margin-top:6px;">Output${truncNote}</div><pre class="tool-pre tool-result-pre">${escapeHtml(t.result)}</pre>` : "";
+    const resHtml = (!askHtml && t.result) ? `<div class="muted tiny" style="margin-top:6px;">Output${truncNote}</div><pre class="tool-pre tool-result-pre">${escapeHtml(t.result)}</pre>` : "";
     const errHtml = t.error ? `<div class="muted tiny" style="margin-top:6px;">Error</div><pre class="tool-pre" style="color:var(--red)">${escapeHtml(t.error)}</pre>` : "";
     const spinDot = status === "running" ? `<span class="agent-state-dot running" style="width:12px;height:12px;"></span>` : "";
     return `
@@ -506,8 +535,7 @@
           <span class="agy-act-chev">›</span>
         </summary>
         <div class="agy-act-detail">
-          <div class="muted tiny">Arguments</div>
-          <pre class="tool-pre">${escapeHtml(argsJson)}</pre>
+          ${askHtml || `<div class="muted tiny">Arguments</div><pre class="tool-pre">${escapeHtml(argsJson)}</pre>`}
           ${resHtml}${errHtml}
         </div>
       </details>

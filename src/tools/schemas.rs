@@ -16,6 +16,7 @@ fn fn_schema(name: &str, desc: &str, parameters: Value) -> Value {
 pub fn builtin_tool_schemas(
     read_only: bool,
     enable_subagents: bool,
+    enable_ask_user: bool,
     mcp_tools: &[crate::mcp::McpToolSpec],
 ) -> Vec<Value> {
     let mut tools = vec![
@@ -111,6 +112,53 @@ pub fn builtin_tool_schemas(
             }),
         ),
     ];
+
+    if enable_ask_user {
+        tools.push(fn_schema(
+            "ask_user",
+            "Prompt the user interactively mid-turn when you are genuinely blocked by missing requirements, an ambiguous decision, or a preference choice that cannot be safely inferred from the workspace. Renders an interactive prompt card in the UI (choice buttons and/or text input) and pauses until the user submits or skips. Use sparingly for real decisions — do not ask trivial yes/no questions unless destructive or ambiguous.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Optional short 2-6 word card title (e.g. 'Database Selection', 'Deployment Options')."
+                    },
+                    "questions": {
+                        "type": "array",
+                        "description": "1 to 6 questions to show together in the interactive prompt card.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "Optional stable ID (e.g. 'db', 'q1')."},
+                                "question": {"type": "string", "description": "Clear question text for the user."},
+                                "options": {
+                                    "type": "array",
+                                    "description": "Optional selectable choices (strings or {label, description}). Put recommended choices first with '(Recommended)'.",
+                                    "items": {}
+                                },
+                                "multi_select": {"type": "boolean", "description": "Allow selecting multiple options (default false)."},
+                                "allow_custom": {"type": "boolean", "description": "Allow a custom free-text input alongside options (default true)."},
+                                "placeholder": {"type": "string", "description": "Optional input placeholder hint."}
+                            },
+                            "required": ["question"]
+                        }
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "Single-question shorthand if asking just one question without the `questions` array."
+                    },
+                    "options": {
+                        "type": "array",
+                        "description": "Selectable choices for single-question shorthand.",
+                        "items": {}
+                    },
+                    "multi_select": {"type": "boolean"},
+                    "placeholder": {"type": "string"}
+                }
+            }),
+        ));
+    }
 
     if !read_only {
         tools.extend([

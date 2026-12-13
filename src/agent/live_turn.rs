@@ -65,6 +65,58 @@ impl PendingApproval {
     }
 }
 
+#[derive(Clone)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub conversation_id: String,
+    pub tool_call_id: String,
+    pub title: String,
+    pub questions: Vec<Value>,
+    pub created_at: f64,
+    pub(super) tx: Arc<Mutex<Option<oneshot::Sender<Option<Value>>>>>,
+}
+
+impl PendingQuestion {
+    pub(super) fn new_with_sender(
+        id: String,
+        conversation_id: String,
+        tool_call_id: String,
+        title: String,
+        questions: Vec<Value>,
+        created_at: f64,
+        tx: oneshot::Sender<Option<Value>>,
+    ) -> Self {
+        Self {
+            id,
+            conversation_id,
+            tool_call_id,
+            title,
+            questions,
+            created_at,
+            tx: Arc::new(Mutex::new(Some(tx))),
+        }
+    }
+
+    pub fn resolve(&self, answer: Option<Value>) -> bool {
+        if let Some(tx) = lock_unpoison(&self.tx).take() {
+            let _ = tx.send(answer);
+            return true;
+        }
+        false
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "question_id": self.id,
+            "conversation_id": self.conversation_id,
+            "tool_call_id": self.tool_call_id,
+            "title": self.title,
+            "questions": self.questions,
+            "created_at": self.created_at,
+        })
+    }
+}
+
 /// Live overlay payload for a running turn: (content, thinking, model_label,
 /// tools, steps). Factored out to satisfy clippy::type_complexity (audit L3).
 pub type LiveTurnOverlay = (String, String, String, Vec<Value>, Vec<Value>);

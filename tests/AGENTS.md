@@ -1,0 +1,29 @@
+# AGENTS.md (`tests/`)
+
+Three-tier test architecture for `agy-local-web`: Rust integration tests, Node JSDOM frontend tests, and Python Playwright E2E tests.
+
+## 1. Rust Integration Tests (`tests/*.rs`)
+
+- **Command:** `export PATH="$HOME/.cargo/bin:$PATH" && cargo test --locked -- --test-threads=1`
+- **Why `--test-threads=1`:** `tests/common/mod.rs::TestEnv::new` clears and mutates process-wide environment variables (`AGY_WEB_*`, `LLM_*`, `IN_DOCKER`, `AGY_LOCAL_CONFIG`, etc.) under `ENV_LOCK` to isolate tests from host shell leaks. Running Rust test binaries/threads in parallel can race on env state.
+- **Pattern:** Use `TestEnv::new()` + `start_mock_http(...)` for hermetic router, DB, SSE, and security regression testing without external network or LLM calls.
+
+## 2. Frontend JS Unit Tests (`tests/frontend/*.test.mjs`)
+
+- **Command:** `npm test` *(coverage: `npm run coverage`)*
+- **Harness:** `tests/frontend/helpers.mjs` boots `index.html` in `jsdom`, injects all `<script src="/static/...">` files in `index.html` load order via `node:vm`, and stubs `fetch` / `EventSource` / `WebSocket`.
+- **Service Worker:** `tests/frontend/sw.test.mjs` executes `app/static/sw.js` directly against mocked `caches` and `self` globals.
+- **Rule:** When editing `app/static/js/*.js` or `app/static/sw.js`, add or update corresponding `tests/frontend/*.test.mjs` coverage.
+
+## 3. Python UI Contracts & Playwright E2E (`tests/test_ui.py`, `tests/e2e/`)
+
+- **UI contract suite (fast, no binary needed):** `.venv/bin/pytest tests/test_ui.py -v`
+  Checks HTML element presence, CSS banner/scrollbar invariants, `node --check` on every JS file, and exact `?v=` cache-buster parity across `index.html`, `sw.js`, and `tests/test_ui.py`.
+- **Playwright E2E suite:**
+  1. Build the release binary first if Rust code changed: `cargo build --release --locked`
+  2. Run: `.venv/bin/pytest tests/e2e -v --tb=short`
+- **How E2E isolation works (`tests/e2e/conftest.py`):**
+  - Launches `target/release/agy-local-web` on a free port with `AGY_STATIC_DIR` pointing at `app/static` and a temp SQLite DB (`tests/e2e/db_helpers.py`).
+  - Routes all LLM calls to an in-process fake OpenAI-compatible server scripted via `MockAgent` (`tests/e2e/mock_model.py`) — zero real ML traffic.
+  - Shares one server/DB across the session while giving each test a fresh browser context; `_quiesce_running_turns` cancels any parked approval-gate turns and clears queues before each test, and `MockAgent.reset()` runs between tests.
+- **Coverage matrix gate (`tests/e2e/test_e2e_coverage.py`):** Fails CI if any interactive element `id` in `app/static/index.html` is absent from `tests/e2e/test_e2e_*.py` (and not listed in `EXCLUDED`) or if `EXCLUDED` contains stale IDs.

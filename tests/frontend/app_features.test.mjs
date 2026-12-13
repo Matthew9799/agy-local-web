@@ -276,3 +276,104 @@ test("security modal: passkeys register/delete, sessions, password, TOTP, push, 
     ctx.cleanup();
   }
 });
+
+test("ask_user question_required renders interactive card, submits answer, and clears on question_resolved", async () => {
+  let postedBody = null;
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations/c1": () => okJson({
+        conversation: { id: "c1", title: "Ask Test", workspace: "/workspace", backend: "strata", proxy_mode: "direct", model: "auto", persona_id: "default", lightweight: true, allow_all_tools: true, allow_outside_reads: true, review_file_edits: true, pinned: false, mcp_servers: [] },
+        messages: [],
+        total_messages: 0, has_more: false, running: false, queue: [], artifacts: [],
+        pending_approvals: [],
+        pending_questions: [{
+          question_id: "q_boot",
+          title: "Boot Question",
+          questions: [{ id: "q1", question: "Restored question?", options: [], multi_select: false, allow_custom: true }],
+        }],
+      }),
+      "GET /api/conversations/c1/approvals": () => okJson({ pending: [], pending_questions: [], running: false }),
+      "POST /api/questions/q_boot": () => okJson({ ok: true, skipped: false }),
+      "POST /api/questions/q_123": () => {
+        postedBody = ctx.fetchCalls.filter((c) => c.method === "POST" && c.path === "/api/questions/q_123").at(-1)?.body ?? null;
+        return okJson({ ok: true, skipped: false });
+      },
+    },
+  });
+  try {
+    const { window: win, document: doc } = ctx;
+    await ctx.flush(20);
+
+    // Conversation load restores the pending question card into the dock
+    const bootDock = doc.getElementById("approval-dock");
+    assert.ok(bootDock.querySelector('.question-card[data-question-id="q_boot"]'), "restored pending question card rendered on load");
+
+    // Simulate the backend resolving the restored prompt, then emit a fresh question
+    win.Agy.markQuestionResolved("q_boot");
+
+    // Emit question_required payload into dock
+    win.Agy.showPendingQuestionInDock({
+      question_id: "q_123",
+      title: "Runtime Target",
+      questions: [
+        {
+          id: "env",
+          question: "Which environment?",
+          options: [
+            { label: "Staging (Recommended)", description: "Safe pre-prod" },
+            { label: "Production", description: "Live users" },
+          ],
+          multi_select: false,
+          allow_custom: true,
+        },
+        {
+          id: "note",
+          question: "Release note?",
+          options: [],
+          multi_select: false,
+          allow_custom: true,
+          placeholder: "Optional summary",
+        },
+      ],
+    });
+
+    const dock = doc.getElementById("approval-dock");
+    assert.ok(!dock.classList.contains("hidden"), "dock visible with question");
+    assert.ok(dock.classList.contains("has-question"), "dock has-question class applied");
+
+    const card = dock.querySelector('.question-card[data-question-id="q_123"]');
+    assert.ok(card, "question card rendered");
+    assert.ok(card.textContent.includes("Recommended"), "recommended badge rendered");
+
+    const submitBtn = card.querySelector(".btn-question-submit");
+    assert.equal(submitBtn.disabled, true, "submit disabled until all questions answered");
+
+    // Pick option on Q1, type answer on Q2
+    const optBtns = card.querySelectorAll('.question-option-btn[data-q-idx="0"]');
+    optBtns[0].click();
+    assert.ok(optBtns[0].classList.contains("is-selected"), "option selected");
+    assert.equal(submitBtn.disabled, true, "still waiting for Q2");
+
+    const ta = card.querySelector('.question-textarea[data-q-idx="1"]');
+    ta.value = "v5.4.2 hotfix";
+    ta.dispatchEvent(new ctx.window.Event("input", { bubbles: true }));
+    assert.equal(submitBtn.disabled, false, "submit enabled once all questions answered");
+
+    submitBtn.click();
+    await ctx.flush();
+
+    assert.deepEqual(JSON.parse(postedBody), {
+      skipped: false,
+      answers: [
+        { id: "env", selected: ["Staging (Recommended)"], custom_text: "" },
+        { id: "note", selected: [], custom_text: "v5.4.2 hotfix" },
+      ],
+    });
+    assert.equal(dock.querySelector(".question-card"), null, "card removed after submit");
+    assert.ok(dock.classList.contains("hidden"), "dock hidden again");
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -1,5 +1,6 @@
 //! Native agent filesystem/command tools, diff computation, step checklists, and persistent shells.
 
+mod ask_user;
 mod diff;
 mod fs;
 mod leaked_calls;
@@ -9,6 +10,7 @@ mod policy;
 mod schemas;
 mod shell;
 
+pub use ask_user::{format_ask_user_answer_result, parse_ask_user_args};
 pub use diff::{build_file_diff_entry, compute_approval_diff, read_text_snapshot};
 pub use fs::execute_sync_fs_tool;
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};

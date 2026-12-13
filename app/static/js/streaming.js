@@ -6,6 +6,7 @@
     state,
     $,
     api,
+    iconSvg,
     escapeHtml,
     showToast,
     renderMarkdown,
@@ -96,10 +97,17 @@
   }
 
   let _approvalPollTimer = null;
+  function syncApprovalDockState(dock) {
+    if (!dock) return;
+    dock.classList.toggle("has-question", Boolean(dock.querySelector(".question-card")));
+    dock.classList.toggle("hidden", !dock.children.length);
+  }
+
   function clearApprovalDock() {
     const dock = $("approval-dock");
     if (!dock) return;
     dock.innerHTML = "";
+    dock.classList.remove("has-question");
     dock.classList.add("hidden");
   }
 
@@ -113,10 +121,15 @@
       const data = await api(`/api/conversations/${cid}/approvals`);
       const pendingList = data.pending || [];
       const pendingIds = new Set(pendingList.map((p) => p.approval_id));
+      const pendingQuestions = data.pending_questions || [];
+      const questionIds = new Set(pendingQuestions.map((q) => q.question_id));
       const dock = $("approval-dock");
       if (dock) {
         dock.querySelectorAll(".approval-card").forEach((el) => {
           if (!pendingIds.has(el.dataset.approvalId)) el.remove();
+        });
+        dock.querySelectorAll(".question-card").forEach((el) => {
+          if (!questionIds.has(el.dataset.questionId)) el.remove();
         });
         for (const p of pendingList) {
           if (!dock.querySelector(`[data-approval-id="${CSS.escape(p.approval_id)}"]`)) {
@@ -124,7 +137,13 @@
             showToast(`Approval needed: ${p.name}`, 4500);
           }
         }
-        dock.classList.toggle("hidden", !dock.children.length);
+        for (const q of pendingQuestions) {
+          if (!dock.querySelector(`[data-question-id="${CSS.escape(q.question_id)}"]`)) {
+            showPendingQuestionInDock(q);
+            showToast(q.title ? `Input needed: ${q.title}` : "Antigravity has a question", 4500);
+          }
+        }
+        syncApprovalDockState(dock);
       }
     } catch {}
   }
@@ -317,7 +336,7 @@
     if (!dock) return;
     if (dock.querySelector(`[data-approval-id="${CSS.escape(payload.approval_id)}"]`)) return;
     dock.appendChild(buildApprovalCardEl(payload));
-    dock.classList.remove("hidden");
+    syncApprovalDockState(dock);
   }
 
   function markApprovalResolved(approvalId, _approved, _timeout = false) {
@@ -325,12 +344,218 @@
     const dock = $("approval-dock");
     if (dock) {
       dock.querySelector(`[data-approval-id="${CSS.escape(approvalId)}"]`)?.remove();
-      dock.classList.toggle("hidden", !dock.children.length);
+      syncApprovalDockState(dock);
     }
   }
 
   function appendApprovalCard(_wrap, payload) {
     showPendingApprovalInDock(payload);
+  }
+
+  function buildQuestionCardEl(payload) {
+    const questions = Array.isArray(payload.questions) ? payload.questions : [];
+    const card = document.createElement("div");
+    card.className = "question-card";
+    card.dataset.questionId = payload.question_id;
+
+    const countBadge = questions.length > 1
+      ? `<span class="question-count-badge">${questions.length} questions</span>`
+      : "";
+    const titleHtml = payload.title
+      ? `<span class="question-card-title">${escapeHtml(payload.title)}</span>`
+      : "";
+
+    const itemsHtml = questions.map((q, qIdx) => {
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const isMulti = Boolean(q.multi_select);
+      const allowCustom = q.allow_custom !== false;
+      const numHtml = questions.length > 1 ? `<span class="question-num">${qIdx + 1}.</span>` : "";
+
+      let bodyHtml = "";
+      if (opts.length) {
+        const hint = isMulti ? "Select all that apply" : "Choose an option";
+        const btnsHtml = opts.map((opt) => {
+          const rawLabel = String(opt?.label || opt || "");
+          const recMatch = rawLabel.match(/^(.*?)\s*\(recommended\)\s*$/i);
+          const cleanLabel = recMatch && recMatch[1].trim() ? recMatch[1].trim() : rawLabel;
+          const isRec = Boolean(recMatch);
+          const desc = String(opt?.description || "").trim();
+          return `
+            <button type="button" class="question-option-btn" data-q-idx="${qIdx}" data-opt-label="${escapeHtml(rawLabel)}" aria-pressed="false">
+              <span class="question-opt-mark ${isMulti ? "is-check" : "is-radio"}">${isMulti ? iconSvg("check", "agy-ic-xs") : ""}</span>
+              <span class="question-opt-body">
+                <span class="question-opt-label-row">
+                  <span class="question-opt-label">${escapeHtml(cleanLabel)}</span>
+                  ${isRec ? '<span class="question-opt-rec">Recommended</span>' : ""}
+                </span>
+                ${desc ? `<span class="question-opt-desc">${escapeHtml(desc)}</span>` : ""}
+              </span>
+            </button>
+          `;
+        }).join("");
+        const customHtml = allowCustom
+          ? `<input type="text" class="input-text input-sm question-custom-input" data-q-idx="${qIdx}" placeholder="${escapeHtml(q.placeholder || "Or type a custom answer…")}" autocomplete="off" />`
+          : "";
+        bodyHtml = `<div class="question-hint">${hint}</div><div class="question-options${isMulti ? " is-multi" : ""}">${btnsHtml}</div>${customHtml}`;
+      } else {
+        bodyHtml = `<textarea class="input-text question-textarea" data-q-idx="${qIdx}" rows="2" placeholder="${escapeHtml(q.placeholder || "Type your answer…")}"></textarea>`;
+      }
+
+      return `
+        <div class="question-item" data-q-idx="${qIdx}" data-q-id="${escapeHtml(q.id || `q${qIdx + 1}`)}">
+          <div class="question-prompt">${numHtml}<span class="question-prompt-text">${escapeHtml(q.question || "")}</span></div>
+          ${bodyHtml}
+        </div>
+      `;
+    }).join("");
+
+    card.innerHTML = `
+      <div class="question-card-head">
+        <div class="question-card-head-left">
+          <span class="question-pill">${iconSvg("help-circle", "agy-ic-xs")}<span>Question</span></span>
+          ${titleHtml}
+        </div>
+        ${countBadge}
+      </div>
+      <div class="question-card-body">${itemsHtml}</div>
+      <div class="question-card-footer">
+        <span class="question-status-hint muted tiny">Waiting for your response…</span>
+        <div class="question-card-actions">
+          <button type="button" class="btn btn-ghost btn-xs btn-question-skip">Skip</button>
+          <button type="button" class="btn btn-primary btn-xs btn-question-submit" disabled>Submit Answer</button>
+        </div>
+      </div>
+    `;
+
+    const selections = questions.map(() => new Set());
+    const customValues = questions.map(() => "");
+    const submitBtn = card.querySelector(".btn-question-submit");
+    const skipBtn = card.querySelector(".btn-question-skip");
+    const statusHint = card.querySelector(".question-status-hint");
+
+    const refreshValidity = () => {
+      let answeredCount = 0;
+      for (let i = 0; i < questions.length; i += 1) {
+        if (selections[i].size > 0 || customValues[i].trim().length > 0) answeredCount += 1;
+      }
+      const allAnswered = questions.length > 0 && answeredCount === questions.length;
+      submitBtn.disabled = !allAnswered;
+      if (statusHint) {
+        statusHint.textContent = questions.length > 1
+          ? `${answeredCount} of ${questions.length} answered`
+          : (allAnswered ? "Ready to send" : "Waiting for your response…");
+      }
+    };
+
+    const syncOptionStates = (qIdx) => {
+      card.querySelectorAll(`.question-option-btn[data-q-idx="${qIdx}"]`).forEach((btn) => {
+        const active = selections[qIdx].has(btn.dataset.optLabel);
+        btn.classList.toggle("is-selected", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    };
+
+    card.querySelectorAll(".question-option-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const qIdx = Number(btn.dataset.qIdx);
+        const label = btn.dataset.optLabel || "";
+        const isMulti = Boolean(questions[qIdx]?.multi_select);
+        if (isMulti) {
+          if (selections[qIdx].has(label)) selections[qIdx].delete(label);
+          else selections[qIdx].add(label);
+        } else {
+          const already = selections[qIdx].has(label) && selections[qIdx].size === 1;
+          selections[qIdx].clear();
+          if (!already) selections[qIdx].add(label);
+          const customInput = card.querySelector(`.question-custom-input[data-q-idx="${qIdx}"]`);
+          if (customInput && !already) {
+            customInput.value = "";
+            customValues[qIdx] = "";
+          }
+        }
+        syncOptionStates(qIdx);
+        refreshValidity();
+      });
+    });
+
+    const submit = async (skipped) => {
+      card.querySelectorAll("button, input, textarea").forEach((el) => { el.disabled = true; });
+      const body = skipped
+        ? { skipped: true }
+        : {
+            skipped: false,
+            answers: questions.map((q, i) => ({
+              id: q.id || `q${i + 1}`,
+              selected: Array.from(selections[i]),
+              custom_text: customValues[i].trim(),
+            })),
+          };
+      await api(`/api/questions/${payload.question_id}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }).catch(() => {});
+      markQuestionResolved(payload.question_id);
+      setLiveActivity(skipped ? "Prompt skipped — continuing…" : "Answer sent — continuing…", "");
+    };
+
+    card.querySelectorAll(".question-custom-input").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const qIdx = Number(inp.dataset.qIdx);
+        customValues[qIdx] = inp.value;
+        if (!questions[qIdx]?.multi_select && inp.value.trim().length > 0 && selections[qIdx].size > 0) {
+          selections[qIdx].clear();
+          syncOptionStates(qIdx);
+        }
+        refreshValidity();
+      });
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          if (!submitBtn.disabled) submit(false);
+        }
+      });
+    });
+
+    card.querySelectorAll(".question-textarea").forEach((ta) => {
+      ta.addEventListener("input", () => {
+        const qIdx = Number(ta.dataset.qIdx);
+        customValues[qIdx] = ta.value;
+        refreshValidity();
+      });
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          if (!submitBtn.disabled) submit(false);
+        }
+      });
+    });
+
+    skipBtn.addEventListener("click", () => submit(true));
+    submitBtn.addEventListener("click", () => submit(false));
+    refreshValidity();
+
+    const firstTextarea = card.querySelector(".question-textarea");
+    if (firstTextarea && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => { try { firstTextarea.focus(); } catch {} });
+    }
+    return card;
+  }
+
+  function showPendingQuestionInDock(payload) {
+    const dock = $("approval-dock");
+    if (!dock || !payload?.question_id) return;
+    if (dock.querySelector(`[data-question-id="${CSS.escape(payload.question_id)}"]`)) return;
+    dock.appendChild(buildQuestionCardEl(payload));
+    syncApprovalDockState(dock);
+  }
+
+  function markQuestionResolved(questionId) {
+    if (!questionId) return;
+    const dock = $("approval-dock");
+    if (dock) {
+      dock.querySelector(`[data-question-id="${CSS.escape(questionId)}"]`)?.remove();
+      syncApprovalDockState(dock);
+    }
   }
 
   function patchLiveStepsCard(wrap, steps, opts = {}) {
@@ -824,6 +1049,18 @@
               markApprovalResolved(payload.approval_id, Boolean(payload.approved), Boolean(payload.timeout));
               setLiveActivity(payload.approved ? "Approval granted — running…" : "Approval denied — continuing…", "");
             }
+          } else if (evName === "question_required") {
+            if (isActiveConv()) {
+              const firstQ = (payload.questions && payload.questions[0]?.question) || payload.title || "Input needed";
+              setLiveActivity("Waiting for your answer…", String(firstQ).slice(0, 72));
+              showPendingQuestionInDock(payload);
+              scrollToBottom(false);
+            }
+          } else if (evName === "question_resolved") {
+            if (isActiveConv()) {
+              markQuestionResolved(payload.question_id);
+              setLiveActivity(payload.answered ? "Answer received — continuing…" : "Prompt dismissed — continuing…", "");
+            }
           } else if (evName === "queue_update") {
             if (isActiveConv()) {
               state.queue = payload.queue || [];
@@ -997,6 +1234,9 @@
     showPendingApprovalInDock,
     markApprovalResolved,
     appendApprovalCard,
+    buildQuestionCardEl,
+    showPendingQuestionInDock,
+    markQuestionResolved,
     patchLiveStepsCard,
     consumeSseResponse,
     reconnectLiveTurn,

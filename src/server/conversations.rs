@@ -47,6 +47,8 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/conversations/:cid/approvals", get(list_approvals_handler))
         .route("/api/approvals/:approval_id", post(resolve_approval_handler))
+        .route("/api/conversations/:cid/questions", get(list_questions_handler))
+        .route("/api/questions/:question_id", post(resolve_question_handler))
 }
 
 #[derive(Deserialize)]
@@ -178,6 +180,7 @@ async fn get_conv_handler(
         "queue": st.manager.get_queue(&cid),
         "artifacts": st.db.list_artifacts(Some(&cid)),
         "pending_approvals": st.manager.list_pending_approvals(&cid),
+        "pending_questions": st.manager.list_pending_questions(&cid),
         "resume_note": st.db.agent_note_get(&cid),
     })))
 }
@@ -516,6 +519,7 @@ async fn list_approvals_handler(
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(json!({
         "pending": st.manager.list_pending_approvals(&cid),
+        "pending_questions": st.manager.list_pending_questions(&cid),
         "running": st.manager.is_running(&cid),
     })))
 }
@@ -532,4 +536,30 @@ async fn resolve_approval_handler(
         .unwrap_or(false);
     let ok = st.manager.resolve_approval(&approval_id, approved);
     Ok(Json(json!({"ok": ok, "approved": approved})))
+}
+
+async fn list_questions_handler(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+    AxumPath(cid): AxumPath<String>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(json!({
+        "pending": st.manager.list_pending_questions(&cid),
+        "running": st.manager.is_running(&cid),
+    })))
+}
+
+async fn resolve_question_handler(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+    AxumPath(question_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    let skipped = body["skipped"]
+        .as_bool()
+        .or_else(|| body["skip"].as_bool())
+        .unwrap_or(false);
+    let payload = if skipped { None } else { Some(body) };
+    let ok = st.manager.resolve_question(&question_id, payload);
+    Ok(Json(json!({"ok": ok, "skipped": skipped})))
 }

@@ -24,7 +24,7 @@ use crate::db::Database;
 use crate::tools::ShellPool;
 use crate::util::now_ts;
 
-pub use live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval};
+pub use live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval, PendingQuestion};
 pub use llm::get_gemini_api_key;
 pub use loop_detector::{
     LoopScanInfo, ThinkingLoopDetector, LOOP_DETECTION_COOLDOWN_SECS, LOOP_DETECTION_MAX_CYCLE,
@@ -56,6 +56,7 @@ pub struct AgentManager {
     pub(super) turn_gens: Mutex<HashMap<String, u64>>,
     pub(super) queues: Mutex<HashMap<String, VecDeque<(String, bool)>>>,
     pub(super) approvals: Mutex<HashMap<String, PendingApproval>>,
+    pub(super) pending_questions: Mutex<HashMap<String, PendingQuestion>>,
     pub(super) subagent_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     pub(super) subagent_cancels: Mutex<HashMap<String, Arc<Notify>>>,
     pub(super) single_slot_subagent_lock: Arc<tokio::sync::Mutex<()>>,
@@ -97,6 +98,7 @@ impl AgentManager {
             turn_gens: Mutex::new(HashMap::new()),
             queues: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
+            pending_questions: Mutex::new(HashMap::new()),
             subagent_tasks: Mutex::new(HashMap::new()),
             subagent_cancels: Mutex::new(HashMap::new()),
             single_slot_subagent_lock: Arc::new(tokio::sync::Mutex::new(())),

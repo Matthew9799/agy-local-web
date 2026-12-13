@@ -538,6 +538,9 @@
     if (data.pending_approvals?.length) {
       data.pending_approvals.forEach((p) => Agy.showPendingApprovalInDock?.(p));
     }
+    if (data.pending_questions?.length) {
+      data.pending_questions.forEach((q) => Agy.showPendingQuestionInDock?.(q));
+    }
     if (data.running) {
       Agy.reconnectLiveTurn?.(cid);
     }

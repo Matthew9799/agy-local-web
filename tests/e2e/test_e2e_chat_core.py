@@ -209,6 +209,60 @@ def test_tool_approval_allow_and_deny(page, client):
         MockAgent.reset()
 
 
+def test_ask_user_prompts_in_turn_and_completes_after_answer(page, api_base, logged_in_context):
+    """ask_user tool call displays an interactive question card and resumes the turn on submit."""
+    from tests.e2e.mock_model import MockAgent, ToolCall
+
+    def ask_script(_prompt, call_idx):
+        return [
+            ToolCall(
+                id=f"tc_ask_{call_idx}",
+                name="ask_user",
+                args={
+                    "title": "Deploy Confirmation",
+                    "questions": [
+                        {
+                            "id": "env",
+                            "question": "Which target environment?",
+                            "options": [
+                                {"label": "Staging (Recommended)", "description": "Verify before live"},
+                                {"label": "Production", "description": "Live traffic"},
+                            ],
+                            "multi_select": False,
+                        }
+                    ],
+                },
+            )
+        ]
+
+    MockAgent.instances[-1].set_script(ask_script)
+    try:
+        page.click("#btn-new-chat")
+        page.wait_for_timeout(200)
+        page.fill("#prompt-input", "deploy my service")
+        page.click("#btn-send")
+
+        page.wait_for_selector("#approval-dock:not(.hidden) .question-card", timeout=15000)
+        card_text = page.locator("#approval-dock .question-card").inner_text()
+        assert "Deploy Confirmation" in card_text
+        assert "Which target environment?" in card_text
+        assert "Recommended" in card_text
+
+        submit_btn = page.locator("#approval-dock .btn-question-submit")
+        assert submit_btn.is_disabled()
+        page.locator("#approval-dock .question-option-btn").first.click()
+        assert not submit_btn.is_disabled()
+        submit_btn.click()
+
+        page.wait_for_function(
+            "() => !document.querySelector('#approval-dock .question-card')",
+            timeout=10000,
+        )
+        _wait_messages_contain(page, "done after tool", 15000)
+    finally:
+        MockAgent.reset()
+
+
 # ---------------------------------------------------------------- slash commands
 
 def test_slash_help_renders_locally_without_model(page):

@@ -116,6 +116,7 @@ impl AgentManager {
              - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
              - Do NOT end the turn with a text-only message while any plan step is still `in_progress` or `pending`; keep calling tools (and `update_steps`) until the work is actually finished.\n\
              - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during multi-stage work, not ordinary replies.\n\
+             - If you need clarification, a missing input, or a preference decision mid-turn before continuing, call `ask_user` instead of stopping to ask in chat prose — `ask_user` shows an interactive prompt card in the UI and returns the user's answer directly in-turn.\n\
              - The final response may be thorough and well structured, but carries only results, decisions, and verification — not play-by-play narration of how you got there.\n\
              </chat_visibility>\n\n\
              <section_formatting>\n\

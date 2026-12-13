@@ -1361,3 +1361,168 @@ async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_
     let msgs = env.db.get_messages(&cid);
     assert!(msgs.iter().any(|m| m["content"].as_str().unwrap_or("").contains("Recovered and finished.")));
 }
+
+#[test]
+fn test_ask_user_args_normalization_and_answer_formatting() {
+    // Multi-question payload with object & string options
+    let (title, qs) = parse_ask_user_args(&json!({
+        "title": "Database Setup",
+        "questions": [
+            {
+                "id": "db",
+                "question": "Which database engine?",
+                "options": [
+                    {"label": "PostgreSQL (Recommended)", "description": "Managed ACID store"},
+                    "SQLite"
+                ],
+                "multi_select": false
+            },
+            {
+                "id": "features",
+                "question": "Extra integrations?",
+                "options": ["Metrics", "Backups"],
+                "multi_select": true
+            }
+        ]
+    }))
+    .expect("valid multi-question args");
+    assert_eq!(title, "Database Setup");
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[0]["id"], json!("db"));
+    assert_eq!(qs[0]["options"][0]["label"], json!("PostgreSQL (Recommended)"));
+    assert_eq!(qs[0]["options"][0]["description"], json!("Managed ACID store"));
+    assert_eq!(qs[0]["options"][1]["label"], json!("SQLite"));
+    assert_eq!(qs[1]["multi_select"], json!(true));
+
+    // Single-question shorthand
+    let (t2, q2) = parse_ask_user_args(&json!({
+        "question": "Environment name?",
+        "placeholder": "e.g. staging"
+    }))
+    .expect("valid single-question shorthand");
+    assert_eq!(t2, "");
+    assert_eq!(q2.len(), 1);
+    assert_eq!(q2[0]["id"], json!("q1"));
+    assert_eq!(q2[0]["placeholder"], json!("e.g. staging"));
+
+    // Empty payload rejected cleanly
+    assert!(parse_ask_user_args(&json!({})).is_err());
+
+    // Answer formatting combines selected options and custom text
+    let res_str = format_ask_user_answer_result(
+        &qs,
+        &json!({
+            "answers": [
+                {"id": "db", "selected": ["PostgreSQL (Recommended)"], "custom_text": ""},
+                {"id": "features", "selected": ["Metrics", "Backups"], "custom_text": "Alerting"}
+            ]
+        }),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+    assert_eq!(parsed["status"], json!("answered"));
+    assert_eq!(parsed["answers"][0]["answer"], json!("PostgreSQL (Recommended)"));
+    assert_eq!(parsed["answers"][1]["answer"], json!("Metrics, Backups, Alerting"));
+}
+
+#[tokio::test]
+async fn test_ask_user_in_turn_roundtrip_and_skip() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    let seen_tool_body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = seen_tool_body.clone();
+    let call_num = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_clone = call_num.clone();
+
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") {
+            let n = call_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Round 1: emit ask_user tool call
+                let tc = json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "tc_ask_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "ask_user",
+                                    "arguments": json!({
+                                        "title": "Deploy Target",
+                                        "question": "Where should I deploy?",
+                                        "options": ["Staging (Recommended)", "Production"]
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                });
+                (200, "text/event-stream", format!("data: {tc}\n\ndata: [DONE]\n\n"))
+            } else if n == 1 {
+                *seen_clone.lock().unwrap() = body.to_string();
+                let c = json!({
+                    "choices": [{"index": 0, "delta": {"content": "Deploying to Staging now."}}],
+                    "usage": {"prompt_tokens": 15, "completion_tokens": 8}
+                });
+                (200, "text/event-stream", format!("data: {c}\n\ndata: [DONE]\n\n"))
+            } else {
+                (200, "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n".to_string())
+            }
+        } else {
+            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("Ask User Test", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_q, handle) = env.manager.start_or_queue(&cid, "deploy the app");
+
+    // Wait until pending_questions contains our question
+    let qid = {
+        let mut found = None;
+        for _ in 0..80 {
+            let list = env.manager.list_pending_questions(&cid);
+            if !list.is_empty() {
+                assert_eq!(list[0]["title"], json!("Deploy Target"));
+                assert_eq!(list[0]["questions"][0]["question"], json!("Where should I deploy?"));
+                found = list[0]["question_id"].as_str().map(str::to_string);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        found.expect("ask_user must register pending question")
+    };
+
+    assert!(env.manager.resolve_question(
+        &qid,
+        Some(json!({"answers": [{"id": "q1", "selected": ["Staging (Recommended)"], "custom_text": ""}]}))
+    ));
+
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    let req2 = seen_tool_body.lock().unwrap().clone();
+    assert!(req2.contains("Staging (Recommended)"), "tool result must carry user answer: {req2}");
+    let msgs = env.db.get_messages(&cid);
+    assert_eq!(msgs[1]["content"], json!("Deploying to Staging now."));
+
+    let turn = env.manager.get_live_turn(&cid).unwrap();
+    let events = turn.lock().unwrap().history.clone();
+    assert!(events.iter().any(|(k, _)| k == "question_required"));
+    assert!(events.iter().any(|(k, v)| k == "question_resolved" && v["answered"] == json!(true)));
+}

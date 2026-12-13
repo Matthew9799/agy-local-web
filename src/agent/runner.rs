@@ -18,15 +18,16 @@ use crate::providers::{clean_model_display_name, get_internal_proxy_base_url, ge
 use crate::push::send_push;
 use crate::strata::ensure_loaded;
 use crate::tools::{
-    build_file_diff_entry, builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call,
-    execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op,
-    finalize_steps, format_plan_status, format_plan_sync_reminder, is_complete_step_status,
-    is_file_modify_tool, needs_approval, parse_step_operations, apply_step_operations,
-    auto_start_next_pending_step, read_text_snapshot, truncate_chars,
+    apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
+    builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call, execute_sync_fs_tool,
+    extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op, finalize_steps,
+    format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
+    is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
+    parse_step_operations, read_text_snapshot, truncate_chars,
 };
 use crate::util::{lock_unpoison, now_ts};
 
-use super::live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval};
+use super::live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval, PendingQuestion};
 use super::llm::{StepOutcome, StreamStepMetaCtx};
 use super::prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
 use super::sanitize::{
@@ -161,6 +162,34 @@ impl AgentManager {
         ok
     }
 
+    pub fn list_pending_questions(&self, cid: &str) -> Vec<Value> {
+        lock_unpoison(&self.pending_questions)
+            .values()
+            .filter(|q| q.conversation_id == cid)
+            .map(|q| q.to_public_json())
+            .collect()
+    }
+
+    pub fn resolve_question(&self, question_id: &str, answer: Option<Value>) -> bool {
+        let item = lock_unpoison(&self.pending_questions).remove(question_id);
+        let Some(pq) = item else {
+            return false;
+        };
+        let answered = answer.is_some();
+        let ok = pq.resolve(answer);
+        if let Some(t) = lock_unpoison(&self.turns).get(&pq.conversation_id).cloned() {
+            lock_unpoison(&t).emit(
+                "question_resolved",
+                json!({
+                    "question_id": question_id,
+                    "answered": answered,
+                    "skipped": !answered,
+                }),
+            );
+        }
+        ok
+    }
+
     pub fn start_or_queue(
         self: &Arc<Self>,
         cid: &str,
@@ -228,6 +257,14 @@ impl AgentManager {
             .collect();
         for aid in ids {
             self.resolve_approval(&aid, false);
+        }
+        let qids: Vec<String> = lock_unpoison(&self.pending_questions)
+            .iter()
+            .filter(|(_, q)| q.conversation_id == cid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for qid in qids {
+            self.resolve_question(&qid, None);
         }
         canceled_any
     }
@@ -561,10 +598,22 @@ impl AgentManager {
     async fn execute_tool_call_item(
         self: &Arc<Self>,
         ctx: &TurnRunCtx<'_>,
+        tc_id: &str,
         fn_name: &str,
         args_val: &Value,
         track: &mut ToolStepTrack<'_>,
     ) -> String {
+        if fn_name.eq_ignore_ascii_case("ask_user") {
+            if !ctx.subagent_run_id.is_empty() {
+                let err = "Error: subagents cannot prompt the user directly; report the blocker to the parent agent.".to_string();
+                *track.tool_err = err.clone();
+                return err;
+            }
+            return self
+                .request_user_question(ctx.cid, ctx.turn, tc_id, args_val, track.tool_err)
+                .await;
+        }
+
         if fn_name.eq_ignore_ascii_case("update_steps") {
             *track.step_called_update_steps = true;
             *track.steps_since_plan_update = 0;
@@ -802,7 +851,7 @@ impl AgentManager {
                     steps_since_plan_update,
                     tool_err: &mut tool_err,
                 };
-                self.execute_tool_call_item(ctx, &fn_name, &args_val, &mut track)
+                self.execute_tool_call_item(ctx, &tc_id, &fn_name, &args_val, &mut track)
                     .await
             };
 
@@ -1080,7 +1129,7 @@ impl AgentManager {
 
         let allow_subagents =
             subagent_run_id.is_empty() && self.subagents_enabled() && self.native_subagents_enabled();
-        let tool_schemas = builtin_tool_schemas(read_only, allow_subagents, &mcp_tools);
+        let tool_schemas = builtin_tool_schemas(read_only, allow_subagents, subagent_run_id.is_empty(), &mcp_tools);
 
         let run_ctx = TurnRunCtx {
             cid,
@@ -1534,5 +1583,101 @@ impl AgentManager {
         };
         lock_unpoison(&self.approvals).remove(&aid);
         res
+    }
+
+    async fn request_user_question(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        tool_call_id: &str,
+        args: &Value,
+        tool_err: &mut String,
+    ) -> String {
+        let (title, questions) = match parse_ask_user_args(args) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                *tool_err = err.clone();
+                return err;
+            }
+        };
+        let qid = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let (tx, rx) = oneshot::channel();
+        let pq = PendingQuestion::new_with_sender(
+            qid.clone(),
+            cid.to_string(),
+            tool_call_id.to_string(),
+            title.clone(),
+            questions.clone(),
+            now_ts(),
+            tx,
+        );
+        let pub_json = pq.to_public_json();
+        lock_unpoison(&self.pending_questions).insert(qid.clone(), pq);
+        lock_unpoison(turn).emit("question_required", pub_json);
+
+        let first_q = questions
+            .first()
+            .and_then(|q| q["question"].as_str())
+            .unwrap_or("Input requested");
+        let db_c = self.db.clone();
+        let client_c = self.http.clone();
+        let push_title = if title.is_empty() {
+            "Question from Antigravity".to_string()
+        } else {
+            format!("Question: {title}")
+        };
+        let push_body = truncate_chars(first_q, 120);
+        let url = format!("/?cid={cid}");
+        let tag = format!("question-{qid}");
+        tokio::spawn(async move {
+            let _ = send_push(&db_c, &client_c, &push_title, &push_body, &url, &tag, "").await;
+        });
+
+        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
+        enum WaitOutcome {
+            Cancelled,
+            TimedOut,
+            Resolved(Option<Value>),
+        }
+        let outcome = tokio::select! {
+            _ = cancel_notify.notified() => WaitOutcome::Cancelled,
+            _ = tokio::time::sleep(Duration::from_secs(600)) => WaitOutcome::TimedOut,
+            r = rx => WaitOutcome::Resolved(r.unwrap_or(None)),
+        };
+        let was_still_pending = lock_unpoison(&self.pending_questions).remove(&qid).is_some();
+
+        match outcome {
+            WaitOutcome::Cancelled => {
+                if was_still_pending {
+                    lock_unpoison(turn).emit(
+                        "question_resolved",
+                        json!({"question_id": qid, "answered": false, "skipped": true}),
+                    );
+                }
+                *tool_err = "Cancelled by user.".to_string();
+                "Cancelled by user.".to_string()
+            }
+            WaitOutcome::TimedOut => {
+                if was_still_pending {
+                    lock_unpoison(turn).emit(
+                        "question_resolved",
+                        json!({"question_id": qid, "answered": false, "skipped": false, "timeout": true}),
+                    );
+                }
+                json!({
+                    "status": "timed_out",
+                    "note": "User did not respond within 10 minutes."
+                })
+                .to_string()
+            }
+            WaitOutcome::Resolved(Some(submission)) => {
+                format_ask_user_answer_result(&questions, &submission)
+            }
+            WaitOutcome::Resolved(None) => json!({
+                "status": "skipped",
+                "note": "User dismissed the prompt without answering. Proceed with reasonable defaults or ask again only if strictly blocked."
+            })
+            .to_string(),
+        }
     }
 }
