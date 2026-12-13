@@ -456,6 +456,15 @@
         lineRange: "",
       };
     }
+    if (n === "share_file") {
+      const targetName = String(a.filename || a.name || a.path || a.Path || "file").trim().split("/").pop();
+      return {
+        verb: running ? "Sharing" : "Shared",
+        icon: iconSvg("download", "agy-ic-xs agy-ic-blue"),
+        target: targetName.slice(0, 72),
+        lineRange: "",
+      };
+    }
     if (n.includes("search_web") || n.includes("web_search") || n.includes("searxng")) {
       const q = String(a.query || a.Query || a.q || "").trim();
       return { verb: running ? "Searching web" : "Searched web", icon: iconSvg("globe", "agy-ic-xs agy-ic-blue"), target: (q || "web").slice(0, 72), lineRange: "" };

@@ -16,6 +16,7 @@
     buildToolCardHtml,
     buildStepsCardHtml,
     buildFileChangesCardEl,
+    buildSharedFilesCardEl,
     renderMessageNode,
     finalizeAssistantRow,
     renderMessages,
@@ -938,6 +939,23 @@
               const old = wrapEl.querySelector(":scope > .fc-card");
               const prev = wrapEl.querySelector(":scope > .fc-card.is-collapsed");
               if (prev) fresh.classList.add("is-collapsed");
+              if (old) old.replaceWith(fresh);
+              else {
+                const footerEl = wrapEl.querySelector(":scope > .msg-footer");
+                if (footerEl) wrapEl.insertBefore(fresh, footerEl);
+                else wrapEl.appendChild(fresh);
+              }
+            }
+            scrollToBottom(false);
+          } else if (evName === "shared_files" && Array.isArray(payload.files) && payload.files.length) {
+            const sfSeg = { type: "shared_files", files: payload.files };
+            const existingIdx = asstMsg.segments.findIndex((s) => s.type === "shared_files");
+            if (existingIdx >= 0) asstMsg.segments[existingIdx] = sfSeg;
+            else asstMsg.segments.push(sfSeg);
+            const wrapEl = getLiveWrap();
+            if (wrapEl) {
+              const fresh = buildSharedFilesCardEl(payload.files);
+              const old = wrapEl.querySelector(":scope > .shared-files-tray");
               if (old) old.replaceWith(fresh);
               else {
                 const footerEl = wrapEl.querySelector(":scope > .msg-footer");

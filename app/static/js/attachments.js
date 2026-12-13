@@ -71,39 +71,106 @@
 
     const storedName = fileMeta.stored_name || (fileMeta.path ? String(fileMeta.path).split("/").pop() : "");
     const directUrl = fileMeta.url || fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}` : "");
-    _activeUploadViewerUrl = directUrl;
+    const previewEndpoint = fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}/preview` : "");
+    _activeUploadViewerUrl = fileMeta.url || directUrl;
     _activeUploadViewerName = name;
 
     body.innerHTML = '<div class="muted small" style="padding:18px;">Loading file preview…</div>';
     modal.classList.remove("hidden");
 
+    const isRasterImg = Boolean(fileMeta.is_image || info.isImage);
     let preview = null;
-    if (storedName) {
+    if (previewEndpoint && !isRasterImg) {
       try {
-        preview = await api(`/api/uploads/${encodeURIComponent(storedName)}/preview`);
+        preview = await api(previewEndpoint);
       } catch {}
     }
 
     const isPdf = Boolean(preview?.is_pdf || fileMeta.is_pdf || info.label === "PDF");
-    const isImage = Boolean(preview?.is_image || fileMeta.is_image || info.isImage);
-    const url = preview?.url || directUrl;
+    const isImage = Boolean(preview?.is_image || isRasterImg);
+    const dlUrl = fileMeta.url || preview?.url || directUrl;
+    const viewUrl = preview?.inline_url || (isImage ? (fileMeta.preview_url || dlUrl) : dlUrl);
     if (preview?.size && metaEl) {
-      metaEl.textContent = preview.size >= 1048576 ? `${(preview.size / 1048576).toFixed(1)} MB` : `${Math.ceil(preview.size / 1024)} KB`;
+      metaEl.textContent = formatSharedFileSize(preview.size);
     }
-    if (url) _activeUploadViewerUrl = url;
+    if (dlUrl) _activeUploadViewerUrl = dlUrl;
 
-    if (isPdf && url) {
-      body.innerHTML = `<iframe class="uv-pdf-frame" src="${escapeHtml(url)}" title="${escapeHtml(name)}"></iframe>`;
-    } else if (isImage && url) {
-      body.innerHTML = `<img class="uv-img" src="${escapeHtml(url)}" alt="${escapeHtml(name)}" />`;
+    if (isPdf && viewUrl) {
+      body.innerHTML = `<iframe class="uv-pdf-frame" src="${escapeHtml(viewUrl)}" title="${escapeHtml(name)}"></iframe>`;
+    } else if (isImage && viewUrl) {
+      body.innerHTML = `<img class="uv-img" src="${escapeHtml(viewUrl)}" alt="${escapeHtml(name)}" />`;
     } else {
-      const content = (preview && typeof preview.content === "string" && preview.content) || fileMeta.text || "";
+      const content =
+        (preview && typeof preview.content === "string" && preview.content) ||
+        (preview && typeof preview.text === "string" && preview.text) ||
+        fileMeta.text ||
+        "";
       if (content) {
         body.innerHTML = `<pre class="uv-code">${escapeHtml(content)}</pre>`;
       } else {
         body.innerHTML = `<div class="muted small" style="padding:20px;">Binary file preview unavailable. Click Download to view locally.</div>`;
       }
     }
+  }
+
+  function formatSharedFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(n >= 10240 ? 0 : 1)} KB`;
+    return `${n} B`;
+  }
+
+  function buildSharedFilesCardEl(files) {
+    const tray = document.createElement("div");
+    tray.className = "shared-files-tray";
+    for (const f of files || []) {
+      if (!f || !f.name) continue;
+      const info = getUploadBadgeInfo(f.name);
+      const card = document.createElement("div");
+      card.className = "shared-file-card";
+      card.dataset.sharedId = f.id || f.stored_name || "";
+
+      const thumbUrl = f.preview_url || f.url || "";
+      const visualHtml = (f.is_image && thumbUrl)
+        ? `<img class="shared-file-thumb" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(f.name)}" />`
+        : `<span class="upload-badge ${info.cls} shared-file-badge">${escapeHtml(info.label)}</span>`;
+
+      const sizeStr = formatSharedFileSize(f.size);
+      const extLabel = f.ext ? String(f.ext).toUpperCase() : info.label;
+      const metaParts = [extLabel, sizeStr].filter(Boolean).join(" · ");
+      const descHtml = f.description
+        ? `<div class="shared-file-desc" title="${escapeHtml(f.description)}">${escapeHtml(f.description)}</div>`
+        : "";
+
+      card.innerHTML = `
+        <div class="shared-file-main">
+          ${visualHtml}
+          <div class="shared-file-info">
+            <div class="shared-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+            <div class="shared-file-meta">${escapeHtml(metaParts)}</div>
+            ${descHtml}
+          </div>
+        </div>
+        <div class="shared-file-actions">
+          <button type="button" class="btn btn-ghost btn-xs shared-file-btn act-shared-preview" title="Preview ${escapeHtml(f.name)}" aria-label="Preview ${escapeHtml(f.name)}">${iconSvg("eye", "agy-ic-xs")} Preview</button>
+          <button type="button" class="btn btn-ghost btn-xs shared-file-btn act-shared-download" title="Download ${escapeHtml(f.name)}" aria-label="Download ${escapeHtml(f.name)}">${iconSvg("download", "agy-ic-xs")} Download</button>
+        </div>
+      `;
+
+      const openPreview = () => openUploadViewer(f);
+      card.querySelector(".shared-file-main").addEventListener("click", openPreview);
+      card.querySelector(".act-shared-preview").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openPreview();
+      });
+      card.querySelector(".act-shared-download").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (f.url) Agy.downloadViaFetch(f.url, f.name);
+      });
+      tray.appendChild(card);
+    }
+    return tray;
   }
 
   function downloadActiveUpload() {
@@ -195,6 +262,8 @@
     getUploadBadgeInfo,
     openUploadViewer,
     downloadActiveUpload,
+    formatSharedFileSize,
+    buildSharedFilesCardEl,
     parseUserMessageAttachments,
     renderAttachments,
     uploadAttachments,

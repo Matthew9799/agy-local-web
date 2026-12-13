@@ -81,6 +81,9 @@ fn test_chat_visibility_block_present_in_main_prompt() {
     assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
     assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
     assert!(prompt.contains("ask_user"), "chat_visibility must reference ask_user for in-turn clarification");
+    assert!(prompt.contains("<file_sharing>"), "main prompt must include <file_sharing> guidance");
+    assert!(prompt.contains("share_file"), "main prompt must teach the agent about share_file");
+    assert!(prompt.contains("emailer"), "file_sharing must prefer share_file over emailer MCP");
     assert!(prompt.contains("[[PLAN:"), "plan_guidance must forbid inline [[PLAN: ...]] prose tags");
     assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
     assert!(prompt.contains("<conversation_title>"), "conversation_title must remain");

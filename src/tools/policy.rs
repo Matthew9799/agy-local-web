@@ -17,6 +17,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "command_status"
             | "update_steps"
             | "get_steps"
+            | "share_file"
             | "invoke_subagent"
     )
 }

@@ -19,9 +19,9 @@ use crate::push::send_push;
 use crate::strata::ensure_loaded;
 use crate::tools::{
     apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
-    builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call, execute_sync_fs_tool,
-    extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op, finalize_steps,
-    format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
+    builtin_tool_schemas, compute_approval_diff, detect_leaked_tool_call, execute_share_file,
+    execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op,
+    finalize_steps, format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
     is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
     parse_step_operations, read_text_snapshot, truncate_chars,
 };
@@ -612,6 +612,50 @@ impl AgentManager {
             return self
                 .request_user_question(ctx.cid, ctx.turn, tc_id, args_val, track.tool_err)
                 .await;
+        }
+
+        if fn_name.eq_ignore_ascii_case("share_file") {
+            if !ctx.subagent_run_id.is_empty() {
+                let err = "Error: subagents cannot share files directly in chat; return the file path or content to the parent agent.".to_string();
+                *track.tool_err = err.clone();
+                return err;
+            }
+            let already_shared = lock_unpoison(ctx.turn).shared_files.len();
+            let args_clone = args_val.clone();
+            let ws_clone = ctx.workspace.clone();
+            let allow_outside = ctx.allow_outside_reads;
+            let db_dir_clone = self.db.db_dir().to_path_buf();
+            let res = tokio::task::spawn_blocking(move || {
+                execute_share_file(
+                    &args_clone,
+                    &ws_clone,
+                    allow_outside,
+                    Some(&db_dir_clone),
+                    already_shared,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Error: share_file panicked: {e}")));
+            return match res {
+                Ok(file_meta) => {
+                    let fname = file_meta["name"].as_str().unwrap_or("file").to_string();
+                    let size = file_meta["size"].as_u64().unwrap_or(0);
+                    let url = file_meta["url"].as_str().unwrap_or("").to_string();
+                    {
+                        let mut g = lock_unpoison(ctx.turn);
+                        g.shared_files.push(file_meta);
+                        let all = g.shared_files.clone();
+                        g.emit("shared_files", json!({"files": all}));
+                    }
+                    format!(
+                        "Shared `{fname}` ({size} bytes) directly in the chat window (download URL: {url}). The user now sees an interactive preview/download card for this file."
+                    )
+                }
+                Err(err) => {
+                    *track.tool_err = err.clone();
+                    err
+                }
+            };
         }
 
         if fn_name.eq_ignore_ascii_case("update_steps") {
@@ -1450,6 +1494,9 @@ impl AgentManager {
             }
             if !g.content.is_empty() {
                 segments.push(json!({"type": "text", "text": g.content}));
+            }
+            if !g.shared_files.is_empty() {
+                segments.push(json!({"type": "shared_files", "files": g.shared_files}));
             }
             (
                 g.content.clone(),

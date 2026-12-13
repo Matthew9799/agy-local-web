@@ -8,6 +8,7 @@ mod path;
 mod plan_steps;
 mod policy;
 mod schemas;
+mod share_file;
 mod shell;
 
 pub use ask_user::{format_ask_user_answer_result, parse_ask_user_args};
@@ -22,6 +23,7 @@ pub use plan_steps::{
 };
 pub use policy::{file_modify_op, is_file_modify_tool, is_read_only_tool, needs_approval};
 pub use schemas::builtin_tool_schemas;
+pub use share_file::{execute_share_file, sanitize_shared_filename, MAX_SHARED_FILES_PER_TURN};
 pub use shell::{sh_quote, wrap_host_command, BgCmdState, PersistentTerm, ShellPool};
 
 /// Truncate `s` to at most `max_chars` Unicode scalar values without splitting UTF-8 sequences.

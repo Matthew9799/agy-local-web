@@ -141,6 +141,7 @@ pub struct LiveTurn {
     /// cleanup can drop subagent-child sets immediately.
     pub backup_sets: Vec<String>,
     pub file_changes: Vec<Value>,
+    pub shared_files: Vec<Value>,
     pub history: Vec<(String, Value)>,
     pub tx: broadcast::Sender<(String, Value)>,
     pub done: bool,
@@ -178,6 +179,7 @@ impl LiveTurn {
             file_snapshots: HashMap::new(),
             backup_sets: Vec::new(),
             file_changes: Vec::new(),
+            shared_files: Vec::new(),
             history: Vec::new(),
             tx,
             done: false,
@@ -248,6 +250,9 @@ impl LiveTurn {
         if !self.content.is_empty() {
             segments.push(json!({"type": "text", "text": self.content}));
         }
+        if !self.shared_files.is_empty() {
+            segments.push(json!({"type": "shared_files", "files": self.shared_files}));
+        }
         segments
     }
 
@@ -263,6 +268,7 @@ impl LiveTurn {
             "tools": self.tools,
             "steps": self.steps,
             "file_changes": self.file_changes,
+            "shared_files": self.shared_files,
             "done": self.done,
             "running_tools": self.running_tools,
             "status_phase": self.status_phase,

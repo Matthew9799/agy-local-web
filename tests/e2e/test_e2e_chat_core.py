@@ -459,3 +459,50 @@ def test_initial_load_mcp_badge_and_reload_during_stream(page, client):
     _wait_messages_contain(page, "chunkD", 15000)
     client.delete("/api/mcp/servers/e2e_mcp_demo")
 
+
+def test_agent_share_file_card_preview_and_download(page, client):
+    """Agent calling share_file renders a rich file card in chat with preview modal,
+    authenticated download, and DB persistence across page reload."""
+    from tests.e2e.mock_model import MockAgent, Text, ToolCall
+
+    def _script(prompt, call_idx):
+        return [
+            ToolCall(
+                "tc_share_e2e",
+                "share_file",
+                {
+                    "filename": "server-audit.md",
+                    "content": "# Server Audit\nDisk usage: 42%\nStatus: Healthy\n",
+                    "description": "Generated health summary",
+                },
+            ),
+            Text("Shared `server-audit.md` directly in chat."),
+        ]
+
+    MockAgent.instances[-1].set_script(_script)
+    page.click("#btn-new-chat")
+    page.wait_for_timeout(200)
+    page.fill("#prompt-input", "Please share a server audit report")
+    page.click("#btn-send")
+
+    page.wait_for_selector(".shared-file-card", timeout=15000)
+    card_text = page.locator(".shared-file-card").first.text_content() or ""
+    assert "server-audit.md" in card_text
+    assert "Generated health summary" in card_text
+
+    # Preview button opens #upload-viewer-modal with the file's content
+    page.locator(".shared-file-card .act-shared-preview").first.click()
+    page.wait_for_selector("#upload-viewer-modal:not(.hidden)", timeout=5000)
+    page.wait_for_function(
+        "() => (document.getElementById('uv-body')?.textContent || '').includes('Status: Healthy')",
+        timeout=5000,
+    )
+    page.click("#btn-close-upload-viewer")
+    assert page.evaluate("document.getElementById('upload-viewer-modal').classList.contains('hidden')")
+
+    # Reload and verify the shared file card persisted in the conversation DB
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector(".shared-file-card", timeout=10000)
+    assert "server-audit.md" in (page.locator(".shared-file-card").first.text_content() or "")
+
+

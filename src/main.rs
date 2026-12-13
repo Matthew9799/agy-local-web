@@ -124,16 +124,24 @@ async fn async_main() {
                 // files not touched in 7 days (v5.3.7 leak fix).
                 {
                     const UPLOAD_MAX_AGE_SECS: f64 = 7.0 * 86400.0;
-                    if let Ok(rd) = std::fs::read_dir(agy_local_web::config::get_upload_dir()) {
-                        let cutoff = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs_f64() - UPLOAD_MAX_AGE_SECS)
-                            .unwrap_or(0.0);
-                        for e in rd.flatten() {
-                            if let Ok(md) = e.metadata() {
-                                if let Ok(mt) = md.modified() {
-                                    if mt.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) < cutoff {
-                                        let _ = std::fs::remove_file(e.path());
+                    for (dir, max_age) in [
+                        (agy_local_web::config::get_upload_dir(), UPLOAD_MAX_AGE_SECS),
+                        (
+                            agy_local_web::config::get_shared_files_dir(),
+                            agy_local_web::config::get_shared_max_age_secs(),
+                        ),
+                    ] {
+                        if let Ok(rd) = std::fs::read_dir(dir) {
+                            let cutoff = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64() - max_age)
+                                .unwrap_or(0.0);
+                            for e in rd.flatten() {
+                                if let Ok(md) = e.metadata() {
+                                    if let Ok(mt) = md.modified() {
+                                        if mt.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) < cutoff {
+                                            let _ = std::fs::remove_file(e.path());
+                                        }
                                     }
                                 }
                             }

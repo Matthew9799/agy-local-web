@@ -180,6 +180,38 @@ pub fn get_upload_dir() -> PathBuf {
     PathBuf::from(raw.trim())
 }
 
+pub fn get_shared_files_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("AGY_WEB_SHARED_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let up = get_upload_dir();
+    up.parent()
+        .map(|p| p.join("shared"))
+        .unwrap_or_else(|| PathBuf::from("/data/shared"))
+}
+
+pub fn get_share_max_bytes() -> usize {
+    const DEFAULT_MAX: usize = 32 * 1024 * 1024;
+    const HARD_MAX: usize = 100 * 1024 * 1024;
+    std::env::var("AGY_SHARE_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1024, HARD_MAX))
+        .unwrap_or(DEFAULT_MAX)
+}
+
+pub fn get_shared_max_age_secs() -> f64 {
+    let days = std::env::var("AGY_SHARED_MAX_AGE_DAYS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|d| *d >= 1.0 && *d <= 365.0)
+        .unwrap_or(30.0);
+    days * 86400.0
+}
+
 pub fn in_docker() -> bool {
     std::env::var("IN_DOCKER").unwrap_or_default().trim() == "1"
 }

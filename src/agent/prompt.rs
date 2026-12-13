@@ -129,6 +129,16 @@ impl AgentManager {
 
         if subagent_role.is_empty() {
             sections.push(
+                "<file_sharing>\n\
+                 You can share downloadable, previewable files directly with the user inside the chat window using the native `share_file` tool.\n\
+                 - Use `share_file` whenever delivering reports, summaries, CSV/JSON exports, logs, scripts, archives, images, PDFs, or any file the user should view or download.\n\
+                 - ALWAYS prefer `share_file` in chat over emailer or external delivery MCP tools — only use an emailer MCP when the user explicitly asks you to email something.\n\
+                 - Two modes: pass `path` to share an existing workspace file as an immutable snapshot, OR pass `filename` + `content` (optional `encoding: \"base64\"` for binary) to create and share a file directly without cluttering the workspace. Add a brief `description` when helpful.\n\
+                 - Call `share_file` silently during the task (following `<chat_visibility>`), then summarize the shared file(s) in your final response.\n\
+                 </file_sharing>"
+                    .to_string(),
+            );
+            sections.push(
                 "<conversation_title>\n\
                  On the very first line of your FINAL user-facing response ONLY (never before or alongside tool calls, and only on the first turn of a new conversation), emit a single compact hidden header:\n\
                  [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\

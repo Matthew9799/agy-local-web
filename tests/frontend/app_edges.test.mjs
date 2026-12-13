@@ -517,3 +517,79 @@ test("exporting a missing/404 conversation shows toast and removes stale row ins
     ctx.cleanup();
   }
 });
+
+test("agent-shared file cards render with badges, preview modal, and download button", async () => {
+  const sharedSeg = {
+    type: "shared_files",
+    files: [
+      {
+        id: "abc1234567",
+        stored_name: "abc1234567_audit-report.md",
+        name: "audit-report.md",
+        size: 2048,
+        ext: "md",
+        mime: "text/markdown",
+        is_image: false,
+        is_pdf: false,
+        description: "Weekly server health report",
+        url: "/api/shared/abc1234567_audit-report.md",
+        preview_url: "/api/shared/abc1234567_audit-report.md/preview",
+      },
+    ],
+  };
+
+  let previewFetched = false;
+  let downloadedUrl = "";
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c-share",
+    routes: {
+      "GET /api/conversations": () => okJson({
+        conversations: [{ id: "c-share", title: "Share Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c-share": () => okJson({
+        conversation: { id: "c-share", title: "Share Chat", workspace: "/workspace", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [
+          { id: "u1", role: "user", content: "Generate a report", status: "done" },
+          { id: "a1", role: "assistant", content: "Here is your report.", status: "done", segments: [{ type: "text", text: "Here is your report." }, sharedSeg] },
+        ],
+        running: false,
+      }),
+      "GET /api/shared/abc1234567_audit-report.md/preview": () => {
+        previewFetched = true;
+        return okJson({
+          filename: "audit-report.md",
+          size: 2048,
+          is_pdf: false,
+          is_image: false,
+          url: "/api/shared/abc1234567_audit-report.md",
+          content: "# Weekly Audit\nAll systems green.",
+          text: "# Weekly Audit\nAll systems green.",
+        });
+      },
+    },
+  });
+  try {
+    await ctx.flush(15);
+    const doc = ctx.document;
+    const card = doc.querySelector(".shared-file-card");
+    assert.ok(card, "expected .shared-file-card in assistant message");
+    assert.ok(card.textContent.includes("audit-report.md"));
+    assert.ok(card.textContent.includes("Weekly server health report"));
+    assert.ok(card.querySelector(".upload-badge.ub-md"), "expected MD badge class");
+
+    // Clicking Preview opens the upload viewer modal and loads the preview text
+    card.querySelector(".act-shared-preview").click();
+    await ctx.flush(15);
+    assert.ok(previewFetched, "expected preview endpoint to be fetched");
+    assert.ok(!doc.getElementById("upload-viewer-modal").classList.contains("hidden"));
+    assert.ok(doc.getElementById("uv-body").textContent.includes("All systems green."));
+
+    // Clicking Download invokes downloadViaFetch with the shared URL
+    ctx.window.Agy.downloadViaFetch = (url) => { downloadedUrl = url; };
+    card.querySelector(".act-shared-download").click();
+    assert.equal(downloadedUrl, "/api/shared/abc1234567_audit-report.md");
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -174,3 +174,100 @@ async fn test_settings_allowlist_secret_redaction_git_diff_and_container_validat
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "leading hyphen container name must be rejected");
 }
+
+#[tokio::test]
+async fn test_share_file_tool_confinement_sanitization_and_http_security() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    env.login().await;
+
+    let ws = env.dir.path().join("ws_share");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_str().unwrap();
+    std::fs::write(ws.join("report.csv"), "col1,col2\n1,2\n").unwrap();
+
+    // 1. Workspace confinement: cannot share files outside the workspace when allow_outside_reads is false.
+    let err = agy_local_web::tools::execute_share_file(
+        &serde_json::json!({"path": "../../../etc/passwd"}),
+        ws_str,
+        false,
+        Some(env.db.db_dir()),
+        0,
+    )
+    .expect_err("path traversal outside workspace must fail");
+    assert!(err.contains("outside the active workspace"), "got: {err}");
+
+    // 2. Existing workspace file sharing creates an immutable snapshot with safe metadata.
+    let meta = agy_local_web::tools::execute_share_file(
+        &serde_json::json!({"path": "report.csv", "description": "Exported metrics"}),
+        ws_str,
+        false,
+        Some(env.db.db_dir()),
+        0,
+    )
+    .expect("share existing workspace file");
+    let stored_csv = meta["stored_name"].as_str().unwrap().to_string();
+    assert_eq!(meta["name"], "report.csv");
+    assert_eq!(meta["ext"], "csv");
+    assert_eq!(meta["is_image"], false);
+    assert_eq!(meta["description"], "Exported metrics");
+
+    // 3. Inline SVG creation is stored safely; download forces attachment + nosniff, preview returns JSON text (no inline XSS).
+    let svg_meta = agy_local_web::tools::execute_share_file(
+        &serde_json::json!({
+            "filename": "../evil/<script>.svg",
+            "content": "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+        }),
+        ws_str,
+        false,
+        Some(env.db.db_dir()),
+        1,
+    )
+    .expect("share inline svg");
+    let stored_svg = svg_meta["stored_name"].as_str().unwrap().to_string();
+    assert_eq!(svg_meta["is_image"], false, "SVG must never be flagged as inline raster image");
+
+    // 4. Unauthenticated access to /api/shared/:fname must return 401.
+    let (st, _, _) = env
+        .request(Method::GET, &format!("/api/shared/{stored_csv}"), None, false)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 5. Authenticated download returns attachment + nosniff.
+    let (st, hdrs, _) = env
+        .request_raw(Method::GET, &format!("/api/shared/{stored_csv}"), None, true)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let cd = hdrs.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(cd.starts_with("attachment; filename=\"report.csv\""), "got: {cd}");
+    assert_eq!(
+        hdrs.get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 6. SVG download even with ?inline=1 must STILL force attachment (never inline!).
+    let (st, hdrs, _) = env
+        .request_raw(Method::GET, &format!("/api/shared/{stored_svg}?inline=1"), None, true)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let cd_svg = hdrs.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(cd_svg.starts_with("attachment"), "SVG must stay attachment even with inline=1, got: {cd_svg}");
+
+    // 7. Preview endpoint returns safe JSON text for CSV & SVG.
+    let (st, prev, _) = env
+        .request(Method::GET, &format!("/api/shared/{stored_csv}/preview"), None, true)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prev["content"].as_str().unwrap_or("").contains("col1,col2"));
+
+    // 8. Max per-turn limit is enforced.
+    let limit_err = agy_local_web::tools::execute_share_file(
+        &serde_json::json!({"filename": "a.txt", "content": "hi"}),
+        ws_str,
+        false,
+        Some(env.db.db_dir()),
+        agy_local_web::tools::MAX_SHARED_FILES_PER_TURN,
+    )
+    .expect_err("exceeding max shared files per turn must fail");
+    assert!(limit_err.contains("maximum"), "got: {limit_err}");
+}

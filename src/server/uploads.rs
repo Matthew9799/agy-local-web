@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::config::get_upload_dir;
+use crate::config::{get_shared_files_dir, get_upload_dir};
 use crate::extract::extract_document_text;
 use crate::AppState;
 
@@ -24,6 +24,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/uploads", post(upload_file_handler))
         .route("/api/uploads/:fname/preview", get(preview_upload_handler))
         .route("/api/uploads/:fname", get(download_upload_handler))
+        .route("/api/shared/:fname/preview", get(preview_shared_handler))
+        .route("/api/shared/:fname", get(download_shared_handler))
 }
 
 #[derive(Deserialize)]
@@ -157,8 +159,10 @@ async fn preview_upload_handler(
         let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         return Ok(svg_attachment_response(&fname, bytes));
     }
+    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    let is_pdf = ext == "pdf";
     let extracted = extract_document_text(&p, &ext, 60_000);
-    let text = if extracted.is_empty() {
+    let text = if extracted.is_empty() && !is_pdf {
         String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default())
             .chars()
             .take(60_000)
@@ -166,7 +170,139 @@ async fn preview_upload_handler(
     } else {
         extracted
     };
-    Ok(Json(json!({"filename": fname, "text": text})).into_response())
+    Ok(Json(json!({
+        "filename": fname,
+        "size": size,
+        "is_pdf": is_pdf,
+        "is_image": false,
+        "url": format!("/api/uploads/{fname}"),
+        "content": text,
+        "text": text,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct SharedDownloadQuery {
+    #[serde(default)]
+    inline: Option<String>,
+}
+
+fn display_name_from_stored(fname: &str) -> &str {
+    // Strip the `<hex10>_` UUID prefix so downloads use the clean display name.
+    if let Some((prefix, rest)) = fname.split_once('_') {
+        if (prefix.len() == 8 || prefix.len() == 10)
+            && prefix.chars().all(|c| c.is_ascii_hexdigit())
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    fname
+}
+
+async fn preview_shared_handler(
+    _auth: AuthSession,
+    AxumPath(fname): AxumPath<String>,
+) -> Result<Response, ApiErr> {
+    let p = safe_shared_path(&fname)?;
+    if !p.is_file() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
+    }
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mime = mime_guess::from_path(&p).first_or_octet_stream();
+        return Ok((
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (header::CONTENT_DISPOSITION, "inline".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+    let is_pdf = ext == "pdf";
+    let extracted = extract_document_text(&p, &ext, 60_000);
+    // For SVG, HTML, code, text, JSON, CSV, Markdown, etc.: return safe JSON
+    // text preview (never render active HTML/SVG inline!).
+    let text = if !extracted.is_empty() {
+        extracted
+    } else if !is_pdf {
+        let raw = std::fs::read(&p).unwrap_or_default();
+        // Avoid dumping binary garbage into the text viewer.
+        let sample_len = raw.len().min(4096);
+        let has_nul = raw[..sample_len].contains(&0);
+        if has_nul {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&raw).chars().take(60_000).collect()
+        }
+    } else {
+        String::new()
+    };
+    let dl_url = format!("/api/shared/{fname}");
+    let inline_url = if is_pdf {
+        format!("/api/shared/{fname}?inline=1")
+    } else {
+        dl_url.clone()
+    };
+    Ok(Json(json!({
+        "filename": display_name_from_stored(&fname),
+        "stored_name": fname,
+        "size": size,
+        "is_pdf": is_pdf,
+        "is_image": false,
+        "url": dl_url,
+        "inline_url": inline_url,
+        "content": text,
+        "text": text,
+    }))
+    .into_response())
+}
+
+async fn download_shared_handler(
+    _auth: AuthSession,
+    AxumPath(fname): AxumPath<String>,
+    Query(q): Query<SharedDownloadQuery>,
+) -> Result<Response, ApiErr> {
+    let p = safe_shared_path(&fname)?;
+    if !p.is_file() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
+    }
+    let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mime = mime_guess::from_path(&p).first_or_octet_stream();
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let clean_name = display_name_from_stored(&fname).replace('"', "_");
+    // Only PDFs and safe raster images may ever be served inline (when ?inline=1);
+    // everything else (including SVG and HTML) is strictly `attachment` + `nosniff`.
+    let want_inline = matches!(q.inline.as_deref(), Some("1" | "true"));
+    let allow_inline = want_inline
+        && matches!(ext.as_str(), "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp");
+    let disposition = if allow_inline {
+        format!("inline; filename=\"{clean_name}\"")
+    } else {
+        format!("attachment; filename=\"{clean_name}\"")
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+fn safe_shared_path(fname: &str) -> Result<PathBuf, ApiErr> {
+    let base = get_shared_files_dir();
+    if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname.contains("..") {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid filename"));
+    }
+    Ok(base.join(fname))
 }
 
 async fn download_upload_handler(

@@ -158,6 +158,36 @@ pub fn builtin_tool_schemas(
                 }
             }),
         ));
+        tools.push(fn_schema(
+            "share_file",
+            "Share a downloadable, previewable file card directly with the user inside the chat window. Use this whenever delivering reports, CSV/JSON exports, scripts, archives, images, PDFs, or any file the user should view or download — prefer this over emailing files unless the user explicitly asks for email. Provide either `path` (an existing file in the workspace) OR `filename` + `content` (to create and share a file directly without cluttering the workspace).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to an existing file in the workspace to share as an immutable downloadable snapshot."
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Display/download filename (required when supplying `content`; optional override when sharing `path`, e.g. 'audit-report.md')."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "File content to create and share directly in chat (UTF-8 text by default, or base64 when `encoding` is 'base64')."
+                    },
+                    "encoding": {
+                        "type": "string",
+                        "enum": ["utf8", "base64"],
+                        "description": "Encoding of `content` (default 'utf8')."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional short caption shown on the shared file card in chat."
+                    }
+                }
+            }),
+        ));
     }
 
     if !read_only {

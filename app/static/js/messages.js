@@ -19,6 +19,7 @@
     buildToolCardHtml,
     buildStepsCardHtml,
     buildFileChangesCardEl,
+    buildSharedFilesCardEl,
   } = Agy;
 
   function renderMessageNode(m, index) {
@@ -79,6 +80,7 @@
     const toolMap = new Map((m.tools || []).map((t) => [t.id, t]));
     let latestSteps = null;
     let latestFileChanges = null;
+    let latestSharedFiles = null;
 
     if (m.segments && m.segments.length) {
       let pendingSubs = [];
@@ -98,6 +100,10 @@
         }
         if (seg.type === "file_changes" && Array.isArray(seg.files) && seg.files.length) {
           latestFileChanges = seg;
+          continue;
+        }
+        if (seg.type === "shared_files" && Array.isArray(seg.files) && seg.files.length) {
+          latestSharedFiles = seg.files;
           continue;
         }
         if (seg.type === "tool") {
@@ -199,6 +205,10 @@
 
     if (latestFileChanges && Array.isArray(latestFileChanges.files) && latestFileChanges.files.length) {
       wrap.appendChild(buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || "" }));
+    }
+
+    if (latestSharedFiles && latestSharedFiles.length) {
+      wrap.appendChild(buildSharedFilesCardEl(latestSharedFiles));
     }
 
     if (m.status !== "streaming") {
