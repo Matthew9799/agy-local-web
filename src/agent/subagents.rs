@@ -180,6 +180,24 @@ impl AgentManager {
         }
     }
 
+    pub(super) fn update_subagent_stage(&self, rid: &str, stage: &str) {
+        if rid.is_empty() || stage.is_empty() {
+            return;
+        }
+        if let Some(run) = self
+            .db
+            .subagent_run_update(rid, None, None, None, Some(stage), None)
+        {
+            if let Some(parent_cid) = run["parent_conversation_id"].as_str() {
+                if !parent_cid.is_empty() {
+                    if let Some(parent_turn) = lock_unpoison(&self.turns).get(parent_cid).cloned() {
+                        lock_unpoison(&parent_turn).emit("subagent_update", json!({"run": run}));
+                    }
+                }
+            }
+        }
+    }
+
     /// Acquire a dynamic concurrency slot respecting `effective_limit`, waking
     /// immediately if `cancel_flag` is set.
     async fn acquire_subagent_slot(

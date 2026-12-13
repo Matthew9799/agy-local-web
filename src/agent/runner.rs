@@ -980,6 +980,26 @@ impl AgentManager {
                 idx
             };
 
+            if !ctx.subagent_run_id.is_empty() {
+                let target_hint = args_val
+                    .get("path")
+                    .or_else(|| args_val.get("Path"))
+                    .or_else(|| args_val.get("file_path"))
+                    .or_else(|| args_val.get("Query"))
+                    .or_else(|| args_val.get("Pattern"))
+                    .or_else(|| args_val.get("toolSummary"))
+                    .or_else(|| args_val.get("CommandLine"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().rsplit('/').next().unwrap_or(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 36));
+                let stage_msg = match target_hint {
+                    Some(h) => format!("Running {fn_name} ({h})…"),
+                    None => format!("Running {fn_name}…"),
+                };
+                self.update_subagent_stage(ctx.subagent_run_id, &stage_msg);
+            }
+
             let approved = if prelaunched.is_some() {
                 true
             } else if parse_err.is_some() {

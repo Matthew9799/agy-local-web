@@ -16,6 +16,7 @@
     openUploadViewer,
     isSubagentTool,
     buildSubagentGroupHtml,
+    buildSubagentsProgressPanelHtml,
     buildToolCardHtml,
     buildStepsCardHtml,
     buildFileChangesCardEl,
@@ -180,6 +181,14 @@
         finalStatus: m.status || "done",
       }).trim();
       if (stTmp.firstElementChild) wrap.appendChild(stTmp.firstElementChild);
+    }
+
+    // Dedicated slim-line subagents progress panel sits directly under the Plan table.
+    const allSubTools = (m.tools || []).filter((t) => isSubagentTool(t));
+    if (allSubTools.length) {
+      const subTmp = document.createElement("div");
+      subTmp.innerHTML = buildSubagentsProgressPanelHtml(allSubTools).trim();
+      if (subTmp.firstElementChild) wrap.appendChild(subTmp.firstElementChild);
     }
 
     if (actList.children.length) {

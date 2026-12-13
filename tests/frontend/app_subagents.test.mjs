@@ -447,3 +447,90 @@ test("inline invoke_subagent card inspects real subagent_run_id, maps Role pill,
     ctx.cleanup();
   }
 });
+
+test("dedicated slim-line subagents progress panel renders directly under the Plan table and supports Stop/Inspect", async () => {
+  let cancelledId = "";
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({
+        conversations: [{ id: "c1", title: "Parallel Audit", workspace: "/tmp", backend: "strata", proxy_mode: "lms2-proxy" }],
+      }),
+      "GET /api/conversations/c1": jsonRoute({
+        conversation: { id: "c1", title: "Parallel Audit", workspace: "/tmp", backend: "strata", proxy_mode: "lms2-proxy" },
+        messages: [
+          { id: "u1", role: "user", content: "Audit backend and frontend", status: "done" },
+          {
+            id: "a1",
+            role: "assistant",
+            content: "",
+            status: "streaming",
+            tools: [
+              {
+                id: "call_1",
+                subagent_run_id: "run_a",
+                name: "invoke_subagent",
+                args: { Role: "Backend Security Auditor", Prompt: "Check auth" },
+                status: "running",
+                stage: "Running read_file (auth.rs)…",
+              },
+              {
+                id: "call_2",
+                subagent_run_id: "run_b",
+                name: "invoke_subagent",
+                args: { Role: "Frontend State Researcher", Prompt: "Check store" },
+                status: "done",
+                result: "State store looks clean.",
+                tokens: 950,
+                duration_s: 3,
+              },
+            ],
+            segments: [
+              { type: "steps", steps: [{ title: "Delegate Parallel Audits", status: "in_progress" }, { title: "Synthesize Findings", status: "pending" }] },
+              { type: "tool", tool_id: "call_1" },
+              { type: "tool", tool_id: "call_2" },
+            ],
+          },
+        ],
+        total_messages: 2,
+        running: false,
+      }),
+      "GET /api/subagents/settings": jsonRoute({ enabled: true, max_parallel: 3, active: 1, native_enabled: true, orchestrator_only: true }),
+      "GET /api/subagents": jsonRoute({
+        runs: [
+          { id: "run_a", parent_conversation_id: "c1", title: "Backend Security Auditor", role: "Backend Security Auditor", status: "running", stage: "Running read_file (auth.rs)…", created_at: 1700000000 },
+          { id: "run_b", parent_conversation_id: "c1", title: "Frontend State Researcher", role: "Frontend State Researcher", status: "done", result: "State store looks clean.", tokens: 950, created_at: 1700000000, finished_at: 1700000003 },
+        ],
+      }),
+      "POST /api/subagents/run_a/cancel": () => {
+        cancelledId = "run_a";
+        return jsonRoute({ ok: true })();
+      },
+    },
+  });
+  try {
+    await ctx.flush(25);
+    const doc = ctx.document;
+    const stepsCard = doc.querySelector(".msg-assistant > .agy-steps-card");
+    const subPanel = doc.querySelector(".msg-assistant > .agy-subagents-panel");
+    assert.ok(stepsCard, "expected Plan table (.agy-steps-card)");
+    assert.ok(subPanel, "expected dedicated slim-line subagents panel (.agy-subagents-panel)");
+    assert.equal(stepsCard.nextElementSibling, subPanel, "subagents panel must sit directly under the Plan table");
+
+    const lines = subPanel.querySelectorAll(".agy-subagent-line");
+    assert.equal(lines.length, 2, "expected one slim line per subagent");
+    assert.ok(lines[0].textContent.includes("Backend Security Auditor"));
+    assert.ok(lines[0].textContent.includes("Running read_file (auth.rs)"));
+    assert.ok(lines[1].textContent.includes("Frontend State Researcher"));
+    assert.ok(lines[1].textContent.includes("State store looks clean."));
+
+    const stopBtn = lines[0].querySelector("[data-sub-stop='run_a']");
+    assert.ok(stopBtn, "running subagent line must have Stop button");
+    stopBtn.click();
+    await ctx.flush(15);
+    assert.equal(cancelledId, "run_a", "clicking Stop must POST /api/subagents/:rid/cancel");
+  } finally {
+    ctx.cleanup();
+  }
+});

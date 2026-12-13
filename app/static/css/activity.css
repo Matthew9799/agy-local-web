@@ -216,6 +216,135 @@
 .agy-steps-row.is-failed .agy-steps-title { color: #fca5a5; }
 .agy-steps-row.is-skipped .agy-steps-icon, .agy-steps-row.is-skipped .agy-steps-title { color: #71717a; }
 
+/* Dedicated slim-line subagent progress panel directly under the Plan table */
+.agy-subagents-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 0 10px;
+  padding: 9px 14px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  transition: border-color 0.2s ease;
+}
+.agy-subagents-panel.is-live {
+  border-color: rgba(129, 140, 248, 0.34);
+}
+.agy-subagents-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.52);
+}
+.agy-subagents-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #a5b4fc;
+}
+.agy-subagents-count {
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.65);
+}
+.agy-subagents-bar {
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin-bottom: 2px;
+}
+.agy-subagents-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #6366f1, #60a5fa);
+  transition: width 0.25s ease;
+}
+.agy-subagents-bar-fill.is-complete {
+  background: #4ade80;
+}
+.agy-subagents-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agy-subagent-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.38);
+  border: 1px solid rgba(148, 163, 184, 0.09);
+  font-size: 12.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.agy-subagent-line:hover {
+  background: rgba(30, 41, 59, 0.62);
+  border-color: rgba(129, 140, 248, 0.32);
+}
+.agy-subagent-line.is-running {
+  border-color: rgba(129, 140, 248, 0.28);
+}
+.agy-subagent-line.is-error {
+  border-color: rgba(248, 113, 113, 0.28);
+}
+.agy-subagent-title {
+  font-weight: 600;
+  color: #e4e4e7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+  flex-shrink: 0;
+}
+.agy-subagent-stage {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+}
+.agy-subagent-stage.is-live {
+  color: #cbd5e1;
+}
+.agy-subagent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.agy-subagent-sep { opacity: 0.55; }
+.agy-subagent-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.agy-subagent-stop-btn {
+  color: #fca5a5;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+@media (max-width: 640px) {
+  .agy-subagent-line { flex-wrap: wrap; }
+  .agy-subagent-title { max-width: 100%; }
+  .agy-subagent-stage { flex-basis: 100%; order: 3; }
+}
+
 .agy-step-dots { width: 13px; height: 13px; display: grid; grid-template-columns: repeat(2, 4.5px); grid-template-rows: repeat(2, 4.5px); gap: 3px; align-items: center; justify-items: center; }
 .agy-step-dots span { width: 4.5px; height: 4.5px; border-radius: 50%; background: #d4d4d8; animation: agy-dot-pulse 1.2s ease-in-out infinite; }
 .agy-step-dots span:nth-child(1) { animation-delay: 0s; }

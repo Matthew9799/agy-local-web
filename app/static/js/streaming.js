@@ -13,6 +13,8 @@
     enhanceRenderedMarkdown,
     summarizeToolArgs,
     describeActivityTool,
+    isSubagentTool,
+    buildSubagentsProgressPanelHtml,
     buildToolCardHtml,
     buildStepsCardHtml,
     buildFileChangesCardEl,
@@ -571,6 +573,28 @@
     return fresh;
   }
 
+  function patchLiveSubagentsPanel(wrap, tools) {
+    if (!wrap) return null;
+    const subTools = Array.isArray(tools) ? tools.filter((t) => isSubagentTool(t)) : [];
+    const old = wrap.querySelector(":scope > .agy-subagents-panel");
+    if (!subTools.length) {
+      if (old) old.remove();
+      return null;
+    }
+    const tmp = document.createElement("div");
+    tmp.innerHTML = buildSubagentsProgressPanelHtml(subTools).trim();
+    const fresh = tmp.firstElementChild;
+    if (!fresh) return null;
+    if (old) old.replaceWith(fresh);
+    else {
+      const stepsCard = wrap.querySelector(":scope > .agy-steps-card");
+      if (stepsCard && stepsCard.nextSibling) wrap.insertBefore(fresh, stepsCard.nextSibling);
+      else if (stepsCard) wrap.appendChild(fresh);
+      else wrap.insertBefore(fresh, wrap.firstChild);
+    }
+    return fresh;
+  }
+
   async function consumeSseResponse(res, cid, asstMsg, userMsg, asstRow = null, resetOnFirstFrame = null) {
     if (!Array.isArray(asstMsg.segments)) asstMsg.segments = [];
     const box = $("messages");
@@ -616,9 +640,9 @@
         det.className = "agy-activity is-live";
         det.open = false;
         det.innerHTML = `<summary><span class="agy-activity-title">Working</span><span class="agy-activity-time">0s</span><span class="agy-activity-chev">›</span></summary><div class="agy-act-list"><div class="agy-working-line"><span class="agy-thought-shimmer">Working</span></div></div>`;
-        const stepsCard = wrap.querySelector(":scope > .agy-steps-card");
-        if (stepsCard && stepsCard.nextSibling) wrap.insertBefore(det, stepsCard.nextSibling);
-        else if (stepsCard) wrap.appendChild(det);
+        const anchorCard = wrap.querySelector(":scope > .agy-subagents-panel") || wrap.querySelector(":scope > .agy-steps-card");
+        if (anchorCard && anchorCard.nextSibling) wrap.insertBefore(det, anchorCard.nextSibling);
+        else if (anchorCard) wrap.appendChild(det);
         else wrap.insertBefore(det, wrap.firstChild);
         if (!activityTimer) {
           activityTimer = setInterval(() => {
@@ -868,6 +892,10 @@
           } else if (evName === "subagent_update") {
             if (isActiveConv() && payload.run) {
               Agy.upsertOrchRun?.(payload.run);
+              const wrapEl = getLiveWrap();
+              if (wrapEl && asstMsg.tools.some((t) => isSubagentTool(t))) {
+                patchLiveSubagentsPanel(wrapEl, asstMsg.tools);
+              }
             }
           } else if (evName === "workflow_update") {
             if (payload.workflow) {
@@ -1012,6 +1040,10 @@
               asstMsg.tools.push(payload);
               appendToolNode(payload);
             }
+            if (isSubagentTool(payload)) {
+              const wrapEl = getLiveWrap();
+              if (wrapEl) patchLiveSubagentsPanel(wrapEl, asstMsg.tools);
+            }
             if (isActiveConv()) {
               stopStartupProgress();
               if (_compactionMode !== "manual") {
@@ -1038,6 +1070,10 @@
             } else {
               asstMsg.tools.push(payload);
               appendToolNode(payload);
+            }
+            if (isSubagentTool(payload)) {
+              const wrapEl = getLiveWrap();
+              if (wrapEl) patchLiveSubagentsPanel(wrapEl, asstMsg.tools);
             }
             if (isActiveConv()) {
               const nextRunning = asstMsg.tools.find((t) => t.status === "running");
@@ -1256,6 +1292,7 @@
     showPendingQuestionInDock,
     markQuestionResolved,
     patchLiveStepsCard,
+    patchLiveSubagentsPanel,
     consumeSseResponse,
     reconnectLiveTurn,
   });

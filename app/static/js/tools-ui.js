@@ -125,6 +125,104 @@
     `;
   }
 
+  /**
+   * Dedicated slim-line subagent progress panel rendered directly underneath
+   * the Plan steps table (.agy-steps-card) so each delegated subagent's live
+   * stage, elapsed time, tokens, and controls stay visible at a glance.
+   */
+  function buildSubagentsProgressPanelHtml(subTools, runsById = null) {
+    if (!Array.isArray(subTools) || !subTools.length) return "";
+    const lookup = runsById instanceof Map
+      ? runsById
+      : new Map((Agy.getOrchRunsCache?.() || []).map((r) => [r.id, r]));
+
+    const items = subTools.map((t) => {
+      const a = t.args || {};
+      const runId = t.subagent_run_id || t.id || "";
+      const liveRun = lookup.get(runId) || null;
+      const status = (liveRun && liveRun.status) || t.status || "done";
+      const roleRaw = String((liveRun && liveRun.role) || a.Role || a.role || a.TypeName || "worker");
+      const roleLower = roleRaw.toLowerCase();
+      const pillLabel = String(
+        a.TypeName ||
+        a.role ||
+        (roleLower.includes("research") ? "researcher"
+          : (roleLower.includes("implement") || roleLower.includes("code") || roleLower.includes("edit")) ? "implementer"
+          : (roleLower.includes("review") || roleLower.includes("audit") || roleLower.includes("verify")) ? "reviewer"
+          : (roleLower.includes("plan") || roleLower.includes("architect")) ? "planner"
+          : "worker")
+      ).toLowerCase();
+      const title = String((liveRun && liveRun.title) || a.Role || a.title || "Subagent");
+      const rawStage = (liveRun && liveRun.stage) || t.stage || "";
+      let stageText = "";
+      if (status === "queued") {
+        stageText = rawStage || "Waiting for worker slot…";
+      } else if (status === "running") {
+        stageText = (rawStage && rawStage !== "running")
+          ? rawStage
+          : stripMarkdownPreview(a.Prompt || a.prompt || "Working…", 72);
+      } else if (status === "done") {
+        stageText = stripMarkdownPreview((liveRun && liveRun.result) || t.result || "Completed", 72);
+      } else if (status === "error") {
+        stageText = stripMarkdownPreview((liveRun && liveRun.error) || t.error || "Failed", 72);
+      } else if (status === "cancelled") {
+        stageText = "Cancelled";
+      }
+      const tokens = Number((liveRun && liveRun.tokens) || t.tokens || 0);
+      const createdAt = Number((liveRun && liveRun.created_at) || 0);
+      const finishedAt = Number((liveRun && liveRun.finished_at) || 0);
+      const durationS = Number(t.duration_s || (createdAt && finishedAt ? Math.max(0, finishedAt - createdAt) : 0));
+      return { runId, status, roleRaw, pillLabel, title, stageText, tokens, createdAt, finishedAt, durationS };
+    });
+
+    const total = items.length;
+    const activeCount = items.filter((i) => i.status === "running" || i.status === "queued").length;
+    const doneCount = items.filter((i) => i.status === "done").length;
+    const failedCount = items.filter((i) => i.status === "error" || i.status === "cancelled").length;
+    const pct = total ? Math.round(((doneCount + failedCount) / total) * 100) : 0;
+    const summaryLabel = activeCount > 0
+      ? `${activeCount} active · ${doneCount}/${total} done`
+      : `${doneCount}/${total} done`;
+
+    const rowsHtml = items.map((item) => {
+      const isActive = item.status === "running" || item.status === "queued";
+      const dotIcon = item.status === "done" ? "✓" : item.status === "error" ? "!" : item.status === "cancelled" ? "–" : "";
+      const timeHtml = isActive && item.createdAt
+        ? `<span class="orch-elapsed" data-elapsed-start="${escapeHtml(String(item.createdAt))}">${escapeHtml(Agy.formatElapsed?.(item.createdAt, null) || "0s")}</span>`
+        : (item.durationS ? `<span>${Math.max(1, Math.round(item.durationS))}s</span>` : "");
+      const tokHtml = item.tokens ? `<span>${escapeHtml(formatCompactToks(item.tokens))}</span>` : "";
+      const metaInner = [timeHtml, tokHtml].filter(Boolean).join(`<span class="agy-subagent-sep">·</span>`);
+      const stopBtn = isActive
+        ? `<button type="button" class="btn btn-ghost btn-xs agy-subagent-stop-btn" data-sub-stop="${escapeHtml(item.runId)}" title="Stop subagent">Stop</button>`
+        : "";
+      return `
+        <div class="agy-subagent-line is-${escapeHtml(item.status)}" data-sub-line="${escapeHtml(item.runId)}" role="listitem">
+          <span class="agent-state-dot ${escapeHtml(item.status)}">${dotIcon}</span>
+          <span class="agent-role-pill ${roleClass(item.roleRaw)}">${escapeHtml(item.pillLabel)}</span>
+          <span class="agy-subagent-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</span>
+          <span class="agy-subagent-stage${isActive ? " is-live" : ""}" title="${escapeHtml(item.stageText)}">${escapeHtml(item.stageText)}</span>
+          ${metaInner ? `<span class="agy-subagent-meta">${metaInner}</span>` : ""}
+          <span class="agy-subagent-actions">
+            ${stopBtn}
+            <button type="button" class="agent-inspect-btn agy-subagent-inspect-btn" data-sub-inspect="${escapeHtml(item.runId)}" title="Inspect subagent">Inspect</button>
+          </span>
+        </div>
+      `;
+    }).join("");
+
+    const barCls = activeCount === 0 && failedCount === 0 ? " is-complete" : "";
+    return `
+      <div class="agy-subagents-panel${activeCount > 0 ? " is-live" : ""}" role="list" aria-label="Subagent progress">
+        <div class="agy-subagents-header">
+          <span class="agy-subagents-heading">${iconSvg("git-branch", "agy-ic-xs")} Subagents</span>
+          <span class="agy-subagents-count">${escapeHtml(summaryLabel)}</span>
+        </div>
+        <div class="agy-subagents-bar" aria-hidden="true"><div class="agy-subagents-bar-fill${barCls}" style="width:${activeCount > 0 ? Math.max(10, pct) : pct}%"></div></div>
+        <div class="agy-subagents-rows">${rowsHtml}</div>
+      </div>
+    `;
+  }
+
   function fileIconForPath(p) {
     const raw = String(p || "").trim();
     const base = raw.split("/").pop().toLowerCase();
@@ -819,6 +917,7 @@
     roleClass,
     buildSubagentCardHtml,
     buildSubagentGroupHtml,
+    buildSubagentsProgressPanelHtml,
     fileIconForPath,
     buildStepsCardHtml,
     settleActiveCancelledUi,

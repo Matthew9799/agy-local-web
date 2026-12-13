@@ -565,6 +565,20 @@
       else { $("tools-drawer")?.classList.remove("hidden"); selectDrawerTab("subagents"); }
     });
     $("messages")?.addEventListener("click", async (ev) => {
+      const stopSubBtn = ev.target.closest("[data-sub-stop]");
+      if (stopSubBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const rid = stopSubBtn.dataset.subStop;
+        if (rid) {
+          try {
+            await api(`/api/subagents/${encodeURIComponent(rid)}/cancel`, { method: "POST" });
+            showToast("Subagent stopped");
+            refreshOrchBoard();
+          } catch (e) { showToast(`Stop failed: ${e.message}`); }
+        }
+        return;
+      }
       const inspBtn = ev.target.closest("[data-sub-inspect]");
       if (inspBtn) {
         ev.preventDefault();
@@ -580,6 +594,14 @@
           }
         }
         inspectSubagentRun(tid);
+        return;
+      }
+      const subLine = ev.target.closest(".agy-subagent-line[data-sub-line]");
+      if (subLine && !ev.target.closest("button")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const rid = subLine.dataset.subLine;
+        if (rid) inspectSubagentRun(rid);
         return;
       }
       const copyBtn = ev.target.closest("[data-sub-copy]");
