@@ -66,14 +66,18 @@ enum MetaTagKind {
 
 const STREAM_META_PREFIXES: &[(&str, MetaTagKind, usize)] = &[
     ("[[chat_title:", MetaTagKind::Title, 320),
+    ("[[chat_title]]", MetaTagKind::Strip, 64),
     ("[[chat_meta:", MetaTagKind::Meta, 320),
+    ("[[chat_meta]]", MetaTagKind::Strip, 64),
     ("[[plan_steps:", MetaTagKind::Strip, 1536),
     ("[[plan_steps ", MetaTagKind::Strip, 1536),
     ("[[plan:", MetaTagKind::Strip, 1536),
     ("[[plan ", MetaTagKind::Strip, 1536),
     ("[[plan=", MetaTagKind::Strip, 1536),
+    ("[[plan]]", MetaTagKind::Strip, 64),
     ("[[steps:", MetaTagKind::Strip, 1536),
     ("[[steps ", MetaTagKind::Strip, 1536),
+    ("[[steps]]", MetaTagKind::Strip, 64),
 ];
 
 const SCRUB_META_PREFIXES: &[&str] = &[
@@ -84,8 +88,10 @@ const SCRUB_META_PREFIXES: &[&str] = &[
     "[[plan:",
     "[[plan ",
     "[[plan=",
+    "[[plan]]",
     "[[steps:",
     "[[steps ",
+    "[[steps]]",
 ];
 
 fn find_next_meta_tag(low: &str) -> Option<(usize, usize)> {

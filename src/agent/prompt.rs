@@ -165,20 +165,10 @@ impl AgentManager {
                     .to_string(),
             );
             sections.push(
-                "<conversation_title>\n\
-                 On the very first line of your FINAL user-facing response ONLY (never before or alongside tool calls, and only on the first turn of a new conversation), emit a single compact hidden header:\n\
-                 [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
-                 Style rules:\n\
-                 - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
-                 - Succinctly capture the core task or ask (preserve acronyms/names like Docker, FFmpeg, GPU, SSH, API).\n\
-                 - Never include quotes, trailing periods, or filler prefixes (no \"Help with\", \"Question about\", or \"Checking\").\n\
-                 - Reference examples:\n\
-                   Run Docker FFmpeg Version\n\
-                   Uninstall Unsloth And Daemon\n\
-                   Web Server Access Troubleshooting\n\
-                   Install Sportarr Docker Container\n\
-                 The UI strips this line automatically and updates the sidebar chat title on the final turn. Do NOT emit `[[CHAT_TITLE: ...]]` during intermediate tool-calling steps. `[[CHAT_TITLE: ...]]` is the ONLY `[[...]]` header tag in this protocol; never emit `[[PLAN: ...]]` or invent other `[[...]]` tags.\n\
-                 </conversation_title>"
+                "<output_hygiene>\n\
+                 Conversation titles, summaries, and task-card state are managed automatically out-of-band by the app.\n\
+                 NEVER emit `[[CHAT_TITLE]]`, `[[CHAT_TITLE: ...]]`, `[[CHAT_META: ...]]`, `[[PLAN: ...]]`, `[[STEPS: ...]]`, or any `[[...]]` metadata header tags anywhere in your response.\n\
+                 </output_hygiene>"
                     .to_string(),
             );
         }

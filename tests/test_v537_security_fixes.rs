@@ -353,4 +353,36 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["text"], "Focus on auth.rs first");
     env.manager.cancel_turn(cid1);
+
+    // 4. Subagent child conversations MUST NEVER appear in sidebar list_conversations or search.
+    let child_conv = env
+        .db
+        .create_conversation("[Subagent] Hidden Worker", "/tmp", "auto", "auto", "m", "", true, true, true, false, &[], "medium")
+        .unwrap();
+    let child_id = child_conv["id"].as_str().unwrap();
+    let _ = env
+        .db
+        .subagent_run_create(cid1, "Hidden Worker", "p", child_id, "", "researcher", "", "/tmp", "subagent")
+        .unwrap();
+    let sidebar_all = env.db.list_conversations("");
+    assert!(
+        !sidebar_all.iter().any(|c| c["id"].as_str() == Some(child_id)),
+        "subagent child conversation must never appear in sidebar: {sidebar_all:?}"
+    );
+    let sidebar_search = env.db.list_conversations("Hidden Worker");
+    assert!(
+        !sidebar_search.iter().any(|c| c["id"].as_str() == Some(child_id)),
+        "subagent child conversation must never appear in sidebar search"
+    );
+
+    // 5. Bare [[CHAT_TITLE]] followed by [[CHAT_TITLE: ...]] must be 100% stripped from stream & final text.
+    let mut parser = agy_local_web::agent::StreamMetaParser::new(true);
+    let (_, vis1) = parser.push("[[CHAT_TITLE]]\n\n[[CHAT_TITLE: AGY Web Repo And CI]]\n\nAll checks passed.");
+    let vis2 = parser.finish();
+    let combined = format!("{vis1}{vis2}");
+    assert_eq!(combined, "All checks passed.", "bare + colon CHAT_TITLE tags must be stripped cleanly");
+    assert_eq!(
+        agy_local_web::agent::strip_chat_meta_tags("[[CHAT_TITLE]]\n\n[[CHAT_TITLE: AGY Web Repo And CI]]\n\nDone."),
+        "Done."
+    );
 }

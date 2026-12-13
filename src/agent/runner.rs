@@ -1347,7 +1347,6 @@ impl AgentManager {
         let provider_label = upstream["label"].as_str().unwrap_or("Local").to_string();
 
         let mut user_msg_id = String::new();
-        let mut auto_titled = false;
         let initial_title = conv["title"].as_str().unwrap_or("").trim().to_string();
         let allow_ai_title = initial_title.is_empty()
             || initial_title == "New Chat"
@@ -1372,7 +1371,6 @@ impl AgentManager {
                     let mut upd = serde_json::Map::new();
                     upd.insert("title".to_string(), json!(auto_title));
                     let _ = self.db.update_conversation_fields(cid, &upd);
-                    auto_titled = true;
                     lock_unpoison(turn).emit("title", json!({"title": auto_title}));
                 }
             }
@@ -1880,8 +1878,8 @@ impl AgentManager {
         };
 
         if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty() {
-            if !meta_ctx.meta_from_llm && !auto_titled {
-                self.schedule_conversation_summary(cid);
+            if !meta_ctx.meta_from_llm && allow_ai_title {
+                self.schedule_conversation_summary_with_force(cid, true);
             }
             if !interrupted_for_queue && !self.has_queued_prompt(cid) {
                 self.send_turn_push(cid, &final_content, &upstream, &messages, &tool_schemas)

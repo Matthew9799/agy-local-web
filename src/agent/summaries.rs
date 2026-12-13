@@ -26,7 +26,11 @@ fn usage_log_path() -> std::path::PathBuf {
 
 impl AgentManager {
     pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
-        {
+        self.schedule_conversation_summary_with_force(cid, false);
+    }
+
+    pub fn schedule_conversation_summary_with_force(self: &Arc<Self>, cid: &str, force: bool) {
+        if !force {
             let Some(c) = self.db.get_conversation(cid) else { return };
             let existing_title = c["title"].as_str().unwrap_or("");
             let is_generic = existing_title.is_empty()
@@ -47,7 +51,7 @@ impl AgentManager {
         let this = self.clone();
         let cid_s = cid.to_string();
         tokio::spawn(async move {
-            let _ = this.refresh_conversation_summary(&cid_s, false).await;
+            let _ = this.refresh_conversation_summary(&cid_s, force).await;
             lock_unpoison(&this.summary_inflight).remove(&cid_s);
         });
     }
@@ -78,21 +82,18 @@ impl AgentManager {
         }
 
         let prompt = format!(
-            "Write ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
+            "Generate ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
              Rules:\n\
-             - Preserve acronyms/names (Docker, FFmpeg, GPU, SSH, API, MCP).\n\
-             - No quotes, no trailing punctuation, no filler (\"Help With\", \"Discussion Of\", \"User Wants\").\n\
-             - Examples:\n\
-               Run Docker FFmpeg Version\n\
-               Uninstall Unsloth And Daemon\n\
-               Web Server Access Troubleshooting\n\
-               Install Sportarr Docker Container\n\
-             Reply ONLY with:\nTITLE: <title>\n\n{transcript}"
+             - Preserve acronyms/names (Docker, FFmpeg, GPU, SSH, API, MCP, CI).\n\
+             - No quotes inside the title, no trailing punctuation, no filler (\"Help With\", \"Discussion Of\", \"User Wants\").\n\
+             - Examples: \"Run Docker FFmpeg Version\", \"Web Server Access Troubleshooting\", \"Install Sportarr Docker Container\".\n\
+             Respond with ONLY a valid JSON object matching this exact schema (no markdown fences, no extra text):\n\
+             {{\"title\": \"<3-5 word Title-Case title>\"}}\n\n{transcript}"
         );
-        let raw = self.one_shot_completion(&upstream, &prompt, 48).await;
-        let (mut new_title, _) = raw
+        let raw = self.one_shot_completion(&upstream, &prompt, 64).await;
+        let mut new_title = raw
             .as_deref()
-            .map(|r| parse_title_and_summary(&strip_chat_meta_tags(r)))
+            .map(|r| parse_json_or_text_title(&strip_chat_meta_tags(r)))
             .unwrap_or_default();
 
         if !is_generic && !force {
@@ -258,6 +259,26 @@ impl AgentManager {
             "live": live_ctx,
         })
     }
+}
+
+pub fn parse_json_or_text_title(raw: &str) -> String {
+    let cleaned = strip_thinking_blocks(raw);
+    let trimmed = cleaned.trim();
+    if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end > start {
+                if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                    if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
+                        let fmt = format_clean_chat_title(t);
+                        if !fmt.is_empty() {
+                            return fmt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    parse_title_and_summary(trimmed).0
 }
 
 pub fn draft_tool_action_summary(prompt: &str, tool_call: &Value) -> String {

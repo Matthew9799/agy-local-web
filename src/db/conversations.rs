@@ -62,10 +62,16 @@ impl Database {
         let conn = self.conn();
         let q = query.trim();
         let sql = if q.is_empty() {
-            "SELECT * FROM conversations ORDER BY pinned DESC, updated_at DESC".to_string()
+            "SELECT * FROM conversations
+             WHERE title NOT LIKE '[Subagent] %'
+               AND id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+             ORDER BY pinned DESC, updated_at DESC"
+                .to_string()
         } else {
             "SELECT DISTINCT c.* FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
-             WHERE c.title LIKE ?1 OR c.workspace LIKE ?1 OR m.content LIKE ?1
+             WHERE c.title NOT LIKE '[Subagent] %'
+               AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+               AND (c.title LIKE ?1 OR c.workspace LIKE ?1 OR m.content LIKE ?1)
              ORDER BY c.pinned DESC, c.updated_at DESC"
                 .to_string()
         };
