@@ -1135,6 +1135,7 @@ impl AgentManager {
         let mut dangling_retries = 0u8;
         let mut completed_naturally = false;
         let mut last_step_text = String::new();
+        let mut steps_since_plan_update = 0u32;
         let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
@@ -1457,6 +1458,7 @@ impl AgentManager {
                 "tool_calls": step.tool_calls,
             }));
 
+            let mut step_called_update_steps = false;
             for tc in &step.tool_calls {
                 let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
                 let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
@@ -1569,29 +1571,29 @@ impl AgentManager {
                     }
 
                     if fn_name.eq_ignore_ascii_case("update_steps") {
-                        // v5.3.0: index-based CRUD. Parse the operations (new
-                        // `operations` array or legacy `steps` full-card) and apply
-                        // them against the current plan. Nothing is locked and no
-                        // write is blocked — add/update/delete mutate the row set
-                        // freely, keyed off 1-based indexes from `get_steps`.
+                        step_called_update_steps = true;
+                        steps_since_plan_update = 0;
+                        // v5.3.0 / v5.4.1: index-based CRUD with real 1-based
+                        // auto-start notice and echoed authoritative plan state
+                        // so the model always has the current 1-based indexes.
                         let ops = crate::tools::parse_step_operations(&args_val);
                         let mut g = turn.lock().unwrap();
                         let (merged, note) = crate::tools::apply_step_operations(&g.steps, &ops);
-                        // v5.3.2: when the model declares a plan and leaves every row
-                        // pending, auto-start the first step so the table opens with
-                        // real momentum instead of an all-pending card.
-                        let (merged, auto_started) = crate::tools::auto_start_first_step(&merged);
+                        let (merged, auto_started) = crate::tools::auto_start_next_pending_step(&merged);
                         g.steps = merged.clone();
                         g.emit("steps", json!({"steps": merged}));
-                        // v5.2.0: persist the reconciled card so it survives restarts,
-                        // resumes, and context compaction; `get_steps` reads it back.
                         let _ = self.db.plan_steps_set(cid, &merged);
                         let auto_note = auto_started
-                            .map(|t| format!(" Auto-started step 1 as in_progress: {t}."))
+                            .map(|(idx, t)| format!(" Auto-started step {idx} as in_progress: {t}."))
                             .unwrap_or_default();
-                        match note {
+                        let header = match note {
                             Some(n) => format!("Steps updated and persisted ({} steps in plan). {n}{auto_note}", merged.len()),
                             None => format!("Steps updated and persisted ({} steps in plan).{auto_note}", merged.len()),
+                        };
+                        if merged.is_empty() {
+                            header
+                        } else {
+                            format!("{header}\n\n{}", crate::tools::format_plan_status(&merged))
                         }
                     } else if fn_name.eq_ignore_ascii_case("get_steps") {
                         // v5.2.0: authoritative plan state straight from the DB.
@@ -1791,6 +1793,33 @@ impl AgentManager {
                     "tool_call_id": tc_id,
                     "content": tool_result,
                 }));
+            }
+
+            // v5.4.1: mid-turn plan-sync drift guard. If the conversation has
+            // an active plan with open steps and 3+ tool-calling steps elapse
+            // without an `update_steps` call, append a concise 1-line reminder
+            // to the tail tool result (100% KV-cache safe — never mutates prior
+            // messages) so the model updates the live card promptly instead of
+            // jumping around and batching updates at the very end.
+            if !step_called_update_steps {
+                let current_steps = { turn.lock().unwrap().steps.clone() };
+                let has_open = current_steps.iter().any(|s| {
+                    matches!(s["status"].as_str(), Some("in_progress" | "pending"))
+                });
+                if has_open {
+                    steps_since_plan_update += 1;
+                    if let Some(reminder) =
+                        crate::tools::format_plan_sync_reminder(&current_steps, steps_since_plan_update)
+                    {
+                        if let Some(last_msg) = messages.last_mut() {
+                            if last_msg["role"].as_str() == Some("tool") {
+                                let existing = last_msg["content"].as_str().unwrap_or("");
+                                last_msg["content"] = json!(format!("{existing}\n\n{reminder}"));
+                                steps_since_plan_update = 0;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2611,14 +2640,16 @@ impl AgentManager {
              - Ensure every stage in your plan is completed and verified cleanly.\n\
              </task_completion>\n\n\
              <plan_guidance>\n\
-             For multi-stage tasks (2+ stages), call `update_steps` first to declare the plan and keep it current until every stage is `done`.\n\
+             For multi-stage tasks (2+ stages), call `update_steps` FIRST to declare the plan and keep it accurately synchronized LIVE as you work — never defer step updates until the end of the turn.\n\
              The task card is a PERSISTED FRAMEWORK: `update_steps` writes the plan to the conversation database and it survives restarts, resumes, and context compaction.\n\
-             The card is FULLY EDITABLE via index-based operations — nothing is locked and no write is blocked. Each operation targets the CURRENT plan by its 1-based `index` (shown by `get_steps`): `add` inserts a row, `update` changes a row's title/status, `delete` removes a row. You may add, rename, reorder, or delete rows at any time as the work evolves.\n\
-             An operation with NO `index` replaces the ENTIRE plan with the ordered rows you list (the full-card form) — useful for re-declaring the whole plan at once.\n\
-             Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
-             When you declare a plan, mark the first row `in_progress` yourself, or leave every row `pending` — the tool auto-starts the first step for you and reports it in the tool result.\n\
-             Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state AND the 1-based indexes to reference in your operations (after compaction, on resume, or when unsure which stages remain).\n\
-             Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
+             Execution discipline (critical):\n\
+             - Work SEQUENTIALLY on the single `in_progress` step. Finish and verify it before moving to the next step — do NOT jump ahead to later steps while an earlier step is still `in_progress`. If you discover a prerequisite or priority change, update/reorder the card immediately before switching work.\n\
+             - Update LIVE at every stage boundary: the moment a step finishes, call `update_steps` IN PARALLEL with the next stage's first tool call (same turn, zero extra round-trips). Example atomic transition: `{\"operations\": [{\"op\": \"update\", \"index\": 1, \"status\": \"done\"}, {\"op\": \"update\", \"index\": 2, \"status\": \"in_progress\"}]}`.\n\
+             - Auto-advance: marking the current `in_progress` step `done` automatically starts the next `pending` step as `in_progress` (and `update_steps` echoes back the full numbered plan with exact 1-based indexes so you always know which step is active).\n\
+             - The card is FULLY EDITABLE via index-based operations (`add` / `update` / `delete` using 1-based `index`, or omit `index` on `update` to replace the whole card). Nothing is locked and no write is blocked.\n\
+             - Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
+             - Recalling the plan: call `get_steps` if you ever need the authoritative persisted plan state and 1-based indexes (after compaction or resume).\n\
+             - Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
              Your chat text is a deliverable, not a running commentary. Mid-task chat is NEVER shown to the user; the app streams all tool calls, commands, and progress live, so mid-task chat is redundant overhead. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute and clutters the conversation.\n\

@@ -788,6 +788,20 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
     // Otherwise apply each operation against the CURRENT plan (1-based index).
     let mut rows = existing.to_vec();
     let mut notes: Vec<String> = Vec::new();
+    // v5.4.1: track the row most recently set to `in_progress` in THIS call so
+    // `cap_one_active_prefer` honors backward navigation (e.g. moving from
+    // step 3 back to step 1) instead of always keeping the highest index.
+    let mut last_activated: Option<usize> = None;
+
+    let find_by_title = |rows: &[Value], title: &str| -> Option<usize> {
+        let needle = title.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        rows.iter()
+            .position(|r| r["title"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(needle))
+    };
+
     for o in ops {
         match o.kind {
             StepOpKind::Add => {
@@ -797,19 +811,45 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
                     continue;
                 }
                 let status = o.status.clone().unwrap_or_else(|| "pending".to_string());
+                let is_active = status == "in_progress";
                 let row = json!({"title": title, "status": status});
-                match o.index {
-                    Some(i) if i <= rows.len() => rows.insert(i, row),
-                    _ => rows.push(row),
+                let inserted_at = match o.index {
+                    Some(i) if i <= rows.len() => {
+                        rows.insert(i, row);
+                        if let Some(la) = last_activated {
+                            if i <= la {
+                                last_activated = Some(la + 1);
+                            }
+                        }
+                        i
+                    }
+                    _ => {
+                        rows.push(row);
+                        rows.len() - 1
+                    }
+                };
+                if is_active {
+                    last_activated = Some(inserted_at);
                 }
             }
             StepOpKind::Update => {
-                let Some(i) = o.index else {
+                // v5.4.1: if `index` was omitted in a mixed-op call, fall back
+                // to exact case-insensitive title match so updates aren't
+                // silently dropped when the model supplies `title` + `status`.
+                let idx = match o.index {
+                    Some(i) => Some(i),
+                    None => o.title.as_deref().and_then(|t| find_by_title(&rows, t)),
+                };
+                let Some(i) = idx else {
                     notes.push("Update skipped: missing index (1-based).".to_string());
                     continue;
                 };
                 if i >= rows.len() {
-                    notes.push(format!("Update skipped: index {i} out of range (plan has {} rows).", rows.len()));
+                    notes.push(format!(
+                        "Update skipped: index {} out of range (plan has {} rows).",
+                        i + 1,
+                        rows.len()
+                    ));
                     continue;
                 }
                 if let Some(t) = &o.title {
@@ -819,39 +859,50 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
                 }
                 if let Some(st) = &o.status {
                     rows[i]["status"] = json!(st);
+                    if st == "in_progress" {
+                        last_activated = Some(i);
+                    } else if last_activated == Some(i) {
+                        last_activated = None;
+                    }
                 }
                 if o.title.is_none() && o.status.is_none() {
-                    notes.push(format!("Update skipped: index {i} carried no title or status."));
+                    notes.push(format!(
+                        "Update skipped: index {} carried no title or status.",
+                        i + 1
+                    ));
                 }
             }
             StepOpKind::Delete => {
-                let Some(i) = o.index else {
+                let idx = match o.index {
+                    Some(i) => Some(i),
+                    None => o.title.as_deref().and_then(|t| find_by_title(&rows, t)),
+                };
+                let Some(i) = idx else {
                     notes.push("Delete skipped: missing index (1-based).".to_string());
                     continue;
                 };
                 if i < rows.len() {
                     rows.remove(i);
+                    last_activated = match last_activated {
+                        Some(la) if la == i => None,
+                        Some(la) if la > i => Some(la - 1),
+                        other => other,
+                    };
                 } else {
-                    notes.push(format!("Delete skipped: index {i} out of range."));
+                    notes.push(format!("Delete skipped: index {} out of range.", i + 1));
                 }
             }
         }
     }
-    let rows = cap_one_active(rows);
+    let rows = cap_one_active_prefer(rows, last_activated);
     let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
     (rows, note)
 }
 
-/// v5.3.2: auto-start the first step. When the model declares a plan and
-/// leaves every row `pending`, the FIRST row is flipped to `in_progress`
-/// automatically — the agent is by definition already working on it the
-/// moment the plan exists. Rows the model explicitly marked active or
-/// finished are never touched.
-///
-/// Returns `(rows, auto_started)` where `auto_started` is `Some(title)`
-/// when this call flipped a row, so callers can report it in the tool
-/// result the model sees.
-pub fn auto_start_first_step(rows: &[Value]) -> (Vec<Value>, Option<String>) {
+/// v5.4.1: auto-start the next `pending` step when no row is `in_progress`,
+/// returning its real 1-based index and title (previously callers hardcoded
+/// "step 1" even when step 2+ was auto-started after marking step 1 done).
+pub fn auto_start_next_pending_step(rows: &[Value]) -> (Vec<Value>, Option<(usize, String)>) {
     let any_active = rows
         .iter()
         .any(|s| s["status"].as_str() == Some("in_progress"));
@@ -864,13 +915,27 @@ pub fn auto_start_first_step(rows: &[Value]) -> (Vec<Value>, Option<String>) {
     let mut out = rows.to_vec();
     out[first]["status"] = json!("in_progress");
     let title = out[first]["title"].as_str().unwrap_or("").to_string();
-    (out, if title.is_empty() { None } else { Some(title) })
+    (
+        out,
+        if title.is_empty() {
+            None
+        } else {
+            Some((first + 1, title))
+        },
+    )
 }
 
-/// Enforce the UI invariant: at most one row `in_progress`. The LAST declared
-/// active row wins; earlier active rows become `done` (they precede it in work
-/// order), any later ones become `pending`.
-fn cap_one_active(mut rows: Vec<Value>) -> Vec<Value> {
+/// v5.3.2: auto-start the first pending step (kept for API compatibility).
+pub fn auto_start_first_step(rows: &[Value]) -> (Vec<Value>, Option<String>) {
+    let (out, started) = auto_start_next_pending_step(rows);
+    (out, started.map(|(_, t)| t))
+}
+
+/// Enforce the UI invariant: at most one row `in_progress`. When `preferred` is
+/// supplied (the row most recently activated in this call), that row wins —
+/// enabling backward navigation without clobbering the newly activated row.
+/// Earlier active rows settle to `done`; later active rows revert to `pending`.
+fn cap_one_active_prefer(mut rows: Vec<Value>, preferred: Option<usize>) -> Vec<Value> {
     let active: Vec<usize> = rows
         .iter()
         .enumerate()
@@ -880,13 +945,58 @@ fn cap_one_active(mut rows: Vec<Value>) -> Vec<Value> {
     if active.len() <= 1 {
         return rows;
     }
-    let keep = *active.last().unwrap();
+    let keep = preferred
+        .filter(|p| active.contains(p))
+        .unwrap_or_else(|| *active.last().unwrap());
     for idx in active {
         if idx != keep {
             rows[idx]["status"] = json!(if idx < keep { "done" } else { "pending" });
         }
     }
     rows
+}
+
+fn cap_one_active(rows: Vec<Value>) -> Vec<Value> {
+    cap_one_active_prefer(rows, None)
+}
+
+/// v5.4.1: concise mid-turn drift nudge appended at the tail of a tool result
+/// (KV-cache safe) when `stale_turns >= 3` tool-calling steps have elapsed with
+/// open plan steps and no `update_steps` call. Returns `None` when the plan has
+/// no open steps or is still fresh.
+pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<String> {
+    if steps.is_empty() || stale_turns < 3 {
+        return None;
+    }
+    let total = steps.len();
+    if let Some((idx, s)) = steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s["status"].as_str() == Some("in_progress"))
+    {
+        let title = s["title"].as_str().unwrap_or("");
+        return Some(format!(
+            "[Plan sync: Step {}/{} (\"{}\") has been in_progress for {} tool steps without an update. If you finished it or moved to another stage, call `update_steps` NOW in parallel with your next tool call so the live task card stays accurate.]",
+            idx + 1,
+            total,
+            title,
+            stale_turns
+        ));
+    }
+    if let Some((idx, s)) = steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s["status"].as_str() == Some("pending"))
+    {
+        let title = s["title"].as_str().unwrap_or("");
+        return Some(format!(
+            "[Plan sync: Step {}/{} (\"{}\") is still pending. Call `update_steps` in parallel with your next tool call to keep the live task card up to date.]",
+            idx + 1,
+            total,
+            title
+        ));
+    }
+    None
 }
 
 /// Legacy full-card reconciler, retained ONLY so older callers/tests keep
@@ -1455,7 +1565,7 @@ pub fn builtin_tool_schemas(
         ),
         fn_schema(
             "update_steps",
-            "Create or update the persisted task-card plan for this conversation. Send an `operations` array; each op is keyed off the CURRENT plan by 1-based `index` and performs ONE of: add / update / delete. You may freely add, rename, reorder, or delete rows at any time — nothing is locked and no write is blocked. An op with NO `index` replaces the ENTIRE plan with the ordered rows you list (full-card form). Keep at most one row `in_progress`. If you declare a plan whose rows are all `pending`, the FIRST row is automatically flipped to `in_progress` for you — you do not need to mark it yourself.",
+            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed off the CURRENT plan by 1-based `index` (`add` / `update` / `delete`). An index-less `update` list replaces the whole plan (full-card form). CALL THIS LIVE AT EVERY STAGE TRANSITION — ideally IN PARALLEL with the next stage's first tool call (adds zero extra turns) — never defer step updates to the end of the turn. Work sequentially through the single `in_progress` step; do not jump ahead to later steps without updating the card first. Marking the current step `done` automatically starts the next `pending` step as `in_progress`, and the tool result echoes back the full numbered plan with 1-based indexes.",
             json!({
                 "type": "object",
                 "properties": {

@@ -5,8 +5,8 @@ mod common;
 
 use agy_local_web::db::Database;
 use agy_local_web::tools::{
-    apply_step_operations, format_plan_status, parse_step_operations, reconcile_plan, StepOp,
-    StepOpKind,
+    apply_step_operations, auto_start_next_pending_step, format_plan_status,
+    format_plan_sync_reminder, parse_step_operations, reconcile_plan, StepOp, StepOpKind,
 };
 
 use serde_json::{json, Value};
@@ -628,4 +628,68 @@ async fn test_index_crud_operations_stick_through_real_turn_v5_3_0() {
     );
     let active: Vec<_> = persisted.iter().filter(|s| s["status"] == json!("in_progress")).collect();
     assert!(active.is_empty(), "turn settles with every row closed: {persisted:?}");
+}
+
+#[test]
+fn test_backward_activation_keeps_requested_step_and_reverts_later_v5_4_1() {
+    let existing = vec![
+        json!({"title": "Inspect Code", "status": "pending"}),
+        json!({"title": "Edit Files", "status": "pending"}),
+        json!({"title": "Run Tests", "status": "in_progress"}),
+    ];
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "index": 1, "status": "in_progress"},
+    ]}));
+    let (rows, _) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows[0]["status"], json!("in_progress"), "requested earlier step must stay active");
+    assert_eq!(rows[2]["status"], json!("pending"), "previously active later step reverts to pending");
+}
+
+#[test]
+fn test_title_match_fallback_and_one_based_error_indexes_v5_4_1() {
+    let existing = vec![
+        json!({"title": "Inspect Code", "status": "in_progress"}),
+        json!({"title": "Run Tests", "status": "pending"}),
+    ];
+    let ops = parse_step_operations(&json!({"operations": [
+        {"op": "update", "title": "run tests", "status": "done"},
+        {"op": "update", "index": 9, "status": "done"},
+    ]}));
+    let (rows, note) = apply_step_operations(&existing, &ops);
+    assert_eq!(rows[1]["status"], json!("done"), "title fallback should match case-insensitively");
+    let note = note.expect("out-of-range note expected");
+    assert!(note.contains("index 9 out of range"), "must report 1-based index, got: {note}");
+}
+
+#[test]
+fn test_auto_start_next_pending_step_reports_real_index_v5_4_1() {
+    let rows = vec![
+        json!({"title": "First", "status": "done"}),
+        json!({"title": "Second", "status": "pending"}),
+        json!({"title": "Third", "status": "pending"}),
+    ];
+    let (next, started) = auto_start_next_pending_step(&rows);
+    assert_eq!(next[1]["status"], json!("in_progress"));
+    assert_eq!(started, Some((2, "Second".to_string())), "must report 1-based step 2, not hardcoded step 1");
+}
+
+#[test]
+fn test_format_plan_sync_reminder_triggers_after_three_stale_turns_v5_4_1() {
+    let open = vec![
+        json!({"title": "Inspect Code", "status": "done"}),
+        json!({"title": "Apply Fixes", "status": "in_progress"}),
+        json!({"title": "Verify Tests", "status": "pending"}),
+    ];
+    assert!(format_plan_sync_reminder(&open, 0).is_none());
+    assert!(format_plan_sync_reminder(&open, 2).is_none());
+    let msg = format_plan_sync_reminder(&open, 3).expect("reminder expected at 3 stale turns");
+    assert!(msg.contains("Step 2/3"), "{msg}");
+    assert!(msg.contains("Apply Fixes"), "{msg}");
+    assert!(msg.contains("update_steps"), "{msg}");
+
+    let closed = vec![
+        json!({"title": "Inspect Code", "status": "done"}),
+        json!({"title": "Apply Fixes", "status": "done"}),
+    ];
+    assert!(format_plan_sync_reminder(&closed, 5).is_none());
 }

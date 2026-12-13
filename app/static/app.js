@@ -2162,11 +2162,13 @@
     const isLive = opts.isLive !== false;
     const finalStatus = String(opts.finalStatus || "done").toLowerCase();
     let anyCancelled = finalStatus === "cancelled";
+    let doneCount = 0;
     const rows = steps.map((s) => {
       let st = String(s.status || "pending").toLowerCase();
       if (!isLive && st === "in_progress") {
         st = finalStatus === "cancelled" ? "cancelled" : (finalStatus === "error" ? "failed" : "done");
       }
+      if (st === "done") doneCount += 1;
       if (st === "cancelled") anyCancelled = true;
       const title = escapeHtml(String(s.title || ""));
       let icon = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/></svg>`;
@@ -2183,10 +2185,12 @@
       }
       return `<div class="agy-steps-row is-${escapeHtml(st)}"><span class="agy-steps-icon">${icon}</span><span class="agy-steps-title" title="${title}">${title}</span></div>`;
     }).join("");
+    const pct = Math.round((doneCount / steps.length) * 100);
+    const header = `<div class="agy-steps-header"><span class="agy-steps-heading">Plan</span><span class="agy-steps-count">${doneCount}/${steps.length}</span></div><div class="agy-steps-bar" aria-hidden="true"><div class="agy-steps-bar-fill" style="width:${pct}%"></div></div>`;
     const cancelBar = (!isLive && anyCancelled)
       ? `<div class="agy-steps-cancelled">${iconSvg("slash", "agy-ic-xs")}<span>Cancelled</span></div>`
       : "";
-    return `<div class="agy-steps-card${(!isLive && anyCancelled) ? " is-cancelled" : ""}" role="list" aria-label="Plan progress">${rows}${cancelBar}</div>`;
+    return `<div class="agy-steps-card${(!isLive && anyCancelled) ? " is-cancelled" : ""}" role="list" aria-label="Plan progress">${header}${rows}${cancelBar}</div>`;
   }
 
   function settleActiveCancelledUi() {
@@ -2430,7 +2434,10 @@
       };
     }
     if (n === "update_steps") {
-      const count = Array.isArray(a.steps) ? `${a.steps.length} steps` : "task plan";
+      const ops = Array.isArray(a.operations) ? a.operations : (Array.isArray(a.ops) ? a.ops : null);
+      const count = ops
+        ? `${ops.length} ${ops.length === 1 ? "update" : "updates"}`
+        : (Array.isArray(a.steps) ? `${a.steps.length} steps` : "task plan");
       return { verb: running ? "Updating plan" : "Updated plan", icon: iconSvg("list-checks", "agy-ic-xs agy-ic-blue"), target: count, lineRange: "" };
     }
     if (n.includes("search_web") || n.includes("web_search") || n.includes("searxng")) {
@@ -3830,18 +3837,26 @@
                 if (oldK && newK) showToast(lbl, 4500);
               }
             }
-          } else if (evName === "steps" && Array.isArray(payload.steps) && payload.steps.length) {
+          } else if (evName === "steps" && Array.isArray(payload.steps)) {
             const existingIdx = asstMsg.segments.findIndex((s) => s.type === "steps");
-            if (existingIdx >= 0) asstMsg.segments[existingIdx] = { type: "steps", steps: payload.steps };
-            else asstMsg.segments.unshift({ type: "steps", steps: payload.steps });
-            // v5.2.4: idempotent TOP-of-wrap placement (same position the
-            // persisted re-render uses) so replays never duplicate or reorder.
             const wrapEl = getLiveWrap();
-            if (wrapEl) patchLiveStepsCard(wrapEl, payload.steps, { isLive: true });
-            if (isActiveConv()) {
-              stopStartupProgress();
-              const activeStep = payload.steps.find((s) => s.status === "in_progress");
-              if (activeStep && activeStep.title) setLiveActivity(activeStep.title, "");
+            if (payload.steps.length === 0) {
+              if (existingIdx >= 0) asstMsg.segments.splice(existingIdx, 1);
+              if (wrapEl) {
+                const old = wrapEl.querySelector(":scope > .agy-steps-card");
+                if (old) old.remove();
+              }
+            } else {
+              if (existingIdx >= 0) asstMsg.segments[existingIdx] = { type: "steps", steps: payload.steps };
+              else asstMsg.segments.unshift({ type: "steps", steps: payload.steps });
+              // v5.2.4: idempotent TOP-of-wrap placement (same position the
+              // persisted re-render uses) so replays never duplicate or reorder.
+              if (wrapEl) patchLiveStepsCard(wrapEl, payload.steps, { isLive: true });
+              if (isActiveConv()) {
+                stopStartupProgress();
+                const activeStep = payload.steps.find((s) => s.status === "in_progress");
+                if (activeStep && activeStep.title) setLiveActivity(activeStep.title, "");
+              }
             }
             scrollToBottom(false);
           } else if (evName === "file_changes" && Array.isArray(payload.files) && payload.files.length) {
