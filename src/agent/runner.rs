@@ -942,6 +942,100 @@ impl AgentManager {
             }
         }
 
+        // Pre-spawn parallel-safe non-subagent tool calls when 2+ calls are in the
+        // same step (read-only FS, MCP, auto-approved run_command/command_status)
+        // so independent calls execute truly concurrently instead of sequentially.
+        type ParallelToolJoin = JoinHandle<(String, String, Option<String>)>;
+        let mut prelaunched_parallel: HashMap<usize, (usize, ParallelToolJoin)> = HashMap::new();
+        if step.tool_calls.len() > 1 {
+            for (idx, tc) in step.tool_calls.iter().enumerate() {
+                if prelaunched_subs.contains_key(&idx) {
+                    continue;
+                }
+                let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+                let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
+                let low = fn_name.to_ascii_lowercase();
+                let is_mcp = ctx.mcp_map.contains_key(&fn_name);
+                let is_parallel_fs = matches!(
+                    low.as_str(),
+                    "read_file"
+                        | "view_file"
+                        | "list_directory"
+                        | "list_dir"
+                        | "find_file"
+                        | "find_by_name"
+                        | "search_directory"
+                        | "grep_search"
+                        | "command_status"
+                ) || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
+                if !is_mcp && !is_parallel_fs {
+                    continue;
+                }
+                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let Ok(args_val) = (if args_str.trim().is_empty() {
+                    Ok(json!({}))
+                } else {
+                    serde_json::from_str::<Value>(args_str)
+                }) else {
+                    continue;
+                };
+                let tool_entry_idx = {
+                    let mut g = lock_unpoison(ctx.turn);
+                    g.running_tools += 1;
+                    g.tools.push(json!({
+                        "id": tc_id,
+                        "name": fn_name,
+                        "args": args_val,
+                        "status": "running",
+                        "result": "",
+                        "error": "",
+                    }));
+                    let t_idx = g.tools.len() - 1;
+                    let ev_entry = g.tools[t_idx].clone();
+                    g.emit("tool_call", ev_entry);
+                    t_idx
+                };
+                if let Some(mcp_spec) = ctx.mcp_map.get(&fn_name).cloned() {
+                    let http_c = self.http.clone();
+                    let args_c = args_val.clone();
+                    let handle = tokio::spawn(async move {
+                        let out = call_mcp_tool(&http_c, &mcp_spec, args_c).await;
+                        let err = if out.starts_with("Error:") { out.clone() } else { String::new() };
+                        (out, err, None)
+                    });
+                    prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
+                } else {
+                    let def_tid = lock_unpoison(&self.term_lru).get(ctx.cid).cloned();
+                    let ws_clone = ctx.workspace.clone();
+                    let pool = self.shell_pool.clone();
+                    let fn_clone = fn_name.clone();
+                    let args_clone = args_val.clone();
+                    let db_dir_clone = self.db.db_dir().to_path_buf();
+                    let allow_outside = ctx.allow_outside_reads;
+                    let read_only = ctx.read_only;
+                    let handle = tokio::spawn(async move {
+                        let (out, used_tid) = tokio::task::spawn_blocking(move || {
+                            execute_sync_fs_tool(
+                                &fn_clone,
+                                &args_clone,
+                                &ws_clone,
+                                allow_outside,
+                                read_only,
+                                &pool,
+                                def_tid.as_deref(),
+                                Some(&db_dir_clone),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None));
+                        let err = if out.starts_with("Error:") { out.clone() } else { String::new() };
+                        (out, err, used_tid)
+                    });
+                    prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
+                }
+            }
+        }
+
         let mut step_called_update_steps = false;
         for (tc_pos, tc) in step.tool_calls.iter().enumerate() {
             let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
@@ -961,7 +1055,10 @@ impl AgentManager {
             };
 
             let prelaunched = prelaunched_subs.remove(&tc_pos);
+            let prelaunched_par = prelaunched_parallel.remove(&tc_pos);
             let tool_entry_idx = if let Some((_, existing_idx, _)) = &prelaunched {
+                *existing_idx
+            } else if let Some((existing_idx, _)) = &prelaunched_par {
                 *existing_idx
             } else {
                 let mut g = lock_unpoison(ctx.turn);
@@ -1000,7 +1097,7 @@ impl AgentManager {
                 self.update_subagent_stage(ctx.subagent_run_id, &stage_msg);
             }
 
-            let approved = if prelaunched.is_some() {
+            let approved = if prelaunched.is_some() || prelaunched_par.is_some() {
                 true
             } else if parse_err.is_some() {
                 false
@@ -1026,6 +1123,48 @@ impl AgentManager {
                     .unwrap_or(0);
                 sub_meta = Some((rid, toks, dur));
                 res
+            } else if let Some((_, handle)) = prelaunched_par {
+                let (out, err, used_tid) = handle
+                    .await
+                    .unwrap_or_else(|e| (format!("Error: tool panicked: {e}"), format!("Tool panicked: {e}"), None));
+                if let Some(tid) = used_tid {
+                    lock_unpoison(&self.term_lru).insert(ctx.cid.to_string(), tid);
+                }
+                if fn_name.eq_ignore_ascii_case("run_command") {
+                    if let Some(id_rest) = out.strip_prefix("Command still running in background (CommandId: ") {
+                        if let Some(end_paren) = id_rest.find(')') {
+                            let bg_id = id_rest[..end_paren].trim().to_string();
+                            let cmd_str = args_val["CommandLine"]
+                                .as_str()
+                                .or_else(|| args_val["command"].as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let is_explicit_daemon = cmd_str.ends_with('&')
+                                || cmd_str.contains("nohup ")
+                                || cmd_str.contains("setsid ");
+                            if !bg_id.is_empty() && !is_explicit_daemon {
+                                active_bg_cmds.insert(bg_id, cmd_str.to_string());
+                            }
+                        }
+                    }
+                } else if fn_name.eq_ignore_ascii_case("command_status") {
+                    if let Some(cmd_id) = args_val["CommandId"]
+                        .as_str()
+                        .or_else(|| args_val["command_id"].as_str())
+                        .map(str::trim)
+                    {
+                        if self
+                            .shell_pool
+                            .bg_status_snapshot(cmd_id)
+                            .map(|(done, _, _)| done)
+                            .unwrap_or(true)
+                        {
+                            active_bg_cmds.remove(cmd_id);
+                        }
+                    }
+                }
+                tool_err = err;
+                out
             } else if let Some(perr) = parse_err {
                 tool_err = perr.clone();
                 perr

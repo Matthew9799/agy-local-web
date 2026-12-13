@@ -870,6 +870,7 @@ pub fn build_bookkeeping_request_body(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(true);
     }
     body
 }

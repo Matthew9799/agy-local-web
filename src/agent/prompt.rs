@@ -97,9 +97,14 @@ impl AgentManager {
              </epistemic_hygiene>\n\n\
              <task_completion>\n\
              Never end the conversation until the entire ask is wholistically completed and verified.\n\
-             - If `run_command` returns `Command still running in background (CommandId: ...)`, poll `command_status` until `Status: done`, inspect the exit code and full output, and resolve any errors before finishing.\n\
+             - If `run_command` returns `Command still running in background (CommandId: ...)`, continue any independent work while it runs, then poll `command_status` until `Status: done`, inspect the exit code and full output, and resolve any errors before finishing.\n\
              - Ensure every stage in your plan is completed and verified cleanly.\n\
              </task_completion>\n\n\
+             <parallel_execution>\n\
+             Parallel tool calls are enabled natively across the app.\n\
+             - Batch independent tool calls (`read_file`, `list_directory`, `find_file`, `search_directory`, `run_command`, MCP calls, `invoke_subagent`, `update_steps`) in the SAME turn so they execute concurrently instead of one by one.\n\
+             - Non-blocking long commands: for slow operations (CI checks like `gh run watch`, Docker builds, full test/E2E suites), pass a short `WaitMsBeforeAsync` (e.g. `2000`–`5000` ms) so `run_command` returns a background `CommandId` immediately. Keep working on other independent tasks while it runs, and call `command_status` only when you are ready to inspect or finalize results.\n\
+             </parallel_execution>\n\n\
              <plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` FIRST to declare the plan and keep it accurately synchronized LIVE as you work — never defer step updates until the end of the turn.\n\
              The task card is a PERSISTED FRAMEWORK: `update_steps` writes the plan to the conversation database and it survives restarts, resumes, and context compaction.\n\

@@ -242,6 +242,7 @@ impl AgentManager {
         if !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
+            body["parallel_tool_calls"] = json!(true);
         }
 
         let mut req = self.http.post(&url).json(&body);

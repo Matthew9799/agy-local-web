@@ -79,6 +79,8 @@ fn test_chat_visibility_block_present_in_main_prompt() {
     assert!(prompt.contains("</chat_visibility>"), "chat_visibility block must be closed");
     // Existing behavioural blocks must survive the insertion.
     assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
+    assert!(prompt.contains("<parallel_execution>"), "main prompt must include <parallel_execution> guidance");
+    assert!(prompt.contains("WaitMsBeforeAsync"), "parallel_execution must guide non-blocking background commands");
     assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
     assert!(prompt.contains("ask_user"), "chat_visibility must reference ask_user for in-turn clarification");
     assert!(prompt.contains("<file_sharing>"), "main prompt must include <file_sharing> guidance");
