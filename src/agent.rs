@@ -68,7 +68,7 @@ pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
 /// summary is grounded in the actual turn) and replies with one short
 /// sentence. That reply is persisted as a HIDDEN message (never rendered in
 /// the UI) so every later request replays it too.
-const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT address the user, and do NOT repeat any prior work.\n\
+const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT call any tools, do NOT address the user, and do NOT repeat any prior work.\n\
      Write ONE confident, succinct, grammatically clean push notification sentence (<=110 chars, plain text) stating the concrete outcome or action taken in the most recent assistant turn above.\n\
      Style rules:\n\
      - Direct, authoritative, properly capitalized sentence; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
@@ -354,6 +354,16 @@ pub struct AgentManager {
     /// before calling ensure_loaded (which would POST /v1/load and can reset
     /// the slot, dumping the whole conversation out of engine memory).
     helper_llm_inflight: AtomicUsize,
+    /// v5.4.0: per-conversation canonical OpenAI message transcript (exact KV
+    /// prefix last evaluated by the LLM). Persisted to SQLite under
+    /// `live_transcript:{cid}` so warm continuations stay byte-identical across
+    /// turns AND across web container restarts, instead of rebuilding a mutating
+    /// `<prior_conversation_history>` markdown wrapper on every message.
+    live_transcripts: Mutex<HashMap<String, Vec<Value>>>,
+    /// v5.4.0: per-conversation async serialization lock so a turn's post-turn
+    /// in-context push summary and the next turn's start never race on
+    /// `live_transcript` or hit the LLM concurrently.
+    conv_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AgentManager {
@@ -384,7 +394,71 @@ impl AgentManager {
             last_activity_ts: Mutex::new(now_ts()),
             active_turns: Mutex::new(0),
             helper_llm_inflight: AtomicUsize::new(0),
+            live_transcripts: Mutex::new(HashMap::new()),
+            conv_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn conv_lock(&self, cid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.conv_locks.lock().unwrap();
+        locks
+            .entry(cid.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn has_queued_prompt(&self, cid: &str) -> bool {
+        self.queues
+            .lock()
+            .unwrap()
+            .get(cid)
+            .map(|q| !q.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// v5.4.0: load the canonical OpenAI message transcript for `cid` (hot
+    /// in-memory cache first, then SQLite `live_transcript:{cid}` so warm KV
+    /// prefixes survive web container restarts).
+    pub fn load_live_transcript(&self, cid: &str) -> Option<Vec<Value>> {
+        if let Some(hit) = self.live_transcripts.lock().unwrap().get(cid).cloned() {
+            if !hit.is_empty() && hit[0]["role"].as_str() == Some("system") {
+                return Some(hit);
+            }
+        }
+        let val = self.db.get_setting(&format!("live_transcript:{cid}"))?;
+        let arr = val.as_array()?;
+        if arr.is_empty() || arr[0]["role"].as_str() != Some("system") {
+            return None;
+        }
+        let cloned = arr.clone();
+        self.live_transcripts
+            .lock()
+            .unwrap()
+            .insert(cid.to_string(), cloned.clone());
+        Some(cloned)
+    }
+
+    /// v5.4.0: persist the canonical OpenAI message transcript for `cid` after
+    /// sanitizing any trailing dangling `tool_calls`.
+    pub fn save_live_transcript(&self, cid: &str, messages: &[Value]) {
+        let sanitized = sanitize_live_transcript(messages);
+        if sanitized.is_empty() || sanitized[0]["role"].as_str() != Some("system") {
+            return;
+        }
+        self.live_transcripts
+            .lock()
+            .unwrap()
+            .insert(cid.to_string(), sanitized.clone());
+        let _ = self
+            .db
+            .set_setting(&format!("live_transcript:{cid}"), &json!(sanitized));
+    }
+
+    /// v5.4.0: invalidate cached & persisted canonical transcript (called on
+    /// `/compact`, regenerate, reset, or conversation delete).
+    pub fn invalidate_live_transcript(&self, cid: &str) {
+        self.live_transcripts.lock().unwrap().remove(cid);
+        let _ = self.db.delete_setting(&format!("live_transcript:{cid}"));
     }
 
     pub fn touch_activity(&self) {
@@ -621,6 +695,8 @@ impl AgentManager {
 
     pub fn reset_conversation(&self, cid: &str) {
         self.cancel_turn(cid);
+        self.invalidate_live_transcript(cid);
+        self.conv_locks.lock().unwrap().remove(cid);
         if let Some(tid) = self.term_lru.lock().unwrap().remove(cid) {
             self.shell_pool.kill_term(&tid);
         }
@@ -695,6 +771,15 @@ impl AgentManager {
         subagent_role: &str,
         subagent_run_id: &str,
     ) {
+        // v5.4.0: serialize per-conversation turn execution + post-turn push
+        // bookkeeping so a fast follow-up turn never races with the previous
+        // turn's `send_turn_push` updating `live_transcript` / KV cache.
+        let _conv_lock = if subagent_run_id.is_empty() {
+            Some(self.conv_lock(cid).lock_owned().await)
+        } else {
+            None
+        };
+
         let Some(conv) = self.db.get_conversation(cid) else {
             let mut g = turn.lock().unwrap();
             g.emit("error", json!({"message": "Conversation not found"}));
@@ -757,6 +842,7 @@ impl AgentManager {
 
         // Persist user message
         let mut user_msg_id = String::new();
+        let mut auto_titled = false;
         // Track whether the conversation had a generic title before prompt auto-titling
         let initial_title = conv["title"].as_str().unwrap_or("").trim().to_string();
         let allow_ai_title = initial_title.is_empty()
@@ -783,6 +869,7 @@ impl AgentManager {
                     let mut upd = serde_json::Map::new();
                     upd.insert("title".to_string(), json!(auto_title));
                     let _ = self.db.update_conversation_fields(cid, &upd);
+                    auto_titled = true;
                     let mut g = turn.lock().unwrap();
                     g.emit("title", json!({"title": auto_title}));
                 }
@@ -923,37 +1010,6 @@ impl AgentManager {
         let mut system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
         system_prompt.push_str("\n\n");
         system_prompt.push_str(COMPACTION_PROTOCOL);
-        // v5.1.0: full transcript, never budget-pruned — prior chat/tool-call
-        // history is replayed verbatim so the LLM engine's KV/prompt-cache prefix
-        // stays stable. Only the threshold compaction (compaction_limit) ever
-        // rewrites it.
-        // v5.1.2 cold-resume guard: when a turn STARTS by reconstructing history
-        // from the DB (picking a conversation back up cold), the replay is capped
-        // at 75% of the compaction limit so the first request always leaves
-        // headroom for the system prompt, tool schemas, the new prompt, and
-        // generation before the mid-turn threshold compaction takes over at 100%.
-        // v5.3.3: the root (first) user request is excluded from the replay here
-        // because it is pinned verbatim as a first-class message below — the cap
-        // can therefore never trim it away.
-        let cold_start_cap = (compaction_limit / 4) * 3;
-        let all_db_msgs = self.db.get_messages(cid);
-        let root_msg_id = all_db_msgs
-            .iter()
-            .find(|m| m["role"].as_str() == Some("user"))
-            .and_then(|m| m["id"].as_str().map(str::to_string));
-        let mut exclude_ids: HashSet<String> = HashSet::from([assistant_msg_id.clone()]);
-        if let Some(ref rid) = root_msg_id {
-            exclude_ids.insert(rid.clone());
-        }
-        let history_ctx = build_resume_history_capped(
-            &self.db,
-            cid,
-            &exclude_ids,
-            usize::MAX,
-            false,
-            cold_start_cap,
-        );
-
         let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -973,38 +1029,87 @@ impl AgentManager {
             subagent_run_id.is_empty() && self.subagents_enabled() && self.native_subagents_enabled();
         let tool_schemas = builtin_tool_schemas(read_only, allow_subagents, &mcp_tools);
 
-        // Construct OpenAI message array.
-        // v5.3.3: layout is [system, pinned-root-user (verbatim initial request),
-        // history wrapper + ack (when history exists), current prompt]. The pinned
-        // root mirrors the agy CLI's INITIAL_USER_REQUEST: compaction must never
-        // drop it (see compact_turn_messages), and the system prompt's
-        // <compaction_protocol> block tells the model about it.
-        let mut messages = vec![json!({"role": "system", "content": system_prompt})];
-        let root_prompt_text = if let Some(ref rid) = root_msg_id {
-            all_db_msgs
-                .iter()
-                .find(|m| m["id"].as_str() == Some(rid.as_str()))
-                .and_then(|m| m["content"].as_str().map(str::to_string))
-                .filter(|c| !c.trim().is_empty())
+        // v5.4.0: WARM CONTINUATION FIRST — reuse the conversation's canonical
+        // live OpenAI `messages` transcript (exact KV prefix from the previous
+        // turn, including any mid-turn compaction or in-context push summary)
+        // and simply append the new user prompt. Previously every turn threw
+        // away the live transcript and rebuilt a flattened markdown
+        // `<prior_conversation_history>` wrapper whose `(N message(s))` header
+        // mutated on every turn — invalidating the upstream KV cache and
+        // forcing a full cold prefill on every single follow-up message.
+        //
+        // Cold-start fallback (brand new conversation, legacy DB-only
+        // conversation, post-`/compact`, post-regenerate, or subagent): build
+        // from SQLite with the 75% cold-start cap and pinned root request.
+        let warm_messages = if subagent_run_id.is_empty() {
+            self.load_live_transcript(cid)
+                .and_then(|prior| prepare_continuation_messages(&prior, &system_prompt, prompt))
         } else {
             None
         };
-        // Pin the root request verbatim when it is not the current prompt (on the
-        // very first turn the current prompt IS the root request — pinning it
-        // twice would waste tokens and confuse the model).
-        if let Some(ref rt) = root_prompt_text {
-            if rt != prompt {
-                messages.push(json!({
-                    "role": "user",
-                    "content": format!("{INITIAL_REQUEST_MARKER}\n{rt}\n</initial_user_request>")
-                }));
+
+        let mut messages = if let Some(cont) = warm_messages {
+            cont
+        } else {
+            let cold_start_cap = (compaction_limit / 4) * 3;
+            let all_db_msgs = self.db.get_messages(cid);
+            let root_msg_id = all_db_msgs
+                .iter()
+                .find(|m| m["role"].as_str() == Some("user"))
+                .and_then(|m| m["id"].as_str().map(str::to_string));
+            let mut exclude_ids: HashSet<String> = HashSet::from([assistant_msg_id.clone()]);
+            // v5.4.0: also exclude the current turn's newly-persisted user
+            // message so it is never duplicated inside <prior_conversation_history>
+            // AND again as the trailing user prompt.
+            if !user_msg_id.is_empty() {
+                exclude_ids.insert(user_msg_id.clone());
             }
-        }
-        if !history_ctx.0.is_empty() {
-            messages.push(json!({"role": "user", "content": history_ctx.0}));
-            messages.push(json!({"role": "assistant", "content": "Understood. I have reviewed the prior conversation context and will continue from here."}));
-        }
-        messages.push(json!({"role": "user", "content": prompt}));
+            if let Some(ref rid) = root_msg_id {
+                exclude_ids.insert(rid.clone());
+            }
+            let history_ctx = build_resume_history_capped(
+                &self.db,
+                cid,
+                &exclude_ids,
+                usize::MAX,
+                false,
+                cold_start_cap,
+            );
+
+            let mut cold = vec![json!({"role": "system", "content": system_prompt})];
+            let root_prompt_text = if let Some(ref rid) = root_msg_id {
+                all_db_msgs
+                    .iter()
+                    .find(|m| m["id"].as_str() == Some(rid.as_str()))
+                    .and_then(|m| m["content"].as_str().map(str::to_string))
+                    .filter(|c| !c.trim().is_empty())
+            } else {
+                None
+            };
+            // Pin the root request verbatim when it is not the current prompt's
+            // own DB message (on the very first turn the current prompt IS the
+            // root request — pinning it twice would waste tokens and break the
+            // Turn-1 KV prefix).
+            let root_is_current = if !user_msg_id.is_empty() {
+                root_msg_id.as_deref() == Some(user_msg_id.as_str())
+            } else {
+                root_prompt_text.as_deref() == Some(prompt)
+            };
+            if let Some(ref rt) = root_prompt_text {
+                if !root_is_current {
+                    cold.push(json!({
+                        "role": "user",
+                        "content": format!("{INITIAL_REQUEST_MARKER}\n{rt}\n</initial_user_request>")
+                    }));
+                }
+            }
+            if !history_ctx.0.is_empty() {
+                cold.push(json!({"role": "user", "content": history_ctx.0}));
+                cold.push(json!({"role": "assistant", "content": "Understood. I have reviewed the prior conversation context and will continue from here."}));
+            }
+            cold.push(json!({"role": "user", "content": prompt}));
+            cold
+        };
 
         let is_gemini = upstream["type"].as_str() == Some("gemini");
         let base_url = upstream["base_url"]
@@ -1029,6 +1134,7 @@ impl AgentManager {
         let mut holistic_retries = 0u8;
         let mut dangling_retries = 0u8;
         let mut completed_naturally = false;
+        let mut last_step_text = String::new();
         let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
@@ -1340,6 +1446,7 @@ impl AgentManager {
                     continue;
                 }
                 completed_naturally = true;
+                last_step_text = step.text.clone();
                 break;
             }
 
@@ -1777,7 +1884,39 @@ impl AgentManager {
 
         let _ = final_changes;
 
-        {
+        // v5.4.0: finalize and persist the canonical live transcript BEFORE
+        // emitting `done` so Turn N+1 (and post-turn push bookkeeping) see the
+        // exact complete message sequence including the final assistant reply.
+        if subagent_run_id.is_empty() && final_status == "done" {
+            let reply_for_transcript = {
+                let raw = if !last_step_text.trim().is_empty() {
+                    last_step_text.as_str()
+                } else {
+                    final_content.as_str()
+                };
+                let low = raw.to_ascii_lowercase();
+                if low.contains("[[chat_title") || low.contains("[[chat_meta") {
+                    strip_chat_meta_tags(raw)
+                } else {
+                    raw.to_string()
+                }
+            };
+            let trimmed_reply = reply_for_transcript.trim();
+            if !trimmed_reply.is_empty() {
+                let last_is_same = messages
+                    .last()
+                    .filter(|m| m["role"].as_str() == Some("assistant") && m.get("tool_calls").is_none())
+                    .and_then(|m| m["content"].as_str())
+                    .map(|c| c.trim() == trimmed_reply)
+                    .unwrap_or(false);
+                if !last_is_same {
+                    messages.push(json!({"role": "assistant", "content": reply_for_transcript}));
+                }
+            }
+            self.save_live_transcript(cid, &messages);
+        }
+
+        let interrupted_for_queue = {
             let mut g = turn.lock().unwrap();
             g.done = true;
             let stop_reason = if g.interrupted_for_queue { "steered" } else { "end_turn" };
@@ -1806,17 +1945,22 @@ impl AgentManager {
                     }),
                 ),
             }
-        }
+            g.interrupted_for_queue
+        };
 
         // Background post-turn tasks: refine sidebar summary if LLM didn't stream one + web push
         if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty() {
-            if !meta_ctx.meta_from_llm {
+            if !meta_ctx.meta_from_llm && !auto_titled {
                 self.schedule_conversation_summary(cid);
             }
-            // v5.3.9: hand the turn's OWN final message array to the push
-            // helper so its bookkeeping request replays the exact KV prefix
-            // this turn just computed (no foreign-prefix eviction).
-            self.send_turn_push(cid, &final_content, &upstream, &messages).await;
+            // v5.4.0: skip push summary when the user already steered/queued a
+            // follow-up prompt (they are actively in the chat), and pass the
+            // exact `tool_schemas` used by `stream_openai_step` so the push
+            // bookkeeping request has a 100% byte-identical KV prefix.
+            if !interrupted_for_queue && !self.has_queued_prompt(cid) {
+                self.send_turn_push(cid, &final_content, &upstream, &messages, &tool_schemas)
+                    .await;
+            }
         }
     }
 
@@ -2302,10 +2446,7 @@ impl AgentManager {
         // agy CLI gives via its INITIAL_USER_REQUEST preservation).
         let sys = messages.first().cloned();
         let Some(sys) = sys else { return };
-        let root = if messages.len() > 1
-            && messages[1]["role"].as_str() == Some("user")
-            && messages[1]["content"].as_str().unwrap_or("").starts_with(INITIAL_REQUEST_MARKER)
-        {
+        let root = if messages.len() > 1 && is_pinned_root_message(&messages[1]) {
             Some(messages[1].clone())
         } else {
             None
@@ -2553,6 +2694,9 @@ impl AgentManager {
             &format!("compaction_anchor:{cid}"),
             &json!({"after_msg_id": last_id, "summary": summary, "ts": now_ts()}),
         );
+        // v5.4.0: invalidate canonical live transcript so the next turn
+        // rebuilds cleanly from the new compaction anchor + pinned root.
+        self.invalidate_live_transcript(cid);
     }
 
     pub async fn one_shot_completion(
@@ -2813,20 +2957,26 @@ impl AgentManager {
         }
     }
 
-    async fn send_turn_push(&self, cid: &str, reply_text: &str, upstream: &Value, turn_messages: &[Value]) {
+    async fn send_turn_push(
+        &self,
+        cid: &str,
+        reply_text: &str,
+        upstream: &Value,
+        turn_messages: &[Value],
+        tools: &[Value],
+    ) {
         // v5.1.6: the push summary is generated IN THE CHAT CONTEXT — a real
         // chat/completions request whose response is persisted as a HIDDEN
         // message (add_message_with_flags) that the UI never renders but every
         // later request replays.
-        // v5.3.9: the request transcript is now the MAIN TURN'S OWN final
-        // message array (captured from execute_single_turn) plus the trailing
-        // bookkeeping ask — byte-identical prefix. Previously the helper
-        // REBUILT the transcript from the DB with a different system prompt
-        // (no COMPACTION_PROTOCOL), no pinned root, and a differently-capped
-        // history wrapper, so its prefix shared almost nothing with the turn
-        // that just ran: the engine treated it as a brand-new chat, evicted
-        // the conversation's KV, and the next message forced a complete
-        // prefill re-evaluation (the reported context-reuse bug).
+        // v5.3.9 + v5.4.0: the request transcript is the MAIN TURN'S OWN final
+        // message array plus the trailing bookkeeping ask, AND the request body
+        // carries the EXACT SAME `tools` + template parameters as
+        // `stream_openai_step` (no omitted `tools`, no `reasoning_effort: none`
+        // / `enable_thinking: false` overrides that alter the rendered system
+        // prompt). When the engine evaluates this request, we also append the
+        // `[user(BOOKKEEPING), assistant(summary)]` pair to `live_transcript`
+        // so Turn N+1 stays 100% byte-identical with the engine's warm KV cache.
         use crate::push::list_subscriptions;
         let subs = list_subscriptions(&self.db);
         let conv_title = self
@@ -2839,7 +2989,7 @@ impl AgentManager {
         if subs.is_empty() {
             // v5.1.3: no push subscriptions — skip the LLM helper entirely and
             // send the deterministic fallback snippet. Still no standalone
-            // request: nothing to notify, and the KV slot stays untouched.
+            // request: nothing to notify, and the KV slot + live_transcript stay untouched.
             tracing::debug!("send_turn_push: no subscriptions; using fallback snippet");
             let _ = send_push(
                 &self.db,
@@ -2854,7 +3004,7 @@ impl AgentManager {
             return;
         }
 
-        let ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
+        let mut ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
         if ctx_messages.is_empty() {
             tracing::warn!("send_turn_push: empty turn transcript; using fallback snippet");
             let _ = send_push(
@@ -2870,30 +3020,38 @@ impl AgentManager {
             return;
         }
 
-        let summary = match self
-            .context_bookkeeping_completion(cid, &ctx_messages, upstream, 128)
+        let (summary, llm_evaluated) = match self
+            .context_bookkeeping_completion(cid, &ctx_messages, tools, upstream, 128)
             .await
         {
             Some(raw) => {
                 let s = clean_push_text(&raw, 140);
                 if s.is_empty() {
                     tracing::warn!("send_turn_push empty after clean; using fallback");
-                    fallback
+                    (fallback, true)
                 } else {
                     tracing::info!("send_turn_push in-context LLM summary: {}", s);
-                    s
+                    (s, true)
                 }
             }
             None => {
                 tracing::warn!("send_turn_push fell back to snippet summary");
-                fallback
+                (fallback, false)
             }
         };
 
-        // v5.1.6: persist the summary as a HIDDEN bookkeeping message so every
-        // later request in this conversation replays it (KV prefix stays warm)
-        // while the chat UI never renders it. Best-effort: a failed write never
-        // blocks the push.
+        // v5.4.0: ONLY advance `live_transcript` when the LLM engine actually
+        // evaluated the bookkeeping request (so `live_transcript` matches what
+        // is now in the engine's KV cache). If the call failed/skipped, leave
+        // `live_transcript` at the pre-bookkeeping turn end.
+        if llm_evaluated {
+            ctx_messages.push(json!({"role": "assistant", "content": &summary}));
+            self.save_live_transcript(cid, &ctx_messages);
+        }
+
+        // v5.1.6: persist the summary as a HIDDEN bookkeeping message so cold
+        // DB replays retain it while the chat UI never renders it. Best-effort:
+        // a failed write never blocks the push.
         let _ = self.db.add_message_with_flags(
             cid,
             "assistant",
@@ -2918,16 +3076,16 @@ impl AgentManager {
         .await;
     }
 
-    /// v5.1.6: in-context bookkeeping completion — sends `messages` (the full
-    /// conversation replay + the bookkeeping ask) to the chat/completions
-    /// endpoint. Unlike `one_shot_completion` (a context-less single user
-    /// message), this request carries the conversation prefix so the engine's
-    /// KV cache stays warm and the model answers about THIS conversation.
-    /// The response is a hidden bookkeeping row, never a visible chat message.
+    /// v5.1.6 / v5.4.0: in-context bookkeeping completion — sends `messages`
+    /// (the full conversation replay + the bookkeeping ask) WITH the exact same
+    /// `tools` and chat-template parameters as `stream_openai_step` so the
+    /// engine's KV cache stays 100% warm and the model answers about THIS
+    /// conversation without re-prefilling or evicting the main turn's KV slot.
     async fn context_bookkeeping_completion(
         &self,
         cid: &str,
         messages: &[Value],
+        tools: &[Value],
         upstream: &Value,
         max_tokens: i64,
     ) -> Option<String> {
@@ -2998,15 +3156,7 @@ impl AgentManager {
         }
 
         let url = format!("{base_url}/chat/completions");
-        let body = json!({
-            "model": model,
-            "messages": messages,
-            "max_tokens": budget,
-            "temperature": 0.2,
-            "stream": false,
-            "reasoning_effort": "none",
-            "chat_template_kwargs": {"enable_thinking": false},
-        });
+        let body = build_bookkeeping_request_body(model, messages, tools, max_tokens);
         let mut req = self.http.post(&url).json(&body);
         if !api_key.is_empty() && api_key != "none" {
             req = req.bearer_auth(api_key);
@@ -4441,10 +4591,13 @@ pub fn build_resume_history_capped(
             used += estimate_msg_chars(&msgs[0]) + 4;
         }
         // Walk the tail (newest first) and count how many post-snapshot messages
-        // fit inside the cap (the snapshot and the pinned root, when present, are
-        // unconditionally kept).
+        // fit inside the cap (the snapshot at index 0 and the pinned root, when
+        // present, are unconditionally kept).
+        // v5.4.0: slice off index 0 BEFORE reversing — `.iter().rev().skip(1)`
+        // previously skipped the NEWEST message instead of the anchor at index 0!
+        let tail_slice = if anchor_present { &msgs[1..] } else { &msgs[..] };
         let mut kept_tail = 0usize;
-        for m in msgs.iter().rev().skip(if anchor_present { 1 } else { 0 }) {
+        for m in tail_slice.iter().rev() {
             let block = estimate_msg_chars(m) + 4;
             if used + block > cap_chars {
                 break;
@@ -4631,6 +4784,99 @@ pub fn build_bookkeeping_messages(turn_messages: &[Value], final_reply: &str) ->
     }
     out.push(json!({"role": "user", "content": PUSH_SUMMARY_BOOKKEEPING_ASK}));
     out
+}
+
+/// v5.4.0: determine whether `m` (at index 1 of `messages`) is the pinned root
+/// user request that must survive mid-turn compaction verbatim. Accepts both
+/// `<initial_user_request>`-wrapped roots (cold resume) and raw Turn-1 user
+/// prompts (warm multi-turn continuation), while rejecting framework wrappers.
+pub fn is_pinned_root_message(m: &Value) -> bool {
+    if m["role"].as_str() != Some("user") {
+        return false;
+    }
+    let content = m["content"].as_str().unwrap_or("").trim();
+    if content.is_empty() {
+        return false;
+    }
+    if content.starts_with(INITIAL_REQUEST_MARKER) {
+        return true;
+    }
+    !content.starts_with("<prior_conversation_history>")
+        && !content.contains("The user is resuming an existing conversation")
+        && !content.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
+        && !content.starts_with("[COMPACTED STATE SNAPSHOT]")
+        && !content.starts_with("[BOOKKEEPING]")
+        && !content.starts_with("[LOOP-RECOVERY NOTICE]")
+}
+
+/// v5.4.0: strip any trailing dangling `assistant` message carrying `tool_calls`
+/// with no subsequent `tool` results (defensive guard against an interrupted or
+/// crashed turn leaving an invalid OpenAI message sequence).
+pub fn sanitize_live_transcript(messages: &[Value]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    while let Some(last) = out.last() {
+        let is_dangling_tc = last["role"].as_str() == Some("assistant")
+            && last
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+        if is_dangling_tc {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// v5.4.0: build a warm continuation message array from the previous turn's
+/// canonical `live_transcript` by preserving the entire prefix byte-for-byte
+/// (only updating `messages[0]` if `system_prompt` actually changed) and
+/// appending `new_prompt`. Returns `None` if `prior_transcript` is empty or
+/// invalid so the caller falls back to cold DB reconstruction.
+pub fn prepare_continuation_messages(
+    prior_transcript: &[Value],
+    system_prompt: &str,
+    new_prompt: &str,
+) -> Option<Vec<Value>> {
+    if prior_transcript.is_empty() || prior_transcript[0]["role"].as_str() != Some("system") {
+        return None;
+    }
+    let mut out = sanitize_live_transcript(prior_transcript);
+    if out.is_empty() || out[0]["role"].as_str() != Some("system") {
+        return None;
+    }
+    if out[0]["content"].as_str() != Some(system_prompt) {
+        out[0] = json!({"role": "system", "content": system_prompt});
+    }
+    out.push(json!({"role": "user", "content": new_prompt}));
+    Some(out)
+}
+
+/// v5.4.0: build the OpenAI-compatible request payload for in-context push
+/// bookkeeping so its rendered prompt prefix is 100% byte-identical to
+/// `stream_openai_step`: includes the exact same `tools` + `tool_choice: "auto"`
+/// and omits `reasoning_effort` / `chat_template_kwargs` overrides that would
+/// mutate the Jinja system prompt and evict the main turn's KV cache.
+pub fn build_bookkeeping_request_body(
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: i64,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens.max(1024),
+        "temperature": 0.2,
+        "stream": false,
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
+    body
 }
 
 pub fn strip_thinking_blocks(raw: &str) -> String {

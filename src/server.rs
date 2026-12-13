@@ -1982,6 +1982,7 @@ async fn regen_conv_handler(
     let Some(prompt) = st.db.delete_last_turn(&cid) else {
         return Err(api_err(StatusCode::BAD_REQUEST, "Nothing to regenerate"));
     };
+    st.manager.invalidate_live_transcript(&cid);
     let (queued, _) = st.manager.start_or_queue(&cid, &prompt);
     Ok(Json(json!({"ok": true, "queued": queued, "prompt": prompt})))
 }

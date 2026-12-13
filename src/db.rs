@@ -1014,6 +1014,7 @@ impl Database {
         let _ = conn.execute("DELETE FROM agent_resume_notes WHERE conversation_id = ?1", params![cid]);
         let _ = conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![cid]);
         let _ = conn.execute("DELETE FROM settings WHERE key = ?1", params![format!("compaction_anchor:{}", cid)]);
+        let _ = conn.execute("DELETE FROM settings WHERE key = ?1", params![format!("live_transcript:{}", cid)]);
         count > 0
     }
 
@@ -1325,6 +1326,12 @@ impl Database {
                     params![cid, last_del_ts],
                 );
             }
+            // v5.4.0: invalidate persisted live transcript so regeneration
+            // rebuilds cleanly from the remaining messages without stale turns.
+            let _ = conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![format!("live_transcript:{}", cid)],
+            );
         }
         prompt
     }

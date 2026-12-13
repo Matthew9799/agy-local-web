@@ -47,6 +47,182 @@ fn test_build_bookkeeping_messages_reuses_turn_prefix_v5_3_9() {
 }
 
 #[test]
+fn test_warm_continuation_preserves_exact_kv_prefix_v5_4_0() {
+    // v5.4.0: Turn 1 -> Push bookkeeping -> Turn 2 -> Turn 3 must keep the
+    // exact byte-identical OpenAI message prefix (including tool calls, tool
+    // results, and push bookkeeping pair) instead of rebuilding a mutating
+    // `<prior_conversation_history>` wrapper on every turn.
+    let turn1_end = vec![
+        json!({"role": "system", "content": "SYS PROMPT v1"}),
+        json!({"role": "user", "content": "Fix foo.rs"}),
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"foo.rs\"}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "fn main() {}"}),
+        json!({"role": "assistant", "content": "Fixed foo.rs."}),
+    ];
+
+    // Push bookkeeping appends [user(BOOKKEEPING), assistant(summary)]
+    let mut after_push = build_bookkeeping_messages(&turn1_end, "Fixed foo.rs.");
+    assert_eq!(&after_push[..turn1_end.len()], &turn1_end[..], "push prefix identical to turn 1");
+    after_push.push(json!({"role": "assistant", "content": "Fixed foo.rs successfully."}));
+
+    // Turn 2 continues directly from `after_push`
+    let turn2 = prepare_continuation_messages(&after_push, "SYS PROMPT v1", "Now add tests")
+        .expect("valid warm continuation");
+    assert_eq!(turn2.len(), after_push.len() + 1);
+    assert_eq!(&turn2[..after_push.len()], &after_push[..], "Turn 2 prefix 100% byte-identical");
+    assert_eq!(turn2.last().unwrap(), &json!({"role": "user", "content": "Now add tests"}));
+
+    // If system prompt actually changed (e.g., persona/resume_note edited), messages[0] updates cleanly
+    let turn2_new_sys = prepare_continuation_messages(&after_push, "SYS PROMPT v2", "Now add tests")
+        .expect("valid continuation with updated system prompt");
+    assert_eq!(turn2_new_sys[0]["content"], json!("SYS PROMPT v2"));
+    assert_eq!(&turn2_new_sys[1..after_push.len()], &after_push[1..]);
+
+    // Defensive guard: trailing dangling assistant tool_calls (e.g. crash mid-tool) are stripped
+    let dangling = vec![
+        json!({"role": "system", "content": "SYS"}),
+        json!({"role": "user", "content": "hi"}),
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "c9", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]
+        }),
+    ];
+    let sanitized = prepare_continuation_messages(&dangling, "SYS", "retry")
+        .expect("sanitized continuation");
+    assert_eq!(sanitized.len(), 3);
+    assert_eq!(sanitized[1]["content"], json!("hi"));
+    assert_eq!(sanitized[2]["content"], json!("retry"));
+
+    // Invalid / empty transcripts return None so caller falls back to cold DB rebuild
+    assert!(prepare_continuation_messages(&[], "SYS", "hi").is_none());
+    assert!(prepare_continuation_messages(&[json!({"role": "user", "content": "hi"})], "SYS", "next").is_none());
+}
+
+#[test]
+fn test_bookkeeping_request_body_matches_turn_kv_prefix_v5_4_0() {
+    // v5.4.0: push bookkeeping must send the exact same `tools` + `tool_choice`
+    // as `stream_openai_step` and must NOT override `reasoning_effort` or
+    // `chat_template_kwargs`, which mutate the Jinja system prompt and evict KV.
+    let msgs = vec![
+        json!({"role": "system", "content": "SYS"}),
+        json!({"role": "user", "content": "hello"}),
+    ];
+    let tools = vec![json!({
+        "type": "function",
+        "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object"}}
+    })];
+
+    let body = build_bookkeeping_request_body("qwen-32b", &msgs, &tools, 128);
+    assert_eq!(body["model"], json!("qwen-32b"));
+    assert_eq!(body["messages"], json!(msgs));
+    assert_eq!(body["tools"], json!(tools), "tools must be present for KV prefix identity");
+    assert_eq!(body["tool_choice"], json!("auto"));
+    assert_eq!(body["stream"], json!(false));
+    assert!(body["max_tokens"].as_i64().unwrap() >= 1024);
+    assert!(body.get("reasoning_effort").is_none(), "must not override reasoning_effort");
+    assert!(body.get("chat_template_kwargs").is_none(), "must not override chat_template_kwargs");
+
+    // Empty tools -> `tools` omitted (matches stream_openai_step)
+    let body_no_tools = build_bookkeeping_request_body("qwen-32b", &msgs, &[], 128);
+    assert!(body_no_tools.get("tools").is_none());
+    assert!(body_no_tools.get("tool_choice").is_none());
+}
+
+#[test]
+fn test_live_transcript_persistence_and_invalidation_v5_4_0() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+
+    let conv = env
+        .db
+        .create_conversation("Warm KV", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+
+    let transcript = vec![
+        json!({"role": "system", "content": "SYS"}),
+        json!({"role": "user", "content": "turn 1"}),
+        json!({"role": "assistant", "content": "reply 1"}),
+    ];
+    env.manager.save_live_transcript(cid, &transcript);
+    assert_eq!(env.manager.load_live_transcript(cid).as_deref(), Some(transcript.as_slice()));
+
+    // Simulate web container restart: fresh AgentManager backed by the same DB
+    // still loads the persisted `live_transcript:{cid}` so the desktop LLM's
+    // warm KV cache stays a 100% hit.
+    let restarted = AgentManager::new(env.db.clone());
+    assert_eq!(
+        restarted.load_live_transcript(cid).as_deref(),
+        Some(transcript.as_slice()),
+        "live transcript must survive container restart via SQLite"
+    );
+
+    // Regenerate (`delete_last_turn`) invalidates persisted transcript in DB
+    env.db.add_message(cid, "user", "turn 1", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db.add_message(cid, "assistant", "reply 1", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _ = env.db.delete_last_turn(cid);
+    assert!(
+        env.db.get_setting(&format!("live_transcript:{cid}")).is_none(),
+        "delete_last_turn must clear persisted live_transcript"
+    );
+
+    // Explicit invalidation clears both memory and DB
+    env.manager.save_live_transcript(cid, &transcript);
+    env.manager.invalidate_live_transcript(cid);
+    assert!(env.manager.load_live_transcript(cid).is_none());
+    assert!(env.db.get_setting(&format!("live_transcript:{cid}")).is_none());
+
+    // Delete conversation clears persisted transcript in DB
+    env.manager.save_live_transcript(cid, &transcript);
+    assert!(env.db.delete_conversation(cid));
+    assert!(env.db.get_setting(&format!("live_transcript:{cid}")).is_none());
+}
+
+#[test]
+fn test_is_pinned_root_message_and_anchor_cap_keeps_newest_v5_4_0() {
+    // Both wrapped and raw Turn-1 user prompts are recognized as pinned roots
+    assert!(is_pinned_root_message(&json!({"role": "user", "content": "<initial_user_request>\nBuild app\n</initial_user_request>"})));
+    assert!(is_pinned_root_message(&json!({"role": "user", "content": "Build app"})));
+    // Framework wrappers and non-user roles are rejected
+    assert!(!is_pinned_root_message(&json!({"role": "assistant", "content": "Build app"})));
+    assert!(!is_pinned_root_message(&json!({"role": "user", "content": "<prior_conversation_history>\n...</prior_conversation_history>"})));
+    assert!(!is_pinned_root_message(&json!({"role": "user", "content": "[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n..."})));
+    assert!(!is_pinned_root_message(&json!({"role": "user", "content": "[BOOKKEEPING] Internal..."})));
+
+    // Regression for `.iter().rev().skip(1)` bug: with a compaction anchor and
+    // a tight cap that fits only 1 post-anchor message, the NEWEST message must
+    // survive (not be skipped!).
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let conv = env
+        .db
+        .create_conversation("Anchor Tail", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    env.db.add_message(cid, "user", "root ask", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let anc = env.db.add_message(cid, "assistant", "old", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db
+        .set_setting(
+            &format!("compaction_anchor:{cid}"),
+            &json!({"after_msg_id": anc["id"], "summary": "SNAP-1"}),
+        )
+        .unwrap();
+    // 2 post-anchor messages, ~900 chars each; cap fits root + anchor + 1 message
+    env.db.add_message(cid, "user", &format!("older-post {}", "a".repeat(900)), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db.add_message(cid, "assistant", &format!("newest-post {}", "b".repeat(900)), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+
+    let (capped, _, _) = build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 500);
+    assert!(capped.contains("SNAP-1"), "anchor survives: {capped}");
+    assert!(capped.contains("newest-post"), "newest post-anchor message must survive: {capped}");
+    assert!(!capped.contains("older-post"), "older post-anchor message trimmed first: {capped}");
+}
+
+#[test]
 fn test_leaked_markup_helpers_v5_0_8() {
     // floor_char_boundary clamps non-boundary indices instead of panicking
     assert_eq!(floor_char_boundary("héllo", 2), 1); // 'é' spans bytes 1..3
