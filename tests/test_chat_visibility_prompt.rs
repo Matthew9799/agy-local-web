@@ -62,6 +62,7 @@ fn test_chat_visibility_block_present_in_main_prompt() {
     // Existing behavioural blocks must survive the insertion.
     assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
     assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
+    assert!(prompt.contains("[[PLAN:"), "plan_guidance must forbid inline [[PLAN: ...]] prose tags");
     assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
     assert!(prompt.contains("<conversation_title>"), "conversation_title must remain");
 }

@@ -57,10 +57,61 @@ pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
     g.content = content;
 }
 
-/// Stateful zero-latency stream prefix filter for `[[CHAT_TITLE: ...]]` and `[[CHAT_META: title="..." ...]]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetaTagKind {
+    Title,
+    Meta,
+    Strip,
+}
+
+const STREAM_META_PREFIXES: &[(&str, MetaTagKind, usize)] = &[
+    ("[[chat_title:", MetaTagKind::Title, 320),
+    ("[[chat_meta:", MetaTagKind::Meta, 320),
+    ("[[plan_steps:", MetaTagKind::Strip, 1536),
+    ("[[plan_steps ", MetaTagKind::Strip, 1536),
+    ("[[plan:", MetaTagKind::Strip, 1536),
+    ("[[plan ", MetaTagKind::Strip, 1536),
+    ("[[plan=", MetaTagKind::Strip, 1536),
+    ("[[steps:", MetaTagKind::Strip, 1536),
+    ("[[steps ", MetaTagKind::Strip, 1536),
+];
+
+const SCRUB_META_PREFIXES: &[&str] = &[
+    "[[chat_title",
+    "[[chat_meta",
+    "[[plan_steps:",
+    "[[plan_steps ",
+    "[[plan:",
+    "[[plan ",
+    "[[plan=",
+    "[[steps:",
+    "[[steps ",
+];
+
+fn find_next_meta_tag(low: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in SCRUB_META_PREFIXES {
+        if let Some(pos) = low.find(prefix) {
+            match best {
+                Some((best_pos, _)) if pos >= best_pos => {}
+                _ => best = Some((pos, prefix.len())),
+            }
+        }
+    }
+    best
+}
+
+/// Fast check for leaked `[[CHAT_TITLE:...]]`, `[[CHAT_META:...]]`, or `[[PLAN:...]]` tags.
+pub fn contains_leaked_meta_tag(raw: &str) -> bool {
+    raw.contains("[[") && find_next_meta_tag(&raw.to_ascii_lowercase()).is_some()
+}
+
+/// Stateful zero-latency stream prefix filter for `[[CHAT_TITLE: ...]]`,
+/// `[[CHAT_META: title="..." ...]]`, and leaked `[[PLAN: ...]]` / `[[STEPS: ...]]` tags.
 pub struct StreamMetaParser {
     enabled: bool,
     decided: bool,
+    stripped_any: bool,
     buf: String,
 }
 
@@ -69,6 +120,7 @@ impl StreamMetaParser {
         Self {
             enabled,
             decided: !enabled,
+            stripped_any: false,
             buf: String::new(),
         }
     }
@@ -78,56 +130,74 @@ impl StreamMetaParser {
             return (None, delta.to_string());
         }
         self.buf.push_str(delta);
-        let trimmed = self.buf.trim_start();
-        if trimmed.is_empty() {
-            if self.buf.len() >= 24 {
+        let mut parsed_meta: Option<(String, String)> = None;
+
+        loop {
+            if self.stripped_any {
+                let nl_trimmed = self.buf.trim_start_matches(['\r', '\n']);
+                if nl_trimmed.len() != self.buf.len() {
+                    self.buf = nl_trimmed.to_string();
+                }
+            }
+            let trimmed = self.buf.trim_start();
+            if trimmed.is_empty() {
+                if self.buf.len() >= 24 {
+                    self.decided = true;
+                    return (parsed_meta, std::mem::take(&mut self.buf));
+                }
+                return (parsed_meta, String::new());
+            }
+
+            let max_prefix_chars = STREAM_META_PREFIXES
+                .iter()
+                .map(|(p, _, _)| p.len())
+                .max()
+                .unwrap_or(13);
+            let low_head: String = trimmed
+                .chars()
+                .take(max_prefix_chars)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+
+            let matched = STREAM_META_PREFIXES
+                .iter()
+                .find(|(p, _, _)| low_head.starts_with(p));
+            let Some((prefix, kind, max_len)) = matched else {
+                let could_match = STREAM_META_PREFIXES
+                    .iter()
+                    .any(|(p, _, _)| p.starts_with(&low_head));
+                if could_match && self.buf.len() < 48 {
+                    return (parsed_meta, String::new());
+                }
                 self.decided = true;
-                return (None, std::mem::take(&mut self.buf));
-            }
-            return (None, String::new());
-        }
-        const P_TITLE: &str = "[[chat_title:";
-        const P_META: &str = "[[chat_meta:";
-        let low_head: String = trimmed
-            .chars()
-            .take(P_TITLE.len())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        let matched_prefix = if low_head.starts_with(P_TITLE) {
-            Some(P_TITLE)
-        } else if low_head.starts_with(P_META) {
-            Some(P_META)
-        } else {
-            None
-        };
-        let Some(prefix) = matched_prefix else {
-            let could_match = P_TITLE.starts_with(&low_head) || P_META.starts_with(&low_head);
-            if could_match && self.buf.len() < 48 {
-                return (None, String::new());
-            }
-            self.decided = true;
-            return (None, std::mem::take(&mut self.buf));
-        };
-        let prefix_byte_len: usize = trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
-        if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
-            let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
-            let parsed = if prefix == P_TITLE {
-                (format_clean_chat_title(inner), String::new())
-            } else {
-                let (t, _) = parse_chat_meta_tag(inner);
-                (format_clean_chat_title(&t), String::new())
+                return (parsed_meta, std::mem::take(&mut self.buf));
             };
-            let after = &trimmed[prefix_byte_len + rel_end + 2..];
-            let visible = after.trim_start_matches(['\r', '\n']).to_string();
-            self.buf.clear();
-            self.decided = true;
-            return (Some(parsed), visible);
+
+            let prefix_byte_len: usize =
+                trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
+            if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
+                let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
+                match kind {
+                    MetaTagKind::Title if parsed_meta.is_none() => {
+                        parsed_meta = Some((format_clean_chat_title(inner), String::new()));
+                    }
+                    MetaTagKind::Meta if parsed_meta.is_none() => {
+                        let (t, _) = parse_chat_meta_tag(inner);
+                        parsed_meta = Some((format_clean_chat_title(&t), String::new()));
+                    }
+                    MetaTagKind::Title | MetaTagKind::Meta | MetaTagKind::Strip => {}
+                }
+                let after = &trimmed[prefix_byte_len + rel_end + 2..];
+                self.buf = after.trim_start_matches(['\r', '\n']).to_string();
+                self.stripped_any = true;
+                continue;
+            }
+            if self.buf.len() > *max_len {
+                self.decided = true;
+                return (parsed_meta, std::mem::take(&mut self.buf));
+            }
+            return (parsed_meta, String::new());
         }
-        if self.buf.len() > 280 {
-            self.decided = true;
-            return (None, std::mem::take(&mut self.buf));
-        }
-        (None, String::new())
     }
 
     pub fn finish(&mut self) -> String {
@@ -140,28 +210,22 @@ impl StreamMetaParser {
     }
 }
 
-/// v5.3.8: defense-in-depth removal of leaked `[[CHAT_TITLE: ...]]` /
-/// `[[CHAT_META: ...]]` tags from COMPLETE assistant text.
+/// v5.3.8+: defense-in-depth removal of leaked `[[CHAT_TITLE: ...]]`,
+/// `[[CHAT_META: ...]]`, and `[[PLAN: ...]]` / `[[STEPS: ...]]` tags from COMPLETE assistant text.
 pub fn strip_chat_meta_tags(raw: &str) -> String {
+    if !raw.contains("[[") {
+        return raw.to_string();
+    }
     let low_all = raw.to_ascii_lowercase();
-    if !low_all.contains("[[chat_title") && !low_all.contains("[[chat_meta") {
+    if find_next_meta_tag(&low_all).is_none() {
         return raw.to_string();
     }
     let b = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
     while i < b.len() {
-        let low = raw[i..].to_ascii_lowercase();
-        let (plen, tag_end_rel) = if let Some(p) = low.find("[[chat_title") {
-            let p2 = low.find("[[chat_meta");
-            if let Some(m) = p2 {
-                if m < p { (11usize, m) } else { (12usize, p) }
-            } else {
-                (12usize, p)
-            }
-        } else if let Some(m) = low.find("[[chat_meta") {
-            (11usize, m)
-        } else {
+        let low = &low_all[i..];
+        let Some((tag_end_rel, plen)) = find_next_meta_tag(low) else {
             out.push_str(&raw[i..]);
             return out;
         };
@@ -182,6 +246,11 @@ pub fn strip_chat_meta_tags(raw: &str) -> String {
             i = k;
         } else {
             out.push_str(&raw[i..tag_start]);
+            if raw[tag_close_end..].trim().is_empty() {
+                let trimmed_len = out.trim_end().len();
+                out.truncate(trimmed_len);
+                return out;
+            }
             i = tag_close_end;
         }
     }

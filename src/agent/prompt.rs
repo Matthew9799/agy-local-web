@@ -107,6 +107,7 @@ impl AgentManager {
              - Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
              - Recalling the plan: call `get_steps` if you ever need the authoritative persisted plan state and 1-based indexes (after compaction or resume).\n\
              - Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
+             - NEVER emit `[[PLAN: ...]]`, `[[STEPS: ...]]`, or inline bracketed plan status banners in chat prose — plan state belongs exclusively in `update_steps` tool calls.\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
              Your chat text is a deliverable, not a running commentary. Mid-task chat is NEVER shown to the user; the app streams all tool calls, commands, and progress live, so mid-task chat is redundant overhead. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute and clutters the conversation.\n\
@@ -138,7 +139,7 @@ impl AgentManager {
                    Uninstall Unsloth And Daemon\n\
                    Web Server Access Troubleshooting\n\
                    Install Sportarr Docker Container\n\
-                 The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
+                 The UI strips this line automatically and updates the sidebar chat title as you stream. `[[CHAT_TITLE: ...]]` is the ONLY `[[...]]` header tag in this protocol; never emit `[[PLAN: ...]]` or invent other `[[...]]` tags.\n\
                  </conversation_title>"
                     .to_string(),
             );

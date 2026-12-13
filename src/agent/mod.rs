@@ -33,9 +33,10 @@ pub use loop_detector::{
 };
 pub use prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
 pub use sanitize::{
-    clean_push_text, contains_leaked_tool_markup, floor_char_boundary, format_clean_chat_title,
-    parse_chat_meta_tag, strip_chat_meta_tags, strip_complete_leaked_calls_from_turn,
-    strip_leaked_tool_call_from_turn, strip_thinking_blocks, StreamMetaParser,
+    clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup, floor_char_boundary,
+    format_clean_chat_title, parse_chat_meta_tag, strip_chat_meta_tags,
+    strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
+    strip_thinking_blocks, StreamMetaParser,
 };
 pub use summaries::{
     conversation_summary_transcript, draft_tool_action_summary, fallback_conversation_summary,

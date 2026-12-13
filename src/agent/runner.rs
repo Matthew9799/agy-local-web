@@ -29,7 +29,10 @@ use crate::util::{lock_unpoison, now_ts};
 use super::live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval};
 use super::llm::{StepOutcome, StreamStepMetaCtx};
 use super::prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
-use super::sanitize::{clean_push_text, strip_chat_meta_tags, strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn};
+use super::sanitize::{
+    clean_push_text, contains_leaked_meta_tag, strip_chat_meta_tags,
+    strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
+};
 use super::transcript::{build_resume_history_capped, estimate_messages_tokens, prepare_continuation_messages};
 use super::AgentManager;
 
@@ -1361,16 +1364,13 @@ impl AgentManager {
             if !loop_error.is_empty() && g.content.is_empty() {
                 g.content = format!("Error: {loop_error}");
             }
-            if !g.content.is_empty() {
-                let low = g.content.to_ascii_lowercase();
-                if low.contains("[[chat_title") || low.contains("[[chat_meta") {
-                    let cleaned = strip_chat_meta_tags(&g.content);
-                    if cleaned != g.content {
-                        tracing::info!("stripped leaked CHAT_TITLE/CHAT_META tag from final content");
-                        g.content = cleaned;
-                        let synced = g.content.clone();
-                        g.emit("content_sync", json!({"content": synced}));
-                    }
+            if !g.content.is_empty() && contains_leaked_meta_tag(&g.content) {
+                let cleaned = strip_chat_meta_tags(&g.content);
+                if cleaned != g.content {
+                    tracing::info!("stripped leaked CHAT_TITLE/CHAT_META/PLAN tag from final content");
+                    g.content = cleaned;
+                    let synced = g.content.clone();
+                    g.emit("content_sync", json!({"content": synced}));
                 }
             }
             let fc_seg = if !g.file_changes.is_empty() {
@@ -1429,8 +1429,7 @@ impl AgentManager {
                 } else {
                     final_content.as_str()
                 };
-                let low = raw.to_ascii_lowercase();
-                if low.contains("[[chat_title") || low.contains("[[chat_meta") {
+                if contains_leaked_meta_tag(raw) {
                     strip_chat_meta_tags(raw)
                 } else {
                     raw.to_string()

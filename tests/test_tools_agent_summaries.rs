@@ -831,6 +831,135 @@ fn test_strip_chat_meta_tags_v5_3_8() {
 }
 
 #[test]
+fn test_strip_and_stream_leaked_plan_tags() {
+    // Exact pattern observed when LLM mimics [[CHAT_TITLE:...]] with [[PLAN:...]]
+    let leaked = "\n\n[[PLAN: 1 Locate agy web repo done · 2 Inspect latest commit done · 3 Verify refactor details done · 4 Write summary done]]\n\nHere's a detailed review:";
+    assert!(contains_leaked_meta_tag(leaked));
+    assert_eq!(strip_chat_meta_tags(leaked), "Here's a detailed review:");
+
+    // Trailing [[PLAN: ...]] tag + preceding blank lines removed cleanly
+    assert_eq!(
+        strip_chat_meta_tags("All checks passed.\n\n[[PLAN: 1 Run tests done · 2 Push repo done]]"),
+        "All checks passed."
+    );
+    // Mid-message [[STEPS: ...]] / [[PLAN_STEPS: ...]] removed; unrelated wiki-links untouched
+    assert_eq!(
+        strip_chat_meta_tags("Intro [[STEPS: 1 a done]] body [[planet]] end"),
+        "Intro  body [[planet]] end"
+    );
+    assert!(!contains_leaked_meta_tag("Normal text with [[planet]] wiki link"));
+    assert_eq!(
+        clean_push_text("[[PLAN: 1 a done · 2 b done]]\nVerified refactor details.", 140),
+        "Verified refactor details."
+    );
+
+    // StreamMetaParser strips [[CHAT_TITLE: ...]] followed in separate chunks by \n\n[[PLAN: ...]]\n\n
+    let mut parser = StreamMetaParser::new(true);
+    let mut visible_out = String::new();
+    let mut title_out = String::new();
+    for ch in [
+        "[[CHAT_TITLE: agy web commit review]]",
+        "\n\n[[PLAN: 1 Locate agy web repo done · ",
+        "2 Inspect latest commit done · ",
+        "3 Verify refactor details done · ",
+        "4 Write summary done]]",
+        "\n\nHere's ",
+        "a detailed review.",
+    ] {
+        let (meta, vis) = parser.push(ch);
+        if let Some((t, _)) = meta {
+            if !t.is_empty() {
+                title_out = t;
+            }
+        }
+        visible_out.push_str(&vis);
+    }
+    visible_out.push_str(&parser.finish());
+    assert_eq!(title_out, "Agy Web Commit Review");
+    assert_eq!(visible_out, "Here's a detailed review.");
+
+    // Long (>280 char) [[PLAN: ...]] tag before prose still strips completely
+    let long_plan = format!(
+        "[[PLAN: {}]]\nFinal answer.",
+        (1..=10)
+            .map(|i| format!("{i} Step number {i} with detailed label done"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    );
+    assert!(long_plan.len() > 350);
+    let mut long_parser = StreamMetaParser::new(true);
+    let (lm, lv) = long_parser.push(&long_plan);
+    assert!(lm.is_none());
+    assert_eq!(format!("{lv}{}", long_parser.finish()), "Final answer.");
+}
+
+#[tokio::test]
+async fn test_streamed_leaked_plan_tag_is_stripped_from_sse_and_db() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let mock_llm = common::start_mock_http(|path, _body| {
+        if path.ends_with("/chat/completions") {
+            let c1 = json!({"choices": [{"index": 0, "delta": {"content": "[[CHAT_TITLE: agy web commit review]]"}}]}).to_string();
+            let c2 = json!({"choices": [{"index": 0, "delta": {"content": "\n\n[[PLAN: 1 Locate agy web repo done · 2 Inspect latest commit done · 3 Verify refactor details done · 4 Write summary done]]\n\n"}}]}).to_string();
+            let c3 = json!({
+                "choices": [{"index": 0, "delta": {"content": "Here is the detailed commit summary."}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 15}
+            }).to_string();
+            let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n");
+            (200, "text/event-stream", sse)
+        } else {
+            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_queued, handle) = env.manager.start_or_queue(&cid, "review latest commit");
+    let turn = env.manager.get_live_turn(&cid).expect("expected active live turn");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    let events = turn.lock().unwrap().history.clone();
+    let streamed_text: String = events
+        .iter()
+        .filter(|(k, _)| k == "text")
+        .filter_map(|(_, v)| v["delta"].as_str())
+        .collect();
+    assert_eq!(streamed_text, "Here is the detailed commit summary.");
+    assert!(!streamed_text.contains("[[PLAN"));
+
+    let msgs = env.db.get_messages(&cid);
+    assert_eq!(msgs[1]["content"], json!("Here is the detailed commit summary."));
+    let conv_after = env.db.get_conversation(&cid).unwrap();
+    assert_eq!(conv_after["title"], json!("Agy Web Commit Review"));
+
+    let transcript = env.manager.load_live_transcript(&cid).expect("saved live transcript");
+    let last_asst = transcript
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    assert!(!last_asst.contains("[[PLAN"));
+    assert_eq!(last_asst, "Here is the detailed commit summary.");
+}
+
+#[test]
 fn test_stream_meta_parser_disabled_passthrough_unchanged() {
     // When disabled (subagent / meta_from_llm) the parser passes text through
     // raw — the finalization scrub is what protects those paths.

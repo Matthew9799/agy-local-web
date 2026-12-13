@@ -207,6 +207,35 @@ def test_streamed_chat_meta_updates_sidebar_immediately_and_strips_tag(page):
         MockAgent.reset()
 
 
+def test_streamed_leaked_plan_tag_is_stripped_in_browser(page):
+    """[[PLAN:...]] streamed after [[CHAT_TITLE:...]] stays hidden from the rendered message."""
+    from tests.e2e.mock_model import MockAgent, Text
+
+    def script(_prompt, _idx):
+        return [
+            Text("[[CHAT_TITLE: agy web commit review]]"),
+            Text("\n\n[[PLAN: 1 Locate agy web repo done · 2 Inspect latest commit done]]\n\n"),
+            Text("Commit summary body."),
+        ]
+
+    MockAgent.instances[-1].set_script(script)
+    try:
+        page.click("#btn-new-chat")
+        page.wait_for_timeout(150)
+        page.fill("#prompt-input", "review commit")
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            "() => document.getElementById('messages').textContent.includes('Commit summary body.')",
+            timeout=15000,
+        )
+        msg_text = page.evaluate("document.getElementById('messages').textContent")
+        assert "[[PLAN" not in msg_text, f"[[PLAN leaked into messages: {msg_text}"
+        assert "CHAT_TITLE" not in msg_text, f"CHAT_TITLE leaked into messages: {msg_text}"
+        assert page.evaluate("document.getElementById('topbar-conv-title').textContent") == "Agy Web Commit Review"
+    finally:
+        MockAgent.reset()
+
+
 def test_executed_shell_commands_render_hardcoded_icons_and_descriptions(page):
     """Shell commands & fallback tools render representative filetype icons and hardcoded descriptions in UI."""
     from tests.e2e.mock_model import MockAgent, ToolCall
