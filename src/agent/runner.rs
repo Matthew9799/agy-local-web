@@ -1201,6 +1201,7 @@ impl AgentManager {
             {
                 auto_compactions += 1;
                 self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
+                last_prompt_tokens = 0;
             }
 
             let notice_pending = lock_unpoison(turn).loop_notice_pending;
@@ -1243,6 +1244,7 @@ impl AgentManager {
                     if is_ctx_err && ctx_recoveries < 4 {
                         ctx_recoveries += 1;
                         self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
+                        last_prompt_tokens = 0;
                         continue;
                     }
                     final_status = "error".to_string();
@@ -1361,7 +1363,7 @@ impl AgentManager {
                         messages.push(json!({
                             "role": "user",
                             "content": format!(
-                                "System notice: You attempted to conclude while plan steps remain incomplete ({}). Complete and verify every remaining step wholistically, and mark steps `done` via `update_steps` before giving your final response.",
+                                "System notice: You attempted to conclude while plan steps remain incomplete ({}). Stay silent in chat, invoke the next tool calls directly to complete and verify every remaining step, and mark steps `done` via `update_steps` before giving your final response.",
                                 incomplete_titles.join(", ")
                             )
                         }));
@@ -1378,7 +1380,7 @@ impl AgentManager {
                     messages.push(json!({"role": "assistant", "content": step.text}));
                     messages.push(json!({
                         "role": "user",
-                        "content": "System notice: Your message stopped after introducing a next step (`...:` ) without invoking a tool call. Execute the next tool call now and continue until the entire task is completed."
+                        "content": "System notice: Your message stopped after introducing a next step (`...:` ) without invoking a tool call. Do not narrate in chat — invoke the next tool call silently now and save your chat reply for the final turn after all work is completed."
                     }));
                     continue;
                 }

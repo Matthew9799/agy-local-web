@@ -44,8 +44,10 @@ pub use summaries::{
 };
 pub use transcript::{
     build_bookkeeping_messages, build_bookkeeping_request_body, build_compaction_digest,
-    build_resume_history, build_resume_history_capped, is_pinned_root_message,
-    prepare_continuation_messages, rebuild_compacted_messages, sanitize_live_transcript,
+    build_resume_history, build_resume_history_capped, extract_preserved_user_messages,
+    format_compacted_snapshot_body, is_framework_injected_user_message, is_pinned_root_message,
+    prepare_continuation_messages, rebuild_compacted_messages,
+    rebuild_compacted_messages_with_users, sanitize_live_transcript,
 };
 
 pub struct AgentManager {

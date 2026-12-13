@@ -24,11 +24,12 @@ pub(super) const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal ho
 
 pub const COMPACTION_PROTOCOL: &str = "<compaction_protocol>\n\
      This conversation may be context-compacted as it grows. Compaction NEVER removes:\n\
+     - the initial system prompt;\n\
      - the tool definitions (they are part of every API request and are never compacted);\n\
      - the initial user request (the <initial_user_request> message right after this system prompt);\n\
-     - any later verbatim <user_message> blocks.\n\
-     Everything between those anchors may be summarized into dense checkpoint notes.\n\
-     After compaction, treat the pinned initial request plus the checkpoint notes as the authoritative task state and continue seamlessly — never restate or re-ask for compacted history.\n\
+     - any later verbatim user messages (preserved inside <preserved_user_messages> as <user_message> blocks).\n\
+     Only the intermediate work performed during messages (tool calls, tool outputs, and assistant working steps) is summarized into dense checkpoint notes (<compacted_work_summary>).\n\
+     After compaction, treat the pinned initial request, preserved user messages, and checkpoint notes as the authoritative task state and continue seamlessly — never restate or re-ask for compacted history.\n\
      </compaction_protocol>";
 
 /// Marker prefix for the pinned root request message injected after the system prompt.
@@ -110,12 +111,12 @@ impl AgentManager {
              - NEVER emit `[[PLAN: ...]]`, `[[STEPS: ...]]`, or inline bracketed plan status banners in chat prose — plan state belongs exclusively in `update_steps` tool calls.\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
-             Your chat text is a deliverable, not a running commentary. Mid-task chat is NEVER shown to the user; the app streams all tool calls, commands, and progress live, so mid-task chat is redundant overhead. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute and clutters the conversation.\n\
-             - Emit your ONE user-facing chat response only on the FINAL turn — the closing message after the LAST tool result, once every plan step is `done` (or `skipped`/`failed`) and the ask is fully completed and verified. No chat response goes out earlier in the turn.\n\
-             - Before writing any chat prose, ask: is there a tool call left to make, or a plan step still `in_progress` or `pending`? If yes — write ZERO prose and make the next tool call (and `update_steps`) instead. A text-only reply while steps remain open is a contract violation.\n\
+             Your chat text is a final deliverable, not a running commentary. The app already streams all tool calls, commands, and task-card progress live, so mid-task chat is redundant overhead and wasted compute. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: emit ZERO assistant text (`content` completely empty) on every tool-calling step. Do NOT emit visible prose, preambles (\"Let me check...\", \"Now I'll...\"), status updates, progress narration, `[[CHAT_TITLE: ...]]`, or speculative answers alongside or between tool calls.\n\
+             - Emit your ONE user-facing chat response only on the FINAL turn — the closing message after the LAST tool result, once zero tool calls remain, every plan step is `done` (or `skipped`/`failed`), and the ask is fully completed and verified. No chat text goes out earlier in the turn.\n\
+             - Before writing any chat prose, ask: is there a tool call left to make, or a plan step still `in_progress` or `pending`? If yes — write ZERO prose and emit ONLY tool calls (and `update_steps`) instead. Emitting mid-task prose or a text-only reply while steps remain open is a contract violation.\n\
              - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
              - Do NOT end the turn with a text-only message while any plan step is still `in_progress` or `pending`; keep calling tools (and `update_steps`) until the work is actually finished.\n\
-             - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during multi-stage work, not ordinary replies.\n\
+             - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during tool-using work, not ordinary replies.\n\
              - If you need clarification, a missing input, or a preference decision mid-turn before continuing, call `ask_user` instead of stopping to ask in chat prose — `ask_user` shows an interactive prompt card in the UI and returns the user's answer directly in-turn.\n\
              - The final response may be thorough and well structured, but carries only results, decisions, and verification — not play-by-play narration of how you got there.\n\
              </chat_visibility>\n\n\
@@ -129,7 +130,7 @@ impl AgentManager {
         if subagent_role.is_empty() {
             sections.push(
                 "<conversation_title>\n\
-                 At the very start of your response (first line, before any visible prose), emit a single compact hidden header:\n\
+                 On the very first line of your FINAL user-facing response ONLY (never before or alongside tool calls, and only on the first turn of a new conversation), emit a single compact hidden header:\n\
                  [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
                  Style rules:\n\
                  - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
@@ -140,7 +141,7 @@ impl AgentManager {
                    Uninstall Unsloth And Daemon\n\
                    Web Server Access Troubleshooting\n\
                    Install Sportarr Docker Container\n\
-                 The UI strips this line automatically and updates the sidebar chat title as you stream. `[[CHAT_TITLE: ...]]` is the ONLY `[[...]]` header tag in this protocol; never emit `[[PLAN: ...]]` or invent other `[[...]]` tags.\n\
+                 The UI strips this line automatically and updates the sidebar chat title on the final turn. Do NOT emit `[[CHAT_TITLE: ...]]` during intermediate tool-calling steps. `[[CHAT_TITLE: ...]]` is the ONLY `[[...]]` header tag in this protocol; never emit `[[PLAN: ...]]` or invent other `[[...]]` tags.\n\
                  </conversation_title>"
                     .to_string(),
             );

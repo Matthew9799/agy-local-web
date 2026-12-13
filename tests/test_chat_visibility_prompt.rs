@@ -57,6 +57,24 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         prompt.contains("redundant overhead"),
         "chat_visibility must explain the app streams progress live (mid-task chat is redundant)"
     );
+    // v5.4.3: explicit zero-prose on tool-calling steps, no misleading UI-hiding claim,
+    // and <conversation_title> deferred to final user-facing response only.
+    assert!(
+        prompt.contains("emit ZERO assistant text"),
+        "chat_visibility must explicitly ban assistant text alongside tool calls"
+    );
+    assert!(
+        !prompt.contains("Mid-task chat is NEVER shown to the user"),
+        "chat_visibility must not claim UI hides mid-task messages"
+    );
+    assert!(
+        prompt.contains("On the very first line of your FINAL user-facing response ONLY"),
+        "conversation_title must defer [[CHAT_TITLE]] to the final user-facing response"
+    );
+    assert!(
+        prompt.contains("Do NOT emit `[[CHAT_TITLE: ...]]` during intermediate tool-calling steps"),
+        "conversation_title must forbid emitting CHAT_TITLE before/alongside tool calls"
+    );
     // The block must be well-formed (opened AND closed).
     assert!(prompt.contains("</chat_visibility>"), "chat_visibility block must be closed");
     // Existing behavioural blocks must survive the insertion.

@@ -602,6 +602,135 @@ fn test_rebuild_compacted_messages_preserves_root_and_system() {
 }
 
 #[test]
+fn test_compaction_preserves_later_user_messages_across_multiple_compactions_v5_4_3() {
+    let sys = json!({"role": "system", "content": "INITIAL SYSTEM PROMPT"});
+    let root = json!({"role": "user", "content": "<initial_user_request>\nBuild auth service\n</initial_user_request>"});
+
+    // Compaction #1 middle contains a real later user message, tool calls/results
+    // (work during a message), and a framework-injected System notice.
+    let middle_1 = vec![
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"src/auth.rs\"}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "Error: file not found"}),
+        json!({"role": "user", "content": "Also support WebAuthn passkeys and keep TTL at 3600s."}),
+        json!({"role": "user", "content": "System notice: You attempted to conclude while plan steps remain incomplete."}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "create_file", "arguments": "{\"path\":\"src/auth.rs\"}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c2", "content": "Created src/auth.rs"}),
+    ];
+
+    let extracted_1 = extract_preserved_user_messages(&middle_1);
+    assert_eq!(
+        extracted_1,
+        vec!["Also support WebAuthn passkeys and keep TTL at 3600s.".to_string()],
+        "must extract real later user message and exclude System notice"
+    );
+
+    let digest_1 = build_compaction_digest(&middle_1);
+    assert!(
+        digest_1.contains("src/auth.rs"),
+        "digest must include compact tool-call args so silent-chat turns retain file context: {digest_1}"
+    );
+    assert!(
+        digest_1.contains("Error: file not found"),
+        "digest must surface tool errors: {digest_1}"
+    );
+    assert!(
+        !digest_1.contains("<user_message>\nSystem notice:"),
+        "System notice must never be wrapped as a real <user_message>: {digest_1}"
+    );
+
+    let tail_1 = vec![json!({"role": "user", "content": "Now wire up the login route."})];
+    let mut messages = vec![sys.clone(), root.clone()];
+    messages.extend(middle_1.clone());
+    messages.extend(tail_1.clone());
+    rebuild_compacted_messages_with_users(
+        &mut messages,
+        &sys,
+        Some(&root),
+        &extracted_1,
+        "Created src/auth.rs with WebAuthn scaffolding.",
+        &tail_1,
+    );
+
+    assert_eq!(messages[0], sys, "system prompt preserved verbatim");
+    assert_eq!(messages[1], root, "initial user request preserved verbatim");
+    let snap_1 = messages[2]["content"].as_str().unwrap();
+    assert!(snap_1.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]"));
+    assert!(snap_1.contains("<preserved_user_messages>"));
+    assert!(snap_1.contains("Also support WebAuthn passkeys and keep TTL at 3600s."));
+    assert!(snap_1.contains("<compacted_work_summary>"));
+    assert!(snap_1.contains("Created src/auth.rs with WebAuthn scaffolding."));
+
+    // Compaction #2: the previous snapshot AND the newer user message ("Now wire up the login route.")
+    // both land in middle_2. Both user messages must survive verbatim in chronological order!
+    let middle_2 = vec![
+        messages[2].clone(),
+        messages[3].clone(),
+        messages[4].clone(),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "edit_file", "arguments": "{\"path\":\"src/server/auth.rs\"}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c3", "content": "ok"}),
+    ];
+    let extracted_2 = extract_preserved_user_messages(&middle_2);
+    assert_eq!(
+        extracted_2,
+        vec![
+            "Also support WebAuthn passkeys and keep TTL at 3600s.".to_string(),
+            "Now wire up the login route.".to_string(),
+        ],
+        "second compaction must carry forward prior preserved user messages AND add new ones"
+    );
+
+    let tail_2 = vec![json!({"role": "user", "content": "Run cargo test."})];
+    rebuild_compacted_messages_with_users(
+        &mut messages,
+        &sys,
+        Some(&root),
+        &extracted_2,
+        "Wired login route in src/server/auth.rs.",
+        &tail_2,
+    );
+    let snap_2 = messages[2]["content"].as_str().unwrap();
+    assert!(snap_2.contains("Also support WebAuthn passkeys and keep TTL at 3600s."));
+    assert!(snap_2.contains("Now wire up the login route."));
+    assert!(snap_2.contains("Wired login route in src/server/auth.rs."));
+}
+
+#[test]
+fn test_manual_compact_anchor_preserves_later_user_messages_v5_4_3() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let conv = env
+        .db
+        .create_conversation("ManualCompact", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    let _m1 = env.db.add_message(cid, "user", "Initial ask: migrate DB", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m2 = env.db.add_message(cid, "assistant", "migrated step 1", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m3 = env.db.add_message(cid, "user", "Second ask: add WAL index", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let m4 = env.db.add_message(cid, "assistant", "added WAL index", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m5 = env.db.add_message(cid, "user", "Third ask: verify backups", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+
+    // Anchor placed at m4 with preserved_user_messages (and also works via backfill if omitted).
+    env.db
+        .set_setting(
+            &format!("compaction_anchor:{cid}"),
+            &json!({
+                "after_msg_id": m4["id"],
+                "summary": "DB migrated and WAL index added.",
+                "preserved_user_messages": ["Second ask: add WAL index"],
+            }),
+        )
+        .unwrap();
+
+    let (hist, _count, _toks) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    assert!(hist.contains("Initial ask: migrate DB"), "root user ask preserved: {hist}");
+    assert!(hist.contains("Second ask: add WAL index"), "pre-anchor later user ask preserved verbatim: {hist}");
+    assert!(hist.contains("DB migrated and WAL index added."), "compacted work summary preserved: {hist}");
+    assert!(!hist.contains("migrated step 1"), "pre-anchor assistant work compacted away: {hist}");
+    assert!(!hist.contains("added WAL index"), "pre-anchor assistant work compacted away: {hist}");
+    assert!(hist.contains("Third ask: verify backups"), "post-anchor user ask preserved: {hist}");
+}
+
+#[test]
 fn test_tools_workspace_isolation_and_run_command() {
     let _guard = common::ENV_LOCK.blocking_lock();
     let env = common::TestEnv::new();
