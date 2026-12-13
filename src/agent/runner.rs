@@ -53,7 +53,6 @@ struct TurnRunCtx<'a> {
     subagent_run_id: &'a str,
 }
 
-const MAX_AGENT_STEPS: u32 = 100;
 const MAX_CONV_LOCKS: usize = 512;
 const MAX_LIVE_TRANSCRIPTS: usize = 128;
 const MAX_TURN_GENS: usize = 1024;
@@ -1662,12 +1661,6 @@ impl AgentManager {
         let mut step_iter: u32 = 0;
         loop {
             step_iter += 1;
-            if step_iter > MAX_AGENT_STEPS {
-                final_status = "error".to_string();
-                loop_error = format!("Agent exceeded maximum step limit ({MAX_AGENT_STEPS}).");
-                completed_naturally = true;
-                break;
-            }
             {
                 let g = lock_unpoison(turn);
                 if g.cancelled {
