@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::config::{get_default_workspace, get_host_user, host_exec_available};
@@ -19,6 +19,13 @@ use crate::tools::sh_quote;
 struct PtyFds {
     master: OwnedFd,
     slave: OwnedFd,
+}
+
+fn set_cloexec(fd: RawFd) {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    }
 }
 
 fn open_pty_pair() -> std::io::Result<PtyFds> {
@@ -36,6 +43,8 @@ fn open_pty_pair() -> std::io::Result<PtyFds> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    set_cloexec(master);
+    set_cloexec(slave);
     let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
     if flags >= 0 {
         unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) };
@@ -44,6 +53,14 @@ fn open_pty_pair() -> std::io::Result<PtyFds> {
         master: unsafe { OwnedFd::from_raw_fd(master) },
         slave: unsafe { OwnedFd::from_raw_fd(slave) },
     })
+}
+
+fn dup_owned_fd(raw: RawFd) -> std::io::Result<OwnedFd> {
+    let duped = unsafe { libc::dup(raw) };
+    if duped < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
 fn set_winsize(fd: RawFd, cols: u16, rows: u16) {
@@ -58,27 +75,23 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16) {
     }
 }
 
-pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
-    let default_ws = get_default_workspace();
-    let workdir = if !cwd.is_empty() && Path::new(&cwd).is_dir() {
-        cwd
-    } else if Path::new(&default_ws).is_dir() {
-        default_ws.clone()
+fn resolve_workdir(cwd: &str, default_ws: &str) -> String {
+    if !cwd.is_empty() && (host_exec_available() || Path::new(cwd).is_dir()) {
+        cwd.to_string()
+    } else if Path::new(default_ws).is_dir() {
+        default_ws.to_string()
     } else {
         "/".to_string()
-    };
+    }
+}
 
-    let Ok(fds) = open_pty_pair() else {
-        return;
-    };
-    let slave_raw = fds.slave.as_raw_fd();
-
-    let mut cmd = if host_exec_available() {
+fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
+    if host_exec_available() {
         let host_user = get_host_user();
         let inner = format!(
             "cd {} 2>/dev/null || cd {}; exec /bin/bash -i",
-            sh_quote(&workdir),
-            sh_quote(&default_ws)
+            sh_quote(workdir),
+            sh_quote(default_ws)
         );
         let mut c = Command::new("nsenter");
         c.args(["--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--"]);
@@ -92,14 +105,20 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
         let mut c = Command::new("/bin/bash");
         c.arg("-i");
         c
-    };
+    }
+}
 
-    let stdin_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(slave_raw)) };
-    let stdout_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(slave_raw)) };
-    let stderr_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(slave_raw)) };
+fn spawn_pty_child(fds: PtyFds, workdir: &str, default_ws: &str) -> std::io::Result<(Child, OwnedFd)> {
+    let slave_raw = fds.slave.as_raw_fd();
+    let stdin_fd = dup_owned_fd(slave_raw)?;
+    let stdout_fd = dup_owned_fd(slave_raw)?;
+    let stderr_fd = dup_owned_fd(slave_raw)?;
 
-    cmd.current_dir(&workdir)
-        .env("TERM", "xterm-256color")
+    let mut cmd = build_shell_command(workdir, default_ws);
+    if Path::new(workdir).is_dir() {
+        cmd.current_dir(workdir);
+    }
+    cmd.env("TERM", "xterm-256color")
         .stdin(Stdio::from(stdin_fd))
         .stdout(Stdio::from(stdout_fd))
         .stderr(Stdio::from(stderr_fd));
@@ -114,24 +133,41 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
         });
     }
 
-    let Ok(mut child) = cmd.spawn() else {
-        return;
-    };
+    let child = cmd.spawn()?;
     drop(fds.slave);
+    Ok((child, fds.master))
+}
 
-    // Audit L1 fix (v5.1.1): AsyncFd::with_interest is deprecated upstream as
-    // unsound (lack of I/O safety). register_with_interest is the supported
-    // replacement; the master fd has a single owner here (the AsyncFd), and the
-    // raw fd used for writes / TIOCSWINSZ is borrowed from it, so the fd can
-    // never be closed out from under a live owner (no fd-reuse race).
-    let reg_result = unsafe { AsyncFd::register_with_interest(fds.master, Interest::READABLE) };
-    let Ok(async_master) = reg_result else {
-        let _ = child.kill().await;
-        return;
-    };
+async fn write_pty_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) {
+    let mut written = 0;
+    while written < bytes.len() {
+        let Ok(mut guard) = master.writable().await else {
+            break;
+        };
+        match guard.try_io(|inner| {
+            let fd = inner.get_ref().as_raw_fd();
+            let rc = unsafe {
+                libc::write(
+                    fd,
+                    bytes[written..].as_ptr() as *const libc::c_void,
+                    bytes.len() - written,
+                )
+            };
+            if rc < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(rc as usize)
+            }
+        }) {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => written += n,
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut child: Child) {
     let master_raw = async_master.get_ref().as_raw_fd();
-    let async_master = Arc::new(async_master);
-
     let (ws_tx, mut ws_rx) = ws.split();
     let ws_tx = Arc::new(Mutex::new(ws_tx));
 
@@ -188,26 +224,10 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
                         }
                     }
                 }
-                let bytes = txt.as_bytes();
-                let mut written = 0;
-                while written < bytes.len() {
-                    let rc = unsafe {
-                        libc::write(
-                            master_raw,
-                            bytes[written..].as_ptr() as *const libc::c_void,
-                            bytes.len() - written,
-                        )
-                    };
-                    if rc <= 0 {
-                        break;
-                    }
-                    written += rc as usize;
-                }
+                write_pty_all(&async_master, txt.as_bytes()).await;
             }
             Message::Binary(bin) => {
-                let _ = unsafe {
-                    libc::write(master_raw, bin.as_ptr() as *const libc::c_void, bin.len())
-                };
+                write_pty_all(&async_master, &bin).await;
             }
             Message::Close(_) => break,
             _ => {}
@@ -215,6 +235,7 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
     }
 
     pump.abort();
+    let _ = pump.await;
     if let Some(pid) = child.id() {
         unsafe {
             let pgid = libc::getpgid(pid as i32);
@@ -227,4 +248,27 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
         let _ = child.kill().await;
     }
+}
+
+pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
+    let default_ws = get_default_workspace();
+    let workdir = resolve_workdir(&cwd, &default_ws);
+
+    let Ok(fds) = open_pty_pair() else {
+        return;
+    };
+    let Ok((mut child, master_fd)) = spawn_pty_child(fds, &workdir, &default_ws) else {
+        return;
+    };
+
+    // Audit L1 fix (v5.1.1): AsyncFd::with_interest is deprecated upstream;
+    // register_with_interest owns `master_fd` directly so raw fd borrows are safe.
+    let reg_result = unsafe {
+        AsyncFd::register_with_interest(master_fd, Interest::READABLE | Interest::WRITABLE)
+    };
+    let Ok(async_master) = reg_result else {
+        let _ = child.kill().await;
+        return;
+    };
+    bridge_ws_pty(ws, Arc::new(async_master), child).await;
 }

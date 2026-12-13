@@ -1,0 +1,310 @@
+use anyhow::Result;
+use rusqlite::{params, Connection};
+
+use super::{now_ts, Database};
+
+const BUILTIN_PERSONAS: &[(&str, &str, &str)] = &[
+    ("default", "Default", ""),
+    (
+        "homelab-ops",
+        "Systems & Ops",
+        "You are a senior Linux & Docker systems engineer managing this environment. Be concise, verify live system state with tools before recommending changes, and present findings in clean Markdown tables.",
+    ),
+    (
+        "code-reviewer",
+        "Code Reviewer",
+        "You are a thorough code reviewer. Focus on bugs, edge cases, security issues, performance, and maintainability. Cite exact file paths and line numbers, and propose minimal, surgical fixes.",
+    ),
+    (
+        "concise-cli",
+        "Concise CLI",
+        "Answer as tersely as possible with exact commands, code snippets, or compact tables. Skip filler and preamble.",
+    ),
+];
+
+const BUILTIN_TEMPLATES: &[(&str, &str, &str)] = &[
+    (
+        "docker-health",
+        "Docker Health Audit",
+        "Check `docker ps` and highlight any unhealthy, restarting, or exited containers in a clean Markdown table.",
+    ),
+    (
+        "git-status",
+        "Repo Status & Recent Commits",
+        "Run `git status` and `git log -n 10 --oneline` in the active workspace and summarize pending changes.",
+    ),
+    (
+        "sys-resources",
+        "System Resources",
+        "Show CPU load, RAM, disk usage (`df -h`), and top 5 memory-consuming processes in a table.",
+    ),
+    (
+        "project-overview",
+        "Project Overview",
+        "Inspect the active workspace directory structure and summarize key files, dependencies, and how to build/run it.",
+    ),
+];
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({})", table)) else {
+        return;
+    };
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .ok()
+        .map(|rows| rows.flatten().any(|c| c == column))
+        .unwrap_or(false);
+    if !exists {
+        let _ = conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, ddl),
+            [],
+        );
+    }
+}
+
+impl Database {
+    pub(super) fn init_schema(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                proxy_mode TEXT NOT NULL DEFAULT 'lms2-proxy',
+                backend TEXT NOT NULL DEFAULT 'strata',
+                model TEXT NOT NULL DEFAULT 'auto',
+                persona_id TEXT NOT NULL DEFAULT 'default',
+                lightweight INTEGER NOT NULL DEFAULT 1,
+                allow_all_tools INTEGER NOT NULL DEFAULT 0,
+                mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+                sdk_conversation_id TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                thoughts TEXT NOT NULL DEFAULT '',
+                tools_json TEXT NOT NULL DEFAULT '[]',
+                usage_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'done',
+                created_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_active ON sessions(username, revoked, expires_at);
+            CREATE TABLE IF NOT EXISTS personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                instructions TEXT NOT NULL DEFAULT '',
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'markdown',
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at);
+            CREATE TABLE IF NOT EXISTS passkeys (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                name TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                transports_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL,
+                last_used_at REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(username);
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                cron_expr TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                workspace TEXT NOT NULL DEFAULT '/home/matt',
+                backend TEXT NOT NULL DEFAULT 'strata',
+                persona_id TEXT NOT NULL DEFAULT 'homelab-ops',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at REAL,
+                last_status TEXT NOT NULL DEFAULT '',
+                last_output TEXT NOT NULL DEFAULT '',
+                last_conversation_id TEXT,
+                next_run_at REAL,
+                created_at REAL NOT NULL,
+                workflow_id TEXT NOT NULL DEFAULT '',
+                steps_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS agent_resume_notes (
+                conversation_id TEXT PRIMARY KEY,
+                note TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS plan_steps (
+                conversation_id TEXT PRIMARY KEY,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                spec_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'running',
+                created_at REAL NOT NULL,
+                finished_at REAL,
+                FOREIGN KEY (parent_conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflows_parent ON workflows(parent_conversation_id, created_at);
+            CREATE TABLE IF NOT EXISTS workflow_steps (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                step_no INTEGER NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                log TEXT NOT NULL DEFAULT '',
+                run_id TEXT NOT NULL DEFAULT '',
+                child_conversation_id TEXT NOT NULL DEFAULT '',
+                attempt INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                steer_text TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                use_subagent INTEGER NOT NULL DEFAULT 0,
+                exec_mode TEXT NOT NULL DEFAULT 'auto',
+                on_error TEXT NOT NULL DEFAULT 'stop',
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                started_at REAL,
+                finished_at REAL,
+                UNIQUE(workflow_id, step_no)
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_steps_wf ON workflow_steps(workflow_id, step_no);
+            CREATE TABLE IF NOT EXISTS workflow_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedule_runs (
+                id TEXT PRIMARY KEY,
+                schedule_id TEXT NOT NULL,
+                schedule_name TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                summary TEXT NOT NULL DEFAULT '',
+                output TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_schedule_runs_started ON schedule_runs(started_at DESC);
+            CREATE TABLE IF NOT EXISTS subagent_runs (
+                id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL,
+                child_conversation_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                finished_at REAL,
+                FOREIGN KEY (parent_conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_conversation_id, created_at);
+            "#,
+        )?;
+
+        ensure_column(&conn, "subagent_runs", "child_conversation_id", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "subagent_runs", "batch_id", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "subagent_runs", "stage", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "subagent_runs", "messages_json", "TEXT NOT NULL DEFAULT '[]'");
+        ensure_column(&conn, "subagent_runs", "tokens", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "subagent_runs", "role", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "subagent_runs", "model", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "subagent_runs", "workspace", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "subagent_runs", "source", "TEXT NOT NULL DEFAULT 'orchestrator'");
+
+        ensure_column(&conn, "conversations", "mcp_servers_json", "TEXT NOT NULL DEFAULT '[]'");
+        ensure_column(&conn, "conversations", "backend", "TEXT NOT NULL DEFAULT 'strata'");
+        ensure_column(&conn, "conversations", "persona_id", "TEXT NOT NULL DEFAULT 'default'");
+        ensure_column(&conn, "conversations", "pinned", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "conversations", "allow_outside_reads", "INTEGER NOT NULL DEFAULT 1");
+        ensure_column(&conn, "conversations", "review_file_edits", "INTEGER NOT NULL DEFAULT 1");
+        ensure_column(&conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "conversations", "summary_updated_at", "REAL NOT NULL DEFAULT 0");
+        ensure_column(&conn, "conversations", "reasoning_level", "TEXT NOT NULL DEFAULT 'medium'");
+
+        ensure_column(&conn, "messages", "usage_json", "TEXT NOT NULL DEFAULT '{}'");
+        ensure_column(&conn, "messages", "segments_json", "TEXT NOT NULL DEFAULT '[]'");
+        ensure_column(&conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0");
+
+        let migrated: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params!["allow_all_tools_default_migrated"],
+                |r| r.get(0),
+            )
+            .ok();
+        if migrated.is_none() {
+            let _ = conn.execute(
+                "UPDATE conversations SET allow_all_tools = 0 WHERE allow_all_tools = 1",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params!["allow_all_tools_default_migrated", "true"],
+            );
+        }
+
+        ensure_column(&conn, "schedules", "workflow_id", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "schedules", "steps_json", "TEXT NOT NULL DEFAULT '[]'");
+
+        let now = now_ts();
+        for (pid, pname, pinstr) in BUILTIN_PERSONAS {
+            conn.execute(
+                "INSERT OR IGNORE INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
+                params![pid, pname, pinstr, now],
+            )?;
+        }
+        for (tid, tname, tprompt) in BUILTIN_TEMPLATES {
+            conn.execute(
+                "INSERT OR IGNORE INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
+                params![tid, tname, tprompt, now],
+            )?;
+        }
+        Ok(())
+    }
+}

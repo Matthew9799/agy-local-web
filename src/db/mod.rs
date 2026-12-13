@@ -1,0 +1,100 @@
+//! SQLite database layer split across cohesive domain submodules.
+
+mod agent_state;
+mod auth;
+mod backup;
+mod conversations;
+mod library;
+mod messages;
+mod recovery;
+mod row_map;
+mod schedules;
+mod schema;
+mod settings;
+mod subagents;
+mod workflows;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::Value;
+
+use crate::util::lock_unpoison;
+
+pub use crate::util::now_ts;
+
+pub fn hex12() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+pub fn hex10() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..10].to_string()
+}
+
+pub fn hex8() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+pub struct Database {
+    conn: Mutex<Connection>,
+    db_path: PathBuf,
+    db_dir: PathBuf,
+    session_cache: Mutex<HashMap<String, (Instant, Option<Value>)>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA cache_size=-1500;
+             PRAGMA mmap_size=0;
+             PRAGMA wal_autocheckpoint=100;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA busy_timeout=5000;",
+        )?;
+        let db = Self {
+            conn: Mutex::new(conn),
+            db_path: path.to_path_buf(),
+            db_dir: path
+                .parent()
+                .unwrap_or_else(|| Path::new("/data"))
+                .to_path_buf(),
+            session_cache: Mutex::new(HashMap::new()),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub(super) fn conn(&self) -> MutexGuard<'_, Connection> {
+        lock_unpoison(&self.conn)
+    }
+
+    pub(super) fn session_cache(
+        &self,
+    ) -> MutexGuard<'_, HashMap<String, (Instant, Option<Value>)>> {
+        lock_unpoison(&self.session_cache)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn db_dir(&self) -> &Path {
+        &self.db_dir
+    }
+
+    pub fn checkpoint_wal(&self) {
+        let conn = self.conn();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}

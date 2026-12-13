@@ -1,10 +1,13 @@
-use crate::cache::{cache_delete, cache_get, cache_set};
+use std::net::{SocketAddr, UdpSocket};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+
+use crate::cache::{cache_delete, cache_get, cache_set};
 
 const REASONING_ORDER: &[&str] = &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const PROBE_CACHE_TTL: f64 = 3.0;
@@ -27,15 +30,37 @@ fn probe_key(cfg: &Value, kind: &str) -> String {
 
 pub fn probe_clear() {
     cache_delete("strata_probe:");
+    cache_delete("strata_live_ctx|");
+    cache_delete("reasoning_caps|");
+    cache_delete("prov_status:strata|");
 }
 
 pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>, String) {
     if chat_template.trim().is_empty() {
         return (Vec::new(), String::new());
     }
+    static RE_IN: OnceLock<Regex> = OnceLock::new();
+    static RE_TOK: OnceLock<Regex> = OnceLock::new();
+    static RE_SUP: OnceLock<Regex> = OnceLock::new();
+    static RE_DEF1: OnceLock<Regex> = OnceLock::new();
+    static RE_DEF2: OnceLock<Regex> = OnceLock::new();
+
+    let re_in = RE_IN.get_or_init(|| {
+        Regex::new(r"(?i)reasoning_effort\s+(?:not\s+)?in\s*[\(\[]\s*([^\)\]]+)[\)\]]").unwrap()
+    });
+    let re_tok = RE_TOK.get_or_init(|| Regex::new(r#"['"]([a-zA-Z0-9_-]+)['"]"#).unwrap());
+    let re_sup = RE_SUP.get_or_init(|| {
+        Regex::new(r#"(?i)supported\s+efforts?\s+(?:are|include)\s+([a-zA-Z0-9_,\s-]+?)(?:\.|'|")"#)
+            .unwrap()
+    });
+    let re_def1 = RE_DEF1.get_or_init(|| {
+        Regex::new(r#"(?i)reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['"]([a-zA-Z0-9_-]+)['"]"#).unwrap()
+    });
+    let re_def2 = RE_DEF2.get_or_init(|| {
+        Regex::new(r#"(?i)reasoning_effort\s*\|\s*default\(\s*['"]([a-zA-Z0-9_-]+)['"]"#).unwrap()
+    });
+
     let mut found = Vec::new();
-    let re_in = Regex::new(r"(?i)reasoning_effort\s+(?:not\s+)?in\s*[\(\[]\s*([^\)\]]+)[\)\]]").unwrap();
-    let re_tok = Regex::new(r#"['"]([a-zA-Z0-9_-]+)['"]"#).unwrap();
     for cap in re_in.captures_iter(chat_template) {
         for tok in re_tok.captures_iter(&cap[1]) {
             let low = tok[1].trim().to_lowercase();
@@ -45,7 +70,6 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
         }
     }
     if found.is_empty() {
-        let re_sup = Regex::new(r#"(?i)supported\s+efforts?\s+(?:are|include)\s+([a-zA-Z0-9_,\s-]+?)(?:\.|'|")"#).unwrap();
         if let Some(cap) = re_sup.captures(chat_template) {
             for raw in cap[1].split(|c: char| c == ',' || c == '/' || c.is_whitespace()) {
                 let low = raw.trim().to_lowercase();
@@ -56,7 +80,7 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
         }
     }
 
-    let mut ordered = found.clone();
+    let mut ordered = found;
     ordered.sort_by_key(|x| {
         REASONING_ORDER
             .iter()
@@ -65,9 +89,10 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
     });
 
     let mut default_lvl = String::new();
-    let re_def1 = Regex::new(r#"(?i)reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['"]([a-zA-Z0-9_-]+)['"]"#).unwrap();
-    let re_def2 = Regex::new(r#"(?i)reasoning_effort\s*\|\s*default\(\s*['"]([a-zA-Z0-9_-]+)['"]"#).unwrap();
-    if let Some(cap) = re_def1.captures(chat_template).or_else(|| re_def2.captures(chat_template)) {
+    if let Some(cap) = re_def1
+        .captures(chat_template)
+        .or_else(|| re_def2.captures(chat_template))
+    {
         let cand = cap[1].trim().to_lowercase();
         if ordered.is_empty() || ordered.contains(&cand) {
             default_lvl = cand;
@@ -93,9 +118,14 @@ pub async fn http_json(
     payload: Option<&Value>,
     timeout_secs: f64,
 ) -> (u16, Option<Value>, String) {
+    let clamped = if timeout_secs.is_finite() {
+        timeout_secs.clamp(0.5, 300.0)
+    } else {
+        5.0
+    };
     let mut req = client
         .request(method, url)
-        .timeout(Duration::from_secs_f64(timeout_secs.max(0.5)))
+        .timeout(Duration::from_secs_f64(clamped))
         .header("Accept", "application/json");
     if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.bearer_auth(k);
@@ -114,29 +144,47 @@ pub async fn http_json(
     }
 }
 
-pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
-    let url_own = url.to_string();
-    tokio::task::spawn_blocking(move || {
-        let trimmed = url_own
-            .trim()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        let is_https = url_own.trim().starts_with("https://");
-        let host_port = trimmed.split('/').next().unwrap_or("127.0.0.1");
-        let addr_str = if host_port.contains(':') {
-            host_port.to_string()
-        } else {
-            format!("{}:{}", host_port, if is_https { 443 } else { 80 })
-        };
-        if let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&addr_str) {
-            if let Some(sa) = addrs.next() {
-                return TcpStream::connect_timeout(&sa, Duration::from_millis(timeout_ms)).is_ok();
+pub(crate) fn extract_url_host_port(url: &str) -> (String, u16) {
+    let t = url.trim();
+    let is_https = t.starts_with("https://");
+    let rest = t
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some(v6_rest) = authority.strip_prefix('[') {
+        if let Some((ip6, tail)) = v6_rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return (format!("[{ip6}]"), port);
+        }
+    }
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(pn) = p.parse::<u16>() {
+                return (h.to_string(), pn);
             }
         }
-        false
-    })
-    .await
-    .unwrap_or(false)
+    }
+    (authority.to_string(), default_port)
+}
+
+pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
+    let (host, port) = extract_url_host_port(url);
+    if host.is_empty() {
+        return false;
+    }
+    let addr = format!("{}:{}", host, port);
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms.max(50)),
+            tokio::net::TcpStream::connect(&addr)
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
@@ -145,6 +193,10 @@ pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
         anyhow::bail!("Invalid MAC address: {:?}", mac);
     }
     let mac_bytes = hex::decode(&clean)?;
+    let canonical_mac = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]
+    );
     let mut pkt = vec![0xffu8; 6];
     for _ in 0..16 {
         pkt.extend_from_slice(&mac_bytes);
@@ -165,18 +217,20 @@ pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
             }
         }
     }
-    if let Ok(st) = Command::new("wakeonlan")
-        .arg(mac)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        if st.success() {
-            sent_to.push("wakeonlan-cli".to_string());
+    if sent_to.is_empty() {
+        if let Ok(st) = Command::new("wakeonlan")
+            .arg(&canonical_mac)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            if st.success() {
+                sent_to.push("wakeonlan-cli".to_string());
+            }
         }
     }
-    Ok(json!({"mac": mac, "sent_to": sent_to, "errors": errors}))
+    Ok(json!({"mac": canonical_mac, "sent_to": sent_to, "errors": errors}))
 }
 
 pub async fn send_wol(cfg: &Value) -> Result<Value> {
@@ -186,32 +240,56 @@ pub async fn send_wol(cfg: &Value) -> Result<Value> {
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| vec!["255.255.255.255".to_string(), "192.168.2.255".to_string()]);
+        .unwrap_or_else(|| vec!["255.255.255.255".to_string()]);
     tokio::task::spawn_blocking(move || send_wol_sync(&mac, &broadcasts)).await?
 }
 
-pub async fn probe_reasoning_capabilities(client: &reqwest::Client, base_url: &str, api_key: Option<&str>) -> Value {
+pub(crate) fn empty_reasoning_caps() -> Value {
+    json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false})
+}
+
+pub async fn probe_reasoning_capabilities(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Value {
     let trimmed = base_url.trim().trim_end_matches('/');
     let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
     if root.is_empty() {
-        return json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false});
+        return empty_reasoning_caps();
     }
     let ckey = format!("reasoning_caps|{}", root);
     if let Some(hit) = cache_get(&ckey) {
         return hit;
     }
-    let (code, props_opt, _) = http_json(client, &format!("{}/props", root), reqwest::Method::GET, api_key, None, 2.5).await;
+    let (code, props_opt, _) = http_json(
+        client,
+        &format!("{}/props", root),
+        reqwest::Method::GET,
+        api_key,
+        None,
+        2.5,
+    )
+    .await;
     let mut levels: Vec<String> = Vec::new();
     let mut default_lvl = String::new();
     if code == 200 {
         if let Some(props) = props_opt.as_ref() {
-            if let Some(arr) = props.get("reasoning_levels").or_else(|| props.get("reasoning_efforts")).and_then(|v| v.as_array()) {
+            if let Some(arr) = props
+                .get("reasoning_levels")
+                .or_else(|| props.get("reasoning_efforts"))
+                .and_then(|v| v.as_array())
+            {
                 levels = arr
                     .iter()
                     .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
                     .filter(|s| !s.is_empty())
                     .collect();
-                default_lvl = props["default_reasoning_level"].as_str().unwrap_or("").trim().to_lowercase();
+                default_lvl = props["default_reasoning_level"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
             } else {
                 let tmpl = props["chat_template"].as_str().unwrap_or("");
                 let (lvls, dl) = parse_reasoning_levels_from_template(tmpl);
@@ -231,7 +309,11 @@ pub async fn probe_reasoning_capabilities(client: &reqwest::Client, base_url: &s
     res
 }
 
-pub async fn get_full_status(client: &reqwest::Client, cfg: &Value, skip_proxy_probes: bool) -> Value {
+pub async fn get_full_status(
+    client: &reqwest::Client,
+    cfg: &Value,
+    skip_proxy_probes: bool,
+) -> Value {
     let base = strata_base_url(cfg);
     let api_key = cfg["strata"]["api_key"].as_str();
     let lms2_url = cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or("");
@@ -239,7 +321,11 @@ pub async fn get_full_status(client: &reqwest::Client, cfg: &Value, skip_proxy_p
 
     let status_url = format!("{}/v1/status", base);
     let ((code, st_opt, raw), lms2_ok, lms_ok) = if skip_proxy_probes {
-        (http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0).await, false, false)
+        (
+            http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0).await,
+            false,
+            false,
+        )
     } else {
         tokio::join!(
             http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0),
@@ -252,10 +338,14 @@ pub async fn get_full_status(client: &reqwest::Client, cfg: &Value, skip_proxy_p
     let caps = if reachable {
         probe_reasoning_capabilities(client, &base, api_key).await
     } else {
-        json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false})
+        empty_reasoning_caps()
     };
     let st = st_opt.unwrap_or(Value::Null);
-    let gpu = st.get("machine").and_then(|m| m.get("gpu")).cloned().unwrap_or(Value::Null);
+    let gpu = st
+        .get("machine")
+        .and_then(|m| m.get("gpu"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let model = if reachable {
         st.get("model").cloned().unwrap_or(Value::Null)
     } else {
@@ -324,7 +414,9 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
 
     if c_st == 200 {
         if let Some(st) = st_opt.as_ref() {
-            ctx_native = st["context"]["native"].as_u64().or_else(|| st["cache_max_tokens"].as_u64());
+            ctx_native = st["context"]["native"]
+                .as_u64()
+                .or_else(|| st["cache_max_tokens"].as_u64());
             if let Some(timings) = st.get("last_timings").and_then(|v| v.as_object()) {
                 cache_n = timings.get("cache_n").and_then(|v| v.as_u64());
                 prompt_n = timings.get("prompt_n").and_then(|v| v.as_u64());
@@ -333,7 +425,11 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
         }
     }
     if c_sl == 200 {
-        if let Some(first) = sl_opt.as_ref().and_then(|v| v.as_array()).and_then(|a| a.first()) {
+        if let Some(first) = sl_opt
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+        {
             if let Some(np) = first["n_prompt_tokens"].as_u64().filter(|&n| n > 0) {
                 ctx_used = Some(np);
             } else if let Some(np) = first["next_token"]["n_past"].as_u64().filter(|&n| n > 0) {
@@ -360,18 +456,39 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
 pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Value> {
     let base = strata_base_url(cfg);
     let api_key = cfg["strata"]["api_key"].as_str();
-    let (code, st_opt, raw) = http_json(client, &format!("{}/v1/status", base), reqwest::Method::GET, api_key, None, 4.0).await;
+    let (code, st_opt, raw) = http_json(
+        client,
+        &format!("{}/v1/status", base),
+        reqwest::Method::GET,
+        api_key,
+        None,
+        4.0,
+    )
+    .await;
     if code == 401 || code == 403 {
         anyhow::bail!("Strata rejected API key (HTTP {})", code);
     }
-    let st = st_opt.filter(|_| code == 200).ok_or_else(|| anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw))?;
+    let st = st_opt
+        .filter(|_| code == 200)
+        .ok_or_else(|| anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw))?;
     if st["loaded"].as_bool().unwrap_or(false) {
         return Ok(st);
     }
 
     let t0 = std::time::Instant::now();
     let timeout_secs = cfg["strata"]["load_timeout_seconds"].as_f64().unwrap_or(300.0);
-    let (lcode, lobj, _) = http_json(client, &format!("{}/v1/load", base), reqwest::Method::POST, api_key, Some(&json!({})), timeout_secs.min(300.0)).await;
+    let (lcode, lobj, lraw) = http_json(
+        client,
+        &format!("{}/v1/load", base),
+        reqwest::Method::POST,
+        api_key,
+        Some(&json!({})),
+        timeout_secs.min(300.0),
+    )
+    .await;
+    if lcode == 401 || lcode == 403 {
+        anyhow::bail!("Strata rejected API key on load (HTTP {}: {})", lcode, lraw);
+    }
     if lcode == 200 {
         if let Some(obj) = lobj {
             if obj["loaded"].as_bool().unwrap_or(false) {
@@ -380,7 +497,15 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
         }
     }
     while t0.elapsed().as_secs_f64() < timeout_secs {
-        let (c2, st2_opt, _) = http_json(client, &format!("{}/v1/status", base), reqwest::Method::GET, api_key, None, 5.0).await;
+        let (c2, st2_opt, _) = http_json(
+            client,
+            &format!("{}/v1/status", base),
+            reqwest::Method::GET,
+            api_key,
+            None,
+            5.0,
+        )
+        .await;
         if c2 == 200 {
             if let Some(st2) = st2_opt {
                 if st2["loaded"].as_bool().unwrap_or(false) {
@@ -396,7 +521,15 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
 pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
     let base = strata_base_url(cfg);
     let api_key = cfg["strata"]["api_key"].as_str();
-    let (code, obj, raw) = http_json(client, &format!("{}/v1/unload", base), reqwest::Method::POST, api_key, Some(&json!({})), 30.0).await;
+    let (code, obj, raw) = http_json(
+        client,
+        &format!("{}/v1/unload", base),
+        reqwest::Method::POST,
+        api_key,
+        Some(&json!({})),
+        30.0,
+    )
+    .await;
     json!({
         "ok": code == 200,
         "http_status": code,

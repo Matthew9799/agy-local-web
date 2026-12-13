@@ -1,0 +1,231 @@
+//! OpenAI function-calling schemas for native and MCP agent tools.
+
+use serde_json::{json, Value};
+
+fn fn_schema(name: &str, desc: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": desc,
+            "parameters": parameters
+        }
+    })
+}
+
+pub fn builtin_tool_schemas(
+    read_only: bool,
+    enable_subagents: bool,
+    mcp_tools: &[crate::mcp::McpToolSpec],
+) -> Vec<Value> {
+    let mut tools = vec![
+        fn_schema(
+            "read_file",
+            "Read a slice of lines from a file (up to 800 lines per read). Also accepts alias view_file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to read (workspace-relative or absolute)"},
+                    "StartLine": {"type": "integer", "description": "1-based start line (default 1)"},
+                    "EndLine": {"type": "integer", "description": "1-based inclusive end line (default 400)"}
+                },
+                "required": ["path"]
+            }),
+        ),
+        fn_schema(
+            "list_directory",
+            "List immediate entries in a directory sorted with subdirectories first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "DirectoryPath": {"type": "string", "description": "Directory path to list (defaults to workspace root)"}
+                }
+            }),
+        ),
+        fn_schema(
+            "find_file",
+            "Search for files/directories by substring or filename glob under a root path.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "SearchDirectory": {"type": "string", "description": "Root directory to search"},
+                    "Pattern": {"type": "string", "description": "Filename pattern / substring"}
+                },
+                "required": ["Pattern"]
+            }),
+        ),
+        fn_schema(
+            "search_directory",
+            "Grep text or regex across files under a directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "SearchPath": {"type": "string", "description": "Directory or file path to search"},
+                    "Query": {"type": "string", "description": "Search pattern or regex"},
+                    "MatchPerLine": {"type": "boolean"}
+                },
+                "required": ["Query"]
+            }),
+        ),
+        fn_schema(
+            "update_steps",
+            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed off the CURRENT plan by 1-based `index` (`add` / `update` / `delete`). An index-less `update` list replaces the whole plan (full-card form). CALL THIS LIVE AT EVERY STAGE TRANSITION — ideally IN PARALLEL with the next stage's first tool call (adds zero extra turns) — never defer step updates to the end of the turn. Work sequentially through the single `in_progress` step; do not jump ahead to later steps without updating the card first. Marking the current step `done` automatically starts the next `pending` step as `in_progress`, and the tool result echoes back the full numbered plan with 1-based indexes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operations": {
+                        "type": "array",
+                        "description": "Ordered row operations. Each item: {op, index, title, status}. op = add|update|delete (default update). index = 1-based position in the CURRENT plan (omit index on an update to replace the whole card with the listed rows). title = 3-6 word Title-Case label (preserve acronyms). status = pending|in_progress|done|skipped|failed.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {"type": "string", "enum": ["add", "update", "delete"], "description": "Row operation. add inserts, update writes title/status, delete removes. Default update."},
+                                "index": {"type": "integer", "description": "1-based index into the current plan. Omit on an update to replace the whole card with the listed rows; omit on an add to append at the end."},
+                                "title": {"type": "string", "description": "Confident, succinct 3-6 word Title-Case task label (e.g. 'Run Docker FFmpeg Version'). Preserve acronyms; no filler or trailing periods."},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
+                            }
+                        }
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "LEGACY full-card form (still accepted): the complete ordered plan array of {title, status}. Equivalent to a single index-less update that replaces the whole card.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
+                            },
+                            "required": ["title", "status"]
+                        }
+                    }
+                }
+            }),
+        ),
+        fn_schema(
+            "get_steps",
+            "Read the persisted task-card plan for this conversation from the database: every step with its 1-based index, current status, and the overall progress. Use it whenever you need the authoritative plan state (after a compaction, resume, or when unsure which stages remain) and to get the indexes you must reference for update_steps operations. It never modifies anything.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        ),
+    ];
+
+    if !read_only {
+        tools.extend([
+            fn_schema(
+                "edit_file",
+                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "Target": {"type": "string"},
+                        "Replacement": {"type": "string"},
+                        "Edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "Target": {"type": "string"},
+                                    "Replacement": {"type": "string"}
+                                },
+                                "required": ["Target", "Replacement"]
+                            }
+                        }
+                    },
+                    "required": ["path"]
+                }),
+            ),
+            fn_schema(
+                "create_file",
+                "Create or overwrite a file with Content (creates parent directories automatically).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "Content": {"type": "string"},
+                        "Overwrite": {"type": "boolean"},
+                        "Append": {"type": "boolean"}
+                    },
+                    "required": ["path", "Content"]
+                }),
+            ),
+            fn_schema(
+                "delete_file",
+                "Delete a file on disk.",
+                json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+            ),
+            fn_schema(
+                "run_command",
+                "Execute a bash shell command in the workspace or host. Defaults to waiting up to 45s before returning a background CommandId. For long builds/tests, poll `command_status` until Status is `done` before finishing.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "CommandLine": {"type": "string"},
+                        "Cwd": {"type": "string"},
+                        "toolSummary": {"type": "string", "description": "Optional brief 2-5 word summary of this command"},
+                        "WaitMsBeforeAsync": {"type": "integer", "description": "Milliseconds to wait synchronously (200-180000, default 45000)"},
+                        "RunPersistent": {"type": "boolean"},
+                        "RequestedTerminalID": {"type": "string"}
+                    },
+                    "required": ["CommandLine"]
+                }),
+            ),
+            fn_schema(
+                "command_status",
+                "Check status and wait for output of a background run_command by CommandId. Always wait until Status is `done` for test/build commands.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "CommandId": {"type": "string"},
+                        "WaitDurationSeconds": {"type": "integer", "description": "Seconds to wait for completion (default 15, max 120)"}
+                    },
+                    "required": ["CommandId"]
+                }),
+            ),
+            fn_schema(
+                "send_command_input",
+                "Send stdin input or terminate a running background command.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "CommandId": {"type": "string"},
+                        "Input": {"type": "string"},
+                        "Terminate": {"type": "boolean"}
+                    },
+                    "required": ["CommandId"]
+                }),
+            ),
+        ]);
+    }
+
+    if enable_subagents {
+        tools.push(fn_schema(
+            "invoke_subagent",
+            "Delegate a self-contained subtask to an autonomous subagent and receive its findings.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "Prompt": {"type": "string", "description": "Clear task prompt and what to return"},
+                    "Role": {"type": "string", "description": "Confident, succinct 2-5 word Title-Case job role (e.g. 'Docker Config Auditor', 'Server Log Troubleshooter')"},
+                    "Model": {"type": "string", "description": "Optional model override"},
+                    "Workspace": {"type": "string", "description": "Optional workspace override"},
+                    "ReadOnly": {"type": "boolean"}
+                },
+                "required": ["Prompt", "Role"]
+            }),
+        ));
+    }
+
+    for mt in mcp_tools {
+        tools.push(mt.openai_schema.clone());
+    }
+
+    tools
+}

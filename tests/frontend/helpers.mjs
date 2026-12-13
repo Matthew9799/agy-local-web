@@ -4,8 +4,11 @@ import vm from "node:vm";
 import { JSDOM } from "jsdom";
 
 const INDEX_HTML = fs.readFileSync(path.resolve("app/static/index.html"), "utf-8");
-const APP_JS_PATH = path.resolve("app/static/app.js");
-const APP_JS_CODE = fs.readFileSync(APP_JS_PATH, "utf-8");
+const SCRIPT_FILES = [...INDEX_HTML.matchAll(/<script\s+src="\/static\/([^"?]+)(?:\?[^"]*)?"[^>]*>/g)]
+  .map((m) => {
+    const absPath = path.resolve("app/static", m[1]);
+    return { absPath, code: fs.readFileSync(absPath, "utf-8") };
+  });
 
 export async function flush(ticks = 6) {
   for (let i = 0; i < ticks; i++) {
@@ -315,7 +318,9 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
   });
   assignGlobal("FitAddon", { FitAddon: class { fit() {} } });
 
-  vm.runInThisContext(APP_JS_CODE, { filename: APP_JS_PATH });
+  for (const { absPath, code } of SCRIPT_FILES) {
+    vm.runInThisContext(code, { filename: absPath });
+  }
 
   return {
     dom,
@@ -332,6 +337,8 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
     cleanup() {
       intervals.forEach((id) => clearInterval(id));
       timeouts.forEach((id) => clearTimeout(id));
+      delete globalThis.Agy;
+      try { delete win.Agy; } catch {}
       for (const [k, desc] of Object.entries(prev)) {
         if (desc) Object.defineProperty(globalThis, k, desc);
         else delete globalThis[k];

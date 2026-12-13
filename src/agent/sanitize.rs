@@ -1,0 +1,332 @@
+//! Stream prefix filtering and defense-in-depth scrubbing for leaked tool calls, thinking tags, and chat title metadata.
+
+use crate::tools::truncate_chars;
+
+use super::live_turn::LiveTurn;
+
+/// Return the largest prefix of `s` that ends on a UTF-8 char boundary at or before `pos`.
+pub fn floor_char_boundary(s: &str, pos: usize) -> usize {
+    let mut p = pos.min(s.len());
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    p
+}
+
+/// True when `text` contains a (possibly partial) leaked tool-call XML fragment.
+pub fn contains_leaked_tool_markup(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("tool_call") || low.contains("<function=") || low.contains("<parameter=")
+}
+
+pub fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
+    let low = g.content.to_ascii_lowercase();
+    if let Some(pos) = low.rfind("<tool_call>") {
+        let pos = floor_char_boundary(&g.content, pos);
+        g.content.truncate(pos);
+        let trimmed_len = floor_char_boundary(g.content.trim_end(), g.content.trim_end().len());
+        g.content.truncate(trimmed_len);
+    } else if let Some(pos) = low.rfind("<function=") {
+        let pos = floor_char_boundary(&g.content, pos);
+        g.content.truncate(pos);
+        let trimmed_len = floor_char_boundary(g.content.trim_end(), g.content.trim_end().len());
+        g.content.truncate(trimmed_len);
+    }
+}
+
+/// Remove COMPLETE leaked `<tool_call>...</tool_call>` blocks from accumulated turn content.
+pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
+    let mut content = std::mem::take(&mut g.content);
+    loop {
+        let low = content.to_ascii_lowercase();
+        let Some(open_rel) = low.find("<tool_call>") else { break };
+        let Some(close_rel) = low.find("</tool_call>") else { break };
+        if close_rel + "</tool_call>".len() <= open_rel {
+            break;
+        }
+        let open = floor_char_boundary(&content, open_rel);
+        let close = floor_char_boundary(&content, close_rel);
+        let end = floor_char_boundary(&content, (close + "</tool_call>".len()).min(content.len()));
+        if open >= end {
+            break;
+        }
+        content.drain(open..end);
+    }
+    let trimmed_end = floor_char_boundary(content.trim_end(), content.trim_end().len());
+    content.truncate(trimmed_end);
+    g.content = content;
+}
+
+/// Stateful zero-latency stream prefix filter for `[[CHAT_TITLE: ...]]` and `[[CHAT_META: title="..." ...]]`.
+pub struct StreamMetaParser {
+    enabled: bool,
+    decided: bool,
+    buf: String,
+}
+
+impl StreamMetaParser {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            decided: !enabled,
+            buf: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> (Option<(String, String)>, String) {
+        if !self.enabled || self.decided {
+            return (None, delta.to_string());
+        }
+        self.buf.push_str(delta);
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            if self.buf.len() >= 24 {
+                self.decided = true;
+                return (None, std::mem::take(&mut self.buf));
+            }
+            return (None, String::new());
+        }
+        const P_TITLE: &str = "[[chat_title:";
+        const P_META: &str = "[[chat_meta:";
+        let low_head: String = trimmed
+            .chars()
+            .take(P_TITLE.len())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let matched_prefix = if low_head.starts_with(P_TITLE) {
+            Some(P_TITLE)
+        } else if low_head.starts_with(P_META) {
+            Some(P_META)
+        } else {
+            None
+        };
+        let Some(prefix) = matched_prefix else {
+            let could_match = P_TITLE.starts_with(&low_head) || P_META.starts_with(&low_head);
+            if could_match && self.buf.len() < 48 {
+                return (None, String::new());
+            }
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        };
+        let prefix_byte_len: usize = trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
+        if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
+            let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
+            let parsed = if prefix == P_TITLE {
+                (format_clean_chat_title(inner), String::new())
+            } else {
+                let (t, _) = parse_chat_meta_tag(inner);
+                (format_clean_chat_title(&t), String::new())
+            };
+            let after = &trimmed[prefix_byte_len + rel_end + 2..];
+            let visible = after.trim_start_matches(['\r', '\n']).to_string();
+            self.buf.clear();
+            self.decided = true;
+            return (Some(parsed), visible);
+        }
+        if self.buf.len() > 280 {
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        }
+        (None, String::new())
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.buf.is_empty() {
+            String::new()
+        } else {
+            self.decided = true;
+            std::mem::take(&mut self.buf)
+        }
+    }
+}
+
+/// v5.3.8: defense-in-depth removal of leaked `[[CHAT_TITLE: ...]]` /
+/// `[[CHAT_META: ...]]` tags from COMPLETE assistant text.
+pub fn strip_chat_meta_tags(raw: &str) -> String {
+    let low_all = raw.to_ascii_lowercase();
+    if !low_all.contains("[[chat_title") && !low_all.contains("[[chat_meta") {
+        return raw.to_string();
+    }
+    let b = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let low = raw[i..].to_ascii_lowercase();
+        let (plen, tag_end_rel) = if let Some(p) = low.find("[[chat_title") {
+            let p2 = low.find("[[chat_meta");
+            if let Some(m) = p2 {
+                if m < p { (11usize, m) } else { (12usize, p) }
+            } else {
+                (12usize, p)
+            }
+        } else if let Some(m) = low.find("[[chat_meta") {
+            (11usize, m)
+        } else {
+            out.push_str(&raw[i..]);
+            return out;
+        };
+        let Some(rel_close) = low[tag_end_rel + plen..].find("]]") else {
+            out.push_str(&raw[i..]);
+            return out;
+        };
+        let tag_start = i + tag_end_rel;
+        let tag_close_end = i + tag_end_rel + plen + rel_close + 2;
+        let only_ws_before = raw[i..tag_start]
+            .bytes()
+            .all(|c| matches!(c, b'\r' | b'\n' | b' ' | b'\t'));
+        if only_ws_before {
+            let mut k = tag_close_end;
+            while k < b.len() && matches!(b[k], b'\r' | b'\n' | b' ' | b'\t') {
+                k += 1;
+            }
+            i = k;
+        } else {
+            out.push_str(&raw[i..tag_start]);
+            i = tag_close_end;
+        }
+    }
+    out
+}
+
+pub fn format_clean_chat_title(raw: &str) -> String {
+    let mut s = clean_push_text(raw, 80);
+    let low = s.to_ascii_lowercase();
+    if let Some(rest) = low
+        .strip_prefix("title:")
+        .or_else(|| low.strip_prefix("chat title:"))
+    {
+        let off = s.len() - rest.len();
+        s = s[off..].trim().to_string();
+    }
+    s = s
+        .trim_matches(['"', '\'', '`', '*', '_', '-', ' '])
+        .trim_end_matches(['.', ':', ';', '!', '?'])
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    let formatted: Vec<String> = s
+        .split_whitespace()
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            match lower.as_str() {
+                "ffmpeg" => return "FFmpeg".to_string(),
+                "docker" => return "Docker".to_string(),
+                "sqlite" => return "SQLite".to_string(),
+                "github" => return "GitHub".to_string(),
+                "openai" => return "OpenAI".to_string(),
+                "rocm" => return "ROCm".to_string(),
+                "gpu" | "cpu" | "ram" | "vram" | "api" | "ssh" | "cli" | "ui" | "ux" | "sse"
+                | "mcp" | "llm" | "ai" | "sql" | "json" | "yaml" | "toml" | "html" | "css"
+                | "js" | "ts" | "http" | "https" | "dns" | "tls" | "ssl" | "os" | "cuda"
+                | "gguf" => return lower.to_ascii_uppercase(),
+                _ => {}
+            }
+            let has_inner_upper = w.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            if has_inner_upper {
+                return w.to_string();
+            }
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_lowercase() => {
+                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+
+    let joined = formatted.join(" ");
+    if joined.chars().count() <= 56 {
+        return joined;
+    }
+    let mut out = String::new();
+    for word in formatted {
+        let next_len = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > 56 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&word);
+    }
+    if out.is_empty() {
+        truncate_chars(&joined, 56)
+    } else {
+        out
+    }
+}
+
+pub fn parse_chat_meta_tag(raw: &str) -> (String, String) {
+    let mut title = String::new();
+    let mut summary = String::new();
+    let extract_val = |s: &str| -> String {
+        let t = s.trim();
+        let unq = if ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\'')))
+            && t.len() >= 2
+        {
+            &t[1..t.len() - 1]
+        } else {
+            t
+        };
+        clean_push_text(unq, 140)
+    };
+    for part in raw.split('|') {
+        let p = part.trim();
+        let low = p.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("title=").or_else(|| low.strip_prefix("title:")) {
+            let offset = p.len() - rest.len();
+            title = clean_push_text(&extract_val(&p[offset..]), 56);
+        } else if let Some(rest) = low.strip_prefix("summary=").or_else(|| low.strip_prefix("summary:")) {
+            let offset = p.len() - rest.len();
+            summary = extract_val(&p[offset..]);
+        }
+    }
+    (title, summary)
+}
+
+pub fn strip_thinking_blocks(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < low.len() {
+        if low[i..].starts_with("<think>") {
+            match low[i + 7..].find("</think>") {
+                Some(rel) => i = i + 7 + rel + 8,
+                None => break,
+            }
+            continue;
+        }
+        match low[i..].find("<think>") {
+            Some(rel) => {
+                out.push_str(&raw[i..i + rel]);
+                i += rel;
+            }
+            None => {
+                out.push_str(&raw[i..]);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn clean_push_text(raw: &str, max_len: usize) -> String {
+    let stripped = strip_thinking_blocks(&strip_chat_meta_tags(raw));
+    let joined = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = joined.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if trimmed.chars().count() <= max_len {
+        return trimmed.to_string();
+    }
+    let mut s = truncate_chars(trimmed, max_len.saturating_sub(1));
+    s.push('…');
+    s
+}

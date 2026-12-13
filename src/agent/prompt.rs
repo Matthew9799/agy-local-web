@@ -1,0 +1,149 @@
+//! System prompt construction and prompt protocol constants.
+
+use serde_json::Value;
+
+use crate::skills::build_skills_prompt_block;
+
+use super::AgentManager;
+
+pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
+
+/// v5.1.6: the bookkeeping ask appended to the conversation replay when
+/// generating the push-notification summary IN CONTEXT.
+pub(super) const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT call any tools, do NOT address the user, and do NOT repeat any prior work.\n\
+     Write ONE confident, succinct, grammatically clean push notification sentence (<=110 chars, plain text) stating the concrete outcome or action taken in the most recent assistant turn above.\n\
+     Style rules:\n\
+     - Direct, authoritative, properly capitalized sentence; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
+     - No markdown, no quotes, and no conversational filler (\"I have\", \"Sure!\", \"Here is\", \"Done!\").\n\
+     - Reference tone:\n\
+       Verified Docker FFmpeg version and GPU hardware acceleration.\n\
+       Uninstalled Unsloth and removed background daemon services.\n\
+       Resolved web server LAN access permissions and reloaded Nginx.\n\
+       Installed Sportarr Docker container and confirmed web UI on port 8989.\n\
+     Reply with ONLY that one sentence.";
+
+pub const COMPACTION_PROTOCOL: &str = "<compaction_protocol>\n\
+     This conversation may be context-compacted as it grows. Compaction NEVER removes:\n\
+     - the tool definitions (they are part of every API request and are never compacted);\n\
+     - the initial user request (the <initial_user_request> message right after this system prompt);\n\
+     - any later verbatim <user_message> blocks.\n\
+     Everything between those anchors may be summarized into dense checkpoint notes.\n\
+     After compaction, treat the pinned initial request plus the checkpoint notes as the authoritative task state and continue seamlessly — never restate or re-ask for compacted history.\n\
+     </compaction_protocol>";
+
+/// Marker prefix for the pinned root request message injected after the system prompt.
+pub const INITIAL_REQUEST_MARKER: &str = "<initial_user_request>";
+
+impl AgentManager {
+    pub fn build_system_prompt(
+        &self,
+        cid: &str,
+        conv: &Value,
+        workspace: &str,
+        read_only: bool,
+        subagent_role: &str,
+    ) -> String {
+        let mut sections = vec![format!(
+            "You are Antigravity, an autonomous coding and operations agent.\nActive workspace: {workspace}"
+        )];
+
+        if !subagent_role.is_empty() {
+            sections.push(format!("Your assigned subagent role: {subagent_role}"));
+        }
+        if read_only {
+            sections.push("READ-ONLY MODE: You must not modify files or execute destructive shell commands.".to_string());
+        }
+
+        let pid = conv["persona_id"].as_str().unwrap_or("");
+        if !pid.is_empty() {
+            if let Some(p) = self.db.get_persona(pid) {
+                let sp = p["system_prompt"].as_str().unwrap_or("").trim();
+                if !sp.is_empty() {
+                    sections.push(sp.to_string());
+                }
+            }
+        }
+
+        if let Some(note) = self.db.agent_note_get(cid) {
+            let txt = note["note"].as_str().unwrap_or("").trim();
+            if !txt.is_empty() {
+                sections.push(format!("<resume_note>\n{txt}\n</resume_note>"));
+            }
+        }
+
+        let skills_block = build_skills_prompt_block(&self.db, 16_000);
+        if !skills_block.is_empty() {
+            sections.push(skills_block);
+        }
+
+        let r_level = conv["reasoning_level"]
+            .as_str()
+            .unwrap_or("medium")
+            .to_ascii_lowercase();
+        match r_level.as_str() {
+            "off" | "none" => sections.push("<reasoning_effort>off: Respond directly and concisely with minimal internal deliberation.</reasoning_effort>".to_string()),
+            "low" | "minimal" => sections.push("<reasoning_effort>low: Be direct, concise, and fast; minimize intermediate reasoning.</reasoning_effort>".to_string()),
+            "high" | "xhigh" | "max" => sections.push(format!("<reasoning_effort>{r_level}: Think deeply and verify edge cases carefully.</reasoning_effort>")),
+            _ => {}
+        }
+
+        sections.push(
+            "<epistemic_hygiene>\n\
+             Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
+             </epistemic_hygiene>\n\n\
+             <task_completion>\n\
+             Never end the conversation until the entire ask is wholistically completed and verified.\n\
+             - If `run_command` returns `Command still running in background (CommandId: ...)`, poll `command_status` until `Status: done`, inspect the exit code and full output, and resolve any errors before finishing.\n\
+             - Ensure every stage in your plan is completed and verified cleanly.\n\
+             </task_completion>\n\n\
+             <plan_guidance>\n\
+             For multi-stage tasks (2+ stages), call `update_steps` FIRST to declare the plan and keep it accurately synchronized LIVE as you work — never defer step updates until the end of the turn.\n\
+             The task card is a PERSISTED FRAMEWORK: `update_steps` writes the plan to the conversation database and it survives restarts, resumes, and context compaction.\n\
+             Execution discipline (critical):\n\
+             - Work SEQUENTIALLY on the single `in_progress` step. Finish and verify it before moving to the next step — do NOT jump ahead to later steps while an earlier step is still `in_progress`. If you discover a prerequisite or priority change, update/reorder the card immediately before switching work.\n\
+             - Update LIVE at every stage boundary: the moment a step finishes, call `update_steps` IN PARALLEL with the next stage's first tool call (same turn, zero extra round-trips). Example atomic transition: `{\"operations\": [{\"op\": \"update\", \"index\": 1, \"status\": \"done\"}, {\"op\": \"update\", \"index\": 2, \"status\": \"in_progress\"}]}`.\n\
+             - Auto-advance: marking the current `in_progress` step `done` automatically starts the next `pending` step as `in_progress` (and `update_steps` echoes back the full numbered plan with exact 1-based indexes so you always know which step is active).\n\
+             - The card is FULLY EDITABLE via index-based operations (`add` / `update` / `delete` using 1-based `index`, or omit `index` on `update` to replace the whole card). Nothing is locked and no write is blocked.\n\
+             - Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
+             - Recalling the plan: call `get_steps` if you ever need the authoritative persisted plan state and 1-based indexes (after compaction or resume).\n\
+             - Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
+             </plan_guidance>\n\n\
+             <chat_visibility>\n\
+             Your chat text is a deliverable, not a running commentary. Mid-task chat is NEVER shown to the user; the app streams all tool calls, commands, and progress live, so mid-task chat is redundant overhead. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute and clutters the conversation.\n\
+             - Emit your ONE user-facing chat response only on the FINAL turn — the closing message after the LAST tool result, once every plan step is `done` (or `skipped`/`failed`) and the ask is fully completed and verified. No chat response goes out earlier in the turn.\n\
+             - Before writing any chat prose, ask: is there a tool call left to make, or a plan step still `in_progress` or `pending`? If yes — write ZERO prose and make the next tool call (and `update_steps`) instead. A text-only reply while steps remain open is a contract violation.\n\
+             - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
+             - Do NOT end the turn with a text-only message while any plan step is still `in_progress` or `pending`; keep calling tools (and `update_steps`) until the work is actually finished.\n\
+             - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during multi-stage work, not ordinary replies.\n\
+             - The final response may be thorough and well structured, but carries only results, decisions, and verification — not play-by-play narration of how you got there.\n\
+             </chat_visibility>\n\n\
+             <section_formatting>\n\
+             When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
+             Examples: `Docker FFmpeg Verification`, `Daemon Removal Summary`, `Web Server Access Troubleshooting`, `Sportarr Container Setup`.\n\
+             </section_formatting>"
+                .to_string(),
+        );
+
+        if subagent_role.is_empty() {
+            sections.push(
+                "<conversation_title>\n\
+                 At the very start of your response (first line, before any visible prose), emit a single compact hidden header:\n\
+                 [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
+                 Style rules:\n\
+                 - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
+                 - Succinctly capture the core task or ask (preserve acronyms/names like Docker, FFmpeg, GPU, SSH, API).\n\
+                 - Never include quotes, trailing periods, or filler prefixes (no \"Help with\", \"Question about\", or \"Checking\").\n\
+                 - Reference examples:\n\
+                   Run Docker FFmpeg Version\n\
+                   Uninstall Unsloth And Daemon\n\
+                   Web Server Access Troubleshooting\n\
+                   Install Sportarr Docker Container\n\
+                 The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
+                 </conversation_title>"
+                    .to_string(),
+            );
+        }
+
+        sections.join("\n\n")
+    }
+}

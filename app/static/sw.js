@@ -1,5 +1,34 @@
-const CACHE = "agy-local-v75";
-const SHELL = ["/", "/static/styles.css?v=75", "/static/app.js?v=75", "/static/manifest.json?v=23"];
+const CACHE = "agy-local-v76";
+const SHELL = [
+  "/",
+  "/static/css/tokens.css?v=76",
+  "/static/css/primitives.css?v=76",
+  "/static/css/layout.css?v=76",
+  "/static/css/chat.css?v=76",
+  "/static/css/markdown.css?v=76",
+  "/static/css/activity.css?v=76",
+  "/static/css/composer.css?v=76",
+  "/static/css/drawer.css?v=76",
+  "/static/css/modals.css?v=76",
+  "/static/css/responsive.css?v=76",
+  "/static/js/core.js?v=76",
+  "/static/js/markdown.js?v=76",
+  "/static/js/auth.js?v=76",
+  "/static/js/context-pill.js?v=76",
+  "/static/js/models.js?v=76",
+  "/static/js/conversations.js?v=76",
+  "/static/js/attachments.js?v=76",
+  "/static/js/tools-ui.js?v=76",
+  "/static/js/messages.js?v=76",
+  "/static/js/streaming.js?v=76",
+  "/static/js/composer.js?v=76",
+  "/static/js/drawers.js?v=76",
+  "/static/js/subagents.js?v=76",
+  "/static/js/workflows.js?v=76",
+  "/static/js/settings.js?v=76",
+  "/static/app.js?v=76",
+  "/static/manifest.json?v=23",
+];
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

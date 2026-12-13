@@ -200,11 +200,11 @@ def e2e_env(tmp_path_factory):
               "STRATA_MAC", "UPSTREAM_API_KEY"):
         os.environ.pop(k, None)
 
-    from app import auth, db as db_mod
+    from tests.e2e import db_helpers as db_mod
 
     db_mod.DB_PATH = db_path
-    db_mod.init_db()
-    db_mod.set_setting("password_hash", auth.hash_password("E2E-Password-123!"))
+    db_mod.init_settings_table()
+    db_mod.set_setting("password_hash", db_mod.hash_password("E2E-Password-123!"))
     db_mod.set_setting(
         "llm_connection",
         {
@@ -258,15 +258,9 @@ def e2e_env(tmp_path_factory):
     # pytest session in the same process sees pristine state. (The old Python
     # unit suite this used to hand a snapshot DB back to was removed in the
     # v5.0.0 Rust rewrite; only the e2e suite remains.)
-    from app import auth as _auth, cache as _cache, db as _db
+    from tests.e2e import db_helpers as _db
 
-    restore_db = Path(orig_env.get("AGY_WEB_DB_PATH") or "/data/agy_local.db")
-    _db.DB_PATH = restore_db
-    _db.init_db()
-    _db.delete_setting("password_hash")
-    _auth.ensure_initial_credentials()
-    _cache.cache_delete("")
-    _auth._LOGIN_FAILURES.clear()
+    _db.DB_PATH = Path(orig_env.get("AGY_WEB_DB_PATH") or "/data/agy_local.db")
     for k, v in orig_env.items():
         if v is None:
             os.environ.pop(k, None)
@@ -276,15 +270,9 @@ def e2e_env(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _isolated_db(e2e_env):
-    """Keep the shared session DB + upload dir pinned for every e2e test.
-
-    The e2e session uses ONE shared DB + server (the Rust binary), so this
-    fixture just re-pins the pure-Python `app.db` helper's DB path before each
-    test and clears any stale mock script. (It used to also override a parent
-    Python unit-suite fixture; that suite was removed in the v5.0.0 Rust
-    rewrite.)"""
+    """Keep the shared session DB pinned in tests.e2e.db_helpers before each test."""
     MockAgent.reset()
-    from app import db as _db
+    from tests.e2e import db_helpers as _db
 
     _db.DB_PATH = e2e_env["db_path"]
     yield
@@ -293,11 +281,11 @@ def _isolated_db(e2e_env):
 @pytest.fixture(autouse=True)
 def _pin_e2e_credentials(e2e_env):
     """Ensure the E2E password hash exists in the shared session DB."""
-    from app import auth, db as _db
+    from tests.e2e import db_helpers as _db
 
     _db.DB_PATH = e2e_env["db_path"]
     if not _db.get_setting("password_hash"):
-        _db.set_setting("password_hash", auth.hash_password("E2E-Password-123!"))
+        _db.set_setting("password_hash", _db.hash_password("E2E-Password-123!"))
     yield
 
 
@@ -305,11 +293,11 @@ def _authed_client(e2e_env):
     """An httpx client carrying a valid session cookie for the live E2E server."""
     import httpx
 
-    from app import auth
+    from tests.e2e import db_helpers as _auth
 
-    token, _sid = auth.create_session_token("e2eadmin", ip="127.0.0.1")
+    token, _sid = _auth.create_session_token("e2eadmin", ip="127.0.0.1")
     c = httpx.Client(base_url=e2e_env["base_url"], timeout=10.0)
-    c.cookies.set(auth.SESSION_COOKIE_NAME, token)
+    c.cookies.set(_auth.SESSION_COOKIE_NAME, token)
     return c
 
 
@@ -366,11 +354,11 @@ def client(e2e_env):
     """httpx client with a valid session cookie (logged in)."""
     import httpx
 
-    from app import auth
+    from tests.e2e import db_helpers as _auth
 
-    token, _sid = auth.create_session_token("e2eadmin", ip="127.0.0.1")
+    token, _sid = _auth.create_session_token("e2eadmin", ip="127.0.0.1")
     c = httpx.Client(base_url=e2e_env["base_url"], timeout=10.0)
-    c.cookies.set(auth.SESSION_COOKIE_NAME, token)
+    c.cookies.set(_auth.SESSION_COOKIE_NAME, token)
     yield c
     c.close()
 

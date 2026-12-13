@@ -1,0 +1,220 @@
+//! Live turn state, SSE event broadcast buffer, and pending tool approvals.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, oneshot, Notify};
+use uuid::Uuid;
+
+use crate::tools::truncate_chars;
+use crate::util::lock_unpoison;
+
+use super::loop_detector::ThinkingLoopDetector;
+
+#[derive(Clone)]
+pub struct PendingApproval {
+    pub id: String,
+    pub conversation_id: String,
+    pub tool_name: String,
+    pub args: Value,
+    pub diff: String,
+    pub created_at: f64,
+    pub(super) tx: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+}
+
+impl PendingApproval {
+    pub(super) fn new_with_sender(
+        id: String,
+        conversation_id: String,
+        tool_name: String,
+        args: Value,
+        diff: String,
+        created_at: f64,
+        tx: oneshot::Sender<bool>,
+    ) -> Self {
+        Self {
+            id,
+            conversation_id,
+            tool_name,
+            args,
+            diff,
+            created_at,
+            tx: Arc::new(Mutex::new(Some(tx))),
+        }
+    }
+
+    pub fn resolve(&self, approved: bool) -> bool {
+        if let Some(tx) = lock_unpoison(&self.tx).take() {
+            let _ = tx.send(approved);
+            return true;
+        }
+        false
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "approval_id": self.id,
+            "conversation_id": self.conversation_id,
+            "name": self.tool_name,
+            "tool_name": self.tool_name,
+            "args": self.args,
+            "diff": self.diff,
+            "created_at": self.created_at,
+        })
+    }
+}
+
+/// Live overlay payload for a running turn: (content, thinking, model_label,
+/// tools, steps). Factored out to satisfy clippy::type_complexity (audit L3).
+pub type LiveTurnOverlay = (String, String, String, Vec<Value>, Vec<Value>);
+
+pub struct LiveTurn {
+    pub turn_id: String,
+    pub conversation_id: String,
+    pub gen: u64,
+    pub prompt: String,
+    pub force_compact: bool,
+    pub force_approve: bool,
+    pub model_label: String,
+    pub provider_label: String,
+    pub assistant_msg_id: String,
+    pub content: String,
+    pub thinking: String,
+    pub tools: Vec<Value>,
+    pub steps: Vec<Value>,
+    pub edited_file_order: Vec<String>,
+    pub file_snapshots: HashMap<String, Option<String>>,
+    /// v5.1.4: backup sets written for this turn (set dirs), so post-turn
+    /// cleanup can drop subagent-child sets immediately.
+    pub backup_sets: Vec<String>,
+    pub file_changes: Vec<Value>,
+    pub history: Vec<(String, Value)>,
+    pub tx: broadcast::Sender<(String, Value)>,
+    pub done: bool,
+    pub cancelled: bool,
+    pub interrupt_for_queue: bool,
+    pub interrupted_for_queue: bool,
+    pub running_tools: usize,
+    pub status_phase: Option<Value>,
+    pub cancel_notify: Arc<Notify>,
+    /// v5.2.1: anti-loop detection for streaming thinking output.
+    pub loop_detector: ThinkingLoopDetector,
+    /// v5.2.1: a loop was detected this turn — the next LLM request gets the
+    /// hidden LOOP-RECOVERY notice prepended so the model breaks the cycle.
+    pub loop_notice_pending: bool,
+}
+
+impl LiveTurn {
+    pub fn new(cid: &str, gen: u64, prompt: &str, force_compact: bool) -> Self {
+        let (tx, _) = broadcast::channel(512);
+        Self {
+            turn_id: Uuid::new_v4().simple().to_string()[..12].to_string(),
+            conversation_id: cid.to_string(),
+            gen,
+            prompt: prompt.to_string(),
+            force_compact,
+            force_approve: false,
+            model_label: String::new(),
+            provider_label: String::new(),
+            assistant_msg_id: String::new(),
+            content: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            steps: Vec::new(),
+            edited_file_order: Vec::new(),
+            file_snapshots: HashMap::new(),
+            backup_sets: Vec::new(),
+            file_changes: Vec::new(),
+            history: Vec::new(),
+            tx,
+            done: false,
+            cancelled: false,
+            interrupt_for_queue: false,
+            interrupted_for_queue: false,
+            running_tools: 0,
+            status_phase: None,
+            cancel_notify: Arc::new(Notify::new()),
+            loop_detector: ThinkingLoopDetector::new(),
+            loop_notice_pending: false,
+        }
+    }
+
+    pub fn emit(&mut self, event: &str, mut data: Value) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.entry("gen").or_insert_with(|| json!(self.gen));
+        }
+        let mut coalesced = false;
+        if matches!(event, "text" | "thought") {
+            if let Some((last_ev, last_val)) = self.history.last_mut() {
+                if last_ev == event {
+                    if let (Some(prev_d), Some(new_d)) = (
+                        last_val.get("delta").and_then(|v| v.as_str()).map(str::to_string),
+                        data.get("delta").and_then(|v| v.as_str()),
+                    ) {
+                        if let Some(o) = last_val.as_object_mut() {
+                            o.insert("delta".to_string(), json!(format!("{prev_d}{new_d}")));
+                            coalesced = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !coalesced {
+            self.history.push((event.to_string(), data.clone()));
+            if self.history.len() > 2000 {
+                self.history.drain(..self.history.len() - 2000);
+            }
+        }
+        let _ = self.tx.send((event.to_string(), data));
+    }
+
+    pub fn build_live_segments(&self) -> Vec<Value> {
+        let mut segments = Vec::new();
+        if !self.thinking.is_empty() {
+            segments.push(json!({"type": "thinking", "text": self.thinking}));
+        }
+        for t in &self.tools {
+            if let Some(tid) = t.get("id").and_then(|v| v.as_str()) {
+                segments.push(json!({"type": "tool", "tool_id": tid}));
+            }
+        }
+        if !self.steps.is_empty() {
+            segments.push(json!({"type": "steps", "steps": self.steps}));
+        }
+        if !self.file_changes.is_empty() {
+            let ta: i64 = self.file_changes.iter().filter_map(|f| f["added"].as_i64()).sum();
+            let tr: i64 = self.file_changes.iter().filter_map(|f| f["removed"].as_i64()).sum();
+            segments.push(json!({
+                "type": "file_changes",
+                "files": self.file_changes,
+                "total_added": ta,
+                "total_removed": tr,
+                "prompt": truncate_chars(&self.prompt, 140),
+            }));
+        }
+        if !self.content.is_empty() {
+            segments.push(json!({"type": "text", "text": self.content}));
+        }
+        segments
+    }
+
+    pub fn snapshot(&self, pending: Vec<Value>) -> Value {
+        json!({
+            "turn_id": self.turn_id,
+            "gen": self.gen,
+            "assistant_msg_id": self.assistant_msg_id,
+            "model": self.model_label,
+            "provider": self.provider_label,
+            "content": self.content,
+            "thinking": self.thinking,
+            "tools": self.tools,
+            "steps": self.steps,
+            "file_changes": self.file_changes,
+            "done": self.done,
+            "running_tools": self.running_tools,
+            "status_phase": self.status_phase,
+            "pending_approvals": pending,
+        })
+    }
+}

@@ -2,11 +2,9 @@
 
 The Python FastAPI backend was removed in v5.0.0 (Rust rewrite); the only
 Python that remains is the Playwright e2e harness under `tests/e2e/`, which
-boots the compiled Rust binary and uses the pure-Python `app/{db,auth,cache,config}`
-modules purely as DB/auth helpers. This conftest just isolates the filesystem
-state (DB, uploads, config) so a local pytest run never touches the live
-`/data` volume. Per-test database resets used to live here for the old
-Python unit suite; that suite is gone, so only environment isolation remains.
+boots the compiled Rust binary and uses `tests.e2e.db_helpers` cleanly with stdlib
+SQLite helpers. This conftest isolates filesystem state (DB, uploads, config) so
+a local pytest run never touches the live `/data` volume.
 """
 
 from __future__ import annotations
@@ -33,5 +31,5 @@ for _var in (
 ):
     os.environ.pop(_var, None)
 
-# Make the repo root importable so `tests.e2e.mock_model` and `app` resolve.
+# Make the repo root importable so `tests.e2e.mock_model` and `tests.e2e.db_helpers` resolve.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

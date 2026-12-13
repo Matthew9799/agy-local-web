@@ -1,0 +1,465 @@
+//! Shell quoting, host-namespace wrapping, persistent terminals, and background command pool.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::config::{get_default_workspace, get_host_user, host_exec_available};
+use crate::util::lock_unpoison;
+
+use super::truncate_chars;
+
+const BG_OUTPUT_CAP: usize = 120_000;
+
+/// Shell-quote a single argument safely for `/bin/bash`.
+pub fn sh_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+pub fn wrap_host_command(cmd: &str, workdir: &str) -> String {
+    if !host_exec_available() {
+        return cmd.to_string();
+    }
+    let default_ws = get_default_workspace();
+    let cwd = if workdir.trim().is_empty() {
+        default_ws.as_str()
+    } else {
+        workdir.trim()
+    };
+    let inner = format!(
+        "cd {} 2>/dev/null || cd {}; {cmd}",
+        sh_quote(cwd),
+        sh_quote(&default_ws)
+    );
+    let host_user = get_host_user();
+    let ns_exec = if !host_user.is_empty() {
+        format!(
+            "nsenter --target 1 --mount --uts --ipc --net --pid -- su -s /bin/bash {} -c {}",
+            sh_quote(&host_user),
+            sh_quote(&inner)
+        )
+    } else {
+        format!(
+            "nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/bash -c {}",
+            sh_quote(&inner)
+        )
+    };
+    format!(
+        "if nsenter --target 1 --mount --uts --ipc --net --pid -- true 2>/dev/null; then {ns_exec}; else /bin/bash -c {}; fi",
+        sh_quote(&inner)
+    )
+}
+
+pub struct PersistentTerm {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub output_buf: Arc<Mutex<String>>,
+    pub last_cwd: String,
+    pub created_at: Instant,
+}
+
+#[derive(Clone, Default)]
+pub struct ShellPool {
+    terms: Arc<Mutex<HashMap<String, PersistentTerm>>>,
+    bg_tasks: Arc<Mutex<HashMap<String, Arc<Mutex<BgCmdState>>>>>,
+}
+
+pub struct BgCmdState {
+    pub command: String,
+    pub done: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub stdin: Option<ChildStdin>,
+    pub pid: Option<u32>,
+    /// v5.3.7: creation time — `sweep_bg_tasks()` prunes finished entries older than BG_TASK_GRACE.
+    pub created_at: Instant,
+}
+
+/// Finished bg commands older than this are pruned (matches 1h lifetime window).
+const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
+
+fn spawn_pipe_reader<R, F>(pipe: Option<R>, mut append_line: F) -> Option<std::thread::JoinHandle<()>>
+where
+    R: Read + Send + 'static,
+    F: FnMut(&str) + Send + 'static,
+{
+    let pipe = pipe?;
+    Some(std::thread::spawn(move || {
+        let mut r = BufReader::new(pipe);
+        let mut line = String::new();
+        while let Ok(n) = r.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            append_line(&line);
+            line.clear();
+        }
+    }))
+}
+
+impl ShellPool {
+    /// Prune finished bg tasks older than the grace window and exited persistent terminals.
+    pub fn sweep_bg_tasks(&self) {
+        let mut pool = lock_unpoison(&self.bg_tasks);
+        pool.retain(|_, s| {
+            let g = lock_unpoison(s);
+            !g.done || g.created_at.elapsed() < BG_TASK_GRACE
+        });
+        drop(pool);
+
+        let mut terms = lock_unpoison(&self.terms);
+        terms.retain(|_, t| !matches!(t.child.try_wait(), Ok(Some(_))));
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn kill_term(&self, tid: &str) {
+        if let Some(mut t) = lock_unpoison(&self.terms).remove(tid) {
+            let _ = t.child.kill();
+            let _ = t.child.wait();
+        }
+    }
+
+    pub fn run_command(
+        &self,
+        args: &Value,
+        workspace: &str,
+        default_persistent_id: Option<&str>,
+    ) -> (String, Option<String>) {
+        let cmd = args
+            .get("CommandLine")
+            .or_else(|| args.get("command"))
+            .or_else(|| args.get("cmd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if cmd.is_empty() {
+            return ("Error: CommandLine is required.".to_string(), None);
+        }
+        let cwd = args
+            .get("Cwd")
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(workspace);
+        let wait_ms = args
+            .get("WaitMsBeforeAsync")
+            .or_else(|| args.get("wait_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(45_000)
+            .clamp(200, 180_000);
+        let req_tid = args
+            .get("RequestedTerminalID")
+            .or_else(|| args.get("terminal_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let run_persistent = args
+            .get("RunPersistent")
+            .or_else(|| args.get("run_persistent"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || req_tid.is_some();
+
+        if run_persistent {
+            let tid = req_tid
+                .or(default_persistent_id)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..10].to_string());
+            let out = self.exec_persistent(&tid, cmd, cwd, wait_ms);
+            return (out, Some(tid));
+        }
+
+        let wrapped = wrap_host_command(cmd, cwd);
+        let mut command = Command::new("/bin/bash");
+        command
+            .arg("-lc")
+            .arg(&wrapped)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if Path::new(cwd).is_dir() {
+            command.current_dir(Path::new(cwd));
+        }
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => return (format!("Error starting command: {e}"), None),
+        };
+
+        let bg_id = Uuid::new_v4().simple().to_string()[..10].to_string();
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let state = Arc::new(Mutex::new(BgCmdState {
+            command: cmd.to_string(),
+            done: false,
+            exit_code: None,
+            output: String::new(),
+            stdin,
+            pid: Some(pid),
+            created_at: Instant::now(),
+        }));
+        lock_unpoison(&self.bg_tasks).insert(bg_id.clone(), state.clone());
+
+        let out_handle = spawn_pipe_reader(stdout, {
+            let st = state.clone();
+            move |line| {
+                let mut guard = lock_unpoison(&st);
+                if guard.output.len() < BG_OUTPUT_CAP {
+                    guard.output.push_str(line);
+                }
+            }
+        });
+        let err_handle = spawn_pipe_reader(stderr, {
+            let st = state.clone();
+            move |line| {
+                let mut guard = lock_unpoison(&st);
+                if guard.output.len() < BG_OUTPUT_CAP {
+                    guard.output.push_str(line);
+                }
+            }
+        });
+
+        let st_wait = state.clone();
+        std::thread::spawn(move || {
+            let exit = child.wait().ok().and_then(|s| s.code());
+            if let Some(h) = out_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
+            }
+            let mut guard = lock_unpoison(&st_wait);
+            guard.done = true;
+            guard.exit_code = exit;
+            guard.stdin = None;
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            {
+                let guard = lock_unpoison(&state);
+                if guard.done {
+                    let code = guard.exit_code.unwrap_or(-1);
+                    let mut text = format!("Command exited with status {code}.\n");
+                    if !guard.output.is_empty() {
+                        text.push_str(&truncate_chars(&guard.output, 32_000));
+                    } else {
+                        text.push_str("(no output)");
+                    }
+                    return (text, None);
+                }
+            }
+            if Instant::now() >= deadline {
+                let guard = lock_unpoison(&state);
+                let preview = truncate_chars(&guard.output, 16_000);
+                return (
+                    format!(
+                        "Command still running in background (CommandId: {bg_id}). Use `command_status` to check progress.\nOutput so far:\n{preview}"
+                    ),
+                    None,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn exec_persistent(&self, tid: &str, cmd: &str, cwd: &str, wait_ms: u64) -> String {
+        {
+            let mut pool = lock_unpoison(&self.terms);
+            let needs_spawn = pool
+                .get_mut(tid)
+                .map(|t| t.child.try_wait().ok().flatten().is_some())
+                .unwrap_or(true);
+            if needs_spawn {
+                let shell_cmd = wrap_host_command("exec /bin/bash -i", cwd);
+                if let Ok(mut child) = Command::new("/bin/bash")
+                    .arg("-c")
+                    .arg(&shell_cmd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    if let (Some(stdin), Some(stdout), Some(stderr)) =
+                        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+                    {
+                        let buf = Arc::new(Mutex::new(String::new()));
+                        let _ = spawn_pipe_reader(Some(stdout), {
+                            let b = buf.clone();
+                            move |line| {
+                                let mut g = lock_unpoison(&b);
+                                if g.len() < BG_OUTPUT_CAP {
+                                    g.push_str(line);
+                                }
+                            }
+                        });
+                        let _ = spawn_pipe_reader(Some(stderr), {
+                            let b = buf.clone();
+                            move |line| {
+                                let mut g = lock_unpoison(&b);
+                                if g.len() < BG_OUTPUT_CAP {
+                                    g.push_str(line);
+                                }
+                            }
+                        });
+                        pool.insert(
+                            tid.to_string(),
+                            PersistentTerm {
+                                child,
+                                stdin,
+                                output_buf: buf,
+                                last_cwd: cwd.to_string(),
+                                created_at: Instant::now(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let marker = format!("__AGY_DONE_{}__", Uuid::new_v4().simple());
+        let output_buf = {
+            let mut pool = lock_unpoison(&self.terms);
+            let Some(term) = pool.get_mut(tid) else {
+                return format!("Error: failed to start persistent terminal {tid}");
+            };
+            lock_unpoison(&term.output_buf).clear();
+            let script = format!("{cmd}\necho {marker}:$?\n");
+            if let Err(e) = term.stdin.write_all(script.as_bytes()).and_then(|_| term.stdin.flush()) {
+                return format!("Error writing to persistent terminal {tid}: {e}");
+            }
+            term.output_buf.clone()
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            {
+                let text = lock_unpoison(&output_buf);
+                if let Some(pos) = text.find(&marker) {
+                    let body = text[..pos].trim_end();
+                    let after = &text[pos + marker.len()..];
+                    let code = after
+                        .trim_start_matches(':')
+                        .lines()
+                        .next()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(0);
+                    return format!(
+                        "TerminalID: {tid}\nExit code: {code}\n{}",
+                        truncate_chars(body, 32_000)
+                    );
+                }
+            }
+            if Instant::now() >= deadline {
+                let text = lock_unpoison(&output_buf);
+                return format!(
+                    "TerminalID: {tid} (still running after {wait_ms}ms)\n{}",
+                    truncate_chars(&text, 16_000)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn command_status(&self, args: &Value) -> String {
+        let id = args
+            .get("CommandId")
+            .or_else(|| args.get("command_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
+            return format!("Error: unknown CommandId '{id}'");
+        };
+        let wait_secs = args
+            .get("WaitDurationSeconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15)
+            .min(120);
+        if wait_secs > 0 {
+            let deadline = Instant::now() + Duration::from_secs(wait_secs);
+            while Instant::now() < deadline {
+                if lock_unpoison(&state).done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let g = lock_unpoison(&state);
+        let st = if g.done { "done" } else { "running" };
+        let tail = truncate_chars(&g.output, 24_000);
+        format!(
+            "CommandId: {id}\nStatus: {st}\nExitCode: {}\nOutput:\n{tail}",
+            g.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "running".to_string())
+        )
+    }
+
+    pub fn send_command_input(&self, args: &Value) -> String {
+        let id = args
+            .get("CommandId")
+            .or_else(|| args.get("command_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
+            return format!("Error: unknown CommandId '{id}'");
+        };
+        let terminate = args
+            .get("Terminate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut g = lock_unpoison(&state);
+        if terminate {
+            if let Some(pid) = g.pid {
+                let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+            }
+            return format!("Sent SIGTERM to command {id}.");
+        }
+        let input = args.get("Input").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(stdin) = g.stdin.as_mut() {
+            if let Err(e) = stdin.write_all(input.as_bytes()).and_then(|_| stdin.flush()) {
+                return format!("Error sending input: {e}");
+            }
+            return format!("Sent {} bytes to command {id}.", input.len());
+        }
+        format!("Command {id} stdin is closed.")
+    }
+
+    pub fn bg_status_snapshot(&self, id: &str) -> Option<(bool, Option<i32>, String)> {
+        let state = lock_unpoison(&self.bg_tasks).get(id).cloned()?;
+        let g = lock_unpoison(&state);
+        Some((g.done, g.exit_code, truncate_chars(&g.output, 24_000)))
+    }
+
+    pub fn terminate_bg(&self, id: &str) {
+        if let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() {
+            let g = lock_unpoison(&state);
+            if !g.done {
+                if let Some(pid) = g.pid {
+                    let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+                }
+            }
+        }
+    }
+}

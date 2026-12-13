@@ -1,0 +1,408 @@
+//! Conversation titles, turn push notifications, usage file polling, and SSE frame helpers.
+
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use serde_json::{json, Value};
+
+use crate::config::load_config_cached;
+use crate::providers::{get_provider_upstream, get_unified_status};
+use crate::push::{list_subscriptions, send_push};
+use crate::strata::get_live_context;
+use crate::tools::truncate_chars;
+use crate::util::lock_unpoison;
+
+use super::live_turn::LiveTurn;
+use super::llm::get_gemini_api_key;
+use super::sanitize::{clean_push_text, format_clean_chat_title, strip_chat_meta_tags, strip_thinking_blocks};
+use super::transcript::build_bookkeeping_messages;
+use super::AgentManager;
+
+fn usage_log_path() -> std::path::PathBuf {
+    std::env::var("AGY_USAGE_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/log/mcp-agents/usage.jsonl"))
+}
+
+impl AgentManager {
+    pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
+        {
+            let Some(c) = self.db.get_conversation(cid) else { return };
+            let existing_title = c["title"].as_str().unwrap_or("");
+            let is_generic = existing_title.is_empty()
+                || existing_title == "New Chat"
+                || existing_title.starts_with("Chat ");
+            if !is_generic {
+                tracing::debug!("schedule_conversation_summary: title already set once; never re-updating");
+                return;
+            }
+        }
+
+        {
+            let mut inflight = lock_unpoison(&self.summary_inflight);
+            if !inflight.insert(cid.to_string()) {
+                return;
+            }
+        }
+        let this = self.clone();
+        let cid_s = cid.to_string();
+        tokio::spawn(async move {
+            let _ = this.refresh_conversation_summary(&cid_s, false).await;
+            lock_unpoison(&this.summary_inflight).remove(&cid_s);
+        });
+    }
+
+    pub async fn refresh_conversation_summary(&self, cid: &str, force: bool) -> Value {
+        let Some(conv) = self.db.get_conversation(cid) else {
+            return json!({"ok": false, "error": "Conversation not found"});
+        };
+        let msgs = self.db.get_messages(cid);
+        if msgs.is_empty() {
+            return json!({"ok": true, "summary": "", "conversation": conv});
+        }
+        let transcript = conversation_summary_transcript(&msgs, 8, 700);
+        let mut cfg = load_config_cached(&self.db);
+        if let Some(m) = conv["model"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("model".to_string(), json!(m));
+            }
+        }
+        let upstream = get_provider_upstream(&cfg);
+        let existing_title = conv["title"].as_str().unwrap_or("");
+        let is_generic = existing_title.is_empty()
+            || existing_title == "New Chat"
+            || existing_title.starts_with("Chat ");
+
+        if !is_generic && !force {
+            return json!({"ok": true, "title": existing_title, "summary": "", "conversation": conv});
+        }
+
+        let prompt = format!(
+            "Write ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
+             Rules:\n\
+             - Preserve acronyms/names (Docker, FFmpeg, GPU, SSH, API, MCP).\n\
+             - No quotes, no trailing punctuation, no filler (\"Help With\", \"Discussion Of\", \"User Wants\").\n\
+             - Examples:\n\
+               Run Docker FFmpeg Version\n\
+               Uninstall Unsloth And Daemon\n\
+               Web Server Access Troubleshooting\n\
+               Install Sportarr Docker Container\n\
+             Reply ONLY with:\nTITLE: <title>\n\n{transcript}"
+        );
+        let raw = self.one_shot_completion(&upstream, &prompt, 48).await;
+        let (mut new_title, _) = raw
+            .as_deref()
+            .map(|r| parse_title_and_summary(&strip_chat_meta_tags(r)))
+            .unwrap_or_default();
+
+        if !is_generic && !force {
+            new_title.clear();
+        }
+        let mut updates = serde_json::Map::new();
+        if !new_title.is_empty() {
+            updates.insert("title".to_string(), json!(new_title));
+        }
+        updates.insert("summary".to_string(), json!(""));
+        let updated = self.db.update_conversation_fields(cid, &updates);
+        if let Some(turn) = self.get_live_turn(cid) {
+            let mut g = lock_unpoison(&turn);
+            if !new_title.is_empty() {
+                g.emit("title", json!({"title": new_title}));
+            }
+        }
+        json!({"ok": true, "title": new_title, "summary": "", "conversation": updated})
+    }
+
+    pub(super) fn apply_live_chat_meta(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        title: &str,
+        summary: &str,
+    ) {
+        let mut updates = serde_json::Map::new();
+        if !title.is_empty() {
+            updates.insert("title".to_string(), json!(title));
+        }
+        if !summary.is_empty() {
+            updates.insert("summary".to_string(), json!(summary));
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let _ = self.db.update_conversation_fields(cid, &updates);
+        let mut g = lock_unpoison(turn);
+        if !title.is_empty() {
+            g.emit("title", json!({"title": title}));
+        }
+        if !summary.is_empty() {
+            g.emit("summary", json!({"summary": summary}));
+        }
+    }
+
+    async fn dispatch_turn_done_push(&self, cid: &str, conv_title: &str, body: &str) {
+        let _ = send_push(
+            &self.db,
+            &self.http,
+            &format!("{conv_title} — done"),
+            body,
+            &format!("/?cid={cid}"),
+            &format!("turn-{cid}"),
+            "",
+        )
+        .await;
+    }
+
+    pub(super) async fn send_turn_push(
+        &self,
+        cid: &str,
+        reply_text: &str,
+        upstream: &Value,
+        turn_messages: &[Value],
+        tools: &[Value],
+    ) {
+        let subs = list_subscriptions(&self.db);
+        let conv_title = self
+            .db
+            .get_conversation(cid)
+            .and_then(|c| c["title"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "Antigravity".to_string());
+        let fallback = fallback_push_summary(reply_text);
+
+        if subs.is_empty() {
+            tracing::debug!("send_turn_push: no subscriptions; using fallback snippet");
+            self.dispatch_turn_done_push(cid, &conv_title, &fallback).await;
+            return;
+        }
+
+        let mut ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
+        if ctx_messages.is_empty() {
+            tracing::warn!("send_turn_push: empty turn transcript; using fallback snippet");
+            self.dispatch_turn_done_push(cid, &conv_title, &fallback).await;
+            return;
+        }
+
+        let (summary, llm_evaluated) = match self
+            .context_bookkeeping_completion(cid, &ctx_messages, tools, upstream, 128)
+            .await
+        {
+            Some(raw) => {
+                let s = clean_push_text(&raw, 140);
+                if s.is_empty() {
+                    tracing::warn!("send_turn_push empty after clean; using fallback");
+                    (fallback, true)
+                } else {
+                    tracing::info!("send_turn_push in-context LLM summary: {}", s);
+                    (s, true)
+                }
+            }
+            None => {
+                tracing::warn!("send_turn_push fell back to snippet summary");
+                (fallback, false)
+            }
+        };
+
+        if llm_evaluated {
+            ctx_messages.push(json!({"role": "assistant", "content": &summary}));
+            self.save_live_transcript(cid, &ctx_messages);
+        }
+
+        let _ = self.db.add_message_with_flags(
+            cid,
+            "assistant",
+            &summary,
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+            true,
+        );
+
+        self.dispatch_turn_done_push(cid, &conv_title, &summary).await;
+    }
+
+    pub async fn context_usage(&self, cid: &str) -> Value {
+        let cfg = load_config_cached(&self.db);
+        let conv = self.db.get_conversation(cid);
+        let saved_ctx_used = conv
+            .as_ref()
+            .and_then(|c| c["context_used"].as_i64())
+            .unwrap_or(0);
+        let gkey = get_gemini_api_key(&self.db);
+        let status = get_unified_status(&self.http, &cfg, &gkey).await;
+        let native_max = status["context_size"]
+            .as_i64()
+            .or_else(|| status["strata"]["context_size"].as_i64())
+            .unwrap_or(131072);
+
+        let mut tokens_used = saved_ctx_used;
+        let live_ctx = get_live_context(&self.http, &cfg).await;
+        if let Some(used) = live_ctx.get("tokens_used").and_then(|v| v.as_i64()) {
+            if used > 0 {
+                tokens_used = used;
+            }
+        } else if let Some((_, row)) = read_last_usage() {
+            let pn = row["prompt_n"].as_i64().unwrap_or(0);
+            let pred = row["predicted_n"].as_i64().unwrap_or(0);
+            if pn + pred > tokens_used {
+                tokens_used = pn + pred;
+            }
+        }
+        let max_ctx = native_max.max(4096);
+        let pct = ((tokens_used as f64 / max_ctx as f64) * 100.0).min(100.0);
+        json!({
+            "tokens_used": tokens_used,
+            "context_size": max_ctx,
+            "percent": (pct * 10.0).round() / 10.0,
+            "live": live_ctx,
+        })
+    }
+}
+
+pub fn draft_tool_action_summary(prompt: &str, tool_call: &Value) -> String {
+    let fname = tool_call["function"]["name"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let args: Value = serde_json::from_str(
+        tool_call["function"]["arguments"].as_str().unwrap_or("{}"),
+    )
+    .unwrap_or_else(|_| json!({}));
+    let target = [
+        "Path",
+        "path",
+        "file_path",
+        "DirectoryPath",
+        "SearchPath",
+        "CommandLine",
+        "command",
+        "Query",
+        "query",
+    ]
+    .iter()
+    .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+    .unwrap_or("")
+    .trim();
+    let short_target = target.rsplit('/').next().unwrap_or(target).trim();
+    let action = match fname.as_str() {
+        "read_file" | "view_file" if !short_target.is_empty() => format!("Inspecting {short_target}"),
+        "edit_file" | "replace_file_content" if !short_target.is_empty() => {
+            format!("Updating {short_target}")
+        }
+        "create_file" | "write_file" | "write_to_file" if !short_target.is_empty() => {
+            format!("Writing {short_target}")
+        }
+        "run_command" if !target.is_empty() => format!("Running {}", clean_push_text(target, 64)),
+        "grep_search" | "search_directory" | "find_file" | "find_by_name" | "list_dir"
+        | "list_directory" => {
+            if !short_target.is_empty() {
+                format!("Searching {short_target}")
+            } else {
+                "Scanning workspace files".to_string()
+            }
+        }
+        _ => String::new(),
+    };
+    let p_clean = clean_push_text(prompt, 72);
+    if action.is_empty() {
+        p_clean
+    } else if p_clean.is_empty() {
+        action
+    } else {
+        clean_push_text(&format!("{action} — {p_clean}"), 120)
+    }
+}
+
+pub fn read_last_usage() -> Option<(u64, Value)> {
+    let path = usage_log_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let start = bytes.len().saturating_sub(8192);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let last_line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    let val = serde_json::from_str::<Value>(last_line).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((mtime, val))
+}
+
+pub fn fallback_push_summary(reply_text: &str) -> String {
+    let stripped = strip_thinking_blocks(reply_text);
+    let plain_lines: Vec<String> = stripped
+        .lines()
+        .map(|l| {
+            l.trim()
+                .trim_start_matches(['#', '*', '-', '>', ' '])
+                .replace("**", "")
+                .replace('`', "")
+        })
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect();
+    let cleaned = clean_push_text(&plain_lines.join(" "), 130);
+    if cleaned.is_empty() {
+        "Task completed.".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn conversation_summary_transcript(
+    messages: &[Value],
+    max_msgs: usize,
+    per_msg: usize,
+) -> String {
+    let start = messages.len().saturating_sub(max_msgs);
+    messages[start..]
+        .iter()
+        .filter_map(|m| {
+            let role = m["role"].as_str().unwrap_or("user").to_ascii_uppercase();
+            let text = m["content"].as_str().unwrap_or("").trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(format!("{role}: {}", truncate_chars(text, per_msg)))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_title_and_summary(raw: &str) -> (String, String) {
+    let raw = strip_chat_meta_tags(raw);
+    let mut title = String::new();
+    let mut summary = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("title:") {
+            title = format_clean_chat_title(&t[6..]);
+        } else if low.starts_with("summary:") {
+            summary = clean_push_text(&t[8..], 140);
+        }
+    }
+    if title.is_empty() {
+        if let Some(first_non_empty) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
+            title = format_clean_chat_title(first_non_empty);
+        }
+    }
+    (title, summary)
+}
+
+pub fn fallback_conversation_summary(conv: &Value, messages: &[Value]) -> String {
+    for m in messages.iter().rev() {
+        let c = m["content"].as_str().unwrap_or("").trim();
+        if !c.is_empty() {
+            return clean_push_text(c, 120);
+        }
+    }
+    clean_push_text(conv["title"].as_str().unwrap_or("Conversation"), 120)
+}
+
+pub fn format_sse(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {}\n\n", data)
+}

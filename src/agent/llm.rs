@@ -1,0 +1,742 @@
+//! OpenAI and Gemini streaming adapters, one-shot completions, and in-context bookkeeping calls.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+
+use crate::db::Database;
+use crate::tools::truncate_chars;
+use crate::util::lock_unpoison;
+
+use super::live_turn::LiveTurn;
+use super::sanitize::{strip_thinking_blocks, StreamMetaParser};
+use super::AgentManager;
+
+pub fn get_gemini_api_key(db: &Database) -> String {
+    if let Some(cfg) = db.get_setting("llm_connection") {
+        if cfg["type"].as_str() == Some("gemini") {
+            if let Some(k) = cfg["api_key"].as_str() {
+                if !k.trim().is_empty() {
+                    return k.trim().to_string();
+                }
+            }
+        }
+    }
+    if let Some(v) = db.get_setting("gemini_api_key").and_then(|v| v.as_str().map(str::to_string)) {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    std::env::var("GEMINI_API_KEY").unwrap_or_default().trim().to_string()
+}
+
+/// v5.1.3: RAII guard that marks a background one-shot LLM helper call as in-flight.
+struct HelperLlmGuard<'a>(&'a AtomicUsize);
+
+impl<'a> HelperLlmGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for HelperLlmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(super) struct StepOutcome {
+    pub text: String,
+    pub tool_calls: Vec<Value>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub finish_reason: String,
+}
+
+pub(super) struct StreamStepMetaCtx {
+    pub enabled: bool,
+    pub allow_ai_title: bool,
+    pub meta_from_llm: bool,
+}
+
+fn parse_gemini_candidate_text(v: &Value) -> Option<String> {
+    let parts = v["candidates"][0]["content"]["parts"].as_array()?;
+    let out: String = parts
+        .iter()
+        .filter(|p| !p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false))
+        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = strip_thinking_blocks(&out);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn build_gemini_payload(messages: &[Value], tools: &[Value]) -> Value {
+    let mut system_parts = Vec::new();
+    let mut contents = Vec::new();
+    for m in messages {
+        let role = m["role"].as_str().unwrap_or("user");
+        if role == "system" {
+            if let Some(s) = m["content"].as_str() {
+                system_parts.push(json!({"text": s}));
+            }
+            continue;
+        }
+        if role == "tool" {
+            let name = m["tool_call_id"].as_str().unwrap_or("tool");
+            contents.push(json!({
+                "role": "user",
+                "parts": [{"functionResponse": {"name": name, "response": {"output": m["content"]}}}]
+            }));
+            continue;
+        }
+        let gem_role = if role == "assistant" { "model" } else { "user" };
+        let mut parts = Vec::new();
+        if let Some(s) = m["content"].as_str() {
+            if !s.is_empty() {
+                parts.push(json!({"text": s}));
+            }
+        }
+        if let Some(tcs) = m["tool_calls"].as_array() {
+            for tc in tcs {
+                let fname = tc["function"]["name"].as_str().unwrap_or("tool");
+                let fargs: Value = serde_json::from_str(
+                    tc["function"]["arguments"].as_str().unwrap_or("{}"),
+                )
+                .unwrap_or_else(|_| json!({}));
+                parts.push(json!({"functionCall": {"name": fname, "args": fargs}}));
+            }
+        }
+        if !parts.is_empty() {
+            contents.push(json!({"role": gem_role, "parts": parts}));
+        }
+    }
+
+    let mut payload = json!({"contents": contents});
+    if !system_parts.is_empty() {
+        payload["systemInstruction"] = json!({"parts": system_parts});
+    }
+    if !tools.is_empty() {
+        let decls: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t["function"]["name"],
+                    "description": t["function"]["description"],
+                    "parameters": t["function"]["parameters"],
+                })
+            })
+            .collect();
+        payload["tools"] = json!([{"functionDeclarations": decls}]);
+    }
+    payload
+}
+
+impl AgentManager {
+    pub(super) fn push_thought_delta(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        rc: &str,
+        reported: &mut bool,
+    ) {
+        if rc.is_empty() {
+            return;
+        }
+        let mut g = lock_unpoison(turn);
+        g.thinking.push_str(rc);
+        g.emit("thought", json!({"delta": rc}));
+        g.loop_detector.feed(rc);
+        if !*reported {
+            if let Some(info) = g.loop_detector.scan() {
+                *reported = true;
+                g.loop_notice_pending = true;
+                tracing::warn!(
+                    cid = cid,
+                    cycle = info.cycle,
+                    repeats = info.repeats,
+                    confidence = info.confidence,
+                    "thinking loop detected — emitting loop_detected + arming restart notice"
+                );
+                g.emit(
+                    "loop_detected",
+                    json!({
+                        "active": true,
+                        "cycle": info.cycle,
+                        "repeats": info.repeats,
+                        "confidence": info.confidence,
+                        "sample": info.sample,
+                        "detail": "Thinking output is repeating itself — recovery notice queued for the next step.",
+                    }),
+                );
+            }
+        }
+    }
+
+    fn apply_stream_text_chunk(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        meta_ctx: &mut StreamStepMetaCtx,
+        meta_parser: &mut StreamMetaParser,
+        raw_chunk: &str,
+        text: &mut String,
+    ) {
+        let (parsed_meta, visible) = meta_parser.push(raw_chunk);
+        if let Some((m_title, _)) = parsed_meta {
+            if !m_title.is_empty() && meta_ctx.allow_ai_title && !meta_ctx.meta_from_llm {
+                self.apply_live_chat_meta(cid, turn, &m_title, "");
+                meta_ctx.meta_from_llm = true;
+            }
+        }
+        if !visible.is_empty() {
+            text.push_str(&visible);
+            let mut g = lock_unpoison(turn);
+            g.content.push_str(&visible);
+            g.emit("text", json!({"delta": visible}));
+        }
+    }
+
+    fn flush_meta_tail(
+        turn: &Arc<Mutex<LiveTurn>>,
+        meta_parser: &mut StreamMetaParser,
+        text: &mut String,
+    ) {
+        let rem = meta_parser.finish();
+        if !rem.is_empty() {
+            text.push_str(&rem);
+            let mut g = lock_unpoison(turn);
+            g.content.push_str(&rem);
+            g.emit("text", json!({"delta": rem}));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn stream_openai_step(
+        &self,
+        cid: &str,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        messages: &[Value],
+        tools: &[Value],
+        turn: &Arc<Mutex<LiveTurn>>,
+        meta_ctx: &mut StreamStepMetaCtx,
+    ) -> Result<StepOutcome, String> {
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
+
+        let mut req = self.http.post(&url).json(&body);
+        if !api_key.is_empty() && api_key != "none" {
+            req = req.bearer_auth(api_key);
+        }
+
+        let resp = req.send().await.map_err(|e| format!("LLM request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("LLM HTTP {status}: {}", truncate_chars(&err_txt, 500)));
+        }
+
+        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut text = String::new();
+        let mut prompt_tokens = 0i64;
+        let mut completion_tokens = 0i64;
+        let mut finish_reason = String::new();
+        let mut saw_done = false;
+        let mut received_any = false;
+        let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
+        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled);
+        let mut loop_reported = false;
+
+        loop {
+            let idle_dur = if received_any {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(600)
+            };
+            let chunk = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+                    return Ok(StepOutcome {
+                        text,
+                        tool_calls: Vec::new(),
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason: "cancelled".to_string(),
+                    });
+                }
+                res = tokio::time::timeout(idle_dur, stream.next()) => match res {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Err(format!("Stream idle timeout after {}s", idle_dur.as_secs()));
+                    }
+                },
+            };
+            let Some(item) = chunk else {
+                if !buf.trim().is_empty() {
+                    buf.push('\n');
+                }
+                break;
+            };
+            received_any = true;
+            let bytes = item.map_err(|e| format!("Stream read error: {e}"))?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            let mut consumed = 0usize;
+            while let Some(nl) = buf[consumed..].find('\n').map(|i| i + consumed) {
+                let line = buf[consumed..nl].trim().to_string();
+                consumed = nl + 1;
+                if !line.starts_with("data:") {
+                    continue;
+                }
+                let payload = line[5..].trim();
+                if payload == "[DONE]" {
+                    saw_done = true;
+                    consumed = nl + 1;
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                    continue;
+                };
+                if let Some(usage) = v.get("usage") {
+                    prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
+                    completion_tokens = usage["completion_tokens"].as_i64().unwrap_or(completion_tokens);
+                }
+                let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+                    continue;
+                };
+                if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+                    if !fr.is_empty() {
+                        finish_reason = fr.to_string();
+                    }
+                }
+                let delta = &choice["delta"];
+                if let Some(rc) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|x| x.as_str())
+                {
+                    if !rc.is_empty() {
+                        self.push_thought_delta(cid, turn, rc, &mut loop_reported);
+                    }
+                }
+                if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                    if !c.is_empty() {
+                        self.apply_stream_text_chunk(cid, turn, meta_ctx, &mut meta_parser, c, &mut text);
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let entry = tool_acc.entry(idx).or_insert_with(|| {
+                            (format!("call_{}", idx + 1), String::new(), String::new())
+                        });
+                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                            if !id.is_empty() {
+                                entry.0 = id.to_string();
+                            }
+                        }
+                        if let Some(n) = tc["function"]["name"].as_str() {
+                            entry.1.push_str(n);
+                        }
+                        if let Some(a) = tc["function"]["arguments"].as_str() {
+                            entry.2.push_str(a);
+                        }
+                    }
+                }
+            }
+            if consumed > 0 {
+                buf.drain(..=consumed - 1);
+            }
+        }
+
+        for line in buf.lines() {
+            let line = line.trim();
+            if let Some(payload) = line.strip_prefix("data:").map(str::trim) {
+                if payload == "[DONE]" {
+                    saw_done = true;
+                } else if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                    if let Some(usage) = v.get("usage") {
+                        prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
+                        completion_tokens = usage["completion_tokens"].as_i64().unwrap_or(completion_tokens);
+                    }
+                    if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                        if !fr.is_empty() {
+                            finish_reason = fr.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if !saw_done && finish_reason.is_empty() && (!text.is_empty() || !tool_acc.is_empty()) {
+            finish_reason = "truncated".to_string();
+        }
+
+        Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+
+        let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
+        indices.sort_unstable();
+        let tool_calls = indices
+            .into_iter()
+            .map(|idx| {
+                let (id, name, args) = tool_acc.remove(&idx).unwrap();
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": if args.is_empty() { "{}".to_string() } else { args }},
+                })
+            })
+            .collect();
+
+        Ok(StepOutcome {
+            text,
+            tool_calls,
+            prompt_tokens,
+            completion_tokens,
+            finish_reason,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn stream_gemini_step(
+        &self,
+        cid: &str,
+        model: &str,
+        api_key: &str,
+        messages: &[Value],
+        tools: &[Value],
+        turn: &Arc<Mutex<LiveTurn>>,
+        meta_ctx: &mut StreamStepMetaCtx,
+    ) -> Result<StepOutcome, String> {
+        let payload = build_gemini_payload(messages, tools);
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Gemini request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err = resp.text().await.unwrap_or_default();
+            return Err(format!("Gemini HTTP {st}: {}", truncate_chars(&err, 500)));
+        }
+
+        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut text = String::new();
+        let mut tool_calls = Vec::new();
+        let mut prompt_tokens = 0i64;
+        let mut completion_tokens = 0i64;
+        let mut finish_reason = String::new();
+        let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled);
+
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+                    return Ok(StepOutcome {
+                        text,
+                        tool_calls: Vec::new(),
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason: "cancelled".to_string(),
+                    });
+                }
+                c = stream.next() => c,
+            };
+            let Some(item) = chunk else {
+                break;
+            };
+            let bytes = item.map_err(|e| format!("Gemini stream error: {e}"))?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            let mut consumed = 0usize;
+            while let Some(nl) = buf[consumed..].find('\n').map(|i| i + consumed) {
+                let line = buf[consumed..nl].trim().to_string();
+                consumed = nl + 1;
+                if !line.starts_with("data:") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line[5..].trim()) else {
+                    continue;
+                };
+                if let Some(um) = v.get("usageMetadata") {
+                    prompt_tokens = um["promptTokenCount"].as_i64().unwrap_or(prompt_tokens);
+                    completion_tokens = um["candidatesTokenCount"]
+                        .as_i64()
+                        .unwrap_or(completion_tokens);
+                }
+                if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
+                    if fr.eq_ignore_ascii_case("MAX_TOKENS") {
+                        finish_reason = "length".to_string();
+                    }
+                }
+                if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+                    for p in parts {
+                        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                            if !t.is_empty() {
+                                self.apply_stream_text_chunk(cid, turn, meta_ctx, &mut meta_parser, t, &mut text);
+                            }
+                        }
+                        if let Some(fc) = p.get("functionCall") {
+                            let fname = fc["name"].as_str().unwrap_or("tool");
+                            let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let call_id =
+                                format!("call_gm_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+                            tool_calls.push(json!({
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": fname, "arguments": fargs.to_string()},
+                            }));
+                        }
+                    }
+                }
+            }
+            if consumed > 0 {
+                buf.drain(..=consumed - 1);
+            }
+        }
+
+        Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+
+        Ok(StepOutcome {
+            text,
+            tool_calls,
+            prompt_tokens,
+            completion_tokens,
+            finish_reason,
+        })
+    }
+
+    pub async fn one_shot_completion(
+        &self,
+        upstream: &Value,
+        prompt: &str,
+        max_tokens: i64,
+    ) -> Option<String> {
+        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+        self.one_shot_completion_inner(upstream, prompt, max_tokens).await
+    }
+
+    async fn one_shot_completion_inner(
+        &self,
+        upstream: &Value,
+        prompt: &str,
+        max_tokens: i64,
+    ) -> Option<String> {
+        let base_url = upstream["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+        if base_url.is_empty() {
+            tracing::warn!("one_shot_completion skipped: empty base_url");
+            return None;
+        }
+        let api_key = upstream["api_key"].as_str().unwrap_or("");
+        let model = upstream["model"].as_str().unwrap_or("default");
+        let budget = max_tokens.max(512);
+        if upstream["type"].as_str() == Some("gemini") {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            );
+            let resp = self
+                .http
+                .post(&url)
+                .json(&json!({
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"maxOutputTokens": budget, "temperature": 0.2},
+                }))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                tracing::warn!("one_shot_completion Gemini HTTP {}", resp.status());
+                return None;
+            }
+            let v: Value = resp.json().await.ok()?;
+            return parse_gemini_candidate_text(&v);
+        }
+
+        let url = format!("{base_url}/chat/completions");
+        let messages = json!([{"role": "user", "content": prompt}]);
+        let send_chat = |with_no_think: bool| {
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+                "max_tokens": budget,
+                "temperature": 0.2,
+                "stream": false,
+            });
+            if with_no_think {
+                body["reasoning_effort"] = json!("none");
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            }
+            let mut req = self.http.post(&url).json(&body);
+            if !api_key.is_empty() && api_key != "none" {
+                req = req.bearer_auth(api_key);
+            }
+            req.timeout(Duration::from_secs(30)).send()
+        };
+
+        let mut resp = match send_chat(true).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("one_shot_completion request failed: {e}");
+                return None;
+            }
+        };
+        if resp.status().as_u16() == 400 || resp.status().as_u16() == 422 {
+            resp = match send_chat(false).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("one_shot_completion retry failed: {e}");
+                    return None;
+                }
+            };
+        }
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                "one_shot_completion HTTP {} from {}: {}",
+                st,
+                url,
+                truncate_chars(&err_txt, 200)
+            );
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+        let cleaned = strip_thinking_blocks(raw);
+        if cleaned.is_empty() {
+            tracing::warn!("one_shot_completion returned empty visible content (model={})", model);
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+
+    pub(super) async fn context_bookkeeping_completion(
+        &self,
+        cid: &str,
+        messages: &[Value],
+        tools: &[Value],
+        upstream: &Value,
+        max_tokens: i64,
+    ) -> Option<String> {
+        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+        let base_url = upstream["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+        if base_url.is_empty() {
+            tracing::warn!("context_bookkeeping_completion skipped: empty base_url");
+            return None;
+        }
+        let api_key = upstream["api_key"].as_str().unwrap_or("");
+        let model = upstream["model"].as_str().unwrap_or("default");
+        let budget = max_tokens.max(512);
+
+        if upstream["type"].as_str() == Some("gemini") {
+            let mut sys_text = String::new();
+            let mut rest: Vec<&Value> = Vec::new();
+            for m in messages {
+                if m["role"].as_str() == Some("system") && sys_text.is_empty() {
+                    sys_text = m["content"].as_str().unwrap_or("").to_string();
+                } else {
+                    rest.push(m);
+                }
+            }
+            let flat: String = rest
+                .iter()
+                .map(|m| {
+                    let role = m["role"].as_str().unwrap_or("user");
+                    format!("[{}]: {}", role.to_uppercase(), m["content"].as_str().unwrap_or(""))
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            );
+            let mut body = json!({
+                "contents": [{"parts": [{"text": flat}]}],
+                "generationConfig": {"maxOutputTokens": budget, "temperature": 0.2},
+            });
+            if !sys_text.is_empty() {
+                body["systemInstruction"] = json!({"parts": [{"text": sys_text}]});
+            }
+            let resp = self
+                .http
+                .post(&url)
+                .json(&body)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                tracing::warn!("context_bookkeeping_completion Gemini HTTP {}", resp.status());
+                return None;
+            }
+            let v: Value = resp.json().await.ok()?;
+            return parse_gemini_candidate_text(&v);
+        }
+
+        let url = format!("{base_url}/chat/completions");
+        let body = super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
+        let mut req = self.http.post(&url).json(&body);
+        if !api_key.is_empty() && api_key != "none" {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = match req.timeout(Duration::from_secs(120)).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("context_bookkeeping_completion request failed: {e}");
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                "context_bookkeeping_completion HTTP {} from {} (cid={}): {}",
+                st,
+                url,
+                cid,
+                truncate_chars(&err_txt, 200)
+            );
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+        let cleaned = strip_thinking_blocks(raw);
+        if cleaned.is_empty() {
+            tracing::warn!(
+                "context_bookkeeping_completion returned empty visible content (model={})",
+                model
+            );
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+}

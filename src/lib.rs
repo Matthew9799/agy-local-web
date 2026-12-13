@@ -15,6 +15,7 @@ pub mod server;
 pub mod skills;
 pub mod strata;
 pub mod tools;
+pub mod util;
 pub mod workflows;
 
 use std::sync::Arc;

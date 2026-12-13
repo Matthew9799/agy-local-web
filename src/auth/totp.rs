@@ -1,0 +1,130 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use super::constant_time_eq;
+use crate::db::Database;
+use crate::util::{lock_unpoison, now_ts};
+
+const MAX_USED_TOTP_ENTRIES: usize = 4096;
+
+static USED_TOTP: OnceLock<Mutex<HashMap<String, f64>>> = OnceLock::new();
+
+pub(super) fn clear_used_steps() {
+    if let Some(m) = USED_TOTP.get() {
+        lock_unpoison(m).clear();
+    }
+}
+
+pub fn generate_totp_secret() -> String {
+    let mut b = [0u8; 20];
+    OsRng.fill_bytes(&mut b);
+    data_encoding::BASE32_NOPAD.encode(&b)
+}
+
+fn totp_at(secret_b32: &str, counter: u64) -> Option<String> {
+    let clean = secret_b32.trim().to_uppercase();
+    let key = data_encoding::BASE32_NOPAD
+        .decode(clean.trim_end_matches('=').as_bytes())
+        .ok()?;
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&key).ok()?;
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[19] & 0x0f) as usize;
+    let bin = ((digest[offset] as u32 & 0x7f) << 24)
+        | ((digest[offset + 1] as u32) << 16)
+        | ((digest[offset + 2] as u32) << 8)
+        | (digest[offset + 3] as u32);
+    Some(format!("{:06}", bin % 1_000_000))
+}
+
+pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool) -> bool {
+    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean.len() != 6 {
+        return false;
+    }
+    let now = now_ts();
+    let step = (now / 30.0).floor() as i64;
+    let mut hasher = Sha256::new();
+    hasher.update(secret_b32.as_bytes());
+    let tag = hex::encode(hasher.finalize());
+    let tag_short = &tag[..16];
+
+    for delta in -window..=window {
+        let cand_step = step + delta;
+        if cand_step < 0 {
+            continue;
+        }
+        if let Some(expected) = totp_at(secret_b32, cand_step as u64) {
+            if constant_time_eq(expected.as_bytes(), clean.as_bytes()) {
+                if consume {
+                    let key = format!("{}:{}", tag_short, cand_step);
+                    let lock = USED_TOTP.get_or_init(|| Mutex::new(HashMap::new()));
+                    let mut map = lock_unpoison(lock);
+                    map.retain(|_, ts| *ts >= now - 120.0);
+                    if map.contains_key(&key) {
+                        return false;
+                    }
+                    if map.len() >= MAX_USED_TOTP_ENTRIES {
+                        map.clear();
+                    }
+                    map.insert(key, now);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_totp_enabled(db: &Database) -> bool {
+    db.get_setting("totp_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        && !get_totp_secret(db).is_empty()
+}
+
+pub fn get_totp_secret(db: &Database) -> String {
+    db.get_setting("totp_secret")
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn build_totp_uri(username: &str, secret_b32: &str) -> String {
+    let issuer = "Antigravity Local";
+    let label = url_encode_component(&format!("{}:{}", issuer, username));
+    let iss = url_encode_component(issuer);
+    format!(
+        "otpauth://totp/{}?secret={}&issuer={}&algorithm=SHA1&digits=6&period=30",
+        label, secret_b32, iss
+    )
+}
+
+pub fn render_qr_svg(data: &str) -> String {
+    match qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M) {
+        Ok(code) => code
+            .render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .quiet_zone(true)
+            .dark_color(qrcode::render::svg::Color("#e6edf7"))
+            .light_color(qrcode::render::svg::Color("#111622"))
+            .build(),
+        Err(_) => String::new(),
+    }
+}

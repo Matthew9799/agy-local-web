@@ -1,10 +1,12 @@
-use crate::db::Database;
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::db::Database;
+use crate::util::{env_csv, json_string_map, lock_unpoison};
 
 static CFG_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
 static HOST_EXEC_CACHE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
@@ -102,15 +104,9 @@ pub fn default_config() -> Value {
 }
 
 pub fn get_default_workspaces() -> Vec<String> {
-    if let Ok(raw) = std::env::var("AGY_WORKSPACES") {
-        let items: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !items.is_empty() {
-            return items;
-        }
+    let env_items = env_csv("AGY_WORKSPACES");
+    if !env_items.is_empty() {
+        return env_items;
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home/matt".to_string());
     let mut out = Vec::new();
@@ -145,7 +141,10 @@ pub fn get_default_workspace() -> String {
 }
 
 pub fn get_host_user() -> String {
-    std::env::var("AGY_HOST_USER").unwrap_or_default().trim().to_string()
+    std::env::var("AGY_HOST_USER")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 pub fn get_log_dir() -> PathBuf {
@@ -168,12 +167,7 @@ pub fn get_scripts_dir() -> Option<PathBuf> {
 }
 
 pub fn get_disk_paths() -> Vec<String> {
-    let raw = std::env::var("AGY_DISK_PATHS").unwrap_or_else(|_| "/".to_string());
-    let out: Vec<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let out = env_csv("AGY_DISK_PATHS");
     if out.is_empty() {
         vec!["/".to_string()]
     } else {
@@ -190,11 +184,10 @@ pub fn in_docker() -> bool {
     std::env::var("IN_DOCKER").unwrap_or_default().trim() == "1"
 }
 
-fn which_exists(bin: &str) -> bool {
+pub(crate) fn which_exists(bin: &str) -> bool {
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
-            let p = dir.join(bin);
-            if p.is_file() {
+            if dir.join(bin).is_file() {
                 return true;
             }
         }
@@ -217,10 +210,8 @@ pub fn host_exec_available() -> bool {
         return true;
     }
     let cache = HOST_EXEC_CACHE.get_or_init(|| Mutex::new(None));
-    {
-        if let Some(v) = *cache.lock().unwrap() {
-            return v;
-        }
+    if let Some(v) = *lock_unpoison(cache) {
+        return v;
     }
     let ok = Command::new("nsenter")
         .args(["--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--", "true"])
@@ -230,7 +221,7 @@ pub fn host_exec_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    *cache.lock().unwrap() = Some(ok);
+    *lock_unpoison(cache) = Some(ok);
     ok
 }
 
@@ -238,16 +229,20 @@ pub fn rewrite_loopback_for_docker(url: &str) -> String {
     if !in_docker() || url.is_empty() {
         return url.to_string();
     }
-    for prefix in [
-        "http://127.0.0.1",
-        "http://localhost",
-        "https://127.0.0.1",
-        "https://localhost",
+    for (scheme, host) in [
+        ("http://", "127.0.0.1"),
+        ("http://", "localhost"),
+        ("https://", "127.0.0.1"),
+        ("https://", "localhost"),
     ] {
-        if url.starts_with(prefix) {
-            return url
-                .replacen("127.0.0.1", "host.docker.internal", 1)
-                .replacen("localhost", "host.docker.internal", 1);
+        if let Some(rest) = url.strip_prefix(scheme) {
+            if let Some(after_host) = rest.strip_prefix(host) {
+                if after_host.is_empty()
+                    || matches!(after_host.as_bytes()[0], b':' | b'/' | b'?' | b'#')
+                {
+                    return format!("{scheme}host.docker.internal{after_host}");
+                }
+            }
         }
     }
     url.to_string()
@@ -269,15 +264,30 @@ fn deep_merge(base: &mut Value, over: &Value) {
     }
 }
 
+fn ensure_config_sections(cfg: &mut Value) {
+    let defaults = default_config();
+    if !cfg.is_object() {
+        *cfg = defaults;
+        return;
+    }
+    if let (Some(root), Some(def_obj)) = (cfg.as_object_mut(), defaults.as_object()) {
+        for (k, def_sec) in def_obj {
+            if !root.get(k).map(|v| v.is_object()).unwrap_or(false) {
+                root.insert(k.clone(), def_sec.clone());
+            }
+        }
+    }
+}
+
 pub fn invalidate_config_cache() {
     let lock = CFG_CACHE.get_or_init(|| Mutex::new(None));
-    *lock.lock().unwrap() = None;
+    *lock_unpoison(lock) = None;
 }
 
 pub fn load_config_cached(db: &Database) -> Value {
     let lock = CFG_CACHE.get_or_init(|| Mutex::new(None));
     {
-        let g = lock.lock().unwrap();
+        let g = lock_unpoison(lock);
         if let Some((ts, ref val)) = *g {
             if ts.elapsed() < CFG_CACHE_TTL {
                 return val.clone();
@@ -285,40 +295,55 @@ pub fn load_config_cached(db: &Database) -> Value {
         }
     }
     let cfg = load_config(db);
-    *lock.lock().unwrap() = Some((Instant::now(), cfg.clone()));
+    *lock_unpoison(lock) = Some((Instant::now(), cfg.clone()));
     cfg
 }
 
-pub fn load_config(db: &Database) -> Value {
-    let mut cfg = default_config();
+fn apply_legacy_file_layer(cfg: &mut Value) -> bool {
     let cfg_path_str = std::env::var("AGY_LOCAL_CONFIG").unwrap_or_default();
-    let mut has_legacy_file = false;
-    if !cfg_path_str.trim().is_empty() {
-        let p = Path::new(cfg_path_str.trim());
-        if p.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(p) {
-                let clean = raw.trim_start_matches('\u{FEFF}');
-                if let Ok(user_cfg) = serde_json::from_str::<Value>(clean) {
-                    deep_merge(&mut cfg, &user_cfg);
-                    has_legacy_file = true;
-                    let has_prov = user_cfg.get("provider").is_some();
-                    if !has_prov && (user_cfg.get("strata").is_some() || user_cfg.get("desktop").is_some()) {
-                        let direct = cfg["proxy"]["direct_url"].as_str().unwrap_or("").to_string();
-                        let fallback_direct = format!(
-                            "http://{}:{}/v1",
-                            cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
-                            cfg["desktop"]["port"].as_u64().unwrap_or(1234)
-                        );
-                        cfg["provider"]["type"] = json!("strata");
-                        cfg["provider"]["base_url"] = json!(if direct.is_empty() { fallback_direct } else { direct });
-                        cfg["provider"]["api_key"] = cfg["strata"]["api_key"].clone();
-                        cfg["provider"]["model"] = cfg["strata"]["model"].clone();
-                    }
-                }
-            }
-        }
+    let trimmed = cfg_path_str.trim();
+    if trimmed.is_empty() {
+        return false;
     }
+    let p = Path::new(trimmed);
+    if !p.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return false;
+    };
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    let Ok(user_cfg) = serde_json::from_str::<Value>(clean) else {
+        return false;
+    };
+    deep_merge(cfg, &user_cfg);
+    ensure_config_sections(cfg);
 
+    let has_prov = user_cfg.get("provider").is_some();
+    if !has_prov && (user_cfg.get("strata").is_some() || user_cfg.get("desktop").is_some()) {
+        let direct = cfg["proxy"]["direct_url"].as_str().unwrap_or("").to_string();
+        let fallback_direct = format!(
+            "http://{}:{}/v1",
+            cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+            cfg["desktop"]["port"].as_u64().unwrap_or(1234)
+        );
+        cfg["provider"]["type"] = json!("strata");
+        cfg["provider"]["base_url"] =
+            json!(if direct.is_empty() { fallback_direct } else { direct });
+        cfg["provider"]["api_key"] = cfg["strata"]["api_key"].clone();
+        cfg["provider"]["model"] = cfg["strata"]["model"].clone();
+    }
+    true
+}
+
+fn non_empty_env(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn apply_env_layer(cfg: &mut Value, has_legacy_file: bool) {
     if in_docker() {
         for key in ["lms2_proxy_url", "lms_proxy_url", "direct_url"] {
             let cur = cfg["proxy"][key].as_str().unwrap_or("").to_string();
@@ -326,162 +351,179 @@ pub fn load_config(db: &Database) -> Value {
         }
     }
 
-    if let Ok(lp) = std::env::var("LLM_PROVIDER") {
-        if !lp.trim().is_empty() {
-            cfg["provider"]["type"] = json!(lp.trim().to_lowercase());
-        }
-    } else if std::env::var("STRATA_HOST").map(|s| !s.trim().is_empty()).unwrap_or(false) && !has_legacy_file {
+    if let Some(lp) = non_empty_env("LLM_PROVIDER") {
+        cfg["provider"]["type"] = json!(lp.to_lowercase());
+    } else if non_empty_env("STRATA_HOST").is_some() && !has_legacy_file {
         cfg["provider"]["type"] = json!("strata");
     }
 
-    if let Ok(u) = std::env::var("LLM_BASE_URL") {
-        if !u.trim().is_empty() {
-            cfg["provider"]["base_url"] = json!(rewrite_loopback_for_docker(u.trim()));
-        }
+    if let Some(u) = non_empty_env("LLM_BASE_URL") {
+        cfg["provider"]["base_url"] = json!(rewrite_loopback_for_docker(&u));
     }
-    if let Ok(k) = std::env::var("LLM_API_KEY") {
-        if !k.trim().is_empty() {
-            cfg["provider"]["api_key"] = json!(k.trim());
-        }
+    if let Some(k) = non_empty_env("LLM_API_KEY") {
+        cfg["provider"]["api_key"] = json!(k);
     }
-    if let Ok(m) = std::env::var("LLM_MODEL") {
-        if !m.trim().is_empty() {
-            cfg["provider"]["model"] = json!(m.trim());
-        }
+    if let Some(m) = non_empty_env("LLM_MODEL") {
+        cfg["provider"]["model"] = json!(m);
     }
-    if let Ok(thr_s) = std::env::var("LLM_COMPACTION_THRESHOLD") {
-        if let Ok(thr) = thr_s.trim().parse::<u64>() {
-            cfg["provider"]["compaction_token_threshold"] = json!(thr);
-            cfg["agent"]["compaction_token_threshold"] = json!(thr);
-        }
+    if let Some(thr) = non_empty_env("LLM_COMPACTION_THRESHOLD").and_then(|s| s.parse::<u64>().ok()) {
+        cfg["provider"]["compaction_token_threshold"] = json!(thr);
+        cfg["agent"]["compaction_token_threshold"] = json!(thr);
     }
     if let Ok(hdr_s) = std::env::var("LLM_EXTRA_HEADERS") {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&hdr_s) {
-            let mut clean = BTreeMap::new();
-            for (k, v) in map {
-                clean.insert(k, v.as_str().map(String::from).unwrap_or_else(|| v.to_string()));
-            }
-            cfg["provider"]["extra_headers"] = json!(clean);
-        }
-    }
-
-    if let Ok(h) = std::env::var("STRATA_HOST") {
-        if !h.trim().is_empty() {
-            cfg["desktop"]["host"] = json!(h.trim());
-        }
-    }
-    if let Ok(p_s) = std::env::var("STRATA_PORT") {
-        if let Ok(p) = p_s.trim().parse::<u64>() {
-            cfg["desktop"]["port"] = json!(p);
-        }
-    }
-    if let Ok(m) = std::env::var("STRATA_MAC") {
-        if !m.trim().is_empty() {
-            cfg["desktop"]["mac"] = json!(m.trim());
-        }
-    }
-    if let Ok(k) = std::env::var("STRATA_API_KEY").or_else(|_| std::env::var("UPSTREAM_API_KEY")) {
-        if !k.trim().is_empty() {
-            cfg["strata"]["api_key"] = json!(k.trim());
-        }
-    }
-    if let Ok(m) = std::env::var("STRATA_MODEL") {
-        if !m.trim().is_empty() {
-            cfg["strata"]["model"] = json!(m.trim());
-        }
-    }
-    if let Ok(u) = std::env::var("LMS2_PROXY_URL") {
-        if !u.trim().is_empty() {
-            cfg["proxy"]["lms2_proxy_url"] = json!(rewrite_loopback_for_docker(u.trim()));
-        }
-    }
-    if let Ok(u) = std::env::var("LMS_PROXY_URL") {
-        if !u.trim().is_empty() {
-            cfg["proxy"]["lms_proxy_url"] = json!(rewrite_loopback_for_docker(u.trim()));
-        }
-    }
-    if let Ok(pm) = std::env::var("AGY_LOCAL_PROXY_MODE") {
-        if !pm.trim().is_empty() {
-            cfg["proxy"]["mode"] = json!(pm.trim());
-        }
-    }
-
-    // Overlay SQLite llm_connection (highest precedence)
-    if let Some(Value::Object(saved)) = db.get_setting("llm_connection") {
-        if !saved.is_empty() {
-            let ptype = saved
-                .get("type")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| cfg["provider"]["type"].as_str().unwrap_or("llama_cpp").to_string());
-            cfg["provider"]["type"] = json!(ptype);
-
-            if let Some(u) = saved.get("base_url").and_then(|v| v.as_str()) {
-                cfg["provider"]["base_url"] = json!(rewrite_loopback_for_docker(u.trim()));
-            }
-            if let Some(k) = saved.get("api_key").and_then(|v| v.as_str()) {
-                cfg["provider"]["api_key"] = json!(k);
-            }
-            if let Some(m) = saved.get("model").and_then(|v| v.as_str()) {
-                let clean_m = if m.trim().is_empty() { "auto" } else { m.trim() };
-                cfg["provider"]["model"] = json!(clean_m);
-            }
-            if let Some(Value::Object(hdrs)) = saved.get("extra_headers") {
-                let mut clean = BTreeMap::new();
-                for (k, v) in hdrs {
-                    clean.insert(k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()));
-                }
-                cfg["provider"]["extra_headers"] = json!(clean);
-            }
-            if let Some(thr) = saved.get("compaction_token_threshold").and_then(|v| v.as_u64()) {
-                cfg["provider"]["compaction_token_threshold"] = json!(thr);
-                cfg["agent"]["compaction_token_threshold"] = json!(thr);
-            }
-            if let Some(sh) = saved.get("strata_host").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                cfg["desktop"]["host"] = json!(sh.trim());
-            }
-            if let Some(sp) = saved.get("strata_port").and_then(|v| v.as_u64()) {
-                cfg["desktop"]["port"] = json!(sp);
-            }
-            if let Some(mac) = saved.get("strata_mac").and_then(|v| v.as_str()) {
-                cfg["desktop"]["mac"] = json!(mac.trim());
-            }
-            if let Some(wol) = saved.get("wol_enabled").and_then(|v| v.as_bool()) {
-                cfg["desktop"]["wol_enabled"] = json!(wol);
-            }
-            if let Some(Value::Array(bcs)) = saved.get("wol_broadcasts") {
-                let list: Vec<String> = bcs
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !list.is_empty() {
-                    cfg["desktop"]["wol_broadcasts"] = json!(list);
-                }
-            }
-            if let Some(pm) = saved.get("proxy_mode").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                cfg["proxy"]["mode"] = json!(pm.trim());
-            }
-            if let Some(u2) = saved.get("lms2_proxy_url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                cfg["proxy"]["lms2_proxy_url"] = json!(rewrite_loopback_for_docker(u2.trim()));
-            }
-            if let Some(u1) = saved.get("lms_proxy_url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                cfg["proxy"]["lms_proxy_url"] = json!(rewrite_loopback_for_docker(u1.trim()));
-            }
-            if ptype == "strata" {
-                if let Some(k) = saved.get("api_key").and_then(|v| v.as_str()) {
-                    cfg["strata"]["api_key"] = json!(k);
-                }
-                let direct = format!(
-                    "http://{}:{}/v1",
-                    cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
-                    cfg["desktop"]["port"].as_u64().unwrap_or(1234)
-                );
-                cfg["proxy"]["direct_url"] = json!(direct);
+        if let Ok(val) = serde_json::from_str::<Value>(&hdr_s) {
+            if val.is_object() {
+                cfg["provider"]["extra_headers"] = json!(json_string_map(&val));
             }
         }
     }
 
+    if let Some(h) = non_empty_env("STRATA_HOST") {
+        cfg["desktop"]["host"] = json!(h);
+    }
+    if let Some(p) = non_empty_env("STRATA_PORT").and_then(|s| s.parse::<u64>().ok()) {
+        cfg["desktop"]["port"] = json!(p);
+    }
+    if let Some(m) = non_empty_env("STRATA_MAC") {
+        cfg["desktop"]["mac"] = json!(m);
+    }
+    if let Some(k) = non_empty_env("STRATA_API_KEY").or_else(|| non_empty_env("UPSTREAM_API_KEY")) {
+        cfg["strata"]["api_key"] = json!(k);
+    }
+    if let Some(m) = non_empty_env("STRATA_MODEL") {
+        cfg["strata"]["model"] = json!(m);
+    }
+    if let Some(u) = non_empty_env("LMS2_PROXY_URL") {
+        cfg["proxy"]["lms2_proxy_url"] = json!(rewrite_loopback_for_docker(&u));
+    }
+    if let Some(u) = non_empty_env("LMS_PROXY_URL") {
+        cfg["proxy"]["lms_proxy_url"] = json!(rewrite_loopback_for_docker(&u));
+    }
+    if let Some(pm) = non_empty_env("AGY_LOCAL_PROXY_MODE") {
+        cfg["proxy"]["mode"] = json!(pm);
+    }
+}
+
+fn apply_db_layer(cfg: &mut Value, db: &Database) {
+    let Some(Value::Object(saved)) = db.get_setting("llm_connection") else {
+        return;
+    };
+    if saved.is_empty() {
+        return;
+    }
+
+    let ptype = saved
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg["provider"]["type"].as_str().unwrap_or("llama_cpp").to_string());
+    cfg["provider"]["type"] = json!(ptype);
+
+    if let Some(u) = saved.get("base_url").and_then(|v| v.as_str()) {
+        cfg["provider"]["base_url"] = json!(rewrite_loopback_for_docker(u.trim()));
+    }
+    if let Some(k) = saved.get("api_key").and_then(|v| v.as_str()) {
+        cfg["provider"]["api_key"] = json!(k);
+    }
+    if let Some(m) = saved.get("model").and_then(|v| v.as_str()) {
+        let clean_m = if m.trim().is_empty() { "auto" } else { m.trim() };
+        cfg["provider"]["model"] = json!(clean_m);
+    }
+    if let Some(hdrs) = saved.get("extra_headers").filter(|v| v.is_object()) {
+        cfg["provider"]["extra_headers"] = json!(json_string_map(hdrs));
+    }
+    if let Some(thr) = saved.get("compaction_token_threshold").and_then(|v| v.as_u64()) {
+        cfg["provider"]["compaction_token_threshold"] = json!(thr);
+        cfg["agent"]["compaction_token_threshold"] = json!(thr);
+    }
+    if let Some(sh) = saved
+        .get("strata_host")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg["desktop"]["host"] = json!(sh.trim());
+    }
+    if let Some(sp) = saved.get("strata_port").and_then(|v| v.as_u64()) {
+        cfg["desktop"]["port"] = json!(sp);
+    }
+    if let Some(mac) = saved.get("strata_mac").and_then(|v| v.as_str()) {
+        cfg["desktop"]["mac"] = json!(mac.trim());
+    }
+    if let Some(wol) = saved.get("wol_enabled").and_then(|v| v.as_bool()) {
+        cfg["desktop"]["wol_enabled"] = json!(wol);
+    }
+    if let Some(Value::Array(bcs)) = saved.get("wol_broadcasts") {
+        let list: Vec<String> = bcs
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            cfg["desktop"]["wol_broadcasts"] = json!(list);
+        }
+    }
+    if let Some(pm) = saved
+        .get("proxy_mode")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg["proxy"]["mode"] = json!(pm.trim());
+    }
+    if let Some(u2) = saved
+        .get("lms2_proxy_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg["proxy"]["lms2_proxy_url"] = json!(rewrite_loopback_for_docker(u2.trim()));
+    }
+    if let Some(u1) = saved
+        .get("lms_proxy_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg["proxy"]["lms_proxy_url"] = json!(rewrite_loopback_for_docker(u1.trim()));
+    }
+    if ptype == "strata" {
+        if let Some(k) = saved.get("api_key").and_then(|v| v.as_str()) {
+            cfg["strata"]["api_key"] = json!(k);
+        }
+        let direct = format!(
+            "http://{}:{}/v1",
+            cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+            cfg["desktop"]["port"].as_u64().unwrap_or(1234)
+        );
+        cfg["proxy"]["direct_url"] = json!(direct);
+    }
+}
+
+pub fn load_config(db: &Database) -> Value {
+    let mut cfg = default_config();
+    let has_legacy_file = apply_legacy_file_layer(&mut cfg);
+    apply_env_layer(&mut cfg, has_legacy_file);
+    apply_db_layer(&mut cfg, db);
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_rewrite_respects_host_boundaries() {
+        std::env::set_var("IN_DOCKER", "1");
+        assert_eq!(
+            rewrite_loopback_for_docker("http://127.0.0.1:8080/v1"),
+            "http://host.docker.internal:8080/v1"
+        );
+        assert_eq!(
+            rewrite_loopback_for_docker("http://localhost/v1"),
+            "http://host.docker.internal/v1"
+        );
+        assert_eq!(
+            rewrite_loopback_for_docker("http://localhost.example.com/v1"),
+            "http://localhost.example.com/v1"
+        );
+        std::env::remove_var("IN_DOCKER");
+    }
 }

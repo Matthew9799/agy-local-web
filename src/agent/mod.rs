@@ -1,0 +1,115 @@
+//! Agent runtime, LiveTurn SSE pubsub, native OpenAI & Gemini tool-calling loops, approvals, subagents, compaction, and summaries.
+
+mod live_turn;
+mod llm;
+mod loop_detector;
+mod prompt;
+mod runner;
+mod sanitize;
+mod subagents;
+mod summaries;
+mod transcript;
+mod workflows_bridge;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use crate::db::Database;
+use crate::tools::ShellPool;
+use crate::util::now_ts;
+
+pub use live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval};
+pub use llm::get_gemini_api_key;
+pub use loop_detector::{
+    LoopScanInfo, ThinkingLoopDetector, LOOP_DETECTION_COOLDOWN_SECS, LOOP_DETECTION_MAX_CYCLE,
+    LOOP_DETECTION_MIN_CYCLE, LOOP_DETECTION_THRESHOLD, LOOP_DETECTION_WINDOW,
+    LOOP_RESTART_NOTICE,
+};
+pub use prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
+pub use sanitize::{
+    clean_push_text, contains_leaked_tool_markup, floor_char_boundary, format_clean_chat_title,
+    parse_chat_meta_tag, strip_chat_meta_tags, strip_complete_leaked_calls_from_turn,
+    strip_leaked_tool_call_from_turn, strip_thinking_blocks, StreamMetaParser,
+};
+pub use summaries::{
+    conversation_summary_transcript, draft_tool_action_summary, fallback_conversation_summary,
+    fallback_push_summary, format_sse, parse_title_and_summary, read_last_usage,
+};
+pub use transcript::{
+    build_bookkeeping_messages, build_bookkeeping_request_body, build_compaction_digest,
+    build_resume_history, build_resume_history_capped, is_pinned_root_message,
+    prepare_continuation_messages, rebuild_compacted_messages, sanitize_live_transcript,
+};
+
+pub struct AgentManager {
+    pub db: Arc<Database>,
+    pub http: reqwest::Client,
+    pub shell_pool: ShellPool,
+    pub(super) turns: Mutex<HashMap<String, Arc<Mutex<LiveTurn>>>>,
+    pub(super) turn_gens: Mutex<HashMap<String, u64>>,
+    pub(super) queues: Mutex<HashMap<String, VecDeque<(String, bool)>>>,
+    pub(super) approvals: Mutex<HashMap<String, PendingApproval>>,
+    pub(super) subagent_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    pub(super) subagent_cancels: Mutex<HashMap<String, Arc<Notify>>>,
+    pub(super) single_slot_subagent_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) held_subagent_locks: Mutex<HashSet<String>>,
+    pub(super) workflows_running: Mutex<HashSet<String>>,
+    pub(super) workflows_cancelled: Mutex<HashSet<String>>,
+    pub(super) term_lru: Mutex<HashMap<String, String>>,
+    pub(super) summary_inflight: Mutex<HashSet<String>>,
+    /// v5.3.7: conversation -> timestamp the turn was first observed `done`,
+    /// used by sweep_finished_turns() to evict finished LiveTurns after a
+    /// retention window.
+    pub(super) turn_done_since: Mutex<HashMap<String, f64>>,
+    pub(super) last_activity_ts: Mutex<f64>,
+    pub(super) active_turns: Mutex<usize>,
+    /// v5.1.3: counts in-flight one-shot / bookkeeping LLM helpers so Strata
+    /// ensure_loaded skips slot-resetting probes while helpers run.
+    pub(super) helper_llm_inflight: AtomicUsize,
+    /// v5.4.0: per-conversation canonical OpenAI message transcript for warm
+    /// KV-prefix reuse.
+    pub(super) live_transcripts: Mutex<HashMap<String, Vec<Value>>>,
+    /// v5.4.0: per-conversation async lock serializing turn execution and
+    /// post-turn bookkeeping.
+    pub(super) conv_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl AgentManager {
+    pub fn new(db: Arc<Database>) -> Self {
+        // Use connect_timeout instead of a fixed whole-request timeout so large 60k-100k+
+        // token prefill and long multi-minute streams are governed by per-chunk idle timeouts.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            db,
+            http,
+            shell_pool: ShellPool::new(),
+            turns: Mutex::new(HashMap::new()),
+            turn_gens: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(HashMap::new()),
+            subagent_tasks: Mutex::new(HashMap::new()),
+            subagent_cancels: Mutex::new(HashMap::new()),
+            single_slot_subagent_lock: Arc::new(tokio::sync::Mutex::new(())),
+            held_subagent_locks: Mutex::new(HashSet::new()),
+            workflows_running: Mutex::new(HashSet::new()),
+            workflows_cancelled: Mutex::new(HashSet::new()),
+            term_lru: Mutex::new(HashMap::new()),
+            summary_inflight: Mutex::new(HashSet::new()),
+            turn_done_since: Mutex::new(HashMap::new()),
+            last_activity_ts: Mutex::new(now_ts()),
+            active_turns: Mutex::new(0),
+            helper_llm_inflight: AtomicUsize::new(0),
+            live_transcripts: Mutex::new(HashMap::new()),
+            conv_locks: Mutex::new(HashMap::new()),
+        }
+    }
+}

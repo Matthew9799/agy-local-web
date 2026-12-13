@@ -94,3 +94,83 @@ async fn test_log_stream_and_files_list_confinement_plus_csp() {
         .to_string();
     assert!(cd.starts_with("attachment"), "SVG must be an attachment, got: {cd}");
 }
+
+#[tokio::test]
+async fn test_settings_allowlist_secret_redaction_git_diff_and_container_validation() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    env.login().await;
+
+    // 1. PATCH /api/settings must reject sensitive internal settings keys.
+    let (st, _, _) = env
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(serde_json::json!({"auth_password_hash": "tampered"})),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "disallowed setting key must be rejected");
+
+    let (st, res, _) = env
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(serde_json::json!({"idle_unload_minutes": 42})),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["idle_unload_minutes"], 42);
+
+    // 2. Stored API keys must be redacted on connection, profiles, and config endpoints.
+    env.db.set_setting(
+        "llm_connection",
+        &serde_json::json!({
+            "type": "openai",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "model": "gpt-test",
+            "api_key": "sk-real-secret"
+        }),
+    )
+    .unwrap();
+    let (st, conn, _) = env.request(Method::GET, "/api/settings/connection", None, true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conn["saved"]["api_key"], "••••");
+    assert_eq!(conn["saved"]["has_api_key"], true);
+
+    let (st, prof_res, _) = env
+        .request(
+            Method::POST,
+            "/api/settings/profiles",
+            Some(serde_json::json!({
+                "id": "p-sec",
+                "name": "Secured",
+                "connection": {"type": "openai", "api_key": "••••"}
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prof_res["profile"]["connection"]["api_key"], "••••");
+    assert_eq!(prof_res["profile"]["has_api_key"], true);
+    let raw_profiles = env.db.get_setting("llm_profiles").unwrap();
+    assert_eq!(raw_profiles[0]["connection"]["api_key"], "sk-real-secret");
+
+    let (st, cfg, _) = env.request(Method::GET, "/api/config", None, true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg["config"]["provider"]["api_key"], "••••");
+    assert_eq!(cfg["profiles"][0]["connection"]["api_key"], "••••");
+
+    // 3. /api/git/diff?path=<outside> must refuse paths outside configured workspaces.
+    let (st, _, _) = env
+        .request(Method::GET, "/api/git/diff?path=/etc", None, true)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "git diff outside workspace must be refused");
+
+    // 4. Container restart rejects leading '-' flag names.
+    let (st, _, _) = env
+        .request(Method::POST, "/api/docker/containers/-evil/restart", None, true)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "leading hyphen container name must be rejected");
+}

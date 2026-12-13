@@ -1,0 +1,383 @@
+//! Synchronous workspace filesystem tool handlers and tool execution dispatcher.
+
+use std::io::Write;
+use std::path::Path;
+
+use regex::Regex;
+use serde_json::Value;
+use walkdir::WalkDir;
+
+use super::diff::apply_edits_to_text;
+use super::path::{extract_raw_path, resolve_workspace_path};
+use super::shell::ShellPool;
+use super::truncate_chars;
+
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn walk_workspace_filtered(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | "__pycache__")
+        })
+        .flatten()
+}
+
+fn read_file_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
+    let raw = extract_raw_path(args).unwrap_or("");
+    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, false, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !rp.is_file() {
+        return format!("Error: file not found: {}", rp.display());
+    }
+    if let Ok(meta) = std::fs::metadata(&rp) {
+        if meta.len() > MAX_READ_FILE_BYTES {
+            return format!(
+                "Error: {} exceeds maximum readable file size ({} bytes).",
+                rp.display(),
+                MAX_READ_FILE_BYTES
+            );
+        }
+    }
+    let s_line = args
+        .get("StartLine")
+        .or_else(|| args.get("start_line"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1)
+        .max(1) as usize;
+    let mut e_line = args
+        .get("EndLine")
+        .or_else(|| args.get("end_line"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or((s_line + 399) as i64) as usize;
+    if e_line < s_line {
+        e_line = s_line + 399;
+    }
+    e_line = e_line.min(s_line + 799);
+
+    let Ok(bytes) = std::fs::read(&rp) else {
+        return format!("Error reading {}", rp.display());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut total = 0usize;
+    let mut out = String::new();
+    let mut truncated = false;
+    for (idx, line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        total = lineno;
+        if !truncated && lineno >= s_line && lineno <= e_line {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("{lineno}: {line}"));
+            if out.len() > 45_000 {
+                out = truncate_chars(&out, 45_000);
+                out.push_str("\n...[truncated]...");
+                truncated = true;
+            }
+        }
+    }
+    format!(
+        "Showing lines {}-{} of {total} ({})\n{out}",
+        s_line,
+        e_line.min(total),
+        rp.display()
+    )
+}
+
+fn list_directory_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
+    let raw = ["DirectoryPath", "path", "dir_path"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or(workspace);
+    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, false, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !rp.is_dir() {
+        return format!("Error: not a directory: {}", rp.display());
+    }
+    let Ok(rd) = std::fs::read_dir(&rp) else {
+        return format!("Error reading directory {}", rp.display());
+    };
+    let mut entries: Vec<(bool, String, u64)> = Vec::new();
+    for entry in rd.flatten() {
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        entries.push((!is_dir, name, size));
+    }
+    entries.sort();
+    let mut lines = Vec::new();
+    for (is_file, name, size) in entries.iter().take(400) {
+        if !is_file {
+            lines.push(format!("{name}/ [dir]"));
+        } else {
+            lines.push(format!("{name} ({size} bytes)"));
+        }
+    }
+    format!("{}\n{}", rp.display(), lines.join("\n"))
+}
+
+fn find_file_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
+    let raw_dir = ["SearchDirectory", "DirectoryPath", "path"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or(workspace);
+    let pat = args
+        .get("Pattern")
+        .or_else(|| args.get("pattern"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('*')
+        .trim_end_matches('*')
+        .to_ascii_lowercase();
+    let rp = match resolve_workspace_path(raw_dir, workspace, allow_outside_reads, false, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let mut found = Vec::new();
+    for entry in walk_workspace_filtered(&rp) {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if pat.is_empty() || name.contains(&pat) {
+            found.push(entry.path().display().to_string());
+            if found.len() >= 200 {
+                break;
+            }
+        }
+    }
+    if found.is_empty() {
+        "No matching files found.".to_string()
+    } else {
+        found.join("\n")
+    }
+}
+
+fn search_directory_tool(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+) -> String {
+    let raw_dir = ["SearchPath", "path", "DirectoryPath"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or(workspace);
+    let query = args
+        .get("Query")
+        .or_else(|| args.get("query"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if query.is_empty() {
+        return "Error: Query is required.".to_string();
+    }
+    let rp = match resolve_workspace_path(raw_dir, workspace, allow_outside_reads, false, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let regex = Regex::new(query).ok();
+    let mut matches = Vec::new();
+    for entry in walk_workspace_filtered(&rp) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (idx, line) in text.lines().enumerate() {
+            let hit = regex
+                .as_ref()
+                .map(|r| r.is_match(line))
+                .unwrap_or_else(|| line.contains(query));
+            if hit {
+                matches.push(format!(
+                    "{}:{}:{}",
+                    entry.path().display(),
+                    idx + 1,
+                    truncate_chars(line, 240)
+                ));
+                if matches.len() >= 150 {
+                    break;
+                }
+            }
+        }
+        if matches.len() >= 150 {
+            break;
+        }
+    }
+    if matches.is_empty() {
+        "No matches found.".to_string()
+    } else {
+        matches.join("\n")
+    }
+}
+
+fn edit_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> String {
+    let raw = extract_raw_path(args).unwrap_or("");
+    let rp = match resolve_workspace_path(raw, workspace, true, true, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Ok(old) = std::fs::read_to_string(&rp) else {
+        return format!("Error reading {}", rp.display());
+    };
+    let text = match apply_edits_to_text(&old, args, true) {
+        Ok(t) => t,
+        Err(msg) => return msg.to_string(),
+    };
+    if let Err(e) = std::fs::write(&rp, &text) {
+        return format!("Error writing {}: {e}", rp.display());
+    }
+    format!("Updated {}", rp.display())
+}
+
+fn create_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> String {
+    let raw = extract_raw_path(args).unwrap_or("");
+    let rp = match resolve_workspace_path(raw, workspace, true, true, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let content = args
+        .get("Content")
+        .or_else(|| args.get("content"))
+        .or_else(|| args.get("CodeContent"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let append = args
+        .get("Append")
+        .or_else(|| args.get("append"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let overwrite = args
+        .get("Overwrite")
+        .or_else(|| args.get("overwrite"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if rp.exists() && !overwrite && !append {
+        return format!("Error: {} already exists and Overwrite is false.", rp.display());
+    }
+    if let Some(parent) = rp.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let res = if append {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&rp)
+            .and_then(|mut f| f.write_all(content.as_bytes()))
+    } else {
+        std::fs::write(&rp, content)
+    };
+    match res {
+        Ok(()) => format!("Wrote {} ({} bytes)", rp.display(), content.len()),
+        Err(e) => format!("Error writing {}: {e}", rp.display()),
+    }
+}
+
+fn delete_file_tool(args: &Value, workspace: &str, db_dir: Option<&Path>) -> String {
+    let raw = extract_raw_path(args).unwrap_or("");
+    let rp = match resolve_workspace_path(raw, workspace, true, true, db_dir) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match std::fs::remove_file(&rp) {
+        Ok(()) => format!("Deleted {}", rp.display()),
+        Err(e) => format!("Error deleting {}: {e}", rp.display()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_fs_tool(
+    name: &str,
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    read_only: bool,
+    shell_pool: &ShellPool,
+    default_persistent_tid: Option<&str>,
+    db_dir: Option<&Path>,
+) -> (String, Option<String>) {
+    let norm = name.to_ascii_lowercase();
+    match norm.as_str() {
+        "view_file" | "read_file" => (
+            read_file_tool(args, workspace, allow_outside_reads, db_dir),
+            None,
+        ),
+        "list_dir" | "list_directory" => (
+            list_directory_tool(args, workspace, allow_outside_reads, db_dir),
+            None,
+        ),
+        "find_by_name" | "find_file" => (
+            find_file_tool(args, workspace, allow_outside_reads, db_dir),
+            None,
+        ),
+        "grep_search" | "search_directory" => (
+            search_directory_tool(args, workspace, allow_outside_reads, db_dir),
+            None,
+        ),
+        "update_steps" => ("Steps updated.".to_string(), None),
+        "edit_file" | "replace_file_content" => {
+            if read_only {
+                ("Error: read-only mode prevents editing files.".to_string(), None)
+            } else {
+                (edit_file_tool(args, workspace, db_dir), None)
+            }
+        }
+        "write_to_file" | "create_file" => {
+            if read_only {
+                ("Error: read-only mode prevents writing files.".to_string(), None)
+            } else {
+                (create_file_tool(args, workspace, db_dir), None)
+            }
+        }
+        "delete_file" | "remove_file" => {
+            if read_only {
+                ("Error: read-only mode prevents deleting files.".to_string(), None)
+            } else {
+                (delete_file_tool(args, workspace, db_dir), None)
+            }
+        }
+        "run_command" => {
+            if read_only {
+                ("Error: read-only mode disables run_command.".to_string(), None)
+            } else {
+                shell_pool.run_command(args, workspace, default_persistent_tid)
+            }
+        }
+        "command_status" => (shell_pool.command_status(args), None),
+        "send_command_input" => {
+            if read_only {
+                ("Error: read-only mode disables send_command_input.".to_string(), None)
+            } else {
+                (shell_pool.send_command_input(args), None)
+            }
+        }
+        _ => (format!("Unknown tool '{name}'"), None),
+    }
+}

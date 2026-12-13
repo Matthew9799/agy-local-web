@@ -17,10 +17,8 @@ fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
 }
 
 fn conv_json(db: &Database) -> serde_json::Value {
-    let conv = db
-        .create_conversation("Prompt contract", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
-        .expect("create conversation");
-    conv
+    db.create_conversation("Prompt contract", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .expect("create conversation")
 }
 
 #[test]

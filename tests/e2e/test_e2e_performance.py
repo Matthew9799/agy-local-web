@@ -14,7 +14,7 @@ def test_chat_load_latency_budget(client):
     """/api/conversations/{cid}?limit=25 must answer in <150ms p95 locally."""
     cid = client.post("/api/conversations", json={"title": "perf", "workspace": "/tmp"}).json()["conversation"]["id"]
     # Seed 200 messages through the same DB the server reads
-    from app import db
+    from tests.e2e import db_helpers as db
 
     for i in range(200):
         db.add_message(cid, role="user" if i % 2 else "assistant", content="m" * 2000, tools=[])

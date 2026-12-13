@@ -1,0 +1,363 @@
+use anyhow::Result;
+use rusqlite::params;
+use serde_json::{json, Value};
+
+use super::row_map::{row_to_object, row_to_wf_template, SqlUpdateBuilder};
+use super::{hex10, hex12, now_ts, Database};
+
+impl Database {
+    pub fn workflow_create(&self, parent_cid: &str, title: &str, steps: &[Value]) -> Result<Value> {
+        let wid = hex10();
+        let now = now_ts();
+        let spec_json = serde_json::to_string(steps)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO workflows (id, parent_conversation_id, title, spec_json, status, created_at) VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+            params![
+                wid,
+                parent_cid,
+                title.trim().chars().take(120).collect::<String>(),
+                spec_json,
+                now
+            ],
+        )?;
+        for (i, s) in steps.iter().enumerate() {
+            let sid = hex12();
+            let stitle: String = s["title"].as_str().unwrap_or("").chars().take(120).collect();
+            let sprompt = s["prompt"].as_str().unwrap_or("");
+            let level = s["level"].as_i64().unwrap_or(0);
+            let deps_json =
+                serde_json::to_string(&s["depends_on"]).unwrap_or_else(|_| "[]".to_string());
+            let use_sub = s["use_subagent"].as_bool().unwrap_or(false) as i64;
+            let exec_mode = s["exec"]
+                .as_str()
+                .or_else(|| s["exec_mode"].as_str())
+                .unwrap_or("auto");
+            let on_err = s["on_error"].as_str().unwrap_or("stop");
+            let max_retries = s["max_retries"].as_i64().unwrap_or(0);
+            tx.execute(
+                "INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, status, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries)
+                 VALUES (?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11)",
+                params![
+                    sid,
+                    wid,
+                    (i + 1) as i64,
+                    stitle,
+                    sprompt,
+                    level,
+                    deps_json,
+                    use_sub,
+                    exec_mode,
+                    on_err,
+                    max_retries
+                ],
+            )?;
+        }
+        tx.commit()?;
+        conn.query_row("SELECT * FROM workflows WHERE id = ?1", params![wid], row_to_object)
+            .map_err(Into::into)
+    }
+
+    pub fn workflow_get(&self, wid: &str) -> Option<Value> {
+        let conn = self.conn();
+        conn.query_row("SELECT * FROM workflows WHERE id = ?1", params![wid], row_to_object)
+            .ok()
+    }
+
+    pub fn workflow_update(
+        &self,
+        wid: &str,
+        status: Option<&str>,
+        title: Option<&str>,
+        finished_at: Option<f64>,
+    ) -> Option<Value> {
+        let mut builder = SqlUpdateBuilder::new();
+        if let Some(s) = status {
+            builder.push_str("status", s);
+        }
+        if let Some(t) = title {
+            builder.push_str("title", t);
+        }
+        if let Some(f) = finished_at {
+            builder.push_real("finished_at", f);
+        }
+        if builder.is_empty() {
+            return self.workflow_get(wid);
+        }
+        let conn = self.conn();
+        let _ = builder.execute(
+            &conn,
+            "workflows",
+            "id = ?",
+            [rusqlite::types::Value::Text(wid.to_string())],
+        );
+        conn.query_row("SELECT * FROM workflows WHERE id = ?1", params![wid], row_to_object)
+            .ok()
+    }
+
+    pub fn workflows_list(
+        &self,
+        parent_cid: Option<&str>,
+        limit: usize,
+        status: &str,
+    ) -> Vec<Value> {
+        let conn = self.conn();
+        let mut clauses = Vec::new();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = parent_cid.filter(|s| !s.is_empty()) {
+            clauses.push("parent_conversation_id = ?");
+            vals.push(rusqlite::types::Value::Text(p.to_string()));
+        }
+        if !status.is_empty() {
+            clauses.push("status = ?");
+            vals.push(rusqlite::types::Value::Text(status.to_string()));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        vals.push(rusqlite::types::Value::Integer(limit as i64));
+        let sql = format!("SELECT * FROM workflows{} ORDER BY created_at DESC LIMIT ?", where_sql);
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(rusqlite::params_from_iter(vals), row_to_object)
+            .ok()
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn workflow_steps_list(&self, wid: &str) -> Vec<Value> {
+        let conn = self.conn();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT * FROM workflow_steps WHERE workflow_id = ?1 ORDER BY step_no ASC")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map(params![wid], row_to_object)
+            .ok()
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn workflow_step_get(&self, wid: &str, step_no: i64) -> Option<Value> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT * FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
+            params![wid, step_no],
+            row_to_object,
+        )
+        .ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn workflow_step_update(
+        &self,
+        wid: &str,
+        step_no: i64,
+        status: Option<&str>,
+        result: Option<&str>,
+        error: Option<&str>,
+        run_id: Option<&str>,
+        child_cid: Option<&str>,
+        attempt: Option<i64>,
+        tokens: Option<u64>,
+        steer_text: Option<&str>,
+        log_append: Option<&str>,
+    ) -> Option<Value> {
+        let conn = self.conn();
+        let mut builder = SqlUpdateBuilder::new();
+        let now = now_ts();
+        if let Some(st) = status {
+            builder.push_str("status", st);
+            if st == "running" {
+                builder.push_raw(
+                    "started_at = COALESCE(started_at, ?)",
+                    rusqlite::types::Value::Real(now),
+                );
+            }
+            if matches!(st, "done" | "error" | "cancelled" | "skipped") {
+                builder.push_real("finished_at", now);
+            }
+        }
+        if let Some(r) = result {
+            builder.push_str("result", r.chars().take(20000).collect::<String>());
+        }
+        if let Some(e) = error {
+            builder.push_str("error", e.chars().take(4000).collect::<String>());
+        }
+        if let Some(rid) = run_id {
+            builder.push_str("run_id", rid);
+        }
+        if let Some(c) = child_cid {
+            builder.push_str("child_conversation_id", c);
+        }
+        if let Some(a) = attempt {
+            builder.push_i64("attempt", a);
+        }
+        if let Some(t) = tokens {
+            builder.push_i64("tokens", t as i64);
+        }
+        if let Some(s) = steer_text {
+            builder.push_str("steer_text", s.chars().take(2000).collect::<String>());
+        }
+        if let Some(la) = log_append {
+            let old: String = conn
+                .query_row(
+                    "SELECT log FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
+                    params![wid, step_no],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let merged = format!("{}\n{}", old, la).trim_matches('\n').to_string();
+            let lines: Vec<&str> = merged.lines().collect();
+            let tail = &lines[lines.len().saturating_sub(40)..];
+            builder.push_str("log", tail.join("\n"));
+        }
+        if !builder.is_empty() {
+            let _ = builder.execute(
+                &conn,
+                "workflow_steps",
+                "workflow_id = ? AND step_no = ?",
+                [
+                    rusqlite::types::Value::Text(wid.to_string()),
+                    rusqlite::types::Value::Integer(step_no),
+                ],
+            );
+        }
+        conn.query_row(
+            "SELECT * FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
+            params![wid, step_no],
+            row_to_object,
+        )
+        .ok()
+    }
+
+    pub fn workflow_delete(&self, wid: &str) -> bool {
+        let conn = self.conn();
+        let _ = conn.execute("DELETE FROM workflow_steps WHERE workflow_id = ?1", params![wid]);
+        conn.execute("DELETE FROM workflows WHERE id = ?1", params![wid])
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub fn workflow_stats(&self, wid: &str) -> Value {
+        let steps = self.workflow_steps_list(wid);
+        let total = steps.len();
+        let done = steps
+            .iter()
+            .filter(|s| s["status"].as_str() == Some("done"))
+            .count();
+        let failed = steps
+            .iter()
+            .filter(|s| matches!(s["status"].as_str(), Some("error" | "cancelled")))
+            .count();
+        let running = steps
+            .iter()
+            .filter(|s| s["status"].as_str() == Some("running"))
+            .count();
+        let pending = steps
+            .iter()
+            .filter(|s| s["status"].as_str() == Some("pending"))
+            .count();
+        let skipped = steps
+            .iter()
+            .filter(|s| s["status"].as_str() == Some("skipped"))
+            .count();
+        let tokens: u64 = steps.iter().filter_map(|s| s["tokens"].as_u64()).sum();
+        json!({
+            "workflow_id": wid,
+            "total": total,
+            "done": done,
+            "failed": failed,
+            "running": running,
+            "pending": pending,
+            "tokens": tokens,
+            "finished": total > 0 && (done + failed + skipped) >= total,
+        })
+    }
+
+    pub fn wf_template_create(&self, name: &str, steps: &[Value]) -> Result<Value> {
+        let tid = hex10();
+        let now = now_ts();
+        let sj = serde_json::to_string(steps)?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO workflow_templates (id, name, steps_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![tid, name.trim().chars().take(120).collect::<String>(), sj, now, now],
+        )?;
+        conn.query_row(
+            "SELECT * FROM workflow_templates WHERE id = ?1",
+            params![tid],
+            row_to_wf_template,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn wf_template_get(&self, tid: &str) -> Option<Value> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT * FROM workflow_templates WHERE id = ?1",
+            params![tid],
+            row_to_wf_template,
+        )
+        .ok()
+    }
+
+    pub fn wf_templates_list(&self, limit: usize) -> Vec<Value> {
+        let conn = self.conn();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT * FROM workflow_templates ORDER BY updated_at DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], row_to_wf_template)
+            .ok()
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn wf_template_update(
+        &self,
+        tid: &str,
+        name: Option<&str>,
+        steps: Option<&[Value]>,
+    ) -> Option<Value> {
+        if name.is_none() && steps.is_none() {
+            return self.wf_template_get(tid);
+        }
+        let mut builder = SqlUpdateBuilder::new();
+        builder.push_real("updated_at", now_ts());
+        if let Some(n) = name {
+            builder.push_str("name", n.trim().chars().take(120).collect::<String>());
+        }
+        if let Some(st) = steps {
+            builder.push_str(
+                "steps_json",
+                serde_json::to_string(st).unwrap_or_else(|_| "[]".to_string()),
+            );
+        }
+        let conn = self.conn();
+        let _ = builder.execute(
+            &conn,
+            "workflow_templates",
+            "id = ?",
+            [rusqlite::types::Value::Text(tid.to_string())],
+        );
+        conn.query_row(
+            "SELECT * FROM workflow_templates WHERE id = ?1",
+            params![tid],
+            row_to_wf_template,
+        )
+        .ok()
+    }
+
+    pub fn wf_template_delete(&self, tid: &str) -> bool {
+        let conn = self.conn();
+        conn.execute("DELETE FROM workflow_templates WHERE id = ?1", params![tid])
+            .unwrap_or(0)
+            > 0
+    }
+}

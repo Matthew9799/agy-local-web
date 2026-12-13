@@ -228,7 +228,7 @@ def test_workflow_step_steer_endpoint_and_button(page, client):
     # with the live conversation while a new turn is in flight.
     _wait_workflow_stats(page, wid, done=1, total=1, timeout_ms=20000)
 
-    from app import db as db_mod
+    from tests.e2e import db_helpers as db_mod
 
     # start a real turn in the step's conversation, then steer it; on a fast
     # env the mock turn may settle before the steer lands, so both outcomes

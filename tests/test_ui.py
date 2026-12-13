@@ -8,6 +8,47 @@ from pathlib import Path
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "app" / "static"
 
+CSS_MODULES = (
+    "tokens.css",
+    "primitives.css",
+    "layout.css",
+    "chat.css",
+    "markdown.css",
+    "activity.css",
+    "composer.css",
+    "drawer.css",
+    "modals.css",
+    "responsive.css",
+)
+
+JS_MODULES = (
+    "core.js",
+    "markdown.js",
+    "auth.js",
+    "context-pill.js",
+    "models.js",
+    "conversations.js",
+    "attachments.js",
+    "tools-ui.js",
+    "messages.js",
+    "streaming.js",
+    "composer.js",
+    "drawers.js",
+    "subagents.js",
+    "workflows.js",
+    "settings.js",
+)
+
+
+def _read_all_css() -> str:
+    return "\n".join((STATIC_DIR / "css" / name).read_text(encoding="utf-8") for name in CSS_MODULES)
+
+
+def _read_all_js() -> str:
+    parts = [(STATIC_DIR / "js" / name).read_text(encoding="utf-8") for name in JS_MODULES]
+    parts.append((STATIC_DIR / "app.js").read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
 
 def test_ui_html_has_required_auth_chat_and_banner_elements():
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
@@ -26,7 +67,7 @@ def test_ui_html_has_required_auth_chat_and_banner_elements():
 
 
 def test_ui_css_aligns_banner_widths_and_prevents_text_overflow():
-    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    css = _read_all_css()
     assert ".stream-banner" in css
     assert ".compaction-banner" in css
     # Banner width matches chat column (860px) and compaction text wraps cleanly
@@ -35,7 +76,7 @@ def test_ui_css_aligns_banner_widths_and_prevents_text_overflow():
 
 
 def test_ui_js_prevents_banner_collision_on_compaction():
-    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    js = _read_all_js()
     assert "function startCompactionProgress(" in js
     assert "function stopCompactionProgress(" in js
     # Compaction banner hides stream-banner while active so they never collide
@@ -50,18 +91,21 @@ def test_ui_javascript_files_pass_node_syntax_check():
 
     if shutil.which("node") is None:
         pytest.skip("node not installed; skipping JS syntax check")
-    for fname in ("app.js", "sw.js"):
+    js_paths = [*(STATIC_DIR / "js" / name for name in JS_MODULES), STATIC_DIR / "app.js", STATIC_DIR / "sw.js"]
+    for p in js_paths:
         res = subprocess.run(
-            ["node", "--check", str(STATIC_DIR / fname)],
+            ["node", "--check", str(p)],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res.returncode == 0, f"{fname} syntax error: {res.stderr}"
+        assert res.returncode == 0, f"{p.name} syntax error: {res.stderr}"
+
+
 def test_ui_css_has_antigravity_style_scrollbars():
     """Regression: app-wide scrollbar styling matches Antigravity sidebar behavior (thin, rounded, palette-matched)."""
-    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
-    
+    css = _read_all_css()
+
     # Global WebKit scrollbar rules present (width, track, thumb states)
     assert "::-webkit-scrollbar" in css
     assert "::-webkit-scrollbar-track" in css
@@ -69,36 +113,41 @@ def test_ui_css_has_antigravity_style_scrollbars():
     assert "::-webkit-scrollbar-thumb:hover" in css
     assert "::-webkit-scrollbar-thumb:active" in css
     assert "::-webkit-scrollbar-corner" in css
-    
+
     # Firefox scrollbar properties present
     assert "scrollbar-width: thin" in css or "scrollbar-width:thin" in css
     assert "scrollbar-color" in css
-    
+
     # Thumb colors use palette-matched values (rgba white/accent, not hard-coded black/grey)
-    assert "rgba(255, 255, 255, 0.12)" in css or "rgba(255,255,255,0.12)" in css  # base
-    assert "rgba(96, 165, 250, 0.4)" in css or "rgba(96,165,250,0.4)" in css  # active accent
-    
+    assert "rgba(255, 255, 255, 0.12)" in css or "rgba(255,255,255,0.12)" in css
+    assert "rgba(96, 165, 250, 0.4)" in css or "rgba(96,165,250,0.4)" in css
+
     # Explicit .conv-list and .messages rules for clarity
     assert ".conv-list" in css
     assert ".messages" in css
-    
+
     # Intentional hiding of scrollbars in tab bars (.settings-tabs, .drawer-tabs)
     assert ".settings-tabs" in css and "scrollbar-width: none" in css
     assert ".drawer-tabs" in css and "display: none" in css
 
 
-def test_ui_assets_cache_version_bumped_to_75():
-    """Regression: CSS/JS cache-busting version bumped from v74 to v75 for the
-    file-changes card state persistence (v5.3.2) — collapsed file-change cards
-    must stay collapsed across edits, re-renders, and reloads, per chat."""
+def test_ui_assets_cache_version_bumped_to_76():
+    """Verify modular CSS/JS assets use v=76 in both index.html and sw.js."""
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    # index.html references v=75 for styles.css and app.js
-    assert 'href="/static/styles.css?v=75"' in html
-    assert 'src="/static/app.js?v=75"' in html
+    assert 'const CACHE = "agy-local-v76"' in sw_js
+    assert not (STATIC_DIR / "styles.css").exists()
 
-    # sw.js CACHE constant and SHELL array also at v=75
-    assert 'const CACHE = "agy-local-v75"' in sw_js
-    assert '"/static/styles.css?v=75"' in sw_js
-    assert '"/static/app.js?v=75"' in sw_js
+    for css_name in CSS_MODULES:
+        asset = f"/static/css/{css_name}?v=76"
+        assert f'href="{asset}"' in html, f"Missing {asset} in index.html"
+        assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
+
+    for js_name in JS_MODULES:
+        asset = f"/static/js/{js_name}?v=76"
+        assert f'src="{asset}"' in html, f"Missing {asset} in index.html"
+        assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
+
+    assert 'src="/static/app.js?v=76"' in html
+    assert '"/static/app.js?v=76"' in sw_js

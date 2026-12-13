@@ -1,0 +1,117 @@
+//! Public PWA assets, static asset fallback, health, and build metadata routes.
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use rust_embed::RustEmbed;
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+#[derive(RustEmbed)]
+#[folder = "app/static/"]
+struct StaticAssets;
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/", get(index_handler))
+        .route("/favicon.ico", get(favicon_handler))
+        .route("/apple-touch-icon.png", get(apple_icon_handler))
+        .route("/apple-touch-icon-precomposed.png", get(apple_icon_handler))
+        .route("/sw.js", get(sw_handler))
+        .route("/manifest.json", get(manifest_handler))
+        .route("/static/*path", get(static_handler))
+        .route("/api/health", get(health_handler))
+        .route("/api/build", get(build_handler))
+}
+
+fn serve_static_rel(
+    state: &AppState,
+    rel: &str,
+    cache_control: &str,
+    extra_headers: &[(&str, &str)],
+) -> Response {
+    let disk_path = state.static_dir.join(rel);
+    let bytes_opt = std::fs::read(&disk_path)
+        .ok()
+        .or_else(|| StaticAssets::get(rel).map(|f| f.data.into_owned()));
+    let Some(bytes) = bytes_opt else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    let mime = mime_guess::from_path(rel).first_or_octet_stream();
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime.as_ref())
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    if let Ok(hv) = HeaderValue::from_str(cache_control) {
+        resp.headers_mut().insert(header::CACHE_CONTROL, hv);
+    }
+    for (k, v) in extra_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(hn, hv);
+        }
+    }
+    resp
+}
+
+async fn index_handler(State(st): State<AppState>) -> Response {
+    serve_static_rel(&st, "index.html", "no-cache", &[])
+}
+
+async fn favicon_handler(State(st): State<AppState>) -> Response {
+    serve_static_rel(&st, "favicon.ico", "public, max-age=86400", &[])
+}
+
+async fn apple_icon_handler(State(st): State<AppState>) -> Response {
+    serve_static_rel(&st, "apple-touch-icon.png", "public, max-age=86400", &[])
+}
+
+async fn sw_handler(State(st): State<AppState>) -> Response {
+    serve_static_rel(&st, "sw.js", "no-cache", &[("Service-Worker-Allowed", "/")])
+}
+
+async fn manifest_handler(State(st): State<AppState>) -> Response {
+    serve_static_rel(&st, "manifest.json", "no-cache", &[])
+}
+
+async fn static_handler(
+    State(st): State<AppState>,
+    AxumPath(path): AxumPath<String>,
+) -> Response {
+    let rel = path.trim_start_matches('/');
+    if rel.contains("..") {
+        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    }
+    let cc = if rel.starts_with("vendor/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    serve_static_rel(&st, rel, cc, &[])
+}
+
+async fn health_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "service": "agy-local-web",
+        "version": st.version,
+        "build_id": st.build_id,
+        "active_turns": st.manager.active_turns_count(),
+    }))
+}
+
+async fn build_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "service": "agy-local-web",
+        "version": st.version,
+        "build_id": st.build_id,
+    }))
+}
