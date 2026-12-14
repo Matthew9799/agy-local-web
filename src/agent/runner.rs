@@ -1555,8 +1555,11 @@ impl AgentManager {
                     upd.insert("title".to_string(), json!(auto_title));
                     let _ = self.db.update_conversation_fields(cid, &upd);
                     lock_unpoison(turn).emit("title", json!({"title": auto_title}));
+                    // First-message auto title is authoritative: skip the LLM
+                    // summary pass (it can't be used here anyway) so no out-of-band
+                    // generation pass can race the deterministic title with a stale
+                    // LLM title in multi-turn conversations.
                 }
-                self.schedule_conversation_summary_with_force(cid, true);
             }
             let db = self.db.clone();
             tokio::task::spawn_blocking(move || {
