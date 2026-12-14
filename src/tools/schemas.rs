@@ -239,7 +239,7 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "delete_file",
-                "Delete a file on disk.",
+                "Delete a file on disk. NOTE: this deletes a single file only — for removing directories or bulk tree deletes use `run_command` with `rm -rf` (the one acceptable shell file-removal case).",
                 json!({
                     "type": "object",
                     "properties": {"path": {"type": "string"}},
@@ -248,7 +248,7 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "run_command",
-                "Execute a bash shell command in the workspace or host. Defaults to waiting up to 45s before returning a background CommandId. For long-running CI checks, builds, or test suites, pass a short WaitMsBeforeAsync (e.g. 2000-5000) so it backgrounds immediately and you can do other work in parallel, then poll `command_status` until Status is `done` before finishing.",
+                "Execute a bash shell command in the workspace or host. Defaults to waiting up to 45s before returning a background CommandId. For long-running CI checks, builds, or test suites, pass a short WaitMsBeforeAsync (e.g. 2000-5000) so it backgrounds immediately and you can do other work in parallel, then poll `command_status` until Status is `done` before finishing. NEVER use this for file create/read/edit/delete (cat, echo >, sed -i, rm, cp, mv) — those MUST go through the dedicated file tools so the UI tracks the change.",
                 json!({
                     "type": "object",
                     "properties": {

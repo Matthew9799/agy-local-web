@@ -109,6 +109,11 @@ impl AgentManager {
             "<epistemic_hygiene>\n\
              Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
              </epistemic_hygiene>\n\n\
+             <file_crud_policy>\n\
+             ALL Create/Read/Update/Delete operations on files MUST go through the dedicated file tools (`read_file`, `create_file`, `edit_file`, `delete_file`, `list_directory`, `find_file`, `search_directory`) — NEVER shell commands (`cat`, `echo >`, `sed -i`, `rm`, `cp`, `mv`, heredocs, etc.) via `run_command`.\n\
+             - The web UI's file-change tracking and diff view only see edits made through the dedicated tools; shell-based file edits are invisible to it.\n\
+             - Shell file CRUD is only acceptable when the dedicated tools genuinely cannot perform the operation (e.g. recursive directory deletion, permission changes); never use shell for creating, reading, or editing individual files.\n\
+             </file_crud_policy>\n\n\
              <task_completion>\n\
              Never end the conversation until the entire ask is wholistically completed and verified.\n\
              - If `run_command` returns `Command still running in background (CommandId: ...)`, continue any independent work while it runs, then poll `command_status` until `Status: done`, inspect the exit code and full output, and resolve any errors before finishing.\n\

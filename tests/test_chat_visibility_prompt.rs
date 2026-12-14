@@ -88,6 +88,21 @@ fn test_chat_visibility_block_present_in_main_prompt() {
     assert!(prompt.contains("[[PLAN:"), "plan_guidance must forbid inline [[PLAN: ...]] prose tags");
     assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
     assert!(prompt.contains("</output_hygiene>"), "output_hygiene must be closed");
+    // v5.5.1: all file CRUD must go through the dedicated file tools so the UI's
+    // file-change tracking sees every edit.
+    assert!(
+        prompt.contains("<file_crud_policy>"),
+        "main prompt must carry <file_crud_policy> routing file CRUD through dedicated tools"
+    );
+    assert!(
+        prompt.contains("NEVER shell commands"),
+        "file_crud_policy must ban shell-based file CRUD"
+    );
+    assert!(
+        prompt.contains("invisible to it"),
+        "file_crud_policy must explain shell edits are invisible to the UI"
+    );
+    assert!(prompt.contains("</file_crud_policy>"), "file_crud_policy block must be closed");
 }
 
 #[test]
