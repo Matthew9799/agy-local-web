@@ -2,7 +2,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesText, Event};
 use quick_xml::Reader;
 use regex::Regex;
 use zip::ZipArchive;
@@ -123,11 +123,19 @@ fn read_zip_string(
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn local_name(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().rposition(|&b| b == b':' || b == b'}') {
-        Some(idx) => &bytes[idx + 1..],
-        None => bytes,
+// v5.5.0 (quick-xml 0.42): element names are `QName<'a>` (string-based) and
+// `BytesText::unescape` became `xml_content`/`into_inner`; keep the local-name
+// helper string-based with the same `:`/`}` split semantics.
+fn local_name_str(name: quick_xml::name::QName<'_>) -> std::borrow::Cow<'_, str> {
+    let s: &str = name.as_ref();
+    match s.rfind([':', '}']) {
+        Some(idx) => std::borrow::Cow::Owned(s[idx + 1..].to_string()),
+        None => std::borrow::Cow::Owned(s.to_string()),
     }
+}
+
+fn text_content<'i>(t: &BytesText<'i>) -> std::borrow::Cow<'i, str> {
+    t.xml10_content()
 }
 
 fn collect_numbered_zip_entries(
@@ -137,7 +145,7 @@ fn collect_numbered_zip_entries(
 ) -> Vec<String> {
     let limit = zip.len().min(MAX_ZIP_ENTRIES);
     let mut entries: Vec<String> = (0..limit)
-        .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(String::from)))
         .filter(|n| n.starts_with(prefix) && n.ends_with(suffix))
         .collect();
     entries.sort_by_key(|name| {
@@ -170,32 +178,31 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"p" => para_stack.push(String::new()),
-                b"t" if !para_stack.is_empty() => t_depth += 1,
+            Ok(Event::Start(e)) => match local_name_str(e.name()).as_ref() {
+                "p" => para_stack.push(String::new()),
+                "t" if !para_stack.is_empty() => t_depth += 1,
                 _ => {}
             },
-            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"p" => {
+            Ok(Event::End(e)) => match local_name_str(e.name()).as_ref() {
+                "p" => {
                     if let Some(cur_para) = para_stack.pop() {
                         if !cur_para.trim().is_empty() {
                             paras.push(cur_para);
                         }
                     }
                 }
-                b"t" => t_depth = t_depth.saturating_sub(1),
+                "t" => t_depth = t_depth.saturating_sub(1),
                 _ => {}
             },
             Ok(Event::Text(t)) if !para_stack.is_empty() && t_depth > 0 => {
-                if let Ok(txt) = t.unescape() {
-                    if let Some(top) = para_stack.last_mut() {
-                        top.push_str(&txt);
-                    }
+                let txt = text_content(&t);
+                if let Some(top) = para_stack.last_mut() {
+                    top.push_str(&txt);
                 }
             }
             Ok(Event::CData(c)) if !para_stack.is_empty() && t_depth > 0 => {
                 if let Some(top) = para_stack.last_mut() {
-                    top.push_str(&String::from_utf8_lossy(c.as_ref()));
+                    top.push_str(c.as_ref());
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -217,35 +224,34 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
     loop {
         match r.read_event_into(&mut buf) {
             Ok(Event::Empty(e)) => {
-                if local_name(e.name().as_ref()) == b"si" && !in_si {
+                if local_name_str(e.name()).as_ref() == "si" && !in_si {
                     shared.push(String::new());
                 }
             }
-            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"si" => {
+            Ok(Event::Start(e)) => match local_name_str(e.name()).as_ref() {
+                "si" => {
                     in_si = true;
                     cur.clear();
                 }
-                b"rPh" if in_si => rph_depth += 1,
-                b"t" if in_si && rph_depth == 0 => in_t = true,
+                "rPh" if in_si => rph_depth += 1,
+                "t" if in_si && rph_depth == 0 => in_t = true,
                 _ => {}
             },
-            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"si" => {
+            Ok(Event::End(e)) => match local_name_str(e.name()).as_ref() {
+                "si" => {
                     shared.push(cur.clone());
                     in_si = false;
                 }
-                b"rPh" => rph_depth = rph_depth.saturating_sub(1),
-                b"t" => in_t = false,
+                "rPh" => rph_depth = rph_depth.saturating_sub(1),
+                "t" => in_t = false,
                 _ => {}
             },
             Ok(Event::Text(t)) if in_si && in_t && rph_depth == 0 => {
-                if let Ok(txt) = t.unescape() {
-                    cur.push_str(&txt);
-                }
+                let txt = text_content(&t);
+                cur.push_str(&txt);
             }
             Ok(Event::CData(c)) if in_si && in_t && rph_depth == 0 => {
-                cur.push_str(&String::from_utf8_lossy(c.as_ref()));
+                cur.push_str(c.as_ref());
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -268,30 +274,30 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
     let mut rph_depth: usize = 0;
     loop {
         match r.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"row" => cur_row.clear(),
-                b"c" => {
+            Ok(Event::Start(e)) => match local_name_str(e.name()).as_ref() {
+                "row" => cur_row.clear(),
+                "c" => {
                     cell_type.clear();
                     cell_val.clear();
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"t" {
-                            cell_type = String::from_utf8_lossy(&attr.value).to_string();
+                        if attr.key.local_name().as_ref() == "t" {
+                            cell_type = attr.value.into_owned();
                         }
                     }
                 }
-                b"v" => in_v = true,
-                b"is" => in_is = true,
-                b"rPh" if in_is => rph_depth += 1,
-                b"t" if in_is && rph_depth == 0 => in_t = true,
+                "v" => in_v = true,
+                "is" => in_is = true,
+                "rPh" if in_is => rph_depth += 1,
+                "t" if in_is && rph_depth == 0 => in_t = true,
                 _ => {}
             },
-            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"row" => {
+            Ok(Event::End(e)) => match local_name_str(e.name()).as_ref() {
+                "row" => {
                     if cur_row.iter().any(|x| !x.is_empty()) {
                         rows_txt.push(cur_row.join(" | "));
                     }
                 }
-                b"c" => {
+                "c" => {
                     let resolved = if cell_type == "s" {
                         if let Ok(idx) = cell_val.trim().parse::<usize>() {
                             shared.get(idx).cloned().unwrap_or_default()
@@ -303,22 +309,21 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
                     };
                     cur_row.push(resolved);
                 }
-                b"v" => in_v = false,
-                b"is" => {
+                "v" => in_v = false,
+                "is" => {
                     in_is = false;
                     in_t = false;
                 }
-                b"rPh" => rph_depth = rph_depth.saturating_sub(1),
-                b"t" => in_t = false,
+                "rPh" => rph_depth = rph_depth.saturating_sub(1),
+                "t" => in_t = false,
                 _ => {}
             },
             Ok(Event::Text(t)) if (in_v || (in_is && in_t)) && rph_depth == 0 => {
-                if let Ok(txt) = t.unescape() {
-                    cell_val.push_str(&txt);
-                }
+                let txt = text_content(&t);
+                cell_val.push_str(&txt);
             }
             Ok(Event::CData(c)) if (in_v || (in_is && in_t)) && rph_depth == 0 => {
-                cell_val.push_str(&String::from_utf8_lossy(c.as_ref()));
+                cell_val.push_str(c.as_ref());
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -380,11 +385,11 @@ fn extract_pptx_text(path: &Path, max_chars: usize) -> String {
         let mut cur = String::new();
         loop {
             match r.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"t" => {
+                Ok(Event::Start(e)) if local_name_str(e.name()).as_ref() == "t" => {
                     in_t = true;
                     cur.clear();
                 }
-                Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"t" => {
+                Ok(Event::End(e)) if local_name_str(e.name()).as_ref() == "t" => {
                     let trimmed = cur.trim();
                     if !trimmed.is_empty() {
                         texts.push(trimmed.to_string());
@@ -392,9 +397,8 @@ fn extract_pptx_text(path: &Path, max_chars: usize) -> String {
                     in_t = false;
                 }
                 Ok(Event::Text(t)) if in_t => {
-                    if let Ok(txt) = t.unescape() {
-                        cur.push_str(&txt);
-                    }
+                    let txt = text_content(&t);
+                    cur.push_str(&txt);
                 }
                 Ok(Event::Eof) | Err(_) => break,
                 _ => {}

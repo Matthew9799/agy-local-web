@@ -39,6 +39,7 @@ EXCLUDED = {
     "btn-totp-confirm": "requires valid TOTP code; flow tested up to setup",
     "totp-verify-input": "requires valid TOTP code; setup flow tested",
     "totp-disable-pw": "requires 2FA enabled + password; unit-tested",
+    "totp-disable-code": "requires 2FA enabled + valid TOTP; Rust integration test test_totp_disable_requires_code_v5_5_0",
     "btn-passkey-register": "requires WebAuthn authenticator; unit-tested",
     "btn-passkey-login": "requires enrolled passkey; presence asserted",
     "btn-preview-save": "visible only while editing a preview",

@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly agentic web console for **llama.cpp (`llama-server`)**, **Ollama**, **LM Studio**, **vLLM / OpenAI / OpenRouter / any OpenAI-compatible endpoint**, **Strata**, and **Google Gemini** — with a native Rust backend and a zero-build vanilla JS/CSS PWA frontend.
 
-> Current release: **v5.4.9** — screenshots below captured live from the shipped app with Playwright against a sandboxed instance (`scripts/capture_readme_screenshots_e2e.py`; 1440×900 @2x desktop, 390×844 mobile).
+> Current release: **v5.5.0** (dependency CVE sweep: zip 9.x, lopdf 0.42, rusqlite 0.39, ed25519-dalek 3, quick-xml 0.42, p256 0.14; 2FA disable now requires a valid TOTP code; loopback default bind) — screenshots below captured live from the shipped app with Playwright against a sandboxed instance (`scripts/capture_readme_screenshots_e2e.py`; 1440×900 @2x desktop, 390×844 mobile).
 
 ## Screenshots
 

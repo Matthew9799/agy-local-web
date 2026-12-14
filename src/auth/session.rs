@@ -56,10 +56,11 @@ pub fn verify_session_token(db: &Database, token: Option<&str>) -> Option<Value>
     }
     let sid = payload["sid"].as_str().filter(|s| !s.is_empty())?;
     let db_sess = db.touch_session(sid)?;
-    if let Some(tok_user) = payload["u"].as_str() {
-        if db_sess["username"].as_str() != Some(tok_user) {
-            return None;
-        }
+    // v5.5.0 hardening: the username claim is mandatory — a token without it
+    // used to skip the DB binding check entirely.
+    let tok_user = payload["u"].as_str()?;
+    if db_sess["username"].as_str() != Some(tok_user) {
+        return None;
     }
     Some(payload)
 }

@@ -83,12 +83,27 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Disable 2FA
-    let (st, dis, _) = env
+    // v5.5.0: disabling 2FA without a valid TOTP code is rejected...
+    let (st, dis_rej, _) = env
         .request(
             Method::POST,
             "/api/auth/totp/disable",
             Some(json!({"password": "brandnew-pw-999", "code": ""})),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "empty code must not disable 2FA: {dis_rej}");
+
+    // ...and succeeds with a valid code. The password-change attempt above
+    // recorded login failures for this IP, which rate-limits the TOTP verify;
+    // clear the counter first (test-only helper).
+    agy_local_web::auth::reset_rate_limits_and_caches();
+    let code = current_totp(&sec);
+    let (st, dis, _) = env
+        .request(
+            Method::POST,
+            "/api/auth/totp/disable",
+            Some(json!({"password": "brandnew-pw-999", "code": code})),
             true,
         )
         .await;

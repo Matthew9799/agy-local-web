@@ -320,7 +320,8 @@ async fn async_main() {
         .and_then(|p| p.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(8090);
-    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    // v5.5.0 hardening: default bind is loopback; set HOST=0.0.0.0 explicitly for LAN.
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .expect("invalid listen address");

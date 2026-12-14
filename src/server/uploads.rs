@@ -204,6 +204,13 @@ fn svg_attachment_response(fname: &str, bytes: Vec<u8>) -> Response {
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{}\"", fname.replace('"', "_")),
             ),
+            // v5.5.0 hardening: sandboxed CSP + nosniff so a future inline
+            // reuse of this response can never execute active SVG content.
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "sandbox; default-src 'none'".to_string(),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
         bytes,
     )

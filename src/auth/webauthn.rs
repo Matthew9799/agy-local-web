@@ -8,8 +8,6 @@ use base64::Engine;
 use ciborium::value::Value as CborVal;
 use ed25519_dalek::{Signature as EdSig, Verifier as EdVerifier, VerifyingKey as EdVk};
 use p256::ecdsa::{Signature as P256Sig, VerifyingKey as P256Vk};
-use p256::elliptic_curve::sec1::FromEncodedPoint;
-use p256::EncodedPoint;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -237,10 +235,15 @@ fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(ParsedCoseKey, usize)> {
                 Some(CborVal::Bytes(b)) if b.len() == 32 => b.as_slice(),
                 _ => anyhow::bail!("Invalid EC2 P-256 Y coord"),
             };
-            let pt = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-            let pk = p256::PublicKey::from_encoded_point(&pt)
-                .into_option()
-                .ok_or_else(|| anyhow::anyhow!("Invalid P-256 public key"))?;
+            // v5.5.0 (p256 0.14 / elliptic-curve 0.14): from_sec1_bytes remains
+            // available; feed the uncompressed 0x04||X||Y SEC1 encoding directly
+            // (strict on-curve validation, replaces from_encoded_point).
+            let mut sec1 = Vec::with_capacity(65);
+            sec1.push(0x04);
+            sec1.extend_from_slice(x);
+            sec1.extend_from_slice(y);
+            let pk = p256::PublicKey::from_sec1_bytes(&sec1)
+                .map_err(|_| anyhow::anyhow!("Invalid P-256 public key"))?;
             Ok((ParsedCoseKey::Es256(P256Vk::from(pk)), consumed))
         }
         1 => {
@@ -466,7 +469,7 @@ pub fn complete_passkey_login(
         ParsedCoseKey::Es256(vk) => {
             let sig = P256Sig::from_der(&sig_bytes)
                 .or_else(|_| P256Sig::from_slice(&sig_bytes))
-                .map_err(|e| anyhow::anyhow!("Invalid ES256 signature: {}", e))?;
+                .map_err(|_| anyhow::anyhow!("Invalid ES256 signature"))?;
             vk.verify(&signed_msg, &sig)
                 .map_err(|_| anyhow::anyhow!("Signature verification failed"))?;
         }

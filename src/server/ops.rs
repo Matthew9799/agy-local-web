@@ -247,6 +247,8 @@ async fn ops_run_script_handler(
     if !resolved.starts_with(&sdir_canon) || !resolved.is_file() {
         return Err(api_err(StatusCode::FORBIDDEN, "Invalid script path"));
     }
+    // v5.5.0 hardening: audit-log every allowlisted script execution.
+    tracing::info!(target: "agy::audit", script = %name, path = %resolved.display(), "ops run-script executed");
     let out = tokio::time::timeout(
         Duration::from_secs(120),
         Command::new("/bin/bash").arg("--").arg(&resolved).output(),
@@ -297,7 +299,15 @@ async fn ops_self_update_handler(_auth: AuthSession) -> Result<Json<Value>, ApiE
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         })
-        .unwrap_or_else(|| "matt".to_string());
+        // v5.5.0 hardening: no repo-specific default user — fail closed.
+        .unwrap_or_default();
+    if host_user.is_empty() {
+        SELF_UPDATE_INFLIGHT.store(false, Ordering::SeqCst);
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "AGY_HOST_USER must be set explicitly for host self-update",
+        ));
+    }
     let inner = format!("cd -- {} && bash scripts/self_update.sh", sh_quote(&repo_dir));
     tokio::spawn(async move {
         let _ = Command::new("nsenter")

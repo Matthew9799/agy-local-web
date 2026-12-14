@@ -368,20 +368,30 @@ async fn totp_disable_handler(
         ));
     }
     let user = sess_user(&sess).to_string();
+    let user_chk = user.clone();
     let pw = if !body.current_password.is_empty() {
         body.current_password.clone()
     } else {
         body.password.clone()
     };
     let db_chk = st.db.clone();
-    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user, &pw))
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user_chk, &pw))
         .await
         .unwrap_or(false);
     if !pw_ok {
         record_login_failure(&ip);
         return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid password"));
     }
-    if is_totp_enabled(&st.db) && !body.code.trim().is_empty() {
+    if is_totp_enabled(&st.db) {
+        // v5.5.0 security fix: disabling 2FA requires a valid TOTP code — a
+        // stolen session cookie + password alone can no longer strip the
+        // second factor (an empty `code` used to silently disable it).
+        if body.code.trim().is_empty() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "2FA code required to disable 2FA",
+            ));
+        }
         let sec = get_totp_secret(&st.db);
         if !verify_totp_code(&sec, &body.code, 1, true) {
             record_login_failure(&ip);
@@ -391,6 +401,10 @@ async fn totp_disable_handler(
     clear_login_failures(&ip);
     let _ = st.db.set_setting("totp_enabled", &json!(false));
     let _ = st.db.delete_setting("totp_secret");
+    // v5.5.0 security fix: revoke every OTHER session so a hijacked cookie
+    // cannot survive the 2FA teardown.
+    let cur = sess_sid(&sess);
+    st.db.revoke_other_sessions(&user, cur);
     Ok(Json(json!({"ok": true, "enabled": false, "totp_enabled": false})))
 }
 

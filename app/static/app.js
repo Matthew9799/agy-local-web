@@ -305,7 +305,13 @@
     $("persona-select").addEventListener("change", syncActiveConvSettings);
     $("proxy-select").addEventListener("change", syncActiveConvSettings);
     $("toggle-lightweight").addEventListener("change", syncActiveConvSettings);
-    $("toggle-allow-all").addEventListener("change", syncActiveConvSettings);
+    // v5.5.0: enabling Auto-approve (allow_all_tools) requires explicit confirmation.
+    $("toggle-allow-all").addEventListener("change", (ev) => {
+      if (ev.target.checked && !window.confirm("Enable Auto-approve? Tools and commands will run WITHOUT human approval. Continue?")) {
+        ev.target.checked = false;
+      }
+      syncActiveConvSettings();
+    });
     $("toggle-outside-reads").addEventListener("change", syncActiveConvSettings);
     $("toggle-review-edits").addEventListener("change", syncActiveConvSettings);
 
@@ -815,8 +821,8 @@
     });
     $("btn-totp-disable").addEventListener("click", async () => {
       try {
-        await api("/api/security/totp/disable", { method: "POST", body: JSON.stringify({ current_password: $("totp-disable-pw").value }) });
-        state.totpEnabled = false; $("totp-disable-pw").value = ""; updateSecurityBadges(); showToast("2FA disabled");
+        await api("/api/security/totp/disable", { method: "POST", body: JSON.stringify({ current_password: $("totp-disable-pw").value, code: $("totp-disable-code").value.trim() }) });
+        state.totpEnabled = false; $("totp-disable-pw").value = ""; $("totp-disable-code").value = ""; updateSecurityBadges(); showToast("2FA disabled");
       } catch (e) { showToast(e.message, 4000); }
     });
     $("pw-form").addEventListener("submit", async (ev) => {

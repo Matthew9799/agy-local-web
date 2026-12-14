@@ -63,12 +63,13 @@ async fn test_web_push_vapid_aes128gcm_and_pruning() {
     assert!(pub_key.len() > 40);
 
     // Generate valid client P-256 ECDH keypair + auth secret
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
     use rand_core::{OsRng, RngCore};
-    let ua_sk = p256::SecretKey::random(&mut OsRng);
+    let mut ua_sk_bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut ua_sk_bytes);
+    let ua_sk = p256::SecretKey::from_slice(&ua_sk_bytes).unwrap();
     let ua_pub_b64 = base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ua_sk.public_key().to_encoded_point(false).as_bytes(),
+        &ua_sk.public_key().to_sec1_bytes()[..],
     );
     let mut auth = [0u8; 16];
     OsRng.fill_bytes(&mut auth);

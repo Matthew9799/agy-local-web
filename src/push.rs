@@ -11,7 +11,6 @@ use hkdf::Hkdf;
 use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use p256::{PublicKey, SecretKey};
 use rand_core::{OsRng, RngCore};
@@ -100,10 +99,16 @@ pub fn ensure_vapid_keys(db: &Database, origin_host: &str) -> Result<Value> {
         }
     }
 
-    let sk = SecretKey::random(&mut OsRng);
+    // v5.5.0 (elliptic-curve 0.14): rand_core 0.6 OsRng no longer implements the
+    // crate-local CryptoRng trait; SecretKey::from_slice on OS-random bytes.
+    let mut sk_bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut sk_bytes);
+    let sk = SecretKey::from_slice(&sk_bytes)?;
     let priv_pem = sk.to_pkcs8_pem(LineEnding::LF)?.to_string();
-    let pub_pt = sk.public_key().to_encoded_point(false);
-    let pub_b64 = B64U.encode(pub_pt.as_bytes());
+    // v5.5.0 (p256 0.14): to_sec1_bytes replaces to_encoded_point(false).
+    let pub_bytes = sk.public_key().to_sec1_bytes();
+    anyhow::ensure!(pub_bytes[0] == 0x04, "unexpected VAPID public key encoding");
+    let pub_b64 = B64U.encode(&pub_bytes[..]);
     let default_sub = if host_usable {
         format!("https://{}", host_only)
     } else {
@@ -215,20 +220,41 @@ pub fn encrypt_webpush_aes128gcm(
     let ua_pub_bytes = decode_b64u_flex(ua_pub_b64)?;
     let auth_secret = decode_b64u_flex(auth_b64)?;
     let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).context("invalid subscriber p256dh key")?;
-    let ua_pub_uncompressed = ua_pub.to_encoded_point(false);
-    let ua_pub_info = ua_pub_uncompressed.as_bytes();
+    // v5.5.0 (p256 0.14): subscriber public point is the raw uncompressed SEC1
+    // bytes themselves (0x04||X||Y); to_sec1_bytes replaces to_encoded_point.
+    let ua_pub_info: &[u8] = &ua_pub_bytes;
 
-    let eph_sk = EphemeralSecret::random(&mut OsRng);
-    let eph_pub_bytes = PublicKey::from(&eph_sk)
-        .to_encoded_point(false)
-        .as_bytes()
-        .to_vec();
+        // v5.5.0 (elliptic-curve 0.14): EphemeralSecret::random requires the
+    // crate-local rand_core 0.10 CryptoRng; bridge via a getrandom shim.
+    struct GetRandomShim;
+    impl rand_core010::TryCryptoRng for GetRandomShim {}
+    impl rand_core010::TryRng for GetRandomShim {
+        type Error = std::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            let mut b = [0u8; 4];
+            getrandom::fill(&mut b).expect("getrandom failed");
+            Ok(u32::from_le_bytes(b))
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut b = [0u8; 8];
+            getrandom::fill(&mut b).expect("getrandom failed");
+            Ok(u64::from_le_bytes(b))
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            getrandom::fill(dst).expect("getrandom failed");
+            Ok(())
+        }
+    }
+    #[allow(deprecated)]
+    let eph_sk = EphemeralSecret::random(&mut GetRandomShim);
+    let eph_pub_bytes = PublicKey::from(&eph_sk).to_sec1_bytes().to_vec();
     let shared = eph_sk.diffie_hellman(&ua_pub);
+    let shared_bytes = shared.raw_secret_bytes();
 
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
 
-    let hk_auth = Hkdf::<Sha256>::new(Some(&auth_secret), shared.raw_secret_bytes());
+    let hk_auth = Hkdf::<Sha256>::new(Some(&auth_secret), &shared_bytes[..]);
     let mut key_info = Vec::with_capacity(14 + ua_pub_info.len() + eph_pub_bytes.len());
     key_info.extend_from_slice(b"WebPush: info\x00");
     key_info.extend_from_slice(ua_pub_info);
