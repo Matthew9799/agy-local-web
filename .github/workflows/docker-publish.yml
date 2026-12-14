@@ -1,0 +1,43 @@
+name: Publish Docker Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-publish
+  cancel-in-progress: false
+
+jobs:
+  docker-publish:
+    runs-on: self-hosted
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Derive version tags
+        id: meta
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing agy-local-web:$VERSION and :latest (commit ${GITHUB_SHA::7})"
+
+      - name: Docker Hub login
+        uses: docker/login-action@v3
+        with:
+          username: mattlew42
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            mattlew42/agy-local-web:${{ steps.meta.outputs.version }}
+            mattlew42/agy-local-web:latest
