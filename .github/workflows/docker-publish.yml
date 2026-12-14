@@ -1,24 +1,47 @@
 name: Publish Docker Image
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    types: [completed]
+    workflows: ["AGY Local Web CI"]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
+  checks: read
 
 concurrency:
   group: docker-publish
   cancel-in-progress: false
 
 jobs:
+  gate-on-ci:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: self-hosted
+    timeout-minutes: 5
+    steps:
+      - name: Confirm CI passed for this commit
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            echo "CI conclusion: ${{ github.event.workflow_run.conclusion }} on ${{ github.event.workflow_run.head_sha }}"
+          else
+            echo "Manual dispatch — publishing without CI gate"
+          fi
+
   docker-publish:
+    needs: gate-on-ci
     runs-on: self-hosted
     timeout-minutes: 30
     steps:
-      - name: Checkout repository
+      - name: Checkout tested commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Derive version tags
         id: meta
