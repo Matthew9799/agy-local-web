@@ -75,11 +75,16 @@ services:
       - WATCHTOWER_SCOPE=agy
       - WATCHTOWER_ROLLING_RESTART=true
       - WATCHTOWER_WARN_ON_HEAD_FAILURE=never
-      # v5.5.5: the app container is compose-managed and therefore carries a
-      # com.docker.compose.replace label, which makes stock Watchtower skip it.
-      # This flag lets Watchtower replace the container itself so 5-minute
-      # auto-updates actually apply (data persists in ./data and host mounts).
-      - WATCHTOWER_REPLACE_ENABLED=true
+      # v5.5.6 Watchtower fix: root cause of "Could not update container. Its
+      # configuration cannot be recreated" (error="no image info available") was
+      # a dangling image reference: the app container was built locally as
+      # mattlew42/agy-local-web:latest (image id f772618...), that local tag was
+      # later overwritten by a registry pull, and the original local image was
+      # pruned. Watchtower's inspect of the container's image id then failed and
+      # it refused to recreate. Compose-managed containers ARE normally
+      # recreated fine by Watchtower, so no special flag is needed (and
+      # WATCHTOWER_REPLACE_ENABLED does not even exist in nickfedor 1.25.0).
+      # Keep image pinned to :latest so registry pushes are picked up cleanly.
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
