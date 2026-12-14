@@ -131,23 +131,33 @@ def test_ui_css_has_antigravity_style_scrollbars():
     assert ".drawer-tabs" in css and "display: none" in css
 
 
-def test_ui_assets_cache_version_bumped_to_83():
-    """Verify modular CSS/JS assets use v=83 in both index.html and sw.js."""
+def test_ui_checkboxes_are_custom_themed():
+    """v5.5.4: app-wide custom checkbox styling must exist in primitives.css."""
+    prim = (STATIC_DIR / "css" / "primitives.css").read_text(encoding="utf-8")
+    assert 'input[type="checkbox"]' in prim
+    assert "appearance: none" in prim
+    assert "linear-gradient(135deg, var(--accent-strong), var(--indigo))" in prim
+    assert ":checked::after" in prim, "checked state must draw a checkmark"
+    assert ":focus-visible" in prim, "focus ring must remain for keyboard users"
+
+
+def test_ui_assets_cache_version_bumped_to_84():
+    """Verify modular CSS/JS assets use v=84 in both index.html and sw.js."""
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    assert 'const CACHE = "agy-local-v83"' in sw_js
+    assert 'const CACHE = "agy-local-v84"' in sw_js
     assert not (STATIC_DIR / "styles.css").exists()
 
     for css_name in CSS_MODULES:
-        asset = f"/static/css/{css_name}?v=83"
+        asset = f"/static/css/{css_name}?v=84"
         assert f'href="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
     for js_name in JS_MODULES:
-        asset = f"/static/js/{js_name}?v=83"
+        asset = f"/static/js/{js_name}?v=84"
         assert f'src="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
-    assert 'src="/static/app.js?v=83"' in html
-    assert '"/static/app.js?v=83"' in sw_js
+    assert 'src="/static/app.js?v=84"' in html
+    assert '"/static/app.js?v=84"' in sw_js
