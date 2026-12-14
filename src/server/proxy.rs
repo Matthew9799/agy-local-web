@@ -155,7 +155,7 @@ async fn status_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config_cached(&st.db);
     let gkey = get_gemini_api_key(&st.db);
-    let fresh = q.force.unwrap_or(false);
+    let fresh = q.force.is_some();
     let unified = if fresh {
         get_unified_status_fresh(&st.http, &cfg, &gkey).await
     } else {
@@ -166,10 +166,10 @@ async fn status_handler(
 
 #[derive(Deserialize, Default)]
 struct StatusQuery {
-    /// `force=true` bypasses the negative-cache TTL so offline/auth-error
-    /// states recover immediately on the next poll instead of after 3s.
+    /// Presence of `force` (any value, e.g. the frontend's `force=1`) bypasses
+    /// the short status cache so offline/standby recovery shows immediately.
     #[serde(default)]
-    force: Option<bool>,
+    force: Option<String>,
 }
 
 async fn strata_wake_handler(
