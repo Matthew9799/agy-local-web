@@ -50,6 +50,7 @@ LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.version="5.5.0"
 
 ENV IN_DOCKER=1 \
+    HOST=0.0.0.0 \
     PORT=8090 \
     AGY_WEB_DB_PATH=/data/agy_local.db \
     AGY_WEB_UPLOAD_DIR=/data/uploads \

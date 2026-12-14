@@ -460,7 +460,7 @@ pub fn execute_sync_fs_tool(
             None,
         ),
         "update_steps" => ("Steps updated.".to_string(), None),
-        "edit_file" | "replace_file_content" => {
+        "edit_file" | "replace_file_content" | "patch_file" => {
             if read_only {
                 ("Error: read-only mode prevents editing files.".to_string(), None)
             } else {

@@ -1655,3 +1655,266 @@ async fn test_ask_user_in_turn_roundtrip_and_skip() {
     assert!(events.iter().any(|(k, _)| k == "question_required"));
     assert!(events.iter().any(|(k, v)| k == "question_resolved" && v["answered"] == json!(true)));
 }
+
+#[tokio::test]
+async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_end() {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let ws = env.dir.path().join("workspace");
+    let repo = ws.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo).args(["config", "user.email", "t@e.st"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo).args(["config", "user.name", "Test"]).status().unwrap().success());
+
+    std::fs::write(repo.join("tracked.rs"), "fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("pre_dirty.txt"), "initial\n").unwrap();
+    std::fs::write(repo.join("sub_target.rs"), "pub fn s() -> i32 { 10 }\n").unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo).args(["add", "."]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo).args(["commit", "-q", "-m", "init"]).status().unwrap().success());
+    // Leave pre_dirty.txt dirty BEFORE the turn starts; turn must NOT report it unless modified during turn.
+    std::fs::write(repo.join("pre_dirty.txt"), "dirty before turn\n").unwrap();
+    // Non-git file in workspace root.
+    std::fs::write(ws.join("plain.txt"), "hello\n").unwrap();
+
+    let root_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let root_c = root_calls.clone();
+    let sub_c = sub_calls.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let root_c = root_c.clone();
+            let sub_c = sub_c.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).into_owned();
+                let mut parts = raw.splitn(2, "\r\n\r\n");
+                let head = parts.next().unwrap_or("");
+                let body = parts.next().unwrap_or("");
+                let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+
+                let (code, ct, resp_body) = if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+                    if body.contains("Your assigned subagent role:") {
+                        let s_idx = sub_c.fetch_add(1, Ordering::SeqCst);
+                        if s_idx == 0 {
+                            let tcs = vec![
+                                json!({
+                                    "index": 0,
+                                    "id": "call_sub_patch",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "patch_file",
+                                        "arguments": json!({
+                                            "file_path": "repo/sub_target.rs",
+                                            "target": "10",
+                                            "replacement": "20"
+                                        }).to_string()
+                                    }
+                                }),
+                                json!({
+                                    "index": 1,
+                                    "id": "call_sub_sh",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_command",
+                                        "arguments": json!({
+                                            "CommandLine": "cd repo && printf 'from_sub\\n' > sub_created.txt"
+                                        }).to_string()
+                                    }
+                                }),
+                            ];
+                            let c1 = json!({"choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 15}});
+                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                        } else {
+                            let c1 = json!({"choices": [{"index": 0, "delta": {"content": "Subagent edits applied."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 12, "completion_tokens": 6}});
+                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                        }
+                    } else {
+                        let r_idx = root_c.fetch_add(1, Ordering::SeqCst);
+                        if r_idx == 0 {
+                            let tcs = vec![
+                                json!({
+                                    "index": 0,
+                                    "id": "call_root_edit",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edit_file",
+                                        "arguments": json!({
+                                            "file_path": "repo/tracked.rs",
+                                            "target": "1",
+                                            "replacement": "2"
+                                        }).to_string()
+                                    }
+                                }),
+                                json!({
+                                    "index": 1,
+                                    "id": "call_root_empty",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "create_file",
+                                        "arguments": json!({
+                                            "path": "repo/.gitkeep",
+                                            "Content": ""
+                                        }).to_string()
+                                    }
+                                }),
+                                json!({
+                                    "index": 2,
+                                    "id": "call_root_sh",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_command",
+                                        "arguments": json!({
+                                            "CommandLine": "printf 'updated\\n' >> plain.txt && cd repo && printf 'shell_added\\n' > shell_created.txt"
+                                        }).to_string()
+                                    }
+                                }),
+                                json!({
+                                    "index": 3,
+                                    "id": "call_root_sub",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "invoke_subagent",
+                                        "arguments": json!({
+                                            "Role": "Sub File Editor",
+                                            "Prompt": "Edit repo/sub_target.rs and create repo/sub_created.txt",
+                                            "ReadOnly": false
+                                        }).to_string()
+                                    }
+                                }),
+                            ];
+                            let c1 = json!({"choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 20, "completion_tokens": 30}});
+                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                        } else {
+                            let c1 = json!({"choices": [{"index": 0, "delta": {"content": "All edits complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 25, "completion_tokens": 8}});
+                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                        }
+                    }
+                } else if path.ends_with("/chat/completions") {
+                    (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: File Changes\nSUMMARY: Tested file changes."}}]}).to_string())
+                } else {
+                    (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "openai_compat", "base_url": format!("http://{addr}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    env.db.set_setting("subagents_enabled", &json!(true)).unwrap();
+    env.db.set_setting("native_subagents_enabled", &json!(true)).unwrap();
+    env.db.set_setting("subagents_orchestrator_only", &json!(false)).unwrap();
+    env.db.set_setting("subagents_max_parallel", &json!(4)).unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation(
+            "File Changes Hardening",
+            ws.to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_q, handle) = env.manager.start_or_queue(&cid, "Apply direct, shell, and subagent edits");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    let turn = env.manager.get_live_turn(&cid).unwrap();
+    let history = turn.lock().unwrap().history.clone();
+    let fc_positions: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, (ev, _))| ev == "file_changes")
+        .map(|(i, _)| i)
+        .collect();
+    let done_pos = history
+        .iter()
+        .position(|(ev, _)| ev == "done")
+        .expect("done event must be emitted");
+    assert_eq!(
+        fc_positions.len(),
+        1,
+        "file_changes SSE must be emitted once at end of turn, got positions {fc_positions:?}"
+    );
+    assert_eq!(
+        fc_positions[0] + 1,
+        done_pos,
+        "file_changes SSE must be emitted immediately before done"
+    );
+
+    let fc_files = history[fc_positions[0]].1["files"]
+        .as_array()
+        .expect("files array in file_changes");
+    let names: Vec<&str> = fc_files
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    for expected in ["tracked.rs", ".gitkeep", "plain.txt", "shell_created.txt", "sub_target.rs", "sub_created.txt"] {
+        assert!(
+            names.contains(&expected),
+            "expected '{expected}' in file_changes; got {names:?}"
+        );
+    }
+    assert!(
+        !names.contains(&"pre_dirty.txt"),
+        "pre-existing dirty file untouched by this turn must NOT appear in file_changes; got {names:?}"
+    );
+}

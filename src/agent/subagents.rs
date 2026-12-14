@@ -493,6 +493,34 @@ impl AgentManager {
         } else {
             "done"
         };
+
+        let (child_snaps, child_order) = {
+            let mut snaps = std::collections::HashMap::new();
+            let mut order = Vec::new();
+            for t in &cleanup.inserted_turns {
+                let g = lock_unpoison(t);
+                for p in &g.edited_file_order {
+                    if !snaps.contains_key(p) {
+                        if let Some(s) = g.file_snapshots.get(p) {
+                            snaps.insert(p.clone(), s.clone());
+                            order.push(p.clone());
+                        }
+                    }
+                }
+                for (p, s) in &g.file_snapshots {
+                    if !snaps.contains_key(p) {
+                        snaps.insert(p.clone(), s.clone());
+                        order.push(p.clone());
+                    }
+                }
+            }
+            (snaps, order)
+        };
+        if !child_snaps.is_empty() {
+            self.merge_subagent_file_changes(&parent_cid, child_snaps, child_order)
+                .await;
+        }
+
         self.db.subagent_run_update(
             &rid,
             Some(status),

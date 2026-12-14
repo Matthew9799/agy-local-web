@@ -19,11 +19,13 @@ use crate::push::send_push;
 use crate::strata::ensure_loaded;
 use crate::tools::{
     apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
-    builtin_tool_schemas, compute_approval_diff_with_policy, detect_leaked_tool_call,
-    execute_share_file, execute_sync_fs_tool, extract_file_path_from_args,
-    extract_leaked_tool_calls, file_modify_op, finalize_steps, format_ask_user_answer_result,
-    format_plan_status, format_plan_sync_reminder, is_complete_step_status, is_file_modify_tool,
-    needs_approval, parse_ask_user_args, parse_step_operations, read_text_snapshot, truncate_chars,
+    builtin_tool_schemas, capture_pre_shell_state, collect_post_shell_changes,
+    compute_approval_diff_with_policy, detect_leaked_tool_call, execute_share_file,
+    execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op,
+    finalize_steps, format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
+    is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
+    parse_step_operations, read_text_snapshot, truncate_chars, PreShellFileState,
+    DIFF_SNAPSHOT_MAX_BYTES,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -70,11 +72,16 @@ impl Drop for ActiveTurnGuard<'_> {
 
 struct ToolStepTrack<'a> {
     active_bg_cmds: &'a mut HashMap<String, String>,
+    bg_shell_states: &'a mut HashMap<String, PreShellFileState>,
     step_called_update_steps: &'a mut bool,
     steps_since_plan_update: &'a mut u32,
     tool_err: &'a mut String,
     tool_entry_idx: usize,
     sub_meta: &'a mut Option<(String, u64, f64)>,
+}
+
+fn is_tool_error_output(out: &str) -> bool {
+    out.starts_with("Error:") || out.starts_with("Error ") || out.starts_with("Tool panicked:")
 }
 
 fn is_plan_bookkeeping_tool(low: &str) -> bool {
@@ -650,6 +657,207 @@ impl AgentManager {
         }
     }
 
+    pub(super) async fn record_changed_paths_into_turn(
+        &self,
+        turn: &Arc<Mutex<LiveTurn>>,
+        workspace: &str,
+        entries: Vec<(String, Option<String>)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        {
+            let mut g = lock_unpoison(turn);
+            for (path_str, before_opt) in entries {
+                if !g.file_snapshots.contains_key(&path_str) {
+                    g.file_snapshots.insert(path_str.clone(), before_opt);
+                    g.edited_file_order.push(path_str);
+                }
+            }
+        }
+        self.refresh_turn_file_changes(turn, workspace).await;
+    }
+
+    pub(super) async fn refresh_turn_file_changes(
+        &self,
+        turn: &Arc<Mutex<LiveTurn>>,
+        workspace: &str,
+    ) {
+        let (snapshots, order) = {
+            let g = lock_unpoison(turn);
+            if g.file_snapshots.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut items: Vec<(String, Option<String>)> = g
+                    .file_snapshots
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                items.sort_by_key(|(p, _)| {
+                    g.edited_file_order
+                        .iter()
+                        .position(|o| o == p)
+                        .unwrap_or(usize::MAX)
+                });
+                (items, g.edited_file_order.clone())
+            }
+        };
+        if snapshots.is_empty() {
+            let mut g = lock_unpoison(turn);
+            g.file_changes.clear();
+            return;
+        }
+        let ws_diff = workspace.to_string();
+        let computed = tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            for (p_str, before) in snapshots {
+                let p = Path::new(&p_str);
+                let after = read_text_snapshot(p, DIFF_SNAPSHOT_MAX_BYTES);
+                if before.is_some() && after.is_none() && p.is_file() {
+                    // Existing file larger than DIFF_SNAPSHOT_MAX_BYTES: skip rather than misreporting as deleted.
+                    continue;
+                }
+                if let Some(d) =
+                    build_file_diff_entry(p, &ws_diff, before.as_deref(), after.as_deref())
+                {
+                    entries.push(d);
+                }
+            }
+            entries.sort_by_key(|f| {
+                let fp = f["path"].as_str().unwrap_or("");
+                order.iter().position(|p| p == fp).unwrap_or(usize::MAX)
+            });
+            entries
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut g = lock_unpoison(turn);
+        g.file_changes = computed;
+    }
+
+    pub(super) async fn merge_subagent_file_changes(
+        &self,
+        parent_cid: &str,
+        child_snapshots: HashMap<String, Option<String>>,
+        child_order: Vec<String>,
+    ) {
+        if parent_cid.is_empty() || child_snapshots.is_empty() {
+            return;
+        }
+        let Some(parent_turn) = lock_unpoison(&self.turns).get(parent_cid).cloned() else {
+            return;
+        };
+        let parent_ws = self
+            .db
+            .get_conversation(parent_cid)
+            .and_then(|c| c["workspace"].as_str().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(get_default_workspace);
+        let mut ordered = Vec::with_capacity(child_snapshots.len());
+        let mut remaining = child_snapshots;
+        for p in child_order {
+            if let Some(snap) = remaining.remove(&p) {
+                ordered.push((p, snap));
+            }
+        }
+        for (p, snap) in remaining {
+            ordered.push((p, snap));
+        }
+        self.record_changed_paths_into_turn(&parent_turn, &parent_ws, ordered)
+            .await;
+    }
+
+    async fn reconcile_bg_shell_ids(
+        &self,
+        turn: &Arc<Mutex<LiveTurn>>,
+        workspace: &str,
+        bg_shell_states: &mut HashMap<String, PreShellFileState>,
+        done_ids: Vec<String>,
+    ) {
+        for cmd_id in done_ids {
+            if let Some(pre) = bg_shell_states.remove(&cmd_id) {
+                let changed = tokio::task::spawn_blocking(move || collect_post_shell_changes(&pre))
+                    .await
+                    .unwrap_or_default();
+                self.record_changed_paths_into_turn(turn, workspace, changed)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_shell_tool_post_exec(
+        &self,
+        ctx: &TurnRunCtx<'_>,
+        fn_name: &str,
+        args_val: &Value,
+        out: &str,
+        pre_shell: Option<PreShellFileState>,
+        bg: (&mut HashMap<String, String>, &mut HashMap<String, PreShellFileState>),
+    ) {
+        let (active_bg_cmds, bg_shell_states) = bg;
+        if fn_name.eq_ignore_ascii_case("run_command") {
+            if let Some(id_rest) = out.strip_prefix("Command still running in background (CommandId: ") {
+                if let Some(end_paren) = id_rest.find(')') {
+                    let bg_id = id_rest[..end_paren].trim().to_string();
+                    let cmd_str = args_val["CommandLine"]
+                        .as_str()
+                        .or_else(|| args_val["command"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let is_explicit_daemon = cmd_str.ends_with('&')
+                        || cmd_str.contains("nohup ")
+                        || cmd_str.contains("setsid ");
+                    if !bg_id.is_empty() {
+                        if !is_explicit_daemon {
+                            active_bg_cmds.insert(bg_id.clone(), cmd_str.to_string());
+                        }
+                        if let Some(pre) = pre_shell {
+                            bg_shell_states.insert(bg_id, pre);
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(pre) = pre_shell {
+                let changed = tokio::task::spawn_blocking(move || collect_post_shell_changes(&pre))
+                    .await
+                    .unwrap_or_default();
+                self.record_changed_paths_into_turn(ctx.turn, &ctx.workspace, changed)
+                    .await;
+            }
+        } else if matches!(
+            fn_name.to_ascii_lowercase().as_str(),
+            "command_status" | "send_command_input"
+        ) {
+            if let Some(cmd_id) = args_val["CommandId"]
+                .as_str()
+                .or_else(|| args_val["command_id"].as_str())
+                .map(str::trim)
+            {
+                let terminated = fn_name.eq_ignore_ascii_case("send_command_input")
+                    && args_val["Terminate"].as_bool().unwrap_or(false);
+                if terminated
+                    || self
+                        .shell_pool
+                        .bg_status_snapshot(cmd_id)
+                        .map(|(done, _, _)| done)
+                        .unwrap_or(true)
+                {
+                    active_bg_cmds.remove(cmd_id);
+                    if let Some(pre) = bg_shell_states.remove(cmd_id) {
+                        let changed =
+                            tokio::task::spawn_blocking(move || collect_post_shell_changes(&pre))
+                                .await
+                                .unwrap_or_default();
+                        self.record_changed_paths_into_turn(ctx.turn, &ctx.workspace, changed)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
     fn record_pre_write_snapshot_and_backup(
         &self,
         ctx: &TurnRunCtx<'_>,
@@ -663,7 +871,7 @@ impl AgentManager {
             let key = target_path.display().to_string();
             let mut g = lock_unpoison(ctx.turn);
             if !g.file_snapshots.contains_key(&key) {
-                let snap = read_text_snapshot(&target_path, 512_000);
+                let snap = read_text_snapshot(&target_path, DIFF_SNAPSHOT_MAX_BYTES);
                 g.file_snapshots.insert(key.clone(), snap);
                 g.edited_file_order.push(key);
             }
@@ -862,8 +1070,22 @@ impl AgentManager {
         let db_dir_clone = self.db.db_dir().to_path_buf();
         let allow_outside = ctx.allow_outside_reads;
         let read_only = ctx.read_only;
-        let (out, used_tid) = tokio::task::spawn_blocking(move || {
-            execute_sync_fs_tool(
+        let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+        let (out, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
+            let pre_shell = if is_run_cmd && !read_only {
+                let cmd_str = args_clone["CommandLine"]
+                    .as_str()
+                    .or_else(|| args_clone["command"].as_str())
+                    .or_else(|| args_clone["cmd"].as_str())
+                    .unwrap_or("");
+                let cwd_opt = args_clone["Cwd"]
+                    .as_str()
+                    .or_else(|| args_clone["cwd"].as_str());
+                Some(capture_pre_shell_state(cmd_str, &ws_clone, cwd_opt))
+            } else {
+                None
+            };
+            let (out, used_tid) = execute_sync_fs_tool(
                 &fn_clone,
                 &args_clone,
                 &ws_clone,
@@ -872,10 +1094,11 @@ impl AgentManager {
                 &pool,
                 def_tid.as_deref(),
                 Some(&db_dir_clone),
-            )
+            );
+            (out, used_tid, pre_shell)
         })
         .await
-        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None));
+        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None, None));
 
         if let Some(tid) = used_tid {
             let mut tlru = lock_unpoison(&self.term_lru);
@@ -884,46 +1107,16 @@ impl AgentManager {
             }
             tlru.insert(ctx.cid.to_string(), tid);
         }
-        if fn_name.eq_ignore_ascii_case("run_command") {
-            if let Some(id_rest) = out.strip_prefix("Command still running in background (CommandId: ") {
-                if let Some(end_paren) = id_rest.find(')') {
-                    let bg_id = id_rest[..end_paren].trim().to_string();
-                    let cmd_str = args_val["CommandLine"]
-                        .as_str()
-                        .or_else(|| args_val["command"].as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let is_explicit_daemon = cmd_str.ends_with('&')
-                        || cmd_str.contains("nohup ")
-                        || cmd_str.contains("setsid ");
-                    if !bg_id.is_empty() && !is_explicit_daemon {
-                        track.active_bg_cmds.insert(bg_id, cmd_str.to_string());
-                    }
-                }
-            }
-        } else if matches!(
-            fn_name.to_ascii_lowercase().as_str(),
-            "command_status" | "send_command_input"
-        ) {
-            if let Some(cmd_id) = args_val["CommandId"]
-                .as_str()
-                .or_else(|| args_val["command_id"].as_str())
-                .map(str::trim)
-            {
-                let terminated = fn_name.eq_ignore_ascii_case("send_command_input")
-                    && args_val["Terminate"].as_bool().unwrap_or(false);
-                if terminated
-                    || self
-                        .shell_pool
-                        .bg_status_snapshot(cmd_id)
-                        .map(|(done, _, _)| done)
-                        .unwrap_or(true)
-                {
-                    track.active_bg_cmds.remove(cmd_id);
-                }
-            }
-        }
-        if out.starts_with("Error:") {
+        self.handle_shell_tool_post_exec(
+            ctx,
+            fn_name,
+            args_val,
+            &out,
+            pre_shell,
+            (track.active_bg_cmds, track.bg_shell_states),
+        )
+        .await;
+        if is_tool_error_output(&out) {
             *track.tool_err = out.clone();
         }
         out
@@ -961,6 +1154,7 @@ impl AgentManager {
         step: &StepOutcome,
         messages: &mut Vec<Value>,
         active_bg_cmds: &mut HashMap<String, String>,
+        bg_shell_states: &mut HashMap<String, PreShellFileState>,
         steps_since_plan_update: &mut u32,
     ) {
         messages.push(json!({
@@ -1070,7 +1264,7 @@ impl AgentManager {
         // same step, skipping past plan bookkeeping (`update_steps`/`get_steps`) and stopping
         // immediately before any mutating or approval-required call so read-after-write
         // ordering and approval prompts are strictly preserved.
-        type ParallelToolJoin = JoinHandle<(String, String, Option<String>)>;
+        type ParallelToolJoin = JoinHandle<(String, String, Option<String>, Option<PreShellFileState>)>;
         let mut prelaunched_parallel: HashMap<usize, (usize, ParallelToolJoin)> = HashMap::new();
         if step.tool_calls.len() > 1 && !ctx.orchestrator_only {
             for (idx, tc) in step.tool_calls.iter().enumerate() {
@@ -1119,8 +1313,8 @@ impl AgentManager {
                     let args_c = args_val.clone();
                     let handle = tokio::spawn(async move {
                         let out = call_mcp_tool(&http_c, &mcp_spec, args_c).await;
-                        let err = if out.starts_with("Error:") { out.clone() } else { String::new() };
-                        (out, err, None)
+                        let err = if is_tool_error_output(&out) { out.clone() } else { String::new() };
+                        (out, err, None, None)
                     });
                     prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
                 } else {
@@ -1132,9 +1326,23 @@ impl AgentManager {
                     let db_dir_clone = self.db.db_dir().to_path_buf();
                     let allow_outside = ctx.allow_outside_reads;
                     let read_only = ctx.read_only;
+                    let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
                     let handle = tokio::spawn(async move {
-                        let (out, used_tid) = tokio::task::spawn_blocking(move || {
-                            execute_sync_fs_tool(
+                        let (out, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
+                            let pre_shell = if is_run_cmd && !read_only {
+                                let cmd_str = args_clone["CommandLine"]
+                                    .as_str()
+                                    .or_else(|| args_clone["command"].as_str())
+                                    .or_else(|| args_clone["cmd"].as_str())
+                                    .unwrap_or("");
+                                let cwd_opt = args_clone["Cwd"]
+                                    .as_str()
+                                    .or_else(|| args_clone["cwd"].as_str());
+                                Some(capture_pre_shell_state(cmd_str, &ws_clone, cwd_opt))
+                            } else {
+                                None
+                            };
+                            let (out, used_tid) = execute_sync_fs_tool(
                                 &fn_clone,
                                 &args_clone,
                                 &ws_clone,
@@ -1143,12 +1351,13 @@ impl AgentManager {
                                 &pool,
                                 def_tid.as_deref(),
                                 Some(&db_dir_clone),
-                            )
+                            );
+                            (out, used_tid, pre_shell)
                         })
                         .await
-                        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None));
-                        let err = if out.starts_with("Error:") { out.clone() } else { String::new() };
-                        (out, err, used_tid)
+                        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None, None));
+                        let err = if is_tool_error_output(&out) { out.clone() } else { String::new() };
+                        (out, err, used_tid, pre_shell)
                     });
                     prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
                 }
@@ -1258,45 +1467,21 @@ impl AgentManager {
                 sub_meta = Some((rid, toks, dur));
                 res
             } else if let Some((_, handle)) = prelaunched_par {
-                let (out, err, used_tid) = handle
+                let (out, err, used_tid, pre_shell) = handle
                     .await
-                    .unwrap_or_else(|e| (format!("Error: tool panicked: {e}"), format!("Tool panicked: {e}"), None));
+                    .unwrap_or_else(|e| (format!("Error: tool panicked: {e}"), format!("Tool panicked: {e}"), None, None));
                 if let Some(tid) = used_tid {
                     lock_unpoison(&self.term_lru).insert(ctx.cid.to_string(), tid);
                 }
-                if fn_name.eq_ignore_ascii_case("run_command") {
-                    if let Some(id_rest) = out.strip_prefix("Command still running in background (CommandId: ") {
-                        if let Some(end_paren) = id_rest.find(')') {
-                            let bg_id = id_rest[..end_paren].trim().to_string();
-                            let cmd_str = args_val["CommandLine"]
-                                .as_str()
-                                .or_else(|| args_val["command"].as_str())
-                                .unwrap_or("")
-                                .trim();
-                            let is_explicit_daemon = cmd_str.ends_with('&')
-                                || cmd_str.contains("nohup ")
-                                || cmd_str.contains("setsid ");
-                            if !bg_id.is_empty() && !is_explicit_daemon {
-                                active_bg_cmds.insert(bg_id, cmd_str.to_string());
-                            }
-                        }
-                    }
-                } else if fn_name.eq_ignore_ascii_case("command_status") {
-                    if let Some(cmd_id) = args_val["CommandId"]
-                        .as_str()
-                        .or_else(|| args_val["command_id"].as_str())
-                        .map(str::trim)
-                    {
-                        if self
-                            .shell_pool
-                            .bg_status_snapshot(cmd_id)
-                            .map(|(done, _, _)| done)
-                            .unwrap_or(true)
-                        {
-                            active_bg_cmds.remove(cmd_id);
-                        }
-                    }
-                }
+                self.handle_shell_tool_post_exec(
+                    ctx,
+                    &fn_name,
+                    &args_val,
+                    &out,
+                    pre_shell,
+                    (active_bg_cmds, bg_shell_states),
+                )
+                .await;
                 tool_err = err;
                 out
             } else if let Some(perr) = parse_err {
@@ -1309,6 +1494,7 @@ impl AgentManager {
                 self.record_pre_write_snapshot_and_backup(ctx, &fn_name, &args_val);
                 let mut track = ToolStepTrack {
                     active_bg_cmds,
+                    bg_shell_states,
                     step_called_update_steps: &mut step_called_update_steps,
                     steps_since_plan_update,
                     tool_err: &mut tool_err,
@@ -1319,34 +1505,9 @@ impl AgentManager {
                     .await
             };
 
-            let updated_diff_entry: Option<(String, Option<Value>)> =
-                if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
-                    if let Some(target_path) = extract_file_path_from_args(&args_val, &ctx.workspace) {
-                        let p_str = target_path.display().to_string();
-                        let before = {
-                            let g = lock_unpoison(ctx.turn);
-                            g.file_snapshots.get(&p_str).cloned().flatten()
-                        };
-                        let ws_diff = ctx.workspace.clone();
-                        let p_clone = p_str.clone();
-                        let diff_opt = tokio::task::spawn_blocking(move || {
-                            let after = read_text_snapshot(Path::new(&p_clone), 512_000);
-                            build_file_diff_entry(
-                                Path::new(&p_clone),
-                                &ws_diff,
-                                before.as_deref(),
-                                after.as_deref(),
-                            )
-                        })
-                        .await
-                        .unwrap_or(None);
-                        Some((p_str, diff_opt))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+            if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
+                self.refresh_turn_file_changes(ctx.turn, &ctx.workspace).await;
+            }
 
             {
                 let mut g = lock_unpoison(ctx.turn);
@@ -1370,27 +1531,6 @@ impl AgentManager {
                     g.tools[tool_entry_idx] = entry.clone();
                 }
                 g.emit("tool_result", entry);
-
-                if let Some((p_str, diff_opt)) = updated_diff_entry {
-                    let lt = &mut *g;
-                    lt.file_changes.retain(|f| f["path"].as_str() != Some(p_str.as_str()));
-                    if let Some(d) = diff_opt {
-                        lt.file_changes.push(d);
-                    }
-                    let order = &lt.edited_file_order;
-                    lt.file_changes.sort_by_key(|f| {
-                        let fp = f["path"].as_str().unwrap_or("");
-                        order.iter().position(|p| p == fp).unwrap_or(usize::MAX)
-                    });
-                    let fc = lt.file_changes.clone();
-                    let ta: i64 = fc.iter().filter_map(|f| f["added"].as_i64()).sum();
-                    let tr: i64 = fc.iter().filter_map(|f| f["removed"].as_i64()).sum();
-                    let prompt_snip = truncate_chars(ctx.prompt, 140);
-                    lt.emit(
-                        "file_changes",
-                        json!({"files": fc, "total_added": ta, "total_removed": tr, "prompt": prompt_snip}),
-                    );
-                }
 
                 if g.interrupt_for_queue && !g.interrupted_for_queue {
                     g.interrupted_for_queue = true;
@@ -1697,6 +1837,7 @@ impl AgentManager {
         let mut last_step_text = String::new();
         let mut steps_since_plan_update = 0u32;
         let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
+        let mut bg_shell_states: HashMap<String, PreShellFileState> = HashMap::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
@@ -1880,6 +2021,25 @@ impl AgentManager {
                         .map(|(done, _, _)| done)
                         .unwrap_or(true)
                 });
+                let done_bg_ids: Vec<String> = bg_shell_states
+                    .keys()
+                    .filter(|id| {
+                        self.shell_pool
+                            .bg_status_snapshot(id)
+                            .map(|(done, _, _)| done)
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
+                if !done_bg_ids.is_empty() {
+                    self.reconcile_bg_shell_ids(
+                        turn,
+                        &run_ctx.workspace,
+                        &mut bg_shell_states,
+                        done_bg_ids,
+                    )
+                    .await;
+                }
                 if !active_bg_cmds.is_empty() && bg_wait_retries < 16 {
                     bg_wait_retries += 1;
                     match self.wait_active_bg_commands(turn, &mut active_bg_cmds).await {
@@ -1889,6 +2049,20 @@ impl AgentManager {
                             break;
                         }
                         Some(msg) if !msg.is_empty() => {
+                            let finished_bg: Vec<String> = bg_shell_states
+                                .keys()
+                                .filter(|id| !active_bg_cmds.contains_key(*id))
+                                .cloned()
+                                .collect();
+                            if !finished_bg.is_empty() {
+                                self.reconcile_bg_shell_ids(
+                                    turn,
+                                    &run_ctx.workspace,
+                                    &mut bg_shell_states,
+                                    finished_bg,
+                                )
+                                .await;
+                            }
                             messages.push(json!({"role": "assistant", "content": step.text}));
                             messages.push(json!({"role": "user", "content": msg}));
                             continue;
@@ -1941,6 +2115,7 @@ impl AgentManager {
                 &step,
                 &mut messages,
                 &mut active_bg_cmds,
+                &mut bg_shell_states,
                 &mut steps_since_plan_update,
             )
             .await;
@@ -1950,6 +2125,27 @@ impl AgentManager {
             final_status = "error".to_string();
             loop_error = "Agent loop ended unexpectedly without completing the task.".to_string();
         }
+
+        if !bg_shell_states.is_empty() {
+            let remaining_done: Vec<String> = bg_shell_states
+                .keys()
+                .filter(|id| {
+                    self.shell_pool
+                        .bg_status_snapshot(id)
+                        .map(|(done, _, _)| done)
+                        .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            self.reconcile_bg_shell_ids(
+                turn,
+                &run_ctx.workspace,
+                &mut bg_shell_states,
+                remaining_done,
+            )
+            .await;
+        }
+        self.refresh_turn_file_changes(turn, &run_ctx.workspace).await;
 
         let (final_content, final_thinking, final_tools, final_steps) = {
             let mut g = lock_unpoison(turn);
@@ -2034,6 +2230,16 @@ impl AgentManager {
         let next_queued = {
             let mut turns_guard = lock_unpoison(&self.turns);
             let mut g = lock_unpoison(turn);
+            if subagent_run_id.is_empty() && !g.file_changes.is_empty() {
+                let fc = g.file_changes.clone();
+                let ta: i64 = fc.iter().filter_map(|f| f["added"].as_i64()).sum();
+                let tr: i64 = fc.iter().filter_map(|f| f["removed"].as_i64()).sum();
+                let prompt_snip = truncate_chars(prompt, 140);
+                g.emit(
+                    "file_changes",
+                    json!({"files": fc, "total_added": ta, "total_removed": tr, "prompt": prompt_snip}),
+                );
+            }
             g.done = true;
             let stop_reason = if g.interrupted_for_queue { "steered" } else { "end_turn" };
             match final_status.as_str() {

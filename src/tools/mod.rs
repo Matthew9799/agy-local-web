@@ -13,8 +13,9 @@ mod shell;
 
 pub use ask_user::{format_ask_user_answer_result, parse_ask_user_args};
 pub use diff::{
-    build_file_diff_entry, compute_approval_diff, compute_approval_diff_with_policy,
-    read_text_snapshot,
+    build_file_diff_entry, capture_pre_shell_state, collect_post_shell_changes,
+    compute_approval_diff, compute_approval_diff_with_policy, read_text_snapshot,
+    PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
 };
 pub use fs::execute_sync_fs_tool;
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};
