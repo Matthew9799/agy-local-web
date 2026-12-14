@@ -123,6 +123,7 @@ impl AgentManager {
              Parallel tool calls are enabled natively across the app.\n\
              - Batch independent tool calls ({parallel_tools_list}) in the SAME turn so they execute concurrently instead of one by one.\n\
              - Non-blocking long commands: for slow operations (CI checks like `gh run watch`, Docker builds, full test/E2E suites), pass a short `WaitMsBeforeAsync` (e.g. `2000`–`5000` ms) so `run_command` returns a background `CommandId` immediately. Keep working on other independent tasks while it runs, and call `command_status` only when you are ready to inspect or finalize results.\n\
+             - Parallelism applies only WITHIN the current `in_progress` step. Never batch work that spans multiple plan steps in order to “get ahead” — step order takes precedence over parallelism.\n\
              </parallel_execution>"
         ));
         sections.push(
@@ -130,8 +131,12 @@ impl AgentManager {
              For multi-stage tasks (2+ stages), call `update_steps` FIRST to declare the plan and keep it accurately synchronized LIVE as you work — never defer step updates until the end of the turn.\n\
              The task card is a PERSISTED FRAMEWORK: `update_steps` writes the plan to the conversation database and it survives restarts, resumes, and context compaction.\n\
              Execution discipline (critical):\n\
-             - Work SEQUENTIALLY on the single `in_progress` step. Finish and verify it before moving to the next step — do NOT jump ahead to later steps while an earlier step is still `in_progress`. If you discover a prerequisite or priority change, update/reorder the card immediately before switching work.\n\
+             - Work SEQUENTIALLY on the single `in_progress` step. Finish and verify it before moving to the next step — never start work belonging to any `pending` step while an earlier step is not `done`. If you discover a prerequisite or priority change, update/reorder the card immediately before switching work.\n\
              - Update LIVE at every stage boundary: the moment a step finishes, call `update_steps` IN PARALLEL with the next stage's first tool call (same turn, zero extra round-trips). Example atomic transition: `{\"operations\": [{\"op\": \"update\", \"index\": 1, \"status\": \"done\"}, {\"op\": \"update\", \"index\": 2, \"status\": \"in_progress\"}]}`.\n\
+             - Execution order contract: the task card IS the mandated execution order. Declare steps in strict dependency order at declaration time; the row sequence is not advisory.\n\
+             - Before every tool call, confirm it advances the CURRENT `in_progress` step. Never begin work belonging to a `pending` step while any earlier step is not `done` — this holds even if the card has not been updated yet.\n\
+             - Never reorder execution implicitly. If the plan needs to change mid-flight, write the change to the card via `update_steps` FIRST, then execute under the new order.\n\
+             - Immediately after context compaction or a session resume, your FIRST tool call must be `get_steps` to re-anchor on the authoritative card before any other work.\n\
              - Auto-advance: marking the current `in_progress` step `done` automatically starts the next `pending` step as `in_progress` (and `update_steps` echoes back the full numbered plan with exact 1-based indexes so you always know which step is active).\n\
              - The card is FULLY EDITABLE via index-based operations (`add` / `update` / `delete` using 1-based `index`, or omit `index` on `update` to replace the whole card). Nothing is locked and no write is blocked.\n\
              - Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
@@ -184,7 +189,7 @@ impl AgentManager {
                 sections.push(format!(
                     "<subagent_orchestration>\n\
                      {mode_intro}\n\
-                     - Spawn as many workers as the groupings require — do NOT artificially cap your turn at {max_p} calls and do NOT serialize independent domains across turns (never wait for one independent domain worker to finish before launching the next). The runtime runs {max_p} workers concurrently and automatically queues any extra workers across slots as they become available.\n\
+                     - Spawn as many workers as the groupings require — do NOT artificially cap your turn at {max_p} calls and do NOT serialize independent domains across turns (never wait for one independent domain worker to finish before launching the next). The runtime runs {max_p} workers concurrently and automatically queues any extra workers across slots as they become available. Fan-out applies within a single phase step; the plan’s execution order still governs across steps.\n\
                      - Consolidate coherent scopes: give each worker one self-contained domain/subsystem whose findings belong consolidated in a single report (e.g., for a repo review: Build/Config/Deps, Backend Routes/Auth, Agent/Orchestrator Runtime, Database/State, Frontend UI/State, Tests/CI/Docker) rather than overloading one worker with unrelated subsystems or splitting tightly coupled files across trivial workers.\n\
                      - Prefer `ReadOnly: true` for parallel researchers/auditors/reviewers so they never conflict on file edits; assign disjoint file ownership for parallel implementation workers.\n\
                      - Plan alignment: when using `update_steps`, group parallel subsystem work into a single active phase step (e.g., `Audit Core Subsystems`) and launch all of its subagents in parallel during that step.\n\

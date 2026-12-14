@@ -374,11 +374,13 @@ fn cap_one_active(rows: Vec<Value>) -> Vec<Value> {
     cap_one_active_prefer(rows, None)
 }
 
-/// v5.4.1: concise mid-turn drift nudge appended at the tail of a tool result
-/// (KV-cache safe) when `stale_turns >= 3` tool-calling steps have elapsed with
-/// open plan steps and no `update_steps` call.
+/// v5.5.2: concise mid-turn drift nudge appended at the tail of a tool result
+/// (KV-cache safe) when `stale_turns >= 2` tool-calling steps have elapsed with
+/// open plan steps and no `update_steps` call. v5.5.2: threshold tightened 3->2,
+/// the reminder now names the active step as a hard constraint ("STAY ON STEP N")
+/// and appends the full numbered card so ordering drift is visible at the call site.
 pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<String> {
-    if steps.is_empty() || stale_turns < 3 {
+    if steps.is_empty() || stale_turns < 2 {
         return None;
     }
     let total = steps.len();
@@ -389,11 +391,12 @@ pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<St
     {
         let title = s["title"].as_str().unwrap_or("");
         return Some(format!(
-            "[Plan sync: Step {}/{} (\"{}\") has been in_progress for {} tool steps without an update. If you finished it or moved to another stage, call `update_steps` NOW in parallel with your next tool call so the live task card stays accurate.]",
+            "[Plan sync: STAY ON STEP {}/{} (\"{}\") — it has been in_progress for {} tool steps without an update. The card row order IS the mandated execution order: do not begin work for any `pending` step while this step is not `done`. If you finished it or moved to another stage, call `update_steps` NOW in parallel with your next tool call so the live task card stays accurate.\nCurrent card:\n{}]",
             idx + 1,
             total,
             title,
-            stale_turns
+            stale_turns,
+            format_plan_status(steps)
         ));
     }
     if let Some((idx, s)) = steps

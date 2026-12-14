@@ -674,18 +674,22 @@ fn test_auto_start_next_pending_step_reports_real_index_v5_4_1() {
 }
 
 #[test]
-fn test_format_plan_sync_reminder_triggers_after_three_stale_turns_v5_4_1() {
+fn test_format_plan_sync_reminder_triggers_after_two_stale_turns_v5_5_2() {
     let open = vec![
         json!({"title": "Inspect Code", "status": "done"}),
         json!({"title": "Apply Fixes", "status": "in_progress"}),
         json!({"title": "Verify Tests", "status": "pending"}),
     ];
     assert!(format_plan_sync_reminder(&open, 0).is_none());
-    assert!(format_plan_sync_reminder(&open, 2).is_none());
-    let msg = format_plan_sync_reminder(&open, 3).expect("reminder expected at 3 stale turns");
-    assert!(msg.contains("Step 2/3"), "{msg}");
+    assert!(format_plan_sync_reminder(&open, 1).is_none());
+    let msg = format_plan_sync_reminder(&open, 2).expect("reminder expected at 2 stale turns (v5.5.2)");
+    assert!(msg.contains("STAY ON STEP 2/3"), "{msg}");
     assert!(msg.contains("Apply Fixes"), "{msg}");
     assert!(msg.contains("update_steps"), "{msg}");
+    // v5.5.2: the reminder names the active step as a hard constraint and embeds the card.
+    assert!(msg.contains("STAY ON STEP 2/3"), "{msg}");
+    assert!(msg.contains("mandated execution order"), "{msg}");
+    assert!(msg.contains("Persisted plan for this conversation"), "{msg}");
 
     let closed = vec![
         json!({"title": "Inspect Code", "status": "done"}),

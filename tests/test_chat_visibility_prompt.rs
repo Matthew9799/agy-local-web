@@ -103,6 +103,34 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         "file_crud_policy must explain shell edits are invisible to the UI"
     );
     assert!(prompt.contains("</file_crud_policy>"), "file_crud_policy block must be closed");
+    // v5.5.2: plan-card execution-order hardening — the card order is the mandated
+    // execution order; work for a `pending` step may never begin while an earlier
+    // step is open; parallelism is scoped within the active step; compaction/resume
+    // requires a get_steps re-anchor as the first tool call.
+    assert!(
+        prompt.contains("the task card IS the mandated execution order"),
+        "plan_guidance must declare card row order as the mandated execution order"
+    );
+    assert!(
+        prompt.contains("never start work belonging to any `pending` step while an earlier step is not `done`"),
+        "plan_guidance must carry the unconditional ordering invariant"
+    );
+    assert!(
+        prompt.contains("Never reorder execution implicitly"),
+        "plan_guidance must require explicit card updates before reordering work"
+    );
+    assert!(
+        prompt.contains("FIRST tool call must be `get_steps`"),
+        "plan_guidance must mandate get_steps as the first call after compaction/resume"
+    );
+    assert!(
+        prompt.contains("Parallelism applies only WITHIN the current `in_progress` step"),
+        "parallel_execution must scope parallelism to the active plan step"
+    );
+    assert!(
+        prompt.contains("step order takes precedence over parallelism"),
+        "parallel_execution must subordinate parallelism to plan order"
+    );
 }
 
 #[test]
