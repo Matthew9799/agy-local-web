@@ -320,8 +320,17 @@ async fn async_main() {
         .and_then(|p| p.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(8090);
-    // v5.5.0 hardening: default bind is loopback; set HOST=0.0.0.0 explicitly for LAN.
-    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    // v5.5.0 hardening: default bind is loopback outside Docker; inside a container
+    // (IN_DOCKER=1), bind 0.0.0.0 so published ports and reverse proxies can reach it
+    // unless HOST is explicitly overridden.
+    let in_docker = std::env::var("IN_DOCKER")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let host = std::env::var("HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if in_docker { "0.0.0.0" } else { "127.0.0.1" }.to_string());
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .expect("invalid listen address");
