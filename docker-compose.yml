@@ -75,6 +75,11 @@ services:
       - WATCHTOWER_SCOPE=agy
       - WATCHTOWER_ROLLING_RESTART=true
       - WATCHTOWER_WARN_ON_HEAD_FAILURE=never
+      # v5.5.5: the app container is compose-managed and therefore carries a
+      # com.docker.compose.replace label, which makes stock Watchtower skip it.
+      # This flag lets Watchtower replace the container itself so 5-minute
+      # auto-updates actually apply (data persists in ./data and host mounts).
+      - WATCHTOWER_REPLACE_ENABLED=true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     labels:

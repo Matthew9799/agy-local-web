@@ -440,6 +440,26 @@ async fn openai_compat_status(client: &reqwest::Client, ptype: &str, up: &Value)
 }
 
 pub async fn get_unified_status(client: &reqwest::Client, cfg: &Value, gemini_key: &str) -> Value {
+    get_unified_status_impl(client, cfg, gemini_key, false).await
+}
+
+/// `force = true` bypasses the (short) status cache and always probes live.
+/// The frontend uses this when it previously saw an offline/standby dot so
+/// recovery is reflected on the very next poll.
+pub async fn get_unified_status_fresh(
+    client: &reqwest::Client,
+    cfg: &Value,
+    gemini_key: &str,
+) -> Value {
+    get_unified_status_impl(client, cfg, gemini_key, true).await
+}
+
+async fn get_unified_status_impl(
+    client: &reqwest::Client,
+    cfg: &Value,
+    gemini_key: &str,
+    force: bool,
+) -> Value {
     let up = get_provider_upstream(cfg);
     let ptype = up["type"].as_str().unwrap_or("llama_cpp");
     let mut fp = Sha256::new();
@@ -465,7 +485,11 @@ pub async fn get_unified_status(client: &reqwest::Client, cfg: &Value, gemini_ke
         &fp_hex[..16]
     );
     if let Some(hit) = cache_get(&ckey) {
-        return hit;
+        if !force {
+            return hit;
+        }
+        // force=true: fall through to a live probe instead of serving the
+        // cached value (used when the UI recovers from offline/standby).
     }
 
     let out = if ptype == "strata" {
@@ -491,6 +515,11 @@ pub async fn get_unified_status(client: &reqwest::Client, cfg: &Value, gemini_ke
         || out["auth_error"].as_bool().unwrap_or(false)
     {
         cache_set(&ckey, out.clone(), 3.0);
+    } else {
+        // Negative results (offline) must also be brief-lived AND overridable:
+        // cache them just long enough to collapse concurrent polls, never so
+        // long that a recovering engine still reads yellow/red.
+        cache_set(&ckey, out.clone(), 0.5);
     }
     out
 }

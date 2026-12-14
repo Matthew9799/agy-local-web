@@ -2245,6 +2245,12 @@ impl AgentManager {
             self.save_live_transcript(cid, &messages);
         }
 
+        // Keep the LLM sidebar summary fresh after every completed top-level
+        // turn (background, deduped per conversation, best-effort).
+        if subagent_run_id.is_empty() && final_status == "done" {
+            self.schedule_conversation_llm_summary(cid);
+        }
+
         if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty()
             && !interrupted_for_queue
             && !self.has_queued_prompt(cid)

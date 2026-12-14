@@ -30,6 +30,50 @@ impl AgentManager {
         self.schedule_conversation_summary_with_force(cid, false);
     }
 
+    /// Schedule an LLM sidebar-summary generation for `cid` in the background
+    /// (title untouched). Deduplicated per conversation via `summary_inflight`.
+    /// Defers while a turn is in flight OR a helper LLM call is already running
+    /// so the helper never resets the Strata KV slot (this race is what made
+    /// summaries inconsistently land). Gives up quietly once a summary exists.
+    pub fn schedule_conversation_llm_summary(self: &Arc<Self>, cid: &str) {
+        let this = self.clone();
+        let cid_s = cid.to_string();
+        tokio::spawn(async move {
+            let mut attempts = 0u8;
+            loop {
+                {
+                    let mut inflight = lock_unpoison(&this.summary_inflight);
+                    if !inflight.insert(format!("sum:{cid_s}")) {
+                        return;
+                    }
+                }
+                let has_summary = this
+                    .db
+                    .get_conversation(&cid_s)
+                    .and_then(|c| c["summary"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                if !has_summary.is_empty() {
+                    lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
+                    return;
+                }
+                let busy = this.is_running(&cid_s)
+                    || this.helper_llm_inflight.load(std::sync::atomic::Ordering::SeqCst) > 0;
+                if !busy {
+                    let _ = this.generate_conversation_summary(&cid_s).await;
+                    lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
+                    return;
+                }
+                lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
+                attempts += 1;
+                if attempts >= 8 {
+                    tracing::debug!("schedule_conversation_llm_summary: giving up after {attempts} deferrals for {cid_s}");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+    }
+
     pub fn schedule_conversation_summary_with_force(self: &Arc<Self>, cid: &str, force: bool) {
         if !force {
             let Some(c) = self.db.get_conversation(cid) else { return };
@@ -116,7 +160,11 @@ impl AgentManager {
         if !new_title.is_empty() {
             updates.insert("title".to_string(), json!(new_title));
         }
-        updates.insert("summary".to_string(), json!(""));
+        // Never blank the sidebar summary here — title refreshes used to wipe
+        // conversations.summary, so summaries never stuck around.
+        if updates.is_empty() {
+            return json!({"ok": true, "title": existing_title, "summary": conv["summary"], "conversation": conv});
+        }
         let updated = self.db.update_conversation_fields(cid, &updates);
         if let Some(turn) = self.get_live_turn(cid) {
             let mut g = lock_unpoison(&turn);
@@ -125,6 +173,59 @@ impl AgentManager {
             }
         }
         json!({"ok": true, "title": new_title, "summary": "", "conversation": updated})
+    }
+
+    /// LLM-driven sidebar summary: generates a short one-line conversation
+    /// summary from the transcript and persists it to `conversations.summary`
+    /// with a live SSE push. Retries once when the model returns nothing
+    /// parseable so summaries land consistently even on flaky helper calls.
+    pub async fn generate_conversation_summary(&self, cid: &str) -> Value {
+        let Some(conv) = self.db.get_conversation(cid) else {
+            return json!({"ok": false, "error": "Conversation not found"});
+        };
+        let msgs = self.db.get_messages(cid);
+        if msgs.is_empty() {
+            return json!({"ok": true, "summary": "", "conversation": conv});
+        }
+        let transcript = conversation_summary_transcript(&msgs, 10, 800);
+        let mut cfg = load_config_cached(&self.db);
+        if let Some(m) = conv["model"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("model".to_string(), json!(m));
+            }
+        }
+        let upstream = get_provider_upstream(&cfg);
+        let prompt = format!(
+            "Summarize this conversation in ONE sentence (max 140 characters, plain text, no quotes, no trailing period spam).\n\
+             Name the concrete task or topic. No preamble like \"The conversation is about\".\n\n{transcript}"
+        );
+        let mut summary = String::new();
+        for attempt in 0..2 {
+            if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 128).await {
+                let (t, s) = parse_title_and_summary(&strip_chat_meta_tags(&raw));
+                let cand = if !s.is_empty() { s } else { t };
+                let cand = clean_push_text(&cand, 140);
+                if !cand.is_empty() {
+                    summary = cand;
+                    break;
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        if summary.is_empty() {
+            tracing::warn!("generate_conversation_summary: LLM produced nothing usable for {cid}; using fallback snippet");
+            summary = fallback_conversation_summary(&conv, &msgs);
+        }
+        let mut updates = serde_json::Map::new();
+        updates.insert("summary".to_string(), json!(summary.clone()));
+        let updated = self.db.update_conversation_fields(cid, &updates);
+        if let Some(turn) = self.get_live_turn(cid) {
+            let mut g = lock_unpoison(&turn);
+            g.emit("summary", json!({"summary": summary.clone()}));
+        }
+        json!({"ok": true, "summary": summary, "conversation": updated.unwrap_or(conv)})
     }
 
     pub(super) fn apply_live_chat_meta(

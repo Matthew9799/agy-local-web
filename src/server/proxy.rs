@@ -5,17 +5,18 @@ use std::time::Duration;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, RawQuery, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agent::get_gemini_api_key;
 use crate::auth::constant_time_eq;
 use crate::config::load_config_cached;
-use crate::providers::{get_provider_upstream, get_unified_status, internal_proxy_token};
+use crate::providers::{get_provider_upstream, get_unified_status, get_unified_status_fresh, internal_proxy_token};
 use crate::strata::{ensure_loaded, send_wol, unload_model};
 use crate::util::json_string_map;
 use crate::AppState;
@@ -76,8 +77,10 @@ async fn internal_llm_proxy_handler(
     }
     let ak = upstream["api_key"].as_str().unwrap_or("");
     let extra_hdrs = json_string_map(&upstream["extra_headers"]);
+    let is_strata = upstream["type"].as_str() == Some("strata");
 
     let mut last_err = String::from("Upstream unavailable");
+    let mut last_status = 0u16;
     for attempt in 0..3 {
         let mut req = st
             .manager
@@ -97,6 +100,7 @@ async fn internal_llm_proxy_handler(
         }
         match req.send().await {
             Ok(resp) if resp.status().as_u16() != 503 || attempt == 2 => {
+                last_status = resp.status().as_u16();
                 let st_code = StatusCode::from_u16(resp.status().as_u16())
                     .unwrap_or(StatusCode::BAD_GATEWAY);
                 let ct = resp
@@ -114,19 +118,32 @@ async fn internal_llm_proxy_handler(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("no-cache, no-transform"),
                 );
+                // A live 200 from the engine means it just served a real
+                // completion: drop cached probe state so the sidebar indicator
+                // reflects the true state on the very next poll.
+                if last_status == 200 {
+                    crate::strata::probe_clear();
+                }
                 return Ok(r);
             }
             Ok(resp) => {
+                last_status = resp.status().as_u16();
                 last_err = format!("HTTP {}", resp.status());
             }
             Err(e) => {
                 last_err = e.to_string();
             }
         }
-        if upstream["type"].as_str() == Some("strata") {
+        if is_strata {
             let _ = ensure_loaded(&st.http, &cfg).await;
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    // Engine never answered successfully after retries: clear cached positive
+    // status so the indicator flips offline on the next poll instead of riding
+    // a stale green probe cache.
+    if last_status != 0 && !matches!(last_status, 401 | 403) {
+        crate::strata::probe_clear();
     }
     Err(api_err(StatusCode::BAD_GATEWAY, last_err))
 }
@@ -134,11 +151,25 @@ async fn internal_llm_proxy_handler(
 async fn status_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
+    Query(q): Query<StatusQuery>,
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config_cached(&st.db);
     let gkey = get_gemini_api_key(&st.db);
-    let unified = get_unified_status(&st.http, &cfg, &gkey).await;
+    let fresh = q.force.unwrap_or(false);
+    let unified = if fresh {
+        get_unified_status_fresh(&st.http, &cfg, &gkey).await
+    } else {
+        get_unified_status(&st.http, &cfg, &gkey).await
+    };
     Ok(Json(unified))
+}
+
+#[derive(Deserialize, Default)]
+struct StatusQuery {
+    /// `force=true` bypasses the negative-cache TTL so offline/auth-error
+    /// states recover immediately on the next poll instead of after 3s.
+    #[serde(default)]
+    force: Option<bool>,
 }
 
 async fn strata_wake_handler(
