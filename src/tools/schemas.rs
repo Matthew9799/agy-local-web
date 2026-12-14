@@ -201,7 +201,7 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "edit_file",
-                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability.",
+                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability. Handles multiple chunks atomically: ALL Edits targets must be found or nothing is written. Target text must match the file exactly (including indentation); re-read the file if unsure. For directory deletion use delete_file with Recursive: true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -239,10 +239,13 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "delete_file",
-                "Delete a file on disk. NOTE: this deletes a single file only — for removing directories or bulk tree deletes use `run_command` with `rm -rf` (the one acceptable shell file-removal case).",
+                "Delete a file or directory on disk. Single files: just pass path. Directories: pass Recursive: true to remove the directory and all contents (this is tracked; preferred over shell rm). Bulk tree removal of build artifacts via `run_command` rm -rf is still permitted.",
                 json!({
                     "type": "object",
-                    "properties": {"path": {"type": "string"}},
+                    "properties": {
+                        "path": {"type": "string"},
+                        "Recursive": {"type": "boolean", "description": "Delete a directory and all its contents."}
+                    },
                     "required": ["path"]
                 }),
             ),

@@ -112,7 +112,9 @@ impl AgentManager {
              <file_crud_policy>\n\
              ALL Create/Read/Update/Delete operations on files MUST go through the dedicated file tools (`read_file`, `create_file`, `edit_file`, `delete_file`, `list_directory`, `find_file`, `search_directory`) — NEVER shell commands (`cat`, `echo >`, `sed -i`, `rm`, `cp`, `mv`, heredocs, etc.) via `run_command`.\n\
              - The web UI's file-change tracking and diff view only see edits made through the dedicated tools; shell-based file edits are invisible to it.\n\
-             - Shell file CRUD is only acceptable when the dedicated tools genuinely cannot perform the operation (e.g. recursive directory deletion, permission changes); never use shell for creating, reading, or editing individual files.\n\
+             - `run_command` now ENFORCES this at runtime: shell commands that create/edit/delete files (sed -i, perl -i, echo> redirects, tee, cp/mv of files, rm of individual files) are rejected with an error. When you see that rejection, switch to the dedicated tool — do NOT retry with a differently-shaped shell command.\n\
+             - The dedicated tools cover everything: `create_file` (create/overwrite/append, auto-creates parent dirs), `edit_file` (multi-chunk Target->Replacement, atomic), `delete_file` (files and directories with Recursive: true), `read_file` (line-ranged), `list_directory`, `find_file`, `search_directory`.\n\
+             - Shell file CRUD remains acceptable ONLY for directory-level operations the file tools cannot do (mkdir, rmdir, chmod/chown, bulk `rm -rf` of build artifacts); never use shell for creating, reading, or editing individual files.\n\
              </file_crud_policy>\n\n\
              <task_completion>\n\
              Never end the conversation until the entire ask is wholistically completed and verified.\n\

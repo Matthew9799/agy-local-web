@@ -802,6 +802,129 @@ fn test_tools_workspace_isolation_and_run_command() {
     pool.kill_term(tid.as_deref().unwrap());
 }
 
+// v5.5.3: strict file-CRUD enforcement — shell CRUD shapes are rejected with a
+// pointer to the dedicated tools; directory-level ops remain allowed.
+#[test]
+fn test_run_command_blocks_shell_file_crud_v5_5_3() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let ws = env.dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_str().unwrap();
+    let pool = ShellPool::new();
+
+    let blocked = [
+        "sed -i s/a/b/ file.txt",
+        "echo hi > file.txt",
+        "cat x >> notes.md",
+        "rm file.txt",
+        "mv a.txt b.txt",
+        "cp a.txt b.txt",
+        "perl -pi -e s/a/b/ x.txt",
+        "tee out.txt",
+    ];
+    for cmd in blocked {
+        let (out, _) = execute_sync_fs_tool(
+            "run_command",
+            &json!({"CommandLine": cmd}),
+            ws_str,
+            false,
+            false,
+            &pool,
+            None,
+            Some(env.db.db_dir()),
+        );
+        assert!(out.contains("may NOT perform file CRUD"), "{cmd} -> {out}");
+        assert!(out.contains("create_file") || out.contains("edit_file") || out.contains("delete_file"), "{cmd} -> {out}");
+    }
+
+    // Directory-level and non-CRUD commands still run.
+    let (ok1, _) = execute_sync_fs_tool(
+        "run_command",
+        &json!({"CommandLine": "mkdir -p sub && echo hello"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(!ok1.contains("may NOT perform"), "{ok1}");
+    assert!(ws.join("sub").is_dir());
+    let (ok2, _) = execute_sync_fs_tool(
+        "run_command",
+        &json!({"CommandLine": "git -C . status --porcelain > /dev/null || true; echo done"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(ok2.contains("done"), "{ok2}");
+}
+
+// v5.5.3: delete_file handles directories (Recursive), create_file rejects dirs,
+// edit_file reports no-op edits.
+#[test]
+fn test_file_tools_directory_and_noop_handling_v5_5_3() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let ws = env.dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_str().unwrap();
+    let pool = ShellPool::new();
+
+    // create_file into nested path auto-creates parents.
+    let (w, _) = execute_sync_fs_tool(
+        "create_file",
+        &json!({"path": "nested/deep/f.txt", "Content": "alpha
+"}),
+        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+    );
+    assert!(w.contains("Wrote"), "{w}");
+
+    // delete_file on a directory errors clearly without Recursive.
+    let (d1, _) = execute_sync_fs_tool(
+        "delete_file",
+        &json!({"path": "nested"}),
+        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+    );
+    assert!(d1.contains("is a directory"), "{d1}");
+
+    // Recursive delete removes the whole tree.
+    let (d2, _) = execute_sync_fs_tool(
+        "delete_file",
+        &json!({"path": "nested", "Recursive": true}),
+        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+    );
+    assert!(d2.contains("Deleted directory"), "{d2}");
+    assert!(!ws.join("nested").exists());
+
+    // create_file on a directory path errors.
+    std::fs::create_dir_all(ws.join("adir")).unwrap();
+    let (w2, _) = execute_sync_fs_tool(
+        "create_file",
+        &json!({"path": "adir", "Content": "x"}),
+        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+    );
+    assert!(w2.contains("is a directory"), "{w2}");
+
+    // edit_file with a missing target errors atomically; no-op on missing file errors clearly.
+    let (e0, _) = execute_sync_fs_tool(
+        "edit_file",
+        &json!({"path": "f2.txt", "Target": "nope", "Replacement": "x"}),
+        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+    );
+    assert!(e0.contains("Error reading"), "{e0}");
+    let (e1, _) = execute_sync_fs_tool(
+        "edit_file",
+        &json!({"path": "adir/x.txt", "Target": "nope", "Replacement": "x"}),
+        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+    );
+    assert!(e1.contains("Error reading"), "{e1}");
+}
+
 #[tokio::test]
 async fn test_mock_openai_turn_summaries_and_subagents() {
     let _guard = common::ENV_LOCK.lock().await;
@@ -1753,9 +1876,10 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
                                     "id": "call_sub_sh",
                                     "type": "function",
                                     "function": {
-                                        "name": "run_command",
+                                        "name": "create_file",
                                         "arguments": json!({
-                                            "CommandLine": "cd repo && printf 'from_sub\\n' > sub_created.txt"
+                                            "path": "repo/sub_created.txt",
+                                            "Content": "from_sub\\n"
                                         }).to_string()
                                     }
                                 }),
@@ -1797,12 +1921,25 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
                                 }),
                                 json!({
                                     "index": 2,
+                                    "id": "call_root_append",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "create_file",
+                                        "arguments": json!({
+                                            "path": "plain.txt",
+                                            "Content": "updated\\n",
+                                            "Append": true
+                                        }).to_string()
+                                    }
+                                }),
+                                json!({
+                                    "index": 4,
                                     "id": "call_root_sh",
                                     "type": "function",
                                     "function": {
                                         "name": "run_command",
                                         "arguments": json!({
-                                            "CommandLine": "printf 'updated\\n' >> plain.txt && cd repo && printf 'shell_added\\n' > shell_created.txt"
+                                            "CommandLine": "echo shell-note"
                                         }).to_string()
                                     }
                                 }),
@@ -1907,7 +2044,7 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
         .iter()
         .filter_map(|f| f["name"].as_str())
         .collect();
-    for expected in ["tracked.rs", ".gitkeep", "plain.txt", "shell_created.txt", "sub_target.rs", "sub_created.txt"] {
+    for expected in ["tracked.rs", ".gitkeep", "plain.txt", "sub_target.rs", "sub_created.txt"] {
         assert!(
             names.contains(&expected),
             "expected '{expected}' in file_changes; got {names:?}"

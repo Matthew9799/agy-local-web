@@ -103,6 +103,16 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         "file_crud_policy must explain shell edits are invisible to the UI"
     );
     assert!(prompt.contains("</file_crud_policy>"), "file_crud_policy block must be closed");
+    // v5.5.3: runtime enforcement is surfaced in the prompt so the model knows
+    // shell CRUD is rejected and must fall back to the dedicated tools.
+    assert!(
+        prompt.contains("ENFORCES this at runtime"),
+        "file_crud_policy must state run_command rejects shell CRUD at runtime"
+    );
+    assert!(
+        prompt.contains("delete_file` (files and directories with Recursive: true)"),
+        "file_crud_policy must document recursive directory deletion via delete_file"
+    );
     // v5.5.2: plan-card execution-order hardening — the card order is the mandated
     // execution order; work for a `pending` step may never begin while an earlier
     // step is open; parallelism is scoped within the active step; compaction/resume
