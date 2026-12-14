@@ -72,6 +72,20 @@ impl TestEnv {
             "AGY_DISK_PATHS",
             "AGY_FILES_UNRESTRICTED",
             "AGY_FORCE_SECURE_COOKIE",
+            // Test hermeticity (v5.4.9): the host shell exports these to enable the
+            // builtin MCP servers for the production instance; they leak into the
+            // test process and make `seed_defaults()` register real host MCPs
+            // (agent_notes/web_search/emailer/audit), inflating tool schemas and
+            // breaking deterministic mock-LLM tests.
+            "AGY_ENABLE_EMAILER",
+            "AGY_ENABLE_WEB_SEARCH",
+            "AGY_ENABLE_AGENT_NOTES",
+            "AGY_ENABLE_OVERSEERR",
+            "AGY_AUDIT_MCP_PATH",
+            "AGY_EMAILER_MCP_PATH",
+            "AGY_WEB_SEARCH_MCP_PATH",
+            "AGY_AGENT_NOTES_MCP_PATH",
+            "AGY_SEARXNG_URL",
         ] {
             std::env::remove_var(k);
         }

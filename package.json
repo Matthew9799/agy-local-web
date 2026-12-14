@@ -1,7 +1,8 @@
 {
   "name": "agy-local-web",
-  "version": "1.0.0",
-  "description": "A self-hosted, mobile-friendly agentic web console for **llama.cpp (`llama-server`)**, **Ollama**, **LM Studio**, **vLLM / OpenAI / OpenRouter / any OpenAI-compatible endpoint**, **Strata**, and **Google Gemini**.",
+  "version": "5.4.9",
+  "description": "Self-hosted agentic web console for local and cloud LLM providers with a Rust backend and zero-build vanilla JS/CSS PWA frontend.",
+  "private": true,
   "main": "index.js",
   "directories": {
     "test": "tests"
@@ -16,7 +17,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "LicenseRef-Proprietary",
   "bugs": {
     "url": "https://github.com/Matthew9799/agy-local-web/issues"
   },

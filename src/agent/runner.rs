@@ -73,6 +73,56 @@ struct ToolStepTrack<'a> {
     step_called_update_steps: &'a mut bool,
     steps_since_plan_update: &'a mut u32,
     tool_err: &'a mut String,
+    tool_entry_idx: usize,
+    sub_meta: &'a mut Option<(String, u64, f64)>,
+}
+
+fn is_plan_bookkeeping_tool(low: &str) -> bool {
+    matches!(low, "update_steps" | "get_steps")
+}
+
+fn is_parallel_read_fs_tool(low: &str) -> bool {
+    matches!(
+        low,
+        "read_file"
+            | "view_file"
+            | "list_directory"
+            | "list_dir"
+            | "find_file"
+            | "find_by_name"
+            | "search_directory"
+            | "grep_search"
+            | "command_status"
+    )
+}
+
+fn parse_subagent_call_args(args_val: &Value, default_ws: &str) -> (String, String, String, String, bool) {
+    let sub_prompt = args_val["Prompt"]
+        .as_str()
+        .or_else(|| args_val["prompt"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let sub_role = args_val["Role"]
+        .as_str()
+        .or_else(|| args_val["role"].as_str())
+        .unwrap_or("Researcher")
+        .to_string();
+    let sub_model = args_val["Model"]
+        .as_str()
+        .or_else(|| args_val["model"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let sub_ws = args_val["Workspace"]
+        .as_str()
+        .or_else(|| args_val["workspace"].as_str())
+        .unwrap_or(default_ws)
+        .to_string();
+    let sub_ro = args_val["ReadOnly"]
+        .as_bool()
+        .or_else(|| args_val["read_only"].as_bool())
+        .unwrap_or(false);
+    (sub_prompt, sub_role, sub_model, sub_ws, sub_ro)
 }
 
 impl AgentManager {
@@ -750,30 +800,9 @@ impl AgentManager {
                 *track.tool_err = err.clone();
                 return err;
             }
-            let sub_prompt = args_val["Prompt"]
-                .as_str()
-                .or_else(|| args_val["prompt"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let sub_role = args_val["Role"]
-                .as_str()
-                .or_else(|| args_val["role"].as_str())
-                .unwrap_or("Researcher")
-                .to_string();
-            let sub_model = args_val["Model"]
-                .as_str()
-                .or_else(|| args_val["model"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let sub_ws = args_val["Workspace"]
-                .as_str()
-                .or_else(|| args_val["workspace"].as_str())
-                .unwrap_or(&ctx.workspace)
-                .to_string();
-            let sub_ro = args_val["ReadOnly"]
-                .as_bool()
-                .or_else(|| args_val["read_only"].as_bool())
-                .unwrap_or(false);
+            let (sub_prompt, sub_role, sub_model, sub_ws, sub_ro) =
+                parse_subagent_call_args(args_val, &ctx.workspace);
+            let started = now_ts();
             return match self.launch_subagent(
                 ctx.cid,
                 &sub_prompt,
@@ -786,7 +815,21 @@ impl AgentManager {
             ) {
                 Ok(run) => {
                     let rid = run["id"].as_str().unwrap_or("").to_string();
-                    self.wait_for_subagent_run(ctx.turn, &rid, track.tool_err).await
+                    {
+                        let mut g = lock_unpoison(ctx.turn);
+                        if track.tool_entry_idx < g.tools.len() {
+                            g.tools[track.tool_entry_idx]["subagent_run_id"] = json!(rid);
+                        }
+                    }
+                    let res = self.wait_for_subagent_run(ctx.turn, &rid, track.tool_err).await;
+                    let dur = (now_ts() - started).max(0.0);
+                    let toks = self
+                        .db
+                        .subagent_run_get(&rid)
+                        .and_then(|r| r["tokens"].as_u64())
+                        .unwrap_or(0);
+                    *track.sub_meta = Some((rid, toks, dur));
+                    res
                 }
                 Err(e) => {
                     *track.tool_err = e.clone();
@@ -926,87 +969,77 @@ impl AgentManager {
             "tool_calls": step.tool_calls,
         }));
 
-        // Pre-launch parallel-safe `invoke_subagent` calls when auto-approved (yolo mode)
-        // and no preceding mutating/interactive call blocks parallel ordering.
+        // Pre-launch parallel-safe `invoke_subagent` calls when auto-approved (yolo mode or ReadOnly: true),
+        // skipping past non-mutating plan bookkeeping and read-only calls, and stopping before any
+        // mutating, interactive, or approval-required call so ordering guarantees stay intact.
         let mut prelaunched_subs: HashMap<usize, (String, usize, f64)> = HashMap::new();
-        let allow_prelaunch_sub = ctx.allow_subagents && !needs_approval(&ctx.approval_mode, "invoke_subagent");
-        let all_subagents = !step.tool_calls.is_empty()
-            && step.tool_calls.iter().all(|tc| {
-                tc["function"]["name"]
-                    .as_str()
-                    .map(|n| n.eq_ignore_ascii_case("invoke_subagent"))
-                    .unwrap_or(false)
-            });
-        if allow_prelaunch_sub {
-            let sub_indices: Vec<usize> = step
-                .tool_calls
-                .iter()
-                .enumerate()
-                .take_while(|(_, tc)| {
-                    if all_subagents {
-                        return true;
-                    }
-                    let fn_name = tc["function"]["name"].as_str().unwrap_or("");
-                    fn_name.eq_ignore_ascii_case("invoke_subagent")
-                })
-                .filter(|(_, tc)| {
-                    tc["function"]["name"]
-                        .as_str()
-                        .map(|n| n.eq_ignore_ascii_case("invoke_subagent"))
-                        .unwrap_or(false)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if !sub_indices.is_empty() {
-                let batch_id = if sub_indices.len() > 1 {
-                    Uuid::new_v4().simple().to_string()[..12].to_string()
-                } else {
-                    String::new()
-                };
-                for idx in sub_indices {
-                    let tc = &step.tool_calls[idx];
-                    let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+        if ctx.allow_subagents {
+            struct PrelaunchSubCall {
+                idx: usize,
+                tc_id: String,
+                args_val: Value,
+                prompt: String,
+                role: String,
+                model: String,
+                ws: String,
+                read_only: bool,
+            }
+            let mut sub_calls_to_launch: Vec<PrelaunchSubCall> = Vec::new();
+            let sub_needs_approval_global = needs_approval(&ctx.approval_mode, "invoke_subagent");
+            for (idx, tc) in step.tool_calls.iter().enumerate() {
+                let fn_name = tc["function"]["name"].as_str().unwrap_or("");
+                let low = fn_name.to_ascii_lowercase();
+                if low == "invoke_subagent" {
                     let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
                     let Ok(args_val) = serde_json::from_str::<Value>(args_str) else {
                         continue;
                     };
-                    let sub_prompt = args_val["Prompt"]
-                        .as_str()
-                        .or_else(|| args_val["prompt"].as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
+                    let (sub_prompt, sub_role, sub_model, sub_ws, sub_ro) =
+                        parse_subagent_call_args(&args_val, &ctx.workspace);
+                    if sub_needs_approval_global && !sub_ro {
+                        break;
+                    }
                     if sub_prompt.is_empty() {
                         continue;
                     }
-                    let sub_role = args_val["Role"]
-                        .as_str()
-                        .or_else(|| args_val["role"].as_str())
-                        .unwrap_or("Researcher")
-                        .to_string();
-                    let sub_model = args_val["Model"]
-                        .as_str()
-                        .or_else(|| args_val["model"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let sub_ws = args_val["Workspace"]
-                        .as_str()
-                        .or_else(|| args_val["workspace"].as_str())
-                        .unwrap_or(&ctx.workspace)
-                        .to_string();
-                    let sub_ro = args_val["ReadOnly"]
-                        .as_bool()
-                        .or_else(|| args_val["read_only"].as_bool())
-                        .unwrap_or(false);
+                    let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+                    sub_calls_to_launch.push(PrelaunchSubCall {
+                        idx,
+                        tc_id,
+                        args_val,
+                        prompt: sub_prompt,
+                        role: sub_role,
+                        model: sub_model,
+                        ws: sub_ws,
+                        read_only: sub_ro,
+                    });
+                } else if is_plan_bookkeeping_tool(&low)
+                    || (!ctx.orchestrator_only
+                        && (is_parallel_read_fs_tool(&low)
+                            || (ctx.mcp_map.contains_key(fn_name)
+                                && !needs_approval(&ctx.approval_mode, fn_name))))
+                {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if !sub_calls_to_launch.is_empty() {
+                let batch_id = if sub_calls_to_launch.len() > 1 {
+                    Uuid::new_v4().simple().to_string()[..12].to_string()
+                } else {
+                    String::new()
+                };
+                for sc in sub_calls_to_launch {
                     if let Ok(run) = self.launch_subagent(
                         ctx.cid,
-                        &sub_prompt,
-                        &sub_role,
+                        &sc.prompt,
+                        &sc.role,
                         &batch_id,
-                        &sub_role,
-                        &sub_model,
-                        &sub_ws,
-                        sub_ro,
+                        &sc.role,
+                        &sc.model,
+                        &sc.ws,
+                        sc.read_only,
                     ) {
                         let rid = run["id"].as_str().unwrap_or("").to_string();
                         let started = now_ts();
@@ -1014,10 +1047,10 @@ impl AgentManager {
                             let mut g = lock_unpoison(ctx.turn);
                             g.running_tools += 1;
                             g.tools.push(json!({
-                                "id": tc_id,
+                                "id": sc.tc_id,
                                 "subagent_run_id": rid,
                                 "name": "invoke_subagent",
-                                "args": args_val,
+                                "args": sc.args_val,
                                 "status": "running",
                                 "result": "",
                                 "error": "",
@@ -1027,15 +1060,16 @@ impl AgentManager {
                             g.emit("tool_call", ev_entry);
                             t_idx
                         };
-                        prelaunched_subs.insert(idx, (rid, tool_entry_idx, started));
+                        prelaunched_subs.insert(sc.idx, (rid, tool_entry_idx, started));
                     }
                 }
             }
         }
 
-        // Pre-spawn contiguous parallel-safe non-subagent tool calls when 2+ calls are in the
-        // same step, stopping immediately before any mutating or approval-required call so
-        // read-after-write ordering and approval prompts are strictly preserved.
+        // Pre-spawn parallel-safe non-subagent tool calls when 2+ calls are in the
+        // same step, skipping past plan bookkeeping (`update_steps`/`get_steps`) and stopping
+        // immediately before any mutating or approval-required call so read-after-write
+        // ordering and approval prompts are strictly preserved.
         type ParallelToolJoin = JoinHandle<(String, String, Option<String>)>;
         let mut prelaunched_parallel: HashMap<usize, (usize, ParallelToolJoin)> = HashMap::new();
         if step.tool_calls.len() > 1 && !ctx.orchestrator_only {
@@ -1046,20 +1080,13 @@ impl AgentManager {
                 let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
                 let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
                 let low = fn_name.to_ascii_lowercase();
+                if is_plan_bookkeeping_tool(&low) {
+                    continue;
+                }
                 let is_mcp = ctx.mcp_map.contains_key(&fn_name)
                     && !needs_approval(&ctx.approval_mode, &fn_name);
-                let is_parallel_fs = matches!(
-                    low.as_str(),
-                    "read_file"
-                        | "view_file"
-                        | "list_directory"
-                        | "list_dir"
-                        | "find_file"
-                        | "find_by_name"
-                        | "search_directory"
-                        | "grep_search"
-                        | "command_status"
-                ) || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
+                let is_parallel_fs = is_parallel_read_fs_tool(&low)
+                    || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
                 if !is_mcp && !is_parallel_fs {
                     break;
                 }
@@ -1189,12 +1216,19 @@ impl AgentManager {
                 self.update_subagent_stage(ctx.subagent_run_id, &stage_msg);
             }
 
-            let approved = if prelaunched.is_some() || prelaunched_par.is_some() {
+            let sub_ro_auto = fn_name.eq_ignore_ascii_case("invoke_subagent")
+                && args_val["ReadOnly"]
+                    .as_bool()
+                    .or_else(|| args_val["read_only"].as_bool())
+                    .unwrap_or(false);
+            let approved = if prelaunched.is_some()
+                || prelaunched_par.is_some()
+                || (ctx.orchestrator_only && !fn_name.eq_ignore_ascii_case("invoke_subagent"))
+                || sub_ro_auto
+            {
                 true
             } else if parse_err.is_some() {
                 false
-            } else if ctx.orchestrator_only && !fn_name.eq_ignore_ascii_case("invoke_subagent") {
-                true
             } else if (ctx.review_file_edits && is_file_modify_tool(&fn_name))
                 || needs_approval(&ctx.approval_mode, &fn_name)
             {
@@ -1278,6 +1312,8 @@ impl AgentManager {
                     step_called_update_steps: &mut step_called_update_steps,
                     steps_since_plan_update,
                     tool_err: &mut tool_err,
+                    tool_entry_idx,
+                    sub_meta: &mut sub_meta,
                 };
                 self.execute_tool_call_item(ctx, &tc_id, &fn_name, &args_val, &mut track)
                     .await
@@ -1494,6 +1530,11 @@ impl AgentManager {
         }
 
         if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
+            let is_first_user_msg = !self
+                .db
+                .get_messages(cid)
+                .iter()
+                .any(|m| m["role"].as_str() == Some("user"));
             if let Ok(um) = self.db.add_message(
                 cid,
                 "user",
@@ -1506,7 +1547,7 @@ impl AgentManager {
             ) {
                 user_msg_id = um["id"].as_str().unwrap_or("").to_string();
             }
-            if allow_ai_title {
+            if allow_ai_title && is_first_user_msg {
                 let first_line = prompt.lines().next().unwrap_or(prompt).trim();
                 let auto_title = clean_push_text(first_line, 56);
                 if !auto_title.is_empty() {
@@ -1515,6 +1556,7 @@ impl AgentManager {
                     let _ = self.db.update_conversation_fields(cid, &upd);
                     lock_unpoison(turn).emit("title", json!({"title": auto_title}));
                 }
+                self.schedule_conversation_summary_with_force(cid, true);
             }
             let db = self.db.clone();
             tokio::task::spawn_blocking(move || {
@@ -1978,14 +2020,12 @@ impl AgentManager {
             self.save_live_transcript(cid, &messages);
         }
 
-        if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty() {
-            if !meta_ctx.meta_from_llm && allow_ai_title {
-                self.schedule_conversation_summary_with_force(cid, true);
-            }
-            if !interrupted_for_queue && !self.has_queued_prompt(cid) {
-                self.send_turn_push(cid, &final_content, &upstream, &messages, &tool_schemas)
-                    .await;
-            }
+        if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty()
+            && !interrupted_for_queue
+            && !self.has_queued_prompt(cid)
+        {
+            self.send_turn_push(cid, &final_content, &upstream, &messages, &tool_schemas)
+                .await;
         }
 
         let next_queued = {

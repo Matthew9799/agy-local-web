@@ -108,10 +108,51 @@ fn test_chat_visibility_present_for_subagents_too() {
         "subagent prompt must instruct returning a concise structured report"
     );
 
-    // When native subagents are enabled (even if background API toggle subagents_enabled is false!),
-    // main prompt must carry <subagent_orchestration> guidance and orchestrator-only mode must strip direct tools.
+    // Default when native subagents are enabled must be hybrid mode (orchestrator_only == false):
+    // direct tools remain available and prompt enforces the applicability gate.
+    assert!(!prompt.contains("invoke_subagent"), "disabled subagents must not nudge invoke_subagent in parallel_execution");
+    assert!(!mgr.orchestrator_only_enabled(), "orchestrator_only must default to false");
+
     mgr.db.set_setting("subagents_enabled", &serde_json::json!(false)).unwrap();
     mgr.db.set_setting("native_subagents_enabled", &serde_json::json!(true)).unwrap();
+    mgr.db.set_setting("subagents_max_parallel", &serde_json::json!(4)).unwrap();
+
+    let hybrid_prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+    assert!(hybrid_prompt.contains("<subagent_orchestration>"));
+    assert!(!hybrid_prompt.contains("ORCHESTRATOR-ONLY MODE IS ACTIVE"));
+    assert!(
+        hybrid_prompt.contains("Applicability gate"),
+        "hybrid prompt must include subagent applicability gate"
+    );
+    assert!(
+        hybrid_prompt.contains("Do NOT spawn subagents merely because a task has multiple steps"),
+        "hybrid prompt must clarify multi-step sequential work stays direct"
+    );
+    assert!(
+        hybrid_prompt.contains("even if the user's ask sounds simple"),
+        "hybrid prompt must clarify simple multi-target/noisy tasks still qualify"
+    );
+    let hybrid_tools = agy_local_web::tools::builtin_tool_schemas(false, true, true, false, &[]);
+    let hybrid_names: Vec<&str> = hybrid_tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(hybrid_names.contains(&"read_file") && hybrid_names.contains(&"edit_file") && hybrid_names.contains(&"run_command"));
+    assert!(hybrid_names.contains(&"invoke_subagent"));
+    let hybrid_invoke_desc = hybrid_tools
+        .iter()
+        .find(|t| t["function"]["name"].as_str() == Some("invoke_subagent"))
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        hybrid_invoke_desc.contains("ONLY when subagent execution is warranted")
+            && hybrid_invoke_desc.contains("linear dependent multi-step work"),
+        "hybrid invoke_subagent schema must enforce applicability: {hybrid_invoke_desc}"
+    );
+
+    // When orchestrator-only mode is explicitly enabled, main prompt carries the
+    // orchestrator-only directive and direct tools are stripped.
     mgr.db.set_setting("subagents_orchestrator_only", &serde_json::json!(true)).unwrap();
     let orch_prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
     assert!(
@@ -123,8 +164,33 @@ fn test_chat_visibility_present_for_subagents_too() {
         orch_prompt.contains("ORCHESTRATOR-ONLY MODE IS ACTIVE"),
         "orchestrator-only directive must appear when subagents_orchestrator_only is true"
     );
+    assert!(
+        orch_prompt.contains("Right-size delegation"),
+        "orchestrator-only prompt must right-size single-target vs parallel fan-out"
+    );
+    assert!(
+        orch_prompt.contains("4 concurrent worker slots"),
+        "prompt must report configured concurrent worker slots"
+    );
+    assert!(
+        orch_prompt.contains("do NOT artificially cap your turn at 4 calls"),
+        "prompt must instruct model not to self-throttle below needed groupings"
+    );
+    assert!(
+        orch_prompt.contains("automatically queues any extra workers"),
+        "prompt must explain backend slot queueing"
+    );
 
     let orch_tools = agy_local_web::tools::builtin_tool_schemas(false, true, true, true, &[]);
+    let invoke_schema = orch_tools
+        .iter()
+        .find(|t| t["function"]["name"].as_str() == Some("invoke_subagent"))
+        .expect("invoke_subagent schema must be present");
+    let invoke_desc = invoke_schema["function"]["description"].as_str().unwrap_or("");
+    assert!(
+        invoke_desc.contains("SAME turn") && invoke_desc.contains("queues additional workers"),
+        "invoke_subagent schema description must teach parallel fan-out + slot queueing: {invoke_desc}"
+    );
     let names: Vec<&str> = orch_tools
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())

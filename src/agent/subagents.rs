@@ -51,7 +51,7 @@ impl AgentManager {
         self.db
             .get_setting("subagents_orchestrator_only")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     pub fn subagents_max_parallel(&self) -> usize {
@@ -334,11 +334,17 @@ impl AgentManager {
         }
 
         let cfg = load_config_cached(&self.db);
-        let single_slot = get_full_status_cached(&self.http, &cfg)
-            .await
-            .get("concurrency_serving")
-            .and_then(|v| v.as_i64())
-            == Some(1);
+        let is_strata = cfg["provider"]["type"]
+            .as_str()
+            .map(|s| s.eq_ignore_ascii_case("strata"))
+            .unwrap_or(false);
+        let single_slot = if is_strata {
+            let st = get_full_status_cached(&self.http, &cfg).await;
+            st.get("desktop_reachable").and_then(|v| v.as_bool()) == Some(true)
+                && st.get("concurrency_serving").and_then(|v| v.as_i64()) == Some(1)
+        } else {
+            false
+        };
 
         let effective_limit = if single_slot {
             1
