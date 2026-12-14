@@ -1,8 +1,6 @@
-//! Host operations summary, fail2ban unban, admin scripts, self-update, and SQLite/file backups routes.
+//! Host operations summary, fail2ban unban, admin scripts, and SQLite/file backups routes.
 
 use std::net::IpAddr;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -16,14 +14,11 @@ use uuid::Uuid;
 
 use crate::agent::read_last_usage;
 use crate::backups;
-use crate::config::{get_disk_paths, get_scripts_dir, host_exec_available};
-use crate::tools::sh_quote;
+use crate::config::{get_disk_paths, get_scripts_dir};
 use crate::util::env_csv;
 use crate::AppState;
 
 use super::common::{api_err, ApiErr, AuthSession};
-
-static SELF_UPDATE_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct TempFileCleanup(std::path::PathBuf);
 impl Drop for TempFileCleanup {
@@ -37,7 +32,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/ops/summary", get(ops_summary_handler))
         .route("/api/ops/fail2ban/unban", post(fail2ban_unban_handler))
         .route("/api/ops/run-script", post(ops_run_script_handler))
-        .route("/api/ops/self-update", post(ops_self_update_handler))
         .route("/api/backup/export", get(backup_export_handler))
         .route("/api/ops/file-backups", get(file_backup_status_handler))
         .route("/api/ops/file-backups/sweep", post(file_backup_sweep_handler))
@@ -270,74 +264,6 @@ async fn ops_run_script_handler(
         "stdout": cap_out(&out.stdout),
         "stderr": cap_out(&out.stderr),
     })))
-}
-
-async fn ops_self_update_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
-    if !host_exec_available() {
-        return Err(api_err(
-            StatusCode::NOT_IMPLEMENTED,
-            "Host exec is unavailable; run scripts/self_update.sh on the host.",
-        ));
-    }
-    if SELF_UPDATE_INFLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(api_err(StatusCode::CONFLICT, "Self-update already starting"));
-    }
-    let repo_dir = std::env::var("AGY_REPO_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/home/matt/agy-local-web".to_string());
-    let host_user = std::env::var("AGY_HOST_USER")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with('-')
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        })
-        // v5.5.0 hardening: no repo-specific default user — fail closed.
-        .unwrap_or_default();
-    if host_user.is_empty() {
-        SELF_UPDATE_INFLIGHT.store(false, Ordering::SeqCst);
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "AGY_HOST_USER must be set explicitly for host self-update",
-        ));
-    }
-    let inner = format!("cd -- {} && bash scripts/self_update.sh", sh_quote(&repo_dir));
-    tokio::spawn(async move {
-        let _ = Command::new("nsenter")
-            .args([
-                "--target",
-                "1",
-                "--mount",
-                "--uts",
-                "--ipc",
-                "--net",
-                "--pid",
-                "--",
-                "setsid",
-                "-f",
-                "su",
-                "-s",
-                "/bin/bash",
-                &host_user,
-                "-c",
-                &inner,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        SELF_UPDATE_INFLIGHT.store(false, Ordering::SeqCst);
-    });
-    Ok(Json(json!({"ok": true, "message": "Self-update started on host"})))
 }
 
 async fn backup_export_handler(

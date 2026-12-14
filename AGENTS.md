@@ -26,7 +26,7 @@ Load the nearest scoped `AGENTS.md` when editing inside a subsystem:
 - `src/` — Rust backend (`agent/`, `auth/`, `db/`, `mcp/`, `server/`, `tools/`, `workflows/`). See [src/AGENTS.md](src/AGENTS.md).
 - `app/static/` — Vanilla JS (`js/*.js`, `app.js`, `sw.js`), modular CSS (`css/*.css`), and `index.html`. See [app/static/AGENTS.md](app/static/AGENTS.md).
 - `tests/` — Rust integration suites (`tests/*.rs`), Node JSDOM tests (`tests/frontend/`), Python UI & Playwright E2E (`tests/e2e/`). See [tests/AGENTS.md](tests/AGENTS.md).
-- `scripts/` — Operational scripts (`self_update.sh`, `capture_readme_screenshots.py`).
+- `scripts/` — Operational scripts (`capture_readme_screenshots.py`).
 - `.github/workflows/ci.yml` — Self-hosted CI (`rust-and-frontend` -> `e2e-ux`).
 
 ## Repeatable Process Skills
@@ -34,7 +34,7 @@ Load the nearest scoped `AGENTS.md` when editing inside a subsystem:
 Load these on-demand skills from `.agents/skills/` for multi-step workflows:
 
 - `.agents/skills/ui-change-checklist/SKILL.md` — Modifying `app/static/*`, keeping `sw.js` / `index.html` / `tests/test_ui.py` cache versions synced, and satisfying the static E2E button-coverage gate.
-- `.agents/skills/verify-and-self-update/SKILL.md` — Full CI-parity verification, version sync, release build, and safely running container self-update (`scripts/self_update.sh`).
+- `.agents/skills/` — Shared agent skills for repo workflows.
 
 ## Non-Obvious Global Guardrails
 
