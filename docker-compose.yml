@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     image: ${AGY_IMAGE:-mattlew42/agy-local-web:latest}
+    pull_policy: always
     container_name: agy-local-web
     restart: unless-stopped
     init: true
@@ -75,16 +76,14 @@ services:
       - WATCHTOWER_SCOPE=agy
       - WATCHTOWER_ROLLING_RESTART=true
       - WATCHTOWER_WARN_ON_HEAD_FAILURE=never
-      # v5.5.6 Watchtower fix: root cause of "Could not update container. Its
-      # configuration cannot be recreated" (error="no image info available") was
-      # a dangling image reference: the app container was built locally as
-      # mattlew42/agy-local-web:latest (image id f772618...), that local tag was
-      # later overwritten by a registry pull, and the original local image was
-      # pruned. Watchtower's inspect of the container's image id then failed and
-      # it refused to recreate. Compose-managed containers ARE normally
-      # recreated fine by Watchtower, so no special flag is needed (and
-      # WATCHTOWER_REPLACE_ENABLED does not even exist in nickfedor 1.25.0).
-      # Keep image pinned to :latest so registry pushes are picked up cleanly.
+      # v5.5.8 Watchtower fix: "Could not update container ... no image info
+      # available" fires when the image ID the container currently runs can no
+      # longer be resolved locally (local build whose tag was overwritten by a
+      # registry pull and then pruned by WATCHTOWER_CLEANUP). pull_policy: always
+      # on the app service keeps :latest tracking the registry so that dangling
+      # state cannot recur; WATCHTOWER_UPDATE_ON_START reconciles any updates
+      # missed while Watchtower was down (host reboot, image change).
+      - WATCHTOWER_UPDATE_ON_START=true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
