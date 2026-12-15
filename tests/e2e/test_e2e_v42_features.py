@@ -12,32 +12,32 @@ from __future__ import annotations
 def test_automations_tab_and_refresh(page):
     """Open the Automations tab and click #btn-refresh-automations."""
     page.click("#btn-terminal")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     page.click(".tab-btn[data-tab='automations']")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert not page.evaluate("document.getElementById('tab-automations').classList.contains('hidden')")
     page.click("#btn-refresh-automations")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.evaluate("document.getElementById('automations-summary').textContent.includes('automations')")
 
 
 def test_floating_pill_maximize_return_and_stop(page):
     """Maximize drawer -> floating pill appears -> stop & return to chat work."""
     page.click("#btn-terminal")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     page.click("#btn-drawer-maximize")
-    page.wait_for_timeout(250)
+    page.wait_for_timeout(125)
     assert page.evaluate("document.getElementById('tools-drawer').classList.contains('is-maximized')")
     assert not page.evaluate("document.getElementById('floating-agent-pill').classList.contains('hidden')")
 
     # Exercise #btn-pill-stop (make visible to verify click handler doesn't throw)
     page.evaluate("document.getElementById('btn-pill-stop').classList.remove('hidden')")
     page.click("#btn-pill-stop")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(75)
 
     # Return to chat restores drawer and hides floating pill
     page.click("#btn-pill-return-chat")
-    page.wait_for_timeout(250)
+    page.wait_for_timeout(125)
     assert not page.evaluate("document.getElementById('tools-drawer').classList.contains('is-maximized')")
     assert page.evaluate("document.getElementById('floating-agent-pill').classList.contains('hidden')")
 
@@ -45,9 +45,9 @@ def test_floating_pill_maximize_return_and_stop(page):
 def test_large_file_chunk_load_more_button(page):
     """Open Files tab and exercise #btn-file-load-more on a chunked file."""
     page.click("#btn-terminal")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     page.click(".tab-btn[data-tab='files']")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     # Reveal chunk bar and exercise #btn-file-load-more cleanly
     page.evaluate("""() => {
       document.getElementById('file-preview').classList.remove('hidden');
@@ -55,24 +55,24 @@ def test_large_file_chunk_load_more_button(page):
       document.getElementById('btn-file-load-more').classList.remove('hidden');
     }""")
     page.click("#btn-file-load-more")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
 
 
 def test_auto_resume_and_shared_skills_in_settings(page):
     """Open Settings -> General, toggle Auto Resume, and save a Shared Skill (#btn-skill-save)."""
     page.click("#btn-security")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     page.click(".settings-tab[data-stab='general']")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
 
     # Toggle Auto Resume
     initial = page.is_checked("#toggle-auto-resume")
     page.click("#toggle-auto-resume")
-    page.wait_for_timeout(250)
+    page.wait_for_timeout(125)
     assert page.is_checked("#toggle-auto-resume") is (not initial)
     # Restore
     page.click("#toggle-auto-resume")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
 
     # Create a Shared Skill via #skill-form and #btn-skill-save
     assert page.locator("#skill-form").is_visible()
@@ -80,14 +80,14 @@ def test_auto_resume_and_shared_skills_in_settings(page):
     page.fill("#skill-desc", "Shared skill created by E2E")
     page.fill("#skill-content", "Always verify build health.")
     page.click("#btn-skill-save")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert page.evaluate("document.getElementById('shared-skills-list').textContent.includes('e2e-shared-skill')")
 
     # Clean up the created skill
     del_btn = page.locator("#shared-skills-list .skill-del").first
     if del_btn.count() > 0:
         del_btn.click()
-        page.wait_for_timeout(250)
+        page.wait_for_timeout(125)
     page.click("#btn-close-security")
 
 
@@ -100,28 +100,28 @@ def test_premium_model_picker_reasoning_and_usage_sheet(page):
     assert page.locator("#btn-unload").count() == 0
 
     page.click("#btn-model-picker")
-    page.wait_for_timeout(250)
+    page.wait_for_timeout(125)
     assert not page.evaluate("document.getElementById('model-sheet-modal').classList.contains('hidden')")
 
     # Switch reasoning level to High and back to Medium
     page.click(".reasoning-opt[data-reasoning='high']")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.evaluate("document.getElementById('composer-reasoning-label').textContent.trim()") == "High"
     page.click(".reasoning-opt[data-reasoning='medium']")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
 
     # Open Usage view
     page.click("#btn-open-usage-view")
-    page.wait_for_timeout(250)
+    page.wait_for_timeout(125)
     assert not page.evaluate("document.getElementById('model-sheet-usage').classList.contains('hidden')")
     assert page.locator("#btn-usage-compact").is_visible()
 
     # Back to Model view and close
     page.click("#btn-usage-back")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert not page.evaluate("document.getElementById('model-sheet-main').classList.contains('hidden')")
     page.click("#btn-close-model-sheet")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.evaluate("document.getElementById('model-sheet-modal').classList.contains('hidden')")
 
 
@@ -130,10 +130,10 @@ def test_upload_viewer_modal_buttons(page):
     page.evaluate("""() => {
       document.getElementById('upload-viewer-modal').classList.remove('hidden');
     }""")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(75)
     assert not page.evaluate("document.getElementById('upload-viewer-modal').classList.contains('hidden')")
     page.click("#btn-uv-download")
-    page.wait_for_timeout(100)
+    page.wait_for_timeout(50)
     page.click("#btn-close-upload-viewer")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(75)
     assert page.evaluate("document.getElementById('upload-viewer-modal').classList.contains('hidden')")

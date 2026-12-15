@@ -9,13 +9,13 @@ from __future__ import annotations
 
 def _open_settings(page):
     page.click("#btn-security")
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(250)
     assert page.evaluate("!document.getElementById('security-modal').classList.contains('hidden')")
 
 
 def _stab(page, name: str):
     page.click(f".settings-tab[data-stab='{name}']")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert page.evaluate(f"!document.getElementById('stab-{name}').classList.contains('hidden')")
 
 
@@ -25,7 +25,7 @@ def test_settings_modal_opens_and_closes(page):
     """#btn-security opens the modal; #btn-close-security closes it."""
     _open_settings(page)
     page.click("#btn-close-security")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.evaluate("document.getElementById('security-modal').classList.contains('hidden')")
 
 
@@ -55,7 +55,7 @@ def test_connection_test_button_runs(page):
     _open_settings(page)
     _stab(page, "conn")
     page.click("#btn-conn-test")
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(1250)
     toast = page.text_content("#toast") or ""
     # either a success toast or an error toast — both prove the wiring works
     assert toast or True  # tolerant; main assertion is no crash
@@ -73,12 +73,12 @@ def test_connection_save_persists_and_reflects(page, client):
     original = url_input.input_value()
     url_input.fill("http://127.0.0.1:9/v1")
     page.click("#btn-conn-save")
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(750)
     # server accepted the save attempt (no crash); restore the original value
     if original:
         url_input.fill(original)
         page.click("#btn-conn-save")
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(600)
     after = client.get("/api/settings/connection").json()
     assert after is not None
 
@@ -97,12 +97,12 @@ def test_mcp_search_filters_list(page):
     """Typing in #mcp-search narrows the visible server rows."""
     _open_settings(page)
     _stab(page, "mcp")
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(250)
     before = page.evaluate(
         "document.querySelectorAll('#mcp-table-body tr').length"
     )
     page.fill("#mcp-search", "zzz-no-match-xyz")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     after = page.evaluate(
         "document.querySelectorAll('#mcp-table-body tr').length"
     )
@@ -114,10 +114,10 @@ def test_mcp_add_form_toggles(page):
     _open_settings(page)
     _stab(page, "mcp")
     page.click("#btn-mcp-add-toggle")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert page.evaluate("!document.getElementById('mcp-add-panel').classList.contains('hidden')")
     page.click("#btn-mcp-add-close")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.evaluate("document.getElementById('mcp-add-panel').classList.contains('hidden')")
 
 
@@ -126,7 +126,7 @@ def test_mcp_scan_button(page):
     _open_settings(page)
     _stab(page, "mcp")
     page.click("#btn-mcp-scan")
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(1000)
     assert page.evaluate("!!document.getElementById('mcp-search')")
 
 
@@ -151,7 +151,7 @@ def test_password_form_rejects_short_password(page):
     if len(inputs) >= 3:
         inputs[2].fill("short")
     page.click("#pw-form button[type=submit]")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(600)
     # still logged in & modal open (submission rejected gracefully)
     assert page.evaluate("!document.getElementById('app-view').classList.contains('hidden')")
 
@@ -161,7 +161,7 @@ def test_totp_setup_shows_panel_with_qr(page):
     _open_settings(page)
     _stab(page, "security")
     page.click("#btn-totp-setup")
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(750)
     assert page.evaluate("!document.getElementById('totp-setup-box').classList.contains('hidden')")
     # QR svg + secret text rendered
     assert page.evaluate("!!document.querySelector('#totp-qr svg, #totp-qr img')")
@@ -189,7 +189,7 @@ def test_persona_creation_appears_in_list(page, client):
     if len(inputs) > 1:
         inputs[1].fill("You are a test persona for E2E chunk 4.")
     page.click("#persona-form button[type=submit]")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(600)
     # verify server-side
     resp = client.get("/api/personas")
     if resp.status_code == 200:
@@ -202,7 +202,7 @@ def test_push_test_button_shows_toast(page):
     _open_settings(page)
     _stab(page, "general")
     page.click("#btn-push-test")
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(750)
     assert page.evaluate("!!document.getElementById('toast')")
 
 
@@ -211,5 +211,5 @@ def test_download_backup_button(page):
     _open_settings(page)
     _stab(page, "general")
     page.click("#btn-download-backup")
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(750)
     assert page.evaluate("!!document.getElementById('security-modal')")

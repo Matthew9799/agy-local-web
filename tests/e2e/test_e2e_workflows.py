@@ -26,14 +26,14 @@ def _wait_workflow_stats(page, wid: str, done: int, total: int, timeout_ms: int 
         stats = last.get("stats") or {}
         if stats.get("done") == done and stats.get("total") == total:
             return last
-        time.sleep(0.5)
+        time.sleep(0.25)
     raise AssertionError(f"workflow {wid} never reached {done}/{total}: {last.get('stats')} {last}")
 
 
 def test_workflow_builder_modal_and_controls(page):
     """Open the builder via the topbar button, touch every control, close via both exits."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
 
     # builder becomes available once a conversation is active
     new_btn = page.query_selector("#btn-workflow-new")
@@ -49,29 +49,29 @@ def test_workflow_builder_modal_and_controls(page):
 
     # add step via the + button, then remove it via its row delete button
     page.click("#btn-wf-add")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(75)
     assert len(page.query_selector_all("#wf-rows .wf-row")) == 3
     page.evaluate("document.querySelector('#wf-rows .wf-row:last-child .wf-row-del').click()")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(75)
     assert len(page.query_selector_all("#wf-rows .wf-row")) == 2
 
     # cancel via footer button closes the modal
     page.click("#btn-wf-cancel")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.evaluate("document.getElementById('workflow-modal').classList.contains('hidden')")
 
     # reopen and close via the header X instead
     page.evaluate("document.getElementById('btn-workflow-new').click()")
     page.wait_for_selector("#workflow-modal:not(.hidden)", timeout=5000)
     page.click("#btn-close-workflow")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.evaluate("document.getElementById('workflow-modal').classList.contains('hidden')")
 
 
 def test_workflow_launch_runs_steps_and_list_panel_actions(page):
     """Launch a real 2-step direct workflow, watch it finish, drill down, delete."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
 
     page.evaluate("document.getElementById('btn-workflow-new').click()")
     page.wait_for_selector("#workflow-modal:not(.hidden)", timeout=5000)
@@ -91,7 +91,7 @@ def test_workflow_launch_runs_steps_and_list_panel_actions(page):
     page.click("#btn-wf-launch")
 
     # modal closes and the list panel opens with the running workflow
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     assert page.evaluate("document.getElementById('workflow-modal').classList.contains('hidden')")
     page.wait_for_selector("#workflow-list-pop:not(.hidden)", timeout=5000)
 
@@ -118,7 +118,7 @@ def test_workflow_launch_runs_steps_and_list_panel_actions(page):
     step_rows = []
     for _attempt in range(4):
         page.evaluate(f"document.querySelector('[data-wf-toggle=\"{wid}\"]').click()")
-        page.wait_for_timeout(500)
+        page.wait_for_timeout(250)
         card = page.query_selector(f"#wf-list-body [data-wf-id=\"{wid}\"]")
         assert card is not None, f"workflow card {wid} missing from list panel"
         step_rows = card.query_selector_all(".wf-step-row")
@@ -150,12 +150,12 @@ def test_workflow_launch_runs_steps_and_list_panel_actions(page):
         )
         if gone == 404:
             break
-        _time.sleep(0.25)
+        _time.sleep(0.125)
     assert gone == 404, f"expected 404 after delete, got {gone}"
 
     # close the list panel via its X button
     page.click("#btn-wf-list-close")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.evaluate("document.getElementById('workflow-list-pop').classList.contains('hidden')")
 
 
@@ -198,7 +198,7 @@ def test_workflow_chip_appears_while_running(page, client):
         )
         if chip_ok:
             break
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(200)
     # let the workflow settle so it can't bleed into later suites
     _wait_workflow_stats(page, wid, done=1, total=1, timeout_ms=20000)
     client.delete(f"/api/workflows/{wid}")
@@ -264,7 +264,7 @@ def test_workflow_step_steer_endpoint_and_button(page, client):
                 break
         except Exception:
             pass
-        _time.sleep(0.3)
+        _time.sleep(0.15)
 
     # --- UI leg: the settled workflow renders without a Steer button -------
     page.fill("#conv-search", "E2E steer host")
@@ -276,7 +276,7 @@ def test_workflow_step_steer_endpoint_and_button(page, client):
     page.wait_for_selector("#workflow-list-pop:not(.hidden)", timeout=5000)
     toggle = page.wait_for_selector(f'[data-wf-toggle="{wid}"]', timeout=8000)
     toggle.click()
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     rows = page.query_selector_all(f'#wf-list-body [data-wf-id="{wid}"] .wf-step-row')
     assert rows, "settled workflow should still render its step rows"
     steer_btns = [r for r in rows if r.query_selector("[data-wf-steer-step]")]
@@ -297,7 +297,7 @@ def test_workflow_template_bar_and_list_panel(page, client):
     with launch/edit/schedule/delete actions).
     """
     page.click("#btn-new-chat")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
 
     # --- API leg: create a template ----------------------------------------
     created = client.post(
@@ -330,13 +330,13 @@ def test_workflow_template_bar_and_list_panel(page, client):
         )
         if tid in opts:
             break
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(150)
     assert tid in opts, f"template {tid} not in select options: {opts}"
 
     # Load fills the rows + title
     page.select_option("#wf-template-select", tid)
     page.click("#btn-wf-tpl-load")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.input_value("#wf-title") == "E2E template audit", "title loaded from template"
     rows = page.query_selector_all("#wf-rows .wf-row")
     assert len(rows) == 2, f"expected 2 template rows, got {len(rows)}"
@@ -345,7 +345,7 @@ def test_workflow_template_bar_and_list_panel(page, client):
 
     # close the modal
     page.click("#btn-wf-cancel")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
 
     # --- UI leg: list panel renders the saved template card -----------------
     page.evaluate("document.getElementById('btn-workflows').click()")
@@ -355,7 +355,7 @@ def test_workflow_template_bar_and_list_panel(page, client):
         card = page.query_selector(f'#wf-tpl-list [data-tpl-id="{tid}"]')
         if card:
             break
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(150)
     assert card, f"template card {tid} missing from #wf-tpl-list"
     assert card.query_selector("[data-wf-tpl-launch]"), "launch action missing"
     assert card.query_selector("[data-wf-tpl-edit]"), "edit action missing"
@@ -369,7 +369,7 @@ def test_workflow_template_bar_and_list_panel(page, client):
     assert page.evaluate("document.getElementById('wf-title').value") == "", "New cleared the title"
     assert page.evaluate("document.getElementById('wf-template-select').value") == "", "New cleared the selection"
     page.click("#btn-wf-cancel")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.evaluate("document.getElementById('btn-workflows').click()")
     page.wait_for_selector("#workflow-list-pop:not(.hidden)", timeout=5000)
     page.click("#btn-wf-list-close")
@@ -409,7 +409,7 @@ def test_workflow_schedule_api_carries_steps(page, client):
 
     # the ops panel renders the workflow badge for step-carrying schedules
     page.evaluate("document.getElementById('tools-drawer').classList.remove('hidden'); document.querySelector('.tab-btn[data-tab=\"ops\"]').click()")
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     deadline = __import__("time").time() + 8
     while __import__("time").time() < deadline:
         badge = page.evaluate(
@@ -418,7 +418,7 @@ def test_workflow_schedule_api_carries_steps(page, client):
         )
         if badge:
             break
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(200)
     assert badge, "workflow badge never rendered in the ops schedules panel"
 
     client.delete(f"/api/schedules/{sid}")

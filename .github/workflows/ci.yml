@@ -60,9 +60,9 @@ jobs:
       - name: Run UI contract & Playwright E2E UX suite against Rust binary
         run: |
           mkdir -p reports
-          # -n 4: 24-core runner; each worker runs its own session server+DB
-          # (conftest picks a free port per worker), cutting wall time ~3.5x.
-          .venv/bin/pytest tests/test_ui.py tests/e2e -v --tb=short -n 4 --junitxml=reports/junit-e2e.xml
+          # -n 8: 24-core runner; each worker runs its own session server+DB
+          # (conftest picks a free port per worker), cutting wall time ~7x.
+          .venv/bin/pytest tests/test_ui.py tests/e2e -v --tb=short -n 8 --junitxml=reports/junit-e2e.xml
 
       - name: Publish E2E test results
         uses: dorny/test-reporter@v1

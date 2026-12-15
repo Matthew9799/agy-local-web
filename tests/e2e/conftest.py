@@ -240,7 +240,7 @@ def e2e_env(tmp_path_factory):
             if r.status_code == 200:
                 break
         except Exception:
-            time.sleep(0.1)
+            time.sleep(0.05)
     else:
         proc.kill()
         raise RuntimeError("Rust E2E server never became healthy")
@@ -334,14 +334,14 @@ def _quiesce_running_turns(e2e_env):
                     pass
             if not running:
                 break
-            time.sleep(0.3)
+            time.sleep(0.15)
         # Wait (bounded) for the server to report no running turns.
         deadline = time.time() + 10
         while time.time() < deadline:
             convs = c.get("/api/conversations").json().get("conversations", [])
             if not any(cv.get("running") for cv in convs):
                 break
-            time.sleep(0.25)
+            time.sleep(0.125)
     finally:
         c.close()
     # Defensive: ensure no stale global mock script survives into this test.

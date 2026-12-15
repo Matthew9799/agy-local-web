@@ -18,9 +18,9 @@ def test_autonomous_subagent_settings_and_inspector_ux(page):
     page.check("#subagents-enabled")
     page.fill("#subagents-max-parallel", "4")
     page.click("#btn-subagents-save")
-    page.wait_for_timeout(350)
+    page.wait_for_timeout(175)
     page.click("#btn-subagents-refresh")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.click("#btn-close-security")
 
     # 2. Verify no persistent board above composer; open Agents tab in Tools Drawer

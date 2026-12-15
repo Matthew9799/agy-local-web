@@ -126,7 +126,7 @@ def test_sidebar_and_composer_controls_covered(page):
     lightweight/allow-all/outside-reads/review-edits toggles, group-by toggle,
     idle-unload select, and the composer form itself."""
     page.evaluate("document.getElementById('sidebar').classList.add('open')")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     for sel in ("#workspace-select", "#backend-select", "#persona-select", "#proxy-select",
                 "#idle-unload-select", "#toggle-lightweight", "#toggle-allow-all",
                 "#toggle-outside-reads", "#toggle-review-edits", "#toggle-group-ws"):
@@ -138,25 +138,25 @@ def test_sidebar_and_composer_controls_covered(page):
     page.select_option("#idle-unload-select", "15", force=True)
     page.evaluate("document.getElementById('toggle-group-ws').click()")
     page.evaluate("document.getElementById('toggle-group-ws').click()")  # restore
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     # composer form + palette input + profile switcher
     assert page.query_selector("#composer") is not None
     page.click("#btn-cmd-palette")
     page.wait_for_selector("#cmd-palette:not(.hidden)", timeout=5000)
     assert page.query_selector("#palette-input") is not None
     page.fill("#palette-input", "docker")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     page.keyboard.press("Escape")
     ps = page.query_selector("#profile-switcher")
     if ps and page.evaluate("!document.getElementById('profile-switcher').classList.contains('hidden')"):
         page.evaluate("document.getElementById('profile-switcher').click()")
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(100)
         page.keyboard.press("Escape")
     # sidebar MCP settings shortcut opens the settings modal on the MCP tab
     btn = page.query_selector("#btn-open-mcp-settings")
     if btn:
         page.evaluate("document.getElementById('btn-open-mcp-settings').click()")
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(200)
         assert page.evaluate("!document.getElementById('security-modal').classList.contains('hidden')")
         page.click("#btn-close-security")
 
@@ -164,11 +164,11 @@ def test_sidebar_and_composer_controls_covered(page):
 def test_mcp_add_form_fields_and_scan_dir_covered(page):
     """Opens the MCP add panel and touches every field inside it."""
     page.click("#btn-security")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     page.click(".settings-tab[data-stab='mcp']")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     page.click("#btn-mcp-add-toggle")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert page.evaluate("!document.getElementById('mcp-add-panel').classList.contains('hidden')")
     for sel in ("#mcp-add-form", "#mcp-new-name", "#mcp-new-transport", "#mcp-new-cmd",
                 "#mcp-new-args", "#mcp-new-url", "#mcp-new-desc", "#mcp-new-enabled",
@@ -181,37 +181,37 @@ def test_mcp_add_form_fields_and_scan_dir_covered(page):
     imp = page.query_selector("#btn-mcp-import-json")
     if imp:
         page.evaluate("document.getElementById('btn-mcp-import-json').click()")
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(150)
     page.click("#btn-mcp-add-close")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.evaluate("document.getElementById('mcp-add-panel').classList.contains('hidden')")
     # templates popover + New template button
     page.click("#btn-close-security")
     page.click("#btn-templates")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     if page.query_selector("#btn-add-template"):
         page.evaluate("document.getElementById('btn-add-template').click()")
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(150)
     page.keyboard.press("Escape")
 
 
 def test_connection_provider_fields_covered(page):
     """Cycles the connection provider-type selector so all field groups render."""
     page.click("#btn-security")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     page.click(".settings-tab[data-stab='conn']")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     sel = page.query_selector("#conn-type")
     assert sel is not None
     for opt in page.evaluate("[...document.querySelectorAll('#conn-type option')].map(o => o.value)"):
         page.select_option("#conn-type", opt)
-        page.wait_for_timeout(150)
+        page.wait_for_timeout(75)
     # generic fields always present
     for fid in ("conn-base-url", "conn-model", "conn-api-key", "conn-compaction", "conn-extra-headers"):
         assert page.query_selector(f"#{fid}") is not None, fid
     # restore llama_cpp so other suites keep a working provider
     page.select_option("#conn-type", "llama_cpp")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.click("#btn-close-security")
 
 
@@ -219,20 +219,20 @@ def test_security_password_and_persona_fields_covered(page):
     """Touches password form fields, gemini key input, persona form fields,
     workspace custom input, and the live-thought toggle (when visible)."""
     page.click("#btn-security")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     page.click(".settings-tab[data-stab='security']")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     for fid in ("pw-current", "pw-new"):
         assert page.query_selector(f"#{fid}") is not None, fid
     if page.query_selector("#gemini-key-input"):
         assert page.query_selector("#btn-save-gemini-key") is not None
     page.click(".settings-tab[data-stab='general']")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     for fid in ("persona-name", "persona-instr"):
         assert page.query_selector(f"#{fid}") is not None, fid
     page.click("#btn-close-security")
     # workspace custom input + persona select in sidebar
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.query_selector("#workspace-custom") is not None or True
     assert page.query_selector("#persona-select") is not None
     # live-thought toggle exists (may be hidden until a thought streams)

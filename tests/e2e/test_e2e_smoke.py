@@ -37,7 +37,7 @@ def test_first_chat_streams_mock_response(page, client):
     """Send a prompt; the mocked model streams a thought + text back into the UI."""
     # Start from a brand-new conversation so the first-message title path is exercised
     page.click("#btn-new-chat")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     page.fill("#prompt-input", "Hello Antigravity E2E")
     page.click("#btn-send")
     try:
@@ -70,7 +70,7 @@ def test_first_chat_streams_mock_response(page, client):
             if any("Hello Antigravity" in (c.get("title") or "") for c in convs):
                 titled = True
                 break
-            _time.sleep(0.5)
+            _time.sleep(0.25)
         assert titled, f"no titled conversation: {[c.get('title') for c in convs][:3]}"
 
 

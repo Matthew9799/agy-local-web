@@ -25,14 +25,14 @@ def _wait_conv_summary(page, cid: str, timeout_ms: int = 12000):
 def test_conversation_summary_preview_is_hidden_after_turn(page):
     """After a mocked turn the sidebar shows a cleanly padded title row with no bottom description."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "run docker ffmpeg version check")
     page.keyboard.press("Enter")
     page.wait_for_function(
         "() => document.getElementById('messages').textContent.includes('Mock response')",
         timeout=15000,
     )
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     layout = page.evaluate(
         """() => {
             const list = document.getElementById('conv-list');
@@ -93,7 +93,7 @@ def test_sidebar_drag_resize_updates_width_and_persists(page):
     page.mouse.down()
     page.mouse.move(box["x"] + 120, box["y"] + box["height"] / 2, steps=6)
     page.mouse.up()
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
 
     new_w = page.evaluate(
         "document.getElementById('sidebar').getBoundingClientRect().width"
@@ -126,7 +126,7 @@ def test_sidebar_double_click_resets_width(page):
     )
     box = page.locator("#sidebar-resizer").bounding_box()
     page.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     w = page.evaluate("document.getElementById('sidebar').getBoundingClientRect().width")
     assert 280 <= w <= 310, f"expected reset to ~292px, got {w}"
     assert page.evaluate("localStorage.getItem('agy_sidebar_w')") == "292"
@@ -185,7 +185,7 @@ def test_streamed_chat_meta_updates_sidebar_immediately_and_strips_tag(page):
     MockAgent.instances[-1].set_script(script)
     try:
         page.click("#btn-new-chat")
-        page.wait_for_timeout(150)
+        page.wait_for_timeout(75)
         page.fill("#prompt-input", "install sportarr docker container")
         page.keyboard.press("Enter")
         page.wait_for_function(
@@ -221,7 +221,7 @@ def test_streamed_leaked_plan_tag_is_stripped_in_browser(page):
     MockAgent.instances[-1].set_script(script)
     try:
         page.click("#btn-new-chat")
-        page.wait_for_timeout(150)
+        page.wait_for_timeout(75)
         page.fill("#prompt-input", "review commit")
         page.keyboard.press("Enter")
         page.wait_for_function(
@@ -248,7 +248,7 @@ def test_executed_shell_commands_render_hardcoded_icons_and_descriptions(page):
     MockAgent.instances[-1].set_script(script)
     try:
         page.click("#btn-new-chat")
-        page.wait_for_timeout(150)
+        page.wait_for_timeout(75)
         page.fill("#prompt-input", "run shell check")
         page.keyboard.press("Enter")
         page.wait_for_function(

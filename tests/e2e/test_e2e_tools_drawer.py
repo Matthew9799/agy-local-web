@@ -12,13 +12,13 @@ from __future__ import annotations
 
 def _open_drawer(page):
     page.click("#btn-terminal")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert not page.evaluate("document.getElementById('tools-drawer').classList.contains('hidden')")
 
 
 def _select_tab(page, tab: str):
     page.click(f".tab-btn[data-tab='{tab}']")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     assert page.evaluate(
         f"!document.getElementById('tab-{tab}').classList.contains('hidden')"
     )
@@ -28,7 +28,7 @@ def test_drawer_close_button(page):
     """#btn-close-tools hides the drawer."""
     _open_drawer(page)
     page.click("#btn-close-tools")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.evaluate("document.getElementById('tools-drawer').classList.contains('hidden')")
 
 
@@ -53,7 +53,7 @@ def test_pty_keys_are_clickable(page):
     assert len(keys) == 5
     for k in keys:
         k.click()
-        page.wait_for_timeout(80)
+        page.wait_for_timeout(50)
     # page still alive
     assert page.evaluate("!!document.getElementById('prompt-input')")
 
@@ -63,7 +63,7 @@ def test_pty_reconnect_button(page):
     _open_drawer(page)
     _select_tab(page, "terminal")
     page.click("#btn-pty-reconnect")
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(400)
     assert page.evaluate("!!document.getElementById('xterm-container')")
 
 
@@ -72,7 +72,7 @@ def test_docker_tab_renders_state(page):
     _open_drawer(page)
     _select_tab(page, "docker")
     page.click("#btn-refresh-docker")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(600)
     panel = page.text_content("#tab-docker") or ""
     assert panel.strip()  # has *some* content (list, error, or empty note)
 
@@ -82,7 +82,7 @@ def test_ops_tab_renders_state(page):
     _open_drawer(page)
     _select_tab(page, "ops")
     page.click("#btn-refresh-ops")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(600)
     assert (page.text_content("#tab-ops") or "").strip()
 
 
@@ -90,7 +90,7 @@ def test_files_tab_lists_workspace(page):
     """Files tab lists entries from the (isolated) workspace directory."""
     _open_drawer(page)
     _select_tab(page, "files")
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(500)
     # workspace path label is populated
     path_text = page.text_content("#files-path") or ""
     assert path_text and path_text != "/workspace"
@@ -100,10 +100,10 @@ def test_files_up_button_navigates(page):
     """#btn-files-up moves one directory up without error."""
     _open_drawer(page)
     _select_tab(page, "files")
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     before = page.text_content("#files-path")
     page.click("#btn-files-up")
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(400)
     # navigating up either changes path or stays (already at root); no crash
     assert page.text_content("#files-path") is not None
 
@@ -113,7 +113,7 @@ def test_diff_tab_refresh(page):
     _open_drawer(page)
     _select_tab(page, "diff")
     page.click("#btn-refresh-diff")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(600)
     assert (page.text_content("#tab-diff") or "").strip()
 
 
@@ -121,14 +121,14 @@ def test_logs_tab_source_select_and_toggle(page):
     """Logs tab populates its source select; Stream/Stop toggle works."""
     _open_drawer(page)
     _select_tab(page, "logs")
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(400)
     options = page.evaluate(
         "document.querySelectorAll('#log-source-select option').length"
     )
     assert options >= 1  # at least one source (even if host logs are unavailable)
     btn_text = page.text_content("#btn-log-toggle") or ""
     page.click("#btn-log-toggle")
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(500)
     after = page.text_content("#btn-log-toggle") or ""
     # toggled to Stop (or stayed if streaming failed — both acceptable, but no crash)
     assert after in (btn_text, "Stop", "Stream")
@@ -149,7 +149,7 @@ def test_artifacts_tab_refresh(page, client):
     _open_drawer(page)
     _select_tab(page, "artifacts")
     page.click("#btn-refresh-artifacts")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(600)
     assert (page.text_content("#tab-artifacts") or "").strip()
 
 
@@ -166,7 +166,7 @@ def test_file_preview_buttons_page(page):
     """Preview edit/save/cancel/ask/close buttons exist in the Files tab."""
     _open_drawer(page)
     _select_tab(page, "files")
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     for sel in ("#btn-preview-ask", "#btn-preview-close"):
         assert page.query_selector(sel) is not None, sel
     # edit/save/cancel visibility toggles via JS classes

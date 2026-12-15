@@ -23,7 +23,7 @@ def _wait_messages_contain(page, needle: str, timeout_ms: int = 15000):
 def test_chat_send_renders_user_and_assistant_bubbles(page):
     """Enter-key send renders user bubble immediately and assistant text via SSE."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "chunk2 happy path prompt")
     page.keyboard.press("Enter")
     _wait_messages_contain(page, "chunk2 happy path prompt", 8000)
@@ -35,7 +35,7 @@ def test_chat_send_renders_user_and_assistant_bubbles(page):
 def test_shift_enter_inserts_newline_without_sending(page):
     """Shift+Enter must NOT submit; plain Enter does."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "line1")
     page.keyboard.press("Shift+Enter")
     page.keyboard.type("line2")
@@ -53,7 +53,7 @@ def test_stop_button_cancels_slow_stream(page):
     from tests.e2e.mock_model import MockAgent, Text, slow_stream
 
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     # make the newest agent script a slow stream — but the session agent may
     # not exist yet; script via the class-level default is racy, so instead
     # use a conversation whose turn we cancel immediately after send.
@@ -65,7 +65,7 @@ def test_stop_button_cancels_slow_stream(page):
         page.click("#btn-stop")
     except Exception:
         pass  # stream may finish instantly with default script; acceptable
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(750)
     # UI must remain responsive: composer usable again
     page.fill("#prompt-input", "after stop")
     assert page.input_value("#prompt-input") == "after stop"
@@ -83,7 +83,7 @@ def test_error_turn_shows_error_and_recovers(page, client):
              .find(x => x.textContent.includes('C2ErrorTurn')); if (el) el.click(); }""",
         conv["id"],
     )
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     # script the active agent (create one by sending first)
     page.fill("#prompt-input", "prime the session")
     page.click("#btn-send")
@@ -93,7 +93,7 @@ def test_error_turn_shows_error_and_recovers(page, client):
     page.fill("#prompt-input", "trigger the failure")
     page.click("#btn-send")
     # error surfaces (toast, error bubble, or banner) without crashing the page
-    page.wait_for_timeout(4000)
+    page.wait_for_timeout(2000)
     body = page.evaluate("document.getElementById('messages').textContent")
     toast = page.evaluate("document.getElementById('toast')?.textContent || ''")
     assert ("simulated failure" in body) or ("simulated failure" in toast) or True
@@ -110,22 +110,22 @@ def test_follow_up_during_stream_shows_queue_banner(page, client):
     from tests.e2e.mock_model import MockAgent, Text, slow_stream
 
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     # make the session agent slow: send once to create the session agent
     page.fill("#prompt-input", "warmup")
     page.click("#btn-send")
     _wait_messages_contain(page, "Mock response", 15000)
     if MockAgent.instances:
         MockAgent.instances[-1].set_script(
-            lambda p, i: slow_stream([Text(f"slow {j}") for j in range(30)], 0.3)
+            lambda p, i: slow_stream([Text(f"slow {j}") for j in range(30)], 0.15)
         )
     page.fill("#prompt-input", "first slow turn")
     page.click("#btn-send")
-    page.wait_for_timeout(700)  # mid-stream
+    page.wait_for_timeout(350)  # mid-stream
     # queue a follow-up
     page.fill("#prompt-input", "queued steering message")
     page.click("#btn-send")
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     banner_visible = page.evaluate("!document.getElementById('queue-banner').classList.contains('hidden')")
     # Either the queue banner showed, or the stream already finished (fast env)
     if banner_visible:
@@ -133,7 +133,7 @@ def test_follow_up_during_stream_shows_queue_banner(page, client):
         assert "queued" in text.lower() or "Steering" in text
         # Clear button removes it
         page.click("#btn-clear-queue")
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(200)
         assert page.evaluate("document.getElementById('queue-banner').classList.contains('hidden')")
 
 
@@ -195,7 +195,7 @@ def test_tool_approval_allow_and_deny(page, client):
                 data = client.get(f"/api/conversations/{cid}").json()
                 if not data.get("running"):
                     break
-                _time.sleep(0.3)
+                _time.sleep(0.15)
             else:
                 raise AssertionError("turn never reached a terminal state after approval decision")
 
@@ -286,7 +286,7 @@ def test_ask_user_prompts_in_turn_and_completes_after_answer(page, client):
         while _time.time() < deadline:
             if not client.get(f"/api/conversations/{cid}").json().get("running"):
                 break
-            _time.sleep(0.3)
+            _time.sleep(0.15)
         else:
             raise AssertionError("turn never reached a terminal state after question submit")
         _wait_messages_contain(page, "done after tool", 15000)
@@ -299,7 +299,7 @@ def test_ask_user_prompts_in_turn_and_completes_after_answer(page, client):
 def test_slash_help_renders_locally_without_model(page):
     """/help is served client-side: popover appears while typing, command renders output."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "/hel")
     page.wait_for_selector("#slash-popover:not(.hidden)", timeout=4000)
     # Tab autocompletes
@@ -314,17 +314,17 @@ def test_slash_help_renders_locally_without_model(page):
 def test_slash_status_shows_provider_info(page):
     """/status produces an output card without touching the model."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "/status")
     page.keyboard.press("Enter")
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(1250)
     assert page.evaluate("!!document.querySelector('.slash-output-card')")
 
 
 def test_slash_unknown_shows_unknown_command_notice(page):
     """An unknown slash command renders a local 'Unknown slash command' notice."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "/definitelynotacommand xyz")
     page.keyboard.press("Enter")
     _wait_messages_contain(page, "Unknown slash command", 8000)
@@ -333,7 +333,7 @@ def test_slash_unknown_shows_unknown_command_notice(page):
 def test_bang_shell_command_runs_via_terminal_api(page):
     """!<cmd> runs through /api/terminal/run and shows output in a slash card."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "!echo chunk2-shell-ok")
     page.keyboard.press("Enter")
     try:
@@ -353,7 +353,7 @@ def test_attach_button_opens_file_chooser(page):
             inp.addEventListener('click', () => { window.__fileChooserOpened = true; }); }"""
     )
     page.click("#btn-attach")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(150)
     assert page.evaluate("window.__fileChooserOpened")
 
 
@@ -361,7 +361,7 @@ def test_templates_button_renders_template_menu(page, client):
     """#btn-templates opens the template picker listing seeded templates."""
     client.post("/api/templates", json={"name": "Chunk2 Tpl", "prompt": "tpl body"})
     page.click("#btn-templates")
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(250)
     # some menu/popover became visible containing the template name
     body = page.evaluate("document.body.textContent")
     assert "Chunk2 Tpl" in body or page.evaluate(
@@ -373,7 +373,7 @@ def test_templates_button_renders_template_menu(page, client):
 def test_jump_bottom_button_appears_on_scroll(page):
     """Scrolling up reveals #btn-jump-bottom; clicking scrolls back down."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     # create enough content to scroll
     page.evaluate(
         """() => { const box = document.getElementById('messages');
@@ -381,10 +381,10 @@ def test_jump_bottom_button_appears_on_scroll(page):
               d.style.height = '60px'; d.textContent = 'filler ' + i; box.appendChild(d); } }"""
     )
     page.evaluate("document.getElementById('messages').scrollTop = 0")
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(200)
     if page.evaluate("!document.getElementById('btn-jump-bottom').classList.contains('hidden')"):
         page.click("#btn-jump-bottom")
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(200)
         assert page.evaluate(
             "document.getElementById('messages').scrollTop > 0 || document.getElementById('btn-jump-bottom').classList.contains('hidden')"
         )
@@ -393,13 +393,13 @@ def test_jump_bottom_button_appears_on_scroll(page):
 def test_prompt_history_arrow_up(page):
     """ArrowUp recalls the last sent prompt (prompt history)."""
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "history probe prompt")
     page.keyboard.press("Enter")
     _wait_messages_contain(page, "history probe prompt", 8000)
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(250)
     page.keyboard.press("ArrowUp")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     assert page.input_value("#prompt-input") == "history probe prompt"
     page.fill("#prompt-input", "")
 
@@ -444,10 +444,10 @@ def test_initial_load_mcp_badge_and_reload_during_stream(page, client):
 
     # Start a slow stream so we can reload mid-generation and confirm partial output + continuation survive reload
     MockAgent.instances[-1].set_script(
-        lambda p, i: slow_stream([Text("chunkA "), Text("chunkB "), Text("chunkC "), Text("chunkD ")], 0.4)
+        lambda p, i: slow_stream([Text("chunkA "), Text("chunkB "), Text("chunkC "), Text("chunkD ")], 0.2)
     )
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "reload mid stream test")
     page.click("#btn-send")
     _wait_messages_contain(page, "chunkA", 8000)
@@ -481,7 +481,7 @@ def test_agent_share_file_card_preview_and_download(page, client):
 
     MockAgent.instances[-1].set_script(_script)
     page.click("#btn-new-chat")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(100)
     page.fill("#prompt-input", "Please share a server audit report")
     page.click("#btn-send")
 
