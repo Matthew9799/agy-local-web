@@ -45,6 +45,7 @@ Load these on-demand skills from `.agents/skills/` for multi-step workflows:
 - **Strict CSP:** `src/server/middleware.rs` enforces `script-src 'self'`. Never introduce inline `<script>` tags or `on*=` attributes in HTML or JS templates.
 - **Version sync:** Release versions must match across `Cargo.toml`, `Cargo.lock`, and the `org.opencontainers.image.version` label in `Dockerfile`.
 - **Never commit runtime artifacts:** Leave `.env`, `data/`, `target/`, `reports/`, `coverage/`, and `app/static/BUILD_ID` untracked/ignored.
+- **Renderer-safe Mermaid in chat/docs:** When emitting `mermaid` blocks (chat responses, docs, diagrams), the app renderer fails on: `<br/>` line breaks inside node labels, `&` multi-target edge chains (`A --> B & C`), `{{ }}` braces in labels, middot/exotic punctuation in labels, nested parentheses inside labels, and unquoted labels. Always quote every node label, keep one edge per statement, keep labels single-line and plain, and use `subgraph ID [Simple Title]` without parentheses.
 
 ## Verification Checklist (Before Finishing)
 
