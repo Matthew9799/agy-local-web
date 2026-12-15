@@ -22,6 +22,7 @@ Three-tier test architecture for `agy-local-web`: Rust integration tests, Node J
 - **Playwright E2E suite:**
   1. Build the release binary first if Rust code changed: `cargo build --release --locked`
   2. Run: `.venv/bin/pytest tests/e2e -v --tb=short`
+  3. Parallel (CI, 24-core runner): `.venv/bin/pytest tests/test_ui.py tests/e2e -v --tb=short -n 4` — safe because `e2e_env` is session-scoped and each xdist worker spawns its own server+DB on its own free port; do NOT raise past 4 workers without re-checking CPU headroom.
 - **How E2E isolation works (`tests/e2e/conftest.py`):**
   - Launches `target/release/agy-local-web` on a free port with `AGY_STATIC_DIR` pointing at `app/static` and a temp SQLite DB (`tests/e2e/db_helpers.py`).
   - Routes all LLM calls to an in-process fake OpenAI-compatible server scripted via `MockAgent` (`tests/e2e/mock_model.py`) — zero real ML traffic.
