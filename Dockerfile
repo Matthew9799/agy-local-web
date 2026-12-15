@@ -89,12 +89,13 @@ WORKDIR /opt/agy-local-web
 
 # Vendor frontend assets are committed under app/static/vendor/ with pinned SHA-256
 # checksums (VENDOR_CHECKSUMS.sha256) — no CDN dependency at build or runtime.
-# The checksum gate fails the build if any vendored file is missing or tampered
-# with; the COPY then ships them into the runtime image.
-COPY app/static/vendor/VENDOR_CHECKSUMS.sha256 ./app/static/vendor/VENDOR_CHECKSUMS.sha256
-RUN sha256sum -c app/static/vendor/VENDOR_CHECKSUMS.sha256
+# Copy the whole static tree FIRST (so the gate validates the exact bytes that
+# ship), then verify from inside the vendor dir (sha256sum -c resolves paths
+# relative to CWD, not the manifest location); the gate fails the build on a
+# missing/tampered vendor file.
 COPY app/static ./app/static
 COPY scripts ./scripts
+RUN cd app/static/vendor && sha256sum -c VENDOR_CHECKSUMS.sha256
 
 RUN mkdir -p /data /workspace /var/log/agy
 
