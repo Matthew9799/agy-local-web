@@ -1080,6 +1080,17 @@ fn test_strip_chat_meta_tags_v5_3_8() {
         parse_title_and_summary("[[CHAT_TITLE: x y]]\nTITLE: Run Docker FFmpeg Version"),
         ("Run Docker FFmpeg Version".to_string(), String::new())
     );
+    // Plain unprefixed replies (summary prompt contract) land in the summary
+    // slot, not the title slot — unprefixed + empty summary means summary text.
+    assert_eq!(
+        parse_title_and_summary("Delivered capybara overview covering size and habitat."),
+        (String::new(), "Delivered capybara overview covering size and habitat.".to_string())
+    );
+    // Explicit TITLE: prefix still wins for the title slot with no summary.
+    assert_eq!(
+        parse_title_and_summary("TITLE: Run Docker FFmpeg Version"),
+        ("Run Docker FFmpeg Version".to_string(), String::new())
+    );
 }
 
 #[test]

@@ -542,10 +542,16 @@ pub fn parse_title_and_summary(raw: &str) -> (String, String) {
             summary = clean_push_text(&t[8..], 140);
         }
     }
-    if title.is_empty() {
+    // Plain single-line reply (no `Title:`/`Summary:` prefixes): when only one
+    // slot got filled and it is the title, it is actually the summary text —
+    // treating it as the title silently dropped summaries (sidebar blanked).
+    if summary.is_empty() && title.is_empty() {
         if let Some(first_non_empty) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
             title = format_clean_chat_title(first_non_empty);
         }
+    } else if summary.is_empty() && !title.is_empty() {
+        summary = clean_push_text(&title, 140);
+        title = String::new();
     }
     (title, summary)
 }
