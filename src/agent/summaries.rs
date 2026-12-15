@@ -545,11 +545,26 @@ pub fn parse_title_and_summary(raw: &str) -> (String, String) {
     // Plain single-line reply (no `Title:`/`Summary:` prefixes): when only one
     // slot got filled and it is the title, it is actually the summary text —
     // treating it as the title silently dropped summaries (sidebar blanked).
+    // An explicit TITLE:/title:"..." line keeps the title slot (callers like
+    // parse_json_or_text_title read .0); unprefixed text with no summary is
+    // summary text and must stay verbatim, not title-cased.
+    let explicit_title = raw.lines().any(|l| {
+        let t = l.trim().to_ascii_lowercase();
+        t.starts_with("title:") || t.starts_with("title=\"")
+    });
     if summary.is_empty() && title.is_empty() {
         if let Some(first_non_empty) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
-            title = format_clean_chat_title(first_non_empty);
+            // Unprefixed first line is summary content per the summary prompt
+            // contract — keep it verbatim; only title-prefixed text gets title-cased.
+            if first_non_empty.to_ascii_lowercase().starts_with("title:") {
+                title = format_clean_chat_title(first_non_empty);
+            } else {
+                summary = clean_push_text(first_non_empty, 140);
+            }
         }
-    } else if summary.is_empty() && !title.is_empty() {
+    } else if summary.is_empty() && !title.is_empty() && !explicit_title {
+        // Unprefixed single-slot text is summary content: keep it verbatim
+        // (clean_push_text, no title-casing), per the summary prompt contract.
         summary = clean_push_text(&title, 140);
         title = String::new();
     }
