@@ -37,11 +37,19 @@ impl FromRequestParts<AppState> for AuthSession {
     }
 }
 
-pub(super) fn sess_user(sess: &Value) -> &str {
+/// Review fix v5.5.9 P2-2: auth identity is NEVER defaulted. `verify_session_token`
+/// already requires the `u` claim, so a missing claim means the session payload
+/// is malformed — fail closed with 401 instead of manufacturing an `admin` identity.
+pub(super) fn sess_user(sess: &Value) -> Result<&str, ApiErr> {
     sess["u"]
         .as_str()
         .or_else(|| sess["username"].as_str())
-        .unwrap_or("admin")
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::UNAUTHORIZED,
+                "Session is missing a user identity",
+            )
+        })
 }
 
 pub(super) fn sess_sid(sess: &Value) -> &str {

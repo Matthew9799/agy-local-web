@@ -22,6 +22,13 @@ const BG_OUTPUT_CAP: usize = 120_000;
 /// perform file create/read/update/delete operations so `run_command` can reject
 /// them with a pointer to the dedicated file tools (which the UI diff tracker
 /// requires). Conservative: only fires on unambiguous CRUD shapes.
+///
+/// REVIEW FIX v5.5.9 (P3-6) — SCOPE CLARIFICATION: this is a *policy* heuristic
+/// for steering the agent toward the dedicated file tools (UI diff tracking),
+/// NOT a security boundary. A determined caller can trivially bypass it (base64,
+/// `python -c`, alternate verbs). Security confinement is enforced elsewhere
+/// (path canonicalization, workspace roots); do not rely on this denylist to
+/// contain hostile input.
 pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
     // Strip heredoc bodies is NOT done: even heredocs feeding cat/tar are flagged
     // when the leading command is a CRUD verb.

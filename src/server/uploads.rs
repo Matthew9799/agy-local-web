@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::config::{get_shared_files_dir, get_upload_dir};
+use crate::db::hex10;
 use crate::extract::extract_document_text;
 use crate::AppState;
 
@@ -27,6 +28,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/artifacts/:aid", delete(delete_artifact_handler))
         .route(
             "/api/uploads",
+            // Review fix v5.5.9 (P1): multipart parts are now spooled to disk
+            // while streaming (see upload_file_handler) so at most one chunk
+            // per request is ever held in memory; DefaultBodyLimit still caps
+            // the total request at 64 MB.
             post(upload_file_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/uploads/:fname/preview", get(preview_upload_handler))
@@ -159,32 +164,71 @@ async fn upload_file_handler(
         let safe_name = sanitize_upload_filename(&orig_name);
         let stored_name = format!(
             "{}_{}",
-            &Uuid::new_v4().simple().to_string()[..8],
+            // Review fix v5.5.9 (P3-3): 10 hex chars (40 bits) instead of 8
+            // (32 bits), matching every other entity-ID prefix in the codebase.
+            hex10(),
             safe_name
         );
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
-        {
-            if bytes.len().saturating_add(chunk.len()) > MAX_UPLOAD_BYTES {
-                return Err(api_err(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Upload exceeds 32MB",
-                ));
+        // Review fix v5.5.9 (P1): spool each part to disk while streaming
+        // instead of accumulating whole parts in RAM (32 MB/file and 64 MB/request
+        // previously piled up on the heap for every in-flight upload). Limits are
+        // enforced on the fly; the spool file is removed on any error path.
+        let spool_path = upload_dir.join(format!("{}.part", Uuid::new_v4().simple()));
+        let mut written: usize = 0;
+        let spool_result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut spool = tokio::fs::File::create(&spool_path).await.map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create upload spool: {e}"),
+                )
+            })?;
+            while let Some(chunk) = field
+                .chunk()
+                .await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+            {
+                written = written.saturating_add(chunk.len());
+                if written > MAX_UPLOAD_BYTES {
+                    return Err(api_err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Upload exceeds 32MB",
+                    ));
+                }
+                if total_bytes.saturating_add(written) > MAX_TOTAL_UPLOAD_BYTES {
+                    return Err(api_err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Total upload request exceeds 64MB",
+                    ));
+                }
+                spool
+                    .write_all(&chunk)
+                    .await
+                    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             }
-            if total_bytes.saturating_add(bytes.len() + chunk.len()) > MAX_TOTAL_UPLOAD_BYTES {
-                return Err(api_err(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Total upload request exceeds 64MB",
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
+            spool.flush().await.map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to flush upload spool: {e}"),
+                )
+            })?;
+            Ok(())
         }
-        total_bytes = total_bytes.saturating_add(bytes.len());
-        let size = bytes.len();
+        .await;
+        if let Err(err) = spool_result {
+            let _ = tokio::fs::remove_file(&spool_path).await;
+            return Err(err);
+        }
+        let size = written;
+        total_bytes = total_bytes.saturating_add(size);
         let dest = upload_dir.join(&stored_name);
+        if let Err(e) = tokio::fs::rename(&spool_path, &dest).await {
+            let _ = tokio::fs::remove_file(&spool_path).await;
+            return Err(api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to finalize upload: {e}"),
+            ));
+        }
         let ext = dest
             .extension()
             .and_then(|s| s.to_str())
@@ -193,7 +237,6 @@ async fn upload_file_handler(
         let dest_c = dest.clone();
         let ext_c = ext.clone();
         let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            std::fs::write(&dest_c, &bytes).map_err(|e| e.to_string())?;
             Ok(extract_document_text(&dest_c, &ext_c, 120_000))
         })
         .await
@@ -221,7 +264,9 @@ fn read_bounded_prefix(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>
     Ok(buf)
 }
 
-fn svg_attachment_response(fname: &str, bytes: Vec<u8>) -> Response {
+/// Build the hardened SVG attachment response (sandboxed CSP + nosniff so
+/// active SVG content can never execute, even if reused inline later).
+fn svg_attachment_response(fname: &str, len: u64, body: axum::body::Body) -> Response {
     (
         [
             (header::CONTENT_TYPE, "image/svg+xml".to_string()),
@@ -236,8 +281,9 @@ fn svg_attachment_response(fname: &str, bytes: Vec<u8>) -> Response {
                 "sandbox; default-src 'none'".to_string(),
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
         ],
-        bytes,
+        body,
     )
         .into_response()
 }
@@ -274,11 +320,20 @@ async fn preview_upload_handler(
     }
     if ext == "svg" {
         let p_c = p.clone();
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p_c))
-            .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        return Ok(svg_attachment_response(&fname, bytes));
+        let bytes = tokio::task::spawn_blocking(move || {
+            // Preview is a forced attachment download: stream from disk
+            // instead of buffering the whole file (review fix v5.5.9 P1).
+            let file = std::fs::File::open(&p_c)?;
+            let len = std::fs::metadata(&p_c).map(|m| m.len()).unwrap_or(0);
+            Ok::<_, std::io::Error>((file, len))
+        })
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(
+            tokio::fs::File::from_std(bytes.0),
+        ));
+        return Ok(svg_attachment_response(&fname, bytes.1, body));
     }
     let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
     let is_pdf = ext == "pdf";
@@ -504,10 +559,13 @@ async fn download_upload_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
     }
     let p_c = p.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p_c))
+    // Review fix v5.5.9 (P1): stream the download from disk instead of
+    // buffering whole files in memory — uploads are capped at 64 MB each and
+    // concurrent downloads would multiply peak heap usage.
+    let file = tokio::fs::File::open(&p_c)
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let mime = mime_guess::from_path(&p).first_or_octet_stream();
     let ext = p
         .extension()
@@ -515,7 +573,9 @@ async fn download_upload_handler(
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "svg" {
-        return Ok(svg_attachment_response(&fname, bytes));
+        let stream = tokio_util::io::ReaderStream::new(file);
+        let body = axum::body::Body::from_stream(stream);
+        return Ok(svg_attachment_response(&fname, len, body));
     }
     // Only safe raster images and PDFs may render inline; active documents
     // (HTML, XHTML, JS, XML, etc.) are forced to download as attachments with
@@ -525,6 +585,8 @@ async fn download_upload_handler(
         ext.as_str(),
         "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp"
     );
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = axum::body::Body::from_stream(stream);
     if allow_inline {
         Ok((
             [
@@ -534,8 +596,9 @@ async fn download_upload_handler(
                     format!("inline; filename=\"{clean_name}\""),
                 ),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
             ],
-            bytes,
+            body,
         )
             .into_response())
     } else {
@@ -548,8 +611,9 @@ async fn download_upload_handler(
                 ),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                 (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
             ],
-            bytes,
+            body,
         )
             .into_response())
     }

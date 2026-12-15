@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cron::Schedule;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
@@ -18,6 +17,7 @@ use agy_local_web::auth::ensure_initial_credentials;
 use agy_local_web::backups;
 use agy_local_web::config::{get_default_workspace, load_config_cached};
 use agy_local_web::db::Database;
+use agy_local_web::scheduler::{schedule_due, ScheduleDecision};
 use agy_local_web::server::{build_router, execute_schedule_trigger};
 use agy_local_web::strata::{get_full_status_cached, unload_model};
 use agy_local_web::workflows::resume_workflows;
@@ -255,74 +255,33 @@ async fn async_main() {
                 let now_utc = chrono::Utc::now();
                 let now_secs = now_utc.timestamp() as f64;
                 for sched in st_c.db.list_schedules() {
-                    let enabled = sched["enabled"]
-                        .as_bool()
-                        .or_else(|| sched["enabled"].as_i64().map(|n| n != 0))
-                        .unwrap_or(true);
-                    if !enabled {
-                        continue;
-                    }
                     let sid = sched["id"].as_str().unwrap_or("");
                     if agy_local_web::server::schedule_inflight(sid) {
                         continue;
                     }
-                    let expr = sched["cron_expr"]
-                        .as_str()
-                        .or_else(|| sched["cron"].as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if expr.is_empty() {
-                        continue;
-                    }
-                    let fields: Vec<&str> = expr.split_whitespace().collect();
-                    let full_expr = if fields.len() == 5 {
-                        format!("0 {expr}")
-                    } else {
-                        expr.to_string()
-                    };
-                    let Ok(parsed) = full_expr.parse::<Schedule>() else {
-                        continue;
-                    };
-                    let last_run = sched["last_run_at"]
-                        .as_f64()
-                        .or_else(|| sched["last_run"].as_f64())
-                        .unwrap_or(0.0);
-                    let stored_next = sched["next_run_at"].as_f64().filter(|&x| x > 0.0);
-                    let due = if let Some(nr) = stored_next {
-                        nr <= now_secs && now_secs - last_run >= 55.0
-                    } else {
-                        let window_start = chrono::DateTime::from_timestamp(
-                            ((now_secs - 60.0).max(last_run + 1.0)) as i64,
-                            0,
-                        )
-                        .unwrap_or(now_utc);
-                        parsed
-                            .after(&window_start)
-                            .next()
-                            .map(|next| next <= now_utc && now_secs - last_run >= 55.0)
-                            .unwrap_or(false)
-                    };
-                    if due {
-                        if let Some(next_dt) = parsed.after(&now_utc).next() {
-                            if let Some(upd) =
-                                json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
-                            {
-                                let _ = st_c.db.update_schedule_fields(sid, upd);
-                            }
+                    // Review fix v5.5.9 (P2): the due-check decision now lives
+                    // in the unit-tested `scheduler::schedule_due`; this loop
+                    // only persists hints and dispatches triggers.
+                    let decision = schedule_due(&sched, now_utc, now_secs);
+                    let next_hint = match &decision {
+                        ScheduleDecision::Fire { next } | ScheduleDecision::Backfill { next } => {
+                            next
                         }
+                        ScheduleDecision::Skip => &None,
+                    };
+                    if let Some(next_dt) = next_hint {
+                        if let Some(upd) =
+                            json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
+                        {
+                            let _ = st_c.db.update_schedule_fields(sid, upd);
+                        }
+                    }
+                    if matches!(decision, ScheduleDecision::Fire { .. }) {
                         let st_run = st_c.clone();
                         let sched_c = sched.clone();
                         tokio::spawn(async move {
                             execute_schedule_trigger(&st_run, &sched_c).await;
                         });
-                    } else if stored_next.is_none() {
-                        if let Some(next_dt) = parsed.after(&now_utc).next() {
-                            if let Some(upd) =
-                                json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
-                            {
-                                let _ = st_c.db.update_schedule_fields(sid, upd);
-                            }
-                        }
                     }
                 }
             }

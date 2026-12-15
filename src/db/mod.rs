@@ -31,19 +31,28 @@ pub fn hex12() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
+/// 40 bits of UUIDv4 entropy — the standard ID prefix length for schedules,
+/// workflows, and library rows (review fix v5.5.9 P3-3: upload prefixes were
+/// 8 hex chars / 32 bits, now keyed at 10 like every other entity ID).
 pub fn hex10() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..10].to_string()
-}
-
-pub fn hex8() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
 pub struct Database {
     conn: Mutex<Connection>,
     db_path: PathBuf,
     db_dir: PathBuf,
-    session_cache: Mutex<HashMap<String, (Instant, Option<Value>)>>,
+    session_cache: Mutex<HashMap<String, SessionCacheEntry>>,
+}
+
+/// Cached session row plus cache-write instant (read TTL) and the instant this
+/// process last refreshed `last_seen` in SQLite (write throttle), so an active
+/// session does not issue an UPDATE on every authenticated request.
+#[derive(Clone)]
+pub(crate) struct SessionCacheEntry {
+    pub cached_at: Instant,
+    pub val: Option<Value>,
+    pub last_touch: Instant,
 }
 
 impl Database {
@@ -80,9 +89,7 @@ impl Database {
         lock_unpoison(&self.conn)
     }
 
-    pub(super) fn session_cache(
-        &self,
-    ) -> MutexGuard<'_, HashMap<String, (Instant, Option<Value>)>> {
+    pub(super) fn session_cache(&self) -> MutexGuard<'_, HashMap<String, SessionCacheEntry>> {
         lock_unpoison(&self.session_cache)
     }
 

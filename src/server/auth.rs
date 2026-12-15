@@ -61,7 +61,11 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/auth/passkeys/login/complete",
             post(passkey_login_complete_handler),
         )
-        // Exact v4.2.7 /api/security/* and /api/auth/passkey/* route aliases
+        // Exact v4.2.7 /api/security/* and /api/auth/passkey/* route aliases.
+        // DEPRECATION NOTE (review fix v5.5.9 P3-5): these are compatibility
+        // shims only — the canonical surface is /api/auth/* (and
+        // /api/auth/passkeys/*). They are kept for old bookmarks/scripts and
+        // should be removed in a future major release; do not add new callers.
         .route("/api/security/sessions", get(list_sessions_handler))
         .route(
             "/api/security/sessions/:sid",
@@ -218,7 +222,7 @@ async fn auth_me_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     Ok(Json(json!({
         "authenticated": true,
         "username": user,
@@ -233,7 +237,7 @@ async fn list_sessions_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     let cur = sess_sid(&sess);
     let items: Vec<Value> = st
         .db
@@ -256,7 +260,7 @@ async fn revoke_session_handler(
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     if !st.db.revoke_session_for_user(&sid, user) {
         return Err(api_err(StatusCode::NOT_FOUND, "Session not found"));
     }
@@ -267,7 +271,7 @@ async fn revoke_other_sessions_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     let cur = sess_sid(&sess);
     let revoked = st.db.revoke_other_sessions(user, cur);
     Ok(Json(json!({"ok": true, "revoked": revoked})))
@@ -293,7 +297,7 @@ async fn change_password_handler(
             format!("Too many failed attempts. Try again in {wait}s."),
         ));
     }
-    let user = sess_user(&sess).to_string();
+    let user = sess_user(&sess)?.to_string();
     let cur_pw = body.current_password.clone();
     let db_chk = st.db.clone();
     let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user, &cur_pw))
@@ -319,7 +323,7 @@ async fn change_password_handler(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     let cur = sess_sid(&sess);
     st.db.revoke_other_sessions(user, cur);
     Ok(Json(json!({"ok": true})))
@@ -342,7 +346,7 @@ async fn totp_setup_handler(
             "2FA is already enabled; disable it first.",
         ));
     }
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     let secret = generate_totp_secret();
     let _ = st.db.set_setting("totp_pending_secret", &json!(secret));
     let uri = build_totp_uri(user, &secret);
@@ -428,7 +432,7 @@ async fn totp_disable_handler(
             format!("Too many failed attempts. Try again in {wait}s."),
         ));
     }
-    let user = sess_user(&sess).to_string();
+    let user = sess_user(&sess)?.to_string();
     let user_chk = user.clone();
     let pw = if !body.current_password.is_empty() {
         body.current_password.clone()
@@ -475,7 +479,7 @@ async fn list_passkeys_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     Ok(Json(json!({"passkeys": st.db.list_passkeys(user)})))
 }
 
@@ -484,7 +488,7 @@ async fn passkey_reg_begin_handler(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     Ok(Json(begin_passkey_registration(&st.db, user, &headers)))
 }
 
@@ -494,7 +498,7 @@ async fn passkey_reg_complete_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     let name = body["name"].as_str().unwrap_or("Passkey");
     let cred = body.get("credential").unwrap_or(&body);
     let res = complete_passkey_registration(&st.db, user, name, cred, &headers)
@@ -507,7 +511,7 @@ async fn delete_passkey_handler(
     State(st): State<AppState>,
     AxumPath(cred_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess);
+    let user = sess_user(&sess)?;
     if !st.db.delete_passkey_for_user(&cred_id, user) {
         return Err(api_err(StatusCode::NOT_FOUND, "Passkey not found"));
     }

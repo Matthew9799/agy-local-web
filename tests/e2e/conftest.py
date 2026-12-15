@@ -8,9 +8,10 @@ state (conversations, templates, personas) is observable.
 
 NOTE: all environment isolation happens INSIDE the session-scoped `e2e_env`
 fixture (and is restored on teardown) — never at module import time. The
-`app/{db,auth,cache,config}` modules are imported only as pure-Python DB/auth
-helpers to seed the shared SQLite the Rust server reads (the Python FastAPI
-backend itself was removed in the v5.0.0 Rust rewrite).
+`tests.e2e.db_helpers` module is imported only as a test-side SQLite helper to
+seed the shared database the Rust server reads (the Python FastAPI backend and
+its `app/{db,auth,...}` modules were removed in the v5.0.0 Rust rewrite —
+review fix v5.5.9 P3-8 corrected this stale docstring).
 """
 
 from __future__ import annotations
@@ -254,10 +255,11 @@ def e2e_env(tmp_path_factory):
         proc.kill()
     fake_llm.shutdown()
     shutil.rmtree(e2e_tmp, ignore_errors=True)
-    # Restore the pure-Python `app` helper DB pointer + env so any later
+    # Restore the test-side `db_helpers` DB pointer + env so any later
     # pytest session in the same process sees pristine state. (The old Python
     # unit suite this used to hand a snapshot DB back to was removed in the
-    # v5.0.0 Rust rewrite; only the e2e suite remains.)
+    # v5.0.0 Rust rewrite; only the e2e suite remains. Review fix v5.5.9 P3-8:
+    # this comment used to reference deleted `app/*` Python helper modules.)
     from tests.e2e import db_helpers as _db
 
     _db.DB_PATH = Path(orig_env.get("AGY_WEB_DB_PATH") or "/data/agy_local.db")

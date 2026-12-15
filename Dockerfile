@@ -56,8 +56,6 @@ ENV IN_DOCKER=1 \
     AGY_WEB_UPLOAD_DIR=/data/uploads \
     AGY_DEFAULT_WORKSPACE=/workspace \
     AGY_STATIC_DIR=/opt/agy-local-web/app/static \
-    MALLOC_ARENA_MAX=2 \
-    MALLOC_CONF="dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1" \
     _RJEM_MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000" \
     PATH="/opt/mcp-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 

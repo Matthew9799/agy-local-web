@@ -1,32 +1,32 @@
-const CACHE = "agy-local-v84";
+const CACHE = "agy-local-v85";
 const SHELL = [
   "/",
-  "/static/css/tokens.css?v=84",
-  "/static/css/primitives.css?v=84",
-  "/static/css/layout.css?v=84",
-  "/static/css/chat.css?v=84",
-  "/static/css/markdown.css?v=84",
-  "/static/css/activity.css?v=84",
-  "/static/css/composer.css?v=84",
-  "/static/css/drawer.css?v=84",
-  "/static/css/modals.css?v=84",
-  "/static/css/responsive.css?v=84",
-  "/static/js/core.js?v=84",
-  "/static/js/markdown.js?v=84",
-  "/static/js/auth.js?v=84",
-  "/static/js/context-pill.js?v=84",
-  "/static/js/models.js?v=84",
-  "/static/js/conversations.js?v=84",
-  "/static/js/attachments.js?v=84",
-  "/static/js/tools-ui.js?v=84",
-  "/static/js/messages.js?v=84",
-  "/static/js/streaming.js?v=84",
-  "/static/js/composer.js?v=84",
-  "/static/js/drawers.js?v=84",
-  "/static/js/subagents.js?v=84",
-  "/static/js/workflows.js?v=84",
-  "/static/js/settings.js?v=84",
-  "/static/app.js?v=84",
+  "/static/css/tokens.css?v=85",
+  "/static/css/primitives.css?v=85",
+  "/static/css/layout.css?v=85",
+  "/static/css/chat.css?v=85",
+  "/static/css/markdown.css?v=85",
+  "/static/css/activity.css?v=85",
+  "/static/css/composer.css?v=85",
+  "/static/css/drawer.css?v=85",
+  "/static/css/modals.css?v=85",
+  "/static/css/responsive.css?v=85",
+  "/static/js/core.js?v=85",
+  "/static/js/markdown.js?v=85",
+  "/static/js/auth.js?v=85",
+  "/static/js/context-pill.js?v=85",
+  "/static/js/models.js?v=85",
+  "/static/js/conversations.js?v=85",
+  "/static/js/attachments.js?v=85",
+  "/static/js/tools-ui.js?v=85",
+  "/static/js/messages.js?v=85",
+  "/static/js/streaming.js?v=85",
+  "/static/js/composer.js?v=85",
+  "/static/js/drawers.js?v=85",
+  "/static/js/subagents.js?v=85",
+  "/static/js/workflows.js?v=85",
+  "/static/js/settings.js?v=85",
+  "/static/app.js?v=85",
   "/static/manifest.json?v=23",
 ];
 
@@ -46,8 +46,30 @@ self.addEventListener("fetch", (ev) => {
   if (ev.request.method !== "GET" || url.pathname.startsWith("/api/")) return;
   const isNavShell = url.origin === self.location.origin && (ev.request.mode === "navigate" || url.pathname === "/");
   const cacheKey = isNavShell ? "/" : ev.request;
-  // Cache-first for immutable vendored libraries and icons
-  if (url.pathname.startsWith("/static/vendor/") || url.pathname.endsWith(".png") || url.pathname.endsWith(".ico") || url.pathname.endsWith(".svg")) {
+  // Review fix v5.5.9 (P2-7): vendor assets are no longer cache-first forever.
+  // Stale-while-revalidate: serve the cached copy instantly but revalidate in
+  // the background, so an in-place vendor update (even without a `?v=` bump)
+  // reaches clients on the next visit instead of being pinned until the cache
+  // key is manually bumped. Icons stay cache-first (truly immutable names).
+  if (url.pathname.startsWith("/static/vendor/")) {
+    ev.respondWith(
+      caches.open(CACHE).then((cache) =>
+        cache.match(cacheKey).then((cached) => {
+          const network = fetch(ev.request)
+            .then((res) => {
+              if (res.ok && url.origin === self.location.origin) {
+                cache.put(cacheKey, res.clone());
+              }
+              return res;
+            })
+            .catch(() => cached);
+          return cached || network;
+        })
+      )
+    );
+    return;
+  }
+  if (url.pathname.endsWith(".png") || url.pathname.endsWith(".ico") || url.pathname.endsWith(".svg")) {
     ev.respondWith(
       caches.match(cacheKey).then((cached) => {
         if (cached) return cached;

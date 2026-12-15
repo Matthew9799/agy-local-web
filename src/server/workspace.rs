@@ -252,6 +252,17 @@ fn confine_files_path(db: &Database, raw: &str, for_write: bool) -> Result<PathB
 
 pub(crate) fn files_confine(db: &Database, raw: &str, for_write: bool) -> Result<PathBuf, ApiErr> {
     if env_truthy("AGY_FILES_UNRESTRICTED") {
+        // Review fix v5.5.9 (P2-6): this env var re-enables arbitrary
+        // absolute-path file access over HTTP. Loud, once-per-process warning
+        // so an operator can never miss that confinement is off.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "AGY_FILES_UNRESTRICTED is set: file API confinement is DISABLED — \
+                 absolute paths outside the configured workspaces are served. \
+                 This is an escape hatch for trusted environments only."
+            );
+        });
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(api_err(StatusCode::BAD_REQUEST, "Path is required"));

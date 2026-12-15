@@ -42,7 +42,9 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=512
         run: |
           npm ci --ignore-scripts --no-audit
-          npm audit --audit-level=high || true
+          # Review fix v5.5.9 (P3-7): make the audit gate real — fail on high or
+          # critical advisories instead of swallowing the result with `|| true`.
+          npm audit --audit-level=high
           npm test
 
   e2e-ux:

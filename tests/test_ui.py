@@ -142,22 +142,30 @@ def test_ui_checkboxes_are_custom_themed():
 
 
 def test_ui_assets_cache_version_bumped_to_84():
-    """Verify modular CSS/JS assets use v=84 in both index.html and sw.js."""
+    """Verify modular CSS/JS assets use v=85 in both index.html and sw.js.
+
+    Review fix v5.5.9 (P2-7): this lockstep test now also pins the SW cache
+    key and the intentionally-divergent `manifest.json?v=23` so a version
+    drift in either direction fails CI instead of shipping a split-brain cache.
+    """
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    assert 'const CACHE = "agy-local-v84"' in sw_js
+    assert 'const CACHE = "agy-local-v85"' in sw_js
     assert not (STATIC_DIR / "styles.css").exists()
 
     for css_name in CSS_MODULES:
-        asset = f"/static/css/{css_name}?v=84"
+        asset = f"/static/css/{css_name}?v=85"
         assert f'href="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
     for js_name in JS_MODULES:
-        asset = f"/static/js/{js_name}?v=84"
+        asset = f"/static/js/{js_name}?v=85"
         assert f'src="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
-    assert 'src="/static/app.js?v=84"' in html
-    assert '"/static/app.js?v=84"' in sw_js
+    assert 'src="/static/app.js?v=85"' in html
+    assert '"/static/app.js?v=85"' in sw_js
+    # manifest.json keeps its own version line by design — pin it so drift is caught.
+    assert "manifest.json?v=23" in html
+    assert '"/static/manifest.json?v=23"' in sw_js

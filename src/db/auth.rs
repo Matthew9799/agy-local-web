@@ -1,11 +1,12 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::params;
 use serde_json::{json, Value};
 
 use super::row_map::{row_to_map, row_to_object, row_to_passkey};
-use super::{now_ts, Database};
+use super::{now_ts, Database, SessionCacheEntry};
+use crate::auth::{SESSION_IDLE_TIMEOUT_SECONDS, SESSION_TOUCH_WRITE_SECS};
 
 impl Database {
     pub fn invalidate_session_cache(&self, session_id: Option<&str>) {
@@ -47,17 +48,19 @@ impl Database {
         let now = now_ts();
         {
             let mut cache = self.session_cache();
-            if let Some((cached_at, val_opt)) = cache.get(sid) {
-                if cached_at.elapsed().as_secs_f64() < 30.0 {
-                    if let Some(ref val) = val_opt {
-                        if val["expires_at"].as_f64().unwrap_or(0.0) < now {
-                            cache.remove(sid);
-                        } else {
-                            return Some(val.clone());
+            if let Some(entry) = cache.get(sid) {
+                if entry.cached_at.elapsed().as_secs_f64() < 30.0 {
+                    return match &entry.val {
+                        Some(val) => {
+                            if val["expires_at"].as_f64().unwrap_or(0.0) < now {
+                                cache.remove(sid);
+                                None
+                            } else {
+                                Some(val.clone())
+                            }
                         }
-                    } else {
-                        return None;
-                    }
+                        None => None,
+                    };
                 }
             }
         }
@@ -73,19 +76,50 @@ impl Database {
             let v = Value::Object(row);
             let revoked = v["revoked"].as_i64().unwrap_or(0) != 0;
             let exp = v["expires_at"].as_f64().unwrap_or(0.0);
+            // Review fix v5.5.9 P1-2: enforce an idle timeout on top of the
+            // absolute expiry, so a leaked token stops working once the
+            // session has been unused for SESSION_IDLE_TIMEOUT_SECONDS even
+            // when the absolute 7-day expiry has not been reached.
+            let last_seen = v["last_seen"].as_f64().unwrap_or(0.0);
+            let idle_expired =
+                last_seen > 0.0 && now - last_seen > SESSION_IDLE_TIMEOUT_SECONDS as f64;
             let mut cache = self.session_cache();
             if cache.len() >= 2048 && !cache.contains_key(sid) {
-                cache.retain(|_, (ts, _)| ts.elapsed().as_secs_f64() < 60.0);
+                cache.retain(|_, e| e.cached_at.elapsed().as_secs_f64() < 60.0);
             }
-            if revoked || exp < now {
-                cache.insert(sid.to_string(), (Instant::now(), None));
+            if revoked || exp < now || idle_expired {
+                cache.insert(
+                    sid.to_string(),
+                    SessionCacheEntry {
+                        cached_at: Instant::now(),
+                        val: None,
+                        last_touch: Instant::now(),
+                    },
+                );
                 return None;
             }
-            let _ = conn.execute(
-                "UPDATE sessions SET last_seen = ?1 WHERE id = ?2",
-                params![now, sid],
+            // Review fix v5.5.9 P1-3 (mitigation): throttle persisted
+            // last_seen writes so an active tab does not turn every
+            // authenticated request into a SQLite UPDATE on the shared
+            // connection mutex. The cached row's expiry is still authoritative.
+            let should_touch = cache
+                .get(sid)
+                .map(|e| e.last_touch.elapsed() >= Duration::from_secs(SESSION_TOUCH_WRITE_SECS))
+                .unwrap_or(true);
+            if should_touch {
+                let _ = conn.execute(
+                    "UPDATE sessions SET last_seen = ?1 WHERE id = ?2",
+                    params![now, sid],
+                );
+            }
+            cache.insert(
+                sid.to_string(),
+                SessionCacheEntry {
+                    cached_at: Instant::now(),
+                    val: Some(v.clone()),
+                    last_touch: Instant::now(),
+                },
             );
-            cache.insert(sid.to_string(), (Instant::now(), Some(v.clone())));
             v
         };
         Some(val)
@@ -155,7 +189,7 @@ impl Database {
 
     pub fn prune_session_cache(&self) {
         let mut cache = self.session_cache();
-        cache.retain(|_, (ts, _)| ts.elapsed().as_secs_f64() < 60.0);
+        cache.retain(|_, e| e.cached_at.elapsed().as_secs_f64() < 60.0);
     }
 
     pub fn add_passkey(

@@ -67,10 +67,13 @@ async fn test_login_rate_limiting_and_client_ip() {
     hdrs.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());
     let prev_trusted = std::env::var("AGY_TRUSTED_PROXIES").ok();
     std::env::remove_var("AGY_TRUSTED_PROXIES");
-    // Without trusting 10.0.0.1, rightmost untrusted hop wins (blocks spoofed client entries).
-    assert_eq!(get_client_ip(&hdrs, "127.0.0.1"), "10.0.0.1");
+    // v5.5.9 P2-1: loopback peers are NEVER implicitly trusted, so with no
+    // trusted-proxy config the XFF header is ignored entirely and the
+    // connection peer IP wins (blocks spoofed client entries).
+    assert_eq!(get_client_ip(&hdrs, "127.0.0.1"), "127.0.0.1");
     std::env::set_var("AGY_TRUSTED_PROXIES", "127.0.0.1,10.0.0.1");
     let ip = get_client_ip(&hdrs, "127.0.0.1");
+    // Trusted peer: rightmost untrusted XFF hop wins over the spoofable leftmost.
     assert_eq!(ip, "203.0.113.9");
     if let Some(v) = prev_trusted {
         std::env::set_var("AGY_TRUSTED_PROXIES", v);

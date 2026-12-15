@@ -6,15 +6,15 @@ mod totp;
 mod webauthn;
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use axum::http::HeaderMap;
 
-use crate::util::{env_csv, lock_unpoison};
+use crate::util::lock_unpoison;
 
 pub const SESSION_COOKIE_NAME: &str = "agy_local_session";
-pub const SESSION_TTL_SECONDS: u64 = 7 * 24 * 3600;
 const LOGIN_WINDOW_SECONDS: f64 = 300.0;
 const LOGIN_MAX_FAILURES: usize = 5;
 
@@ -28,6 +28,18 @@ pub use session::{
     create_session_token, extract_cookie, extract_session_token, require_session,
     verify_session_token,
 };
+
+/// Session-lifetime knobs live here (not in the `session` submodule) so both
+/// the token verifier and the DB-layer `touch_session` idle check can use them
+/// without a circular module dependency.
+pub const SESSION_TTL_SECONDS: u64 = 7 * 24 * 3600;
+/// Idle timeout — a session unused for this long is rejected even when the
+/// absolute expiry has not been reached (review fix v5.5.9 P1-2).
+pub const SESSION_IDLE_TIMEOUT_SECONDS: u64 = 24 * 3600;
+/// Minimum gap between persisted `last_seen` writes for one session, so an
+/// active tab does not turn every authenticated request into a SQLite UPDATE
+/// on the shared connection mutex (review fix v5.5.9 P1-3 mitigation).
+pub const SESSION_TOUCH_WRITE_SECS: u64 = 60;
 pub use totp::{
     build_totp_uri, generate_totp_secret, get_totp_secret, is_totp_enabled, render_qr_svg,
     verify_totp_code,
@@ -48,37 +60,126 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn canonical_ip_str(raw: &str) -> String {
-    let t = raw.trim();
-    if let Ok(ip) = t.parse::<std::net::IpAddr>() {
-        return ip.to_canonical().to_string();
+/// Parse a comma-separated list of IPv4/IPv6 addresses or CIDR blocks.
+/// (Kept as a unit-testable pure function; the cached `TRUSTED_PROXIES` static
+/// is the production path — re-parsing per request would be wasteful.)
+pub(crate) fn parse_ip_list(raw: &str) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((net, bits)) = item.split_once('/') {
+            if let (Ok(ip), Ok(bits)) = (net.trim().parse::<IpAddr>(), bits.trim().parse::<u32>()) {
+                if let Some(n) = IpNet::new(ip, bits) {
+                    out.push(n);
+                }
+            }
+            continue;
+        }
+        if let Ok(ip) = item.parse::<IpAddr>() {
+            let bits = if ip.is_ipv4() { 32 } else { 128 };
+            if let Some(n) = IpNet::new(ip, bits) {
+                out.push(n);
+            }
+        }
     }
-    t.to_string()
+    out
 }
 
-fn is_trusted_proxy(host: &str) -> bool {
-    let norm = canonical_ip_str(host);
-    if matches!(norm.as_str(), "127.0.0.1" | "::1" | "localhost") {
-        return true;
+/// Cached `AGY_TRUSTED_PROXIES` contents (re-parsed lazily on env change).
+static TRUSTED_PROXIES: OnceLock<Mutex<(String, Vec<IpNet>)>> = OnceLock::new();
+
+/// Minimal IPv4/IPv6 CIDR container (network + prefix bits) so the trusted
+/// proxy list supports both bare addresses and CIDR ranges without adding a
+/// dependency. Only `contains` is needed.
+#[derive(Clone, Copy)]
+pub(crate) struct IpNet {
+    net: IpAddr,
+    bits: u32,
+}
+
+impl IpNet {
+    fn new(ip: IpAddr, bits: u32) -> Option<Self> {
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        if bits > max {
+            return None;
+        }
+        Some(Self { net: ip, bits })
     }
-    env_csv("AGY_TRUSTED_PROXIES")
-        .iter()
-        .any(|x| canonical_ip_str(x) == norm)
+
+    fn contains(&self, other: &IpAddr) -> bool {
+        if self.net.is_ipv4() != other.is_ipv4() {
+            return false;
+        }
+        let (net, probe) = (&self.net, other);
+        match (net, probe) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                if self.bits == 0 {
+                    return true;
+                }
+                let mask = if self.bits >= 32 {
+                    u32::MAX
+                } else {
+                    !0u32 << (32 - self.bits)
+                };
+                (u32::from(*a) & mask) == (u32::from(*b) & mask)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                if self.bits == 0 {
+                    return true;
+                }
+                let mask = if self.bits >= 128 {
+                    u128::MAX
+                } else {
+                    !0u128 << (128 - self.bits)
+                };
+                (u128::from(*a) & mask) == (u128::from(*b) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn trusted_proxy_list() -> Vec<IpNet> {
+    let raw = std::env::var("AGY_TRUSTED_PROXIES").unwrap_or_default();
+    let lock = TRUSTED_PROXIES.get_or_init(|| Mutex::new((String::new(), Vec::new())));
+    let mut guard = lock_unpoison(lock);
+    if guard.0 != raw {
+        guard.0 = raw.clone();
+        guard.1 = parse_ip_list(&raw);
+    }
+    guard.1.clone()
+}
+
+/// True when a peer address is explicitly trusted to supply `X-Forwarded-For`.
+/// Review fix v5.5.9 P2-1: only addresses/CIDRs listed in `AGY_TRUSTED_PROXIES`
+/// count. Loopback peers are NEVER implicitly trusted — inside Docker a
+/// co-located reverse proxy or any local process could otherwise spoof the
+/// rate-limiter identity via a client-supplied XFF header.
+pub fn is_trusted_proxy(peer: &IpAddr) -> bool {
+    trusted_proxy_list().iter().any(|n| n.contains(peer))
 }
 
 pub fn get_client_ip(headers: &HeaderMap, peer_ip: &str) -> String {
-    let norm_peer = canonical_ip_str(peer_ip);
-    if !norm_peer.is_empty() && is_trusted_proxy(&norm_peer) {
+    let parsed = peer_ip.trim().parse::<IpAddr>().ok();
+    let peer_is_trusted = parsed.is_some_and(|p| is_trusted_proxy(&p));
+    if peer_is_trusted {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             let hops: Vec<String> = xff
                 .split(',')
-                .map(canonical_ip_str)
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
             // Walk right-to-left skipping trusted proxy hops so a client-supplied
             // leftmost X-Forwarded-For entry cannot spoof its IP for rate limiting.
             for hop in hops.iter().rev() {
-                if !is_trusted_proxy(hop) {
+                if let Ok(hop_ip) = hop.parse::<IpAddr>() {
+                    if !is_trusted_proxy(&hop_ip) {
+                        return hop.clone();
+                    }
+                } else {
                     return hop.clone();
                 }
             }
@@ -87,10 +188,10 @@ pub fn get_client_ip(headers: &HeaderMap, peer_ip: &str) -> String {
             }
         }
     }
-    if !norm_peer.is_empty() {
-        norm_peer
-    } else {
-        "unknown".to_string()
+    // Untrusted peer: always use the connection's peer IP, never XFF.
+    match parsed {
+        Some(ip) => ip.to_canonical().to_string(),
+        None => peer_ip.trim().to_string(),
     }
 }
 
@@ -159,4 +260,49 @@ pub fn reset_rate_limits_and_caches() {
     password::clear_secret_cache();
     totp::clear_used_steps();
     webauthn::clear_challenges();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_net_contains_matches_bare_and_cidr_entries() {
+        let list = parse_ip_list("10.0.0.5, 192.168.1.0/24, fe80::/10, junk, 1.2.3.4/33");
+        assert_eq!(list.len(), 3, "invalid entries must be dropped");
+        assert!(list[0].contains(&"10.0.0.5".parse().unwrap()));
+        assert!(!list[0].contains(&"10.0.0.6".parse().unwrap()));
+        for ip in ["192.168.1.0", "192.168.1.42", "192.168.1.255"] {
+            assert!(
+                list[1].contains(&ip.parse().unwrap()),
+                "{ip} should match /24"
+            );
+        }
+        assert!(!list[1].contains(&"192.168.2.1".parse().unwrap()));
+        assert!(list[2].contains(&"fe80::1".parse().unwrap()));
+        assert!(list[2].contains(&"febf::ffff".parse().unwrap()));
+        assert!(!list[2].contains(&"fec0::1".parse().unwrap()));
+        // Family mismatch never matches.
+        assert!(!list[0].contains(&"::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn untrusted_peer_ignores_xff_entirely() {
+        // Review fix v5.5.9 P2-1: a loopback (or any unlisted) peer must never
+        // get its rate-limiter identity from a client-supplied X-Forwarded-For.
+        std::env::remove_var("AGY_TRUSTED_PROXIES");
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert_eq!(get_client_ip(&hdrs, "127.0.0.1"), "127.0.0.1");
+        assert_eq!(get_client_ip(&hdrs, "172.17.0.5"), "172.17.0.5");
+    }
+
+    #[test]
+    fn explicit_trusted_proxy_uses_rightmost_untrusted_hop() {
+        std::env::set_var("AGY_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/24");
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());
+        assert_eq!(get_client_ip(&hdrs, "127.0.0.1"), "203.0.113.9");
+        std::env::remove_var("AGY_TRUSTED_PROXIES");
+    }
 }
