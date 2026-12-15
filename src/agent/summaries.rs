@@ -120,6 +120,36 @@ impl AgentManager {
         });
     }
 
+    /// Build the upstream for background helper LLM calls (sidebar summaries,
+    /// title refreshes). Helper calls must ride the SAME route as normal turns:
+    /// the configured lms2/lms proxy, which injects the real upstream
+    /// credentials and manages model loading. The raw provider base_url
+    /// 401s against auth-gated Strata backends, which used to silently
+    /// degrade every helper summary to the snippet fallback.
+    pub(super) async fn helper_upstream(&self, cfg: &Value) -> Value {
+        let base = get_provider_upstream(cfg);
+        if base["type"].as_str() != Some("strata") {
+            return base;
+        }
+        match crate::strata::resolve_proxy_url(cfg, cfg["proxy"]["mode"].as_str()).await {
+            Ok((url, _via)) => json!({
+                "type": base["type"].clone(),
+                "label": base["label"].clone(),
+                "base_url": url,
+                // The lms proxies inject the upstream Authorization header
+                // themselves; forwarding a (possibly placeholder) provider
+                // key here would override it, so leave it empty.
+                "api_key": "",
+                "model": base["model"].clone(),
+                "extra_headers": json!({}),
+            }),
+            Err(e) => {
+                tracing::warn!("helper_upstream: proxies unreachable ({e}); falling back to direct provider URL for helper LLM calls");
+                base
+            }
+        }
+    }
+
     pub async fn refresh_conversation_summary(&self, cid: &str, force: bool) -> Value {
         let Some(conv) = self.db.get_conversation(cid) else {
             return json!({"ok": false, "error": "Conversation not found"});
@@ -135,7 +165,7 @@ impl AgentManager {
                 p.insert("model".to_string(), json!(m));
             }
         }
-        let upstream = get_provider_upstream(&cfg);
+        let upstream = self.helper_upstream(&cfg).await;
         let existing_title = conv["title"].as_str().unwrap_or("");
         let is_generic = existing_title.is_empty()
             || existing_title == "New Chat"
@@ -201,14 +231,16 @@ impl AgentManager {
                 p.insert("model".to_string(), json!(m));
             }
         }
-        let upstream = get_provider_upstream(&cfg);
+        let upstream = self.helper_upstream(&cfg).await;
         let prompt = format!(
             "Summarize this conversation in ONE sentence (max 140 characters, plain text, no quotes, no trailing period spam).\n\
              Name the concrete task or topic. No preamble like \"The conversation is about\".\n\n{transcript}"
         );
         let mut summary = String::new();
+        let mut llm_reachable = false;
         for attempt in 0..2 {
             if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 128).await {
+                llm_reachable = true;
                 let (t, s) = parse_title_and_summary(&strip_chat_meta_tags(&raw));
                 let cand = if !s.is_empty() { s } else { t };
                 let cand = clean_push_text(&cand, 140);
@@ -222,6 +254,13 @@ impl AgentManager {
             }
         }
         if summary.is_empty() {
+            // Only bail out to backfill when the helper LLM route itself is
+            // down; when the route answers but the model returned nothing
+            // parseable, a snippet still beats a blank sidebar.
+            if !llm_reachable {
+                tracing::warn!("generate_conversation_summary: helper LLM unreachable for {cid}; leaving summary blank for the next-turn backfill");
+                return json!({"ok": false, "error": "helper LLM unreachable", "conversation": conv});
+            }
             tracing::warn!("generate_conversation_summary: LLM produced nothing usable for {cid}; using fallback snippet");
             summary = fallback_conversation_summary(&conv, &msgs);
         }
