@@ -308,6 +308,7 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
   assignGlobal("marked", { parse: (s) => `<p>${s}</p>` });
   assignGlobal("hljs", { highlightElement: () => {} });
   assignGlobal("mermaid", { initialize: () => {}, run: async () => {} });
+  assignGlobal("Chart", class { constructor(canvas, config) { this.canvas = canvas; this.config = config; } destroy() {} });
   assignGlobal("Terminal", class {
     loadAddon() {}
     open() {}
