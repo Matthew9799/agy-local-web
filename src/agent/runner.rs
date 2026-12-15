@@ -1686,6 +1686,10 @@ impl AgentManager {
         let allow_ai_title = initial_title.is_empty()
             || initial_title == "New Chat"
             || initial_title.starts_with("Chat ");
+        // Hoisted so the turn-boundary summary scheduler knows whether THIS turn
+        // is the conversation's first user message (first turn must always
+        // produce a sidebar summary, even if a stale one exists).
+        let mut is_first_user_msg = false;
 
         if conn_type == "strata" {
             self.ensure_strata_model_loaded(turn, &cfg, &mut upstream, selected_model, &display_model)
@@ -1702,11 +1706,12 @@ impl AgentManager {
         }
 
         if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
-            let is_first_user_msg = !self
+            let is_first = !self
                 .db
                 .get_messages(cid)
                 .iter()
                 .any(|m| m["role"].as_str() == Some("user"));
+            is_first_user_msg = is_first;
             if let Ok(um) = self.db.add_message(
                 cid,
                 "user",
@@ -1719,7 +1724,7 @@ impl AgentManager {
             ) {
                 user_msg_id = um["id"].as_str().unwrap_or("").to_string();
             }
-            if allow_ai_title && is_first_user_msg {
+            if allow_ai_title && is_first {
                 let first_line = prompt.lines().next().unwrap_or(prompt).trim();
                 let auto_title = clean_push_text(first_line, 56);
                 if !auto_title.is_empty() {
@@ -2330,9 +2335,12 @@ impl AgentManager {
         }
 
         // Keep the LLM sidebar summary fresh after every completed top-level
-        // turn (background, deduped per conversation, best-effort).
+        // turn (background, deduped per conversation, best-effort). The very
+        // first turn MUST produce a summary (the sidebar contract: summary is
+        // the first metadata updated after message one), so force generation
+        // even if a stale summary exists; later turns only backfill blanks.
         if subagent_run_id.is_empty() && final_status == "done" {
-            self.schedule_conversation_llm_summary(cid);
+            self.schedule_conversation_llm_summary_inner(cid, is_first_user_msg);
         }
 
         // v5.5.8 context hygiene: shrink stale tool results at the TURN BOUNDARY

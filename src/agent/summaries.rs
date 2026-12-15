@@ -36,6 +36,13 @@ impl AgentManager {
     /// so the helper never resets the Strata KV slot (this race is what made
     /// summaries inconsistently land). Gives up quietly once a summary exists.
     pub fn schedule_conversation_llm_summary(self: &Arc<Self>, cid: &str) {
+        self.schedule_conversation_llm_summary_inner(cid, false);
+    }
+
+    /// `force` bypasses the "give up once a summary exists" early return so
+    /// callers can refresh an existing sidebar summary (first-turn summary,
+    /// post-turn keep-fresh). Retry/deferral logic is identical.
+    pub fn schedule_conversation_llm_summary_inner(self: &Arc<Self>, cid: &str, force: bool) {
         let this = self.clone();
         let cid_s = cid.to_string();
         tokio::spawn(async move {
@@ -52,7 +59,7 @@ impl AgentManager {
                     .get_conversation(&cid_s)
                     .and_then(|c| c["summary"].as_str().map(str::to_string))
                     .unwrap_or_default();
-                if !has_summary.is_empty() {
+                if !has_summary.is_empty() && !force {
                     lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
                     return;
                 }

@@ -2055,3 +2055,160 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
         "pre-existing dirty file untouched by this turn must NOT appear in file_changes; got {names:?}"
     );
 }
+#[tokio::test]
+async fn test_first_turn_llm_summary_lands_even_with_stale_summary() {
+    // Sidebar contract: the LLM summary is the FIRST metadata updated after the
+    // first message. Regression: schedule_conversation_llm_summary bailed out
+    // whenever any summary already existed, and the post-turn scheduler only
+    // ran once — so a stale/generic summary from an earlier attempt could stick
+    // forever and fresh conversations could end up with no summary at all.
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_c = seen.clone();
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+            let c = json!({
+                "choices": [{"index": 0, "delta": {"content": "Verified mocked streaming turn."}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 6}
+            });
+            let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+            (200, "text/event-stream", sse)
+        } else if path.ends_with("/chat/completions") {
+            // Helper one-shot (bookkeeping / summary) call.
+            seen_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                200,
+                "application/json",
+                json!({"choices": [{"message": {"content": "Fresh Sidebar Summary"}}]}).to_string(),
+            )
+        } else {
+            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    // Pre-seed a stale summary as if an earlier attempt had landed one.
+    let mut upd = serde_json::Map::new();
+    upd.insert("summary".to_string(), json!("Stale Old Summary"));
+    env.db.update_conversation_fields(&cid, &upd);
+
+    let (_, handle) = env.manager.start_or_queue(&cid, "Say hello");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    // Wait for the background post-turn summary scheduler to run.
+    let mut summary = String::new();
+    for _ in 0..60 {
+        summary = env
+            .db
+            .get_conversation(&cid)
+            .and_then(|c| c["summary"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if summary == "Fresh Sidebar Summary" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        summary, "Fresh Sidebar Summary",
+        "first-turn summary must be regenerated, not skipped due to stale summary"
+    );
+}
+
+#[tokio::test]
+async fn test_second_turn_does_not_regenerate_existing_summary() {
+    // Later turns must NOT burn a helper LLM call regenerating a good summary —
+    // only the first turn forces regeneration.
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let helper_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hc = helper_calls.clone();
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+            let c = json!({
+                "choices": [{"index": 0, "delta": {"content": "Second turn reply."}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 6}
+            });
+            let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+            (200, "text/event-stream", sse)
+        } else if path.ends_with("/chat/completions") {
+            hc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                200,
+                "application/json",
+                json!({"choices": [{"message": {"content": "Should Not Be Regenerated"}}]}).to_string(),
+            )
+        } else {
+            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation("Existing Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let mut upd = serde_json::Map::new();
+    upd.insert("summary".to_string(), json!("Good Existing Summary"));
+    env.db.update_conversation_fields(&cid, &upd);
+
+    // Seed a prior user+assistant exchange so THIS turn is not the first user
+    // message (the only case that forces regeneration).
+    env.db.add_message(&cid, "user", "Earlier prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db.add_message(&cid, "assistant", "Earlier reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+
+    let (_, handle) = env.manager.start_or_queue(&cid, "Do another thing");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+    // Give the background scheduler time to (wrongly) regenerate if it tries.
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let s = env
+            .db
+            .get_conversation(&cid)
+            .and_then(|c| c["summary"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if s == "Should Not Be Regenerated" {
+            break;
+        }
+    }
+
+    let summary = env
+        .db
+        .get_conversation(&cid)
+        .and_then(|c| c["summary"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    assert_eq!(
+        summary, "Good Existing Summary",
+        "non-first turns must not regenerate an existing good summary"
+    );
+}
