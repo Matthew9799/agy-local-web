@@ -56,6 +56,16 @@ jobs:
           username: mattlew42
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # IMPORTANT: use an isolated docker-container builder. The default `docker`
+      # driver on this self-hosted runner shares the host daemon's (containerd)
+      # image store, so `push: true` also re-tags :latest locally. That untags and
+      # garbage-collects the image the running agy-local-web container uses, and
+      # Watchtower then fails with "no image info available" and never updates.
+      - name: Set up isolated Buildx builder
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
