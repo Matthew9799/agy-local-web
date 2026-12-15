@@ -347,19 +347,12 @@ impl AgentManager {
         tools: &[Value],
     ) {
         let subs = list_subscriptions(&self.db);
-        let conv_title = self
-            .db
-            .get_conversation(cid)
+        let conv = self.db.get_conversation(cid);
+        let conv_title = conv
+            .as_ref()
             .and_then(|c| c["title"].as_str().map(str::to_string))
             .unwrap_or_else(|| "Antigravity".to_string());
         let fallback = fallback_push_summary(reply_text);
-
-        if subs.is_empty() {
-            tracing::debug!("send_turn_push: no subscriptions; using fallback snippet");
-            self.dispatch_turn_done_push(cid, &conv_title, &fallback)
-                .await;
-            return;
-        }
 
         let mut ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
         if ctx_messages.is_empty() {
@@ -369,18 +362,27 @@ impl AgentManager {
             return;
         }
 
+        // IN-CONTEXT bookkeeping: the ask is appended to the exact live transcript
+        // (byte-identical prefix => KV cache hit, only the ask is prefilled). One
+        // call yields the sidebar title, sidebar summary and push text. The ask and
+        // reply are persisted as a hidden message pair so the next turn continues
+        // from the same prefix. Never replace this with a standalone one-shot
+        // request: that evicts the engine's KV slot for the conversation.
         let (summary, llm_evaluated) = match self
-            .context_bookkeeping_completion(cid, &ctx_messages, tools, upstream, 128)
+            .context_bookkeeping_completion(cid, &ctx_messages, tools, upstream, 256)
             .await
         {
             Some(raw) => {
-                let s = clean_push_text(&raw, 140);
-                if s.is_empty() {
+                let (title, side, push) = parse_bookkeeping_reply(&raw);
+                let push = clean_push_text(&push, 140);
+                self.apply_bookkeeping_meta(cid, conv.as_ref(), &title, &side);
+                ctx_messages.push(json!({"role": "assistant", "content": raw.trim()}));
+                if push.is_empty() {
                     tracing::warn!("send_turn_push empty after clean; using fallback");
                     (fallback, true)
                 } else {
-                    tracing::info!("send_turn_push in-context LLM summary: {}", s);
-                    (s, true)
+                    tracing::info!("send_turn_push in-context LLM summary: {}", push);
+                    (push, true)
                 }
             }
             None => {
@@ -390,7 +392,6 @@ impl AgentManager {
         };
 
         if llm_evaluated {
-            ctx_messages.push(json!({"role": "assistant", "content": &summary}));
             self.save_live_transcript(cid, &ctx_messages);
         }
 
@@ -406,8 +407,44 @@ impl AgentManager {
             true,
         );
 
-        self.dispatch_turn_done_push(cid, &conv_title, &summary)
-            .await;
+        if !subs.is_empty() {
+            self.dispatch_turn_done_push(cid, &conv_title, &summary)
+                .await;
+        }
+    }
+
+    /// Apply the title/summary produced by the in-context bookkeeping call.
+    /// Title only replaces generic/auto titles; the sidebar summary always refreshes.
+    fn apply_bookkeeping_meta(&self, cid: &str, conv: Option<&Value>, title: &str, side: &str) {
+        let existing = conv.and_then(|c| c["title"].as_str()).unwrap_or("");
+        let is_generic =
+            existing.is_empty() || existing == "New Chat" || existing.starts_with("Chat ");
+        let first_user_prompt_title = self
+            .db
+            .get_messages(cid)
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("user"))
+            .count()
+            <= 1;
+        let t = if !title.is_empty() && (is_generic || first_user_prompt_title) {
+            title
+        } else {
+            ""
+        };
+        if let Some(turn) = self.get_live_turn(cid) {
+            self.apply_live_chat_meta(cid, &turn, t, side);
+        } else {
+            let mut updates = serde_json::Map::new();
+            if !t.is_empty() {
+                updates.insert("title".to_string(), json!(t));
+            }
+            if !side.is_empty() {
+                updates.insert("summary".to_string(), json!(side));
+            }
+            if !updates.is_empty() {
+                let _ = self.db.update_conversation_fields(cid, &updates);
+            }
+        }
     }
 
     pub async fn context_usage(&self, cid: &str) -> Value {
@@ -650,4 +687,26 @@ pub fn fallback_conversation_summary(conv: &Value, messages: &[Value]) -> String
 
 pub fn format_sse(event: &str, data: &Value) -> String {
     format!("event: {event}\ndata: {}\n\n", data)
+}
+
+/// Parse the in-context bookkeeping reply into (title, sidebar summary, push text).
+/// Falls back to treating a non-JSON reply as the push sentence.
+pub fn parse_bookkeeping_reply(raw: &str) -> (String, String, String) {
+    let cleaned = strip_thinking_blocks(&strip_chat_meta_tags(raw));
+    let t = cleaned.trim();
+    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if b > a {
+            if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
+                let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+                let title = format_clean_chat_title(g("title"));
+                let side = clean_push_text(g("summary"), 140);
+                let mut push = clean_push_text(g("push"), 140);
+                if push.is_empty() {
+                    push = side.clone();
+                }
+                return (title, side, push);
+            }
+        }
+    }
+    (String::new(), String::new(), clean_push_text(t, 140))
 }

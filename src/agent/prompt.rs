@@ -11,16 +11,13 @@ pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
 /// v5.1.6: the bookkeeping ask appended to the conversation replay when
 /// generating the push-notification summary IN CONTEXT.
 pub(super) const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT call any tools, do NOT address the user, and do NOT repeat any prior work.\n\
-     Write ONE confident, succinct, grammatically clean push notification sentence (<=110 chars, plain text) stating the concrete outcome or action taken in the most recent assistant turn above.\n\
+     Using the conversation above, reply with ONLY one JSON object (no markdown fences, no extra text) with exactly these keys:\n\
+     {\"title\": \"<3-5 word Title-Case chat title naming the user's core ask>\", \"summary\": \"<one-line sidebar summary of the conversation so far, <=100 chars>\", \"push\": \"<ONE sentence push notification, <=110 chars, stating the concrete outcome of the most recent assistant turn>\"}\n\
      Style rules:\n\
-     - Direct, authoritative, properly capitalized sentence; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
-     - No markdown, no quotes, and no conversational filler (\"I have\", \"Sure!\", \"Here is\", \"Done!\").\n\
-     - Reference tone:\n\
-       Verified Docker FFmpeg version and GPU hardware acceleration.\n\
-       Uninstalled Unsloth and removed background daemon services.\n\
-       Resolved web server LAN access permissions and reloaded Nginx.\n\
-       Installed Sportarr Docker container and confirmed web UI on port 8989.\n\
-     Reply with ONLY that one sentence.";
+     - Direct, authoritative, properly capitalized; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
+     - No markdown, no inner quotes, no trailing punctuation in title, no conversational filler.\n\
+     - Reference push tone: Installed Sportarr Docker container and confirmed web UI on port 8989.\n\
+     Reply with ONLY the JSON object.";
 
 pub const COMPACTION_PROTOCOL: &str = "<compaction_protocol>\n\
      This conversation may be context-compacted as it grows. Compaction NEVER removes:\n\

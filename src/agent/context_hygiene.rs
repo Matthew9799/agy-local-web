@@ -162,22 +162,34 @@ impl AgentManager {
     /// transcript. Callers must pass the FINAL message array of the turn.
     /// Prefix-safe by construction — see module docs.
     pub fn save_live_transcript_hygiene(&self, cid: &str, messages: &[Value]) {
-        let shrunk = clear_stale_tool_results(self, cid, messages);
-        self.save_live_transcript(cid, &shrunk);
+        // PREFIX INVARIANT: never rewrite historical messages. Clearing stale tool
+        // results edits already-prefilled bytes and forces a full re-prefill, so it
+        // is opt-in (`agent_tool_result_clearing` = true) and OFF by default.
+        let enabled = self
+            .db
+            .get_setting("agent_tool_result_clearing")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if enabled {
+            let shrunk = clear_stale_tool_results(self, cid, messages);
+            self.save_live_transcript(cid, &shrunk);
+        } else {
+            self.save_live_transcript(cid, messages);
+        }
     }
 }
 
 /// v5.5.8: post-turn reflection marker. The runner spawns a best-effort one-shot
 /// LLM call that decides whether the finished turn produced a durable lesson worth
 /// storing for future sessions. Disabled by setting `agent_reflection_enabled`
-/// to false (default: enabled for top-level turns only).
+/// to false (default: OFF — the extra request evicts the engine's KV slot).
 pub fn reflection_enabled(db: &AgentManager) -> bool {
     // Settings are cached cheaply enough for a once-per-turn read; a missing key
     // defaults to enabled per the design decision documented in ADR note.
     db.db
         .get_setting("agent_reflection_enabled")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// Build the one-shot reflection request. Deliberately NOT part of the canonical

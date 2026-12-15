@@ -96,12 +96,12 @@ fn test_warm_continuation_preserves_exact_kv_prefix_v5_4_0() {
         &json!({"role": "user", "content": "Now add tests"})
     );
 
-    // If system prompt actually changed (e.g., persona/resume_note edited), messages[0] updates cleanly
+    // A drifted system prompt must NOT rewrite message[0]: that would invalidate the KV prefix.
     let turn2_new_sys =
         prepare_continuation_messages(&after_push, "SYS PROMPT v2", "Now add tests")
-            .expect("valid continuation with updated system prompt");
-    assert_eq!(turn2_new_sys[0]["content"], json!("SYS PROMPT v2"));
-    assert_eq!(&turn2_new_sys[1..after_push.len()], &after_push[1..]);
+            .expect("valid continuation with drifted system prompt");
+    assert_eq!(turn2_new_sys[0]["content"], json!("SYS PROMPT v1"));
+    assert_eq!(&turn2_new_sys[..after_push.len()], &after_push[..]);
 
     // Defensive guard: trailing dangling assistant tool_calls (e.g. crash mid-tool) are stripped
     let dangling = vec![
@@ -1544,7 +1544,13 @@ async fn test_mock_openai_turn_summaries_and_subagents() {
     if let Some(h) = handle {
         h.await.unwrap();
     }
-    let msgs = env.db.get_messages(&cid);
+    // The in-context bookkeeping reply is stored as a HIDDEN message; only visible ones count.
+    let msgs: Vec<_> = env
+        .db
+        .get_messages(&cid)
+        .into_iter()
+        .filter(|m| m["hidden"].as_bool() != Some(true) && m["hidden"].as_i64() != Some(1))
+        .collect();
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[1]["content"], json!("Hello from Rust LLM!"));
 
@@ -2965,7 +2971,7 @@ async fn test_first_turn_llm_summary_lands_even_with_stale_summary() {
             (
                 200,
                 "application/json",
-                json!({"choices": [{"message": {"content": "Fresh Sidebar Summary"}}]}).to_string(),
+                json!({"choices": [{"message": {"content": "{\"title\": \"Say Hello\", \"summary\": \"Fresh Sidebar Summary\", \"push\": \"Said hello.\"}"}}]}).to_string(),
             )
         } else {
             (

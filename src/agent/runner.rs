@@ -2447,9 +2447,9 @@ impl AgentManager {
         // first turn MUST produce a summary (the sidebar contract: summary is
         // the first metadata updated after message one), so force generation
         // even if a stale summary exists; later turns only backfill blanks.
-        if subagent_run_id.is_empty() && final_status == "done" {
-            self.schedule_conversation_llm_summary_inner(cid, is_first_user_msg);
-        }
+        // (v5.5.10: now produced IN-CONTEXT by `send_turn_push`'s bookkeeping call —
+        // a standalone one-shot here would evict the conversation's KV prefix.)
+        let _ = is_first_user_msg;
 
         // v5.5.8 context hygiene: shrink stale tool results at the TURN BOUNDARY
         // (never mid-stream — see context_hygiene module docs) and persist the
