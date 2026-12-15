@@ -25,10 +25,11 @@ use crate::tools::{
     finalize_steps, format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
     is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
     parse_step_operations, read_text_snapshot, truncate_chars, PreShellFileState,
-    DIFF_SNAPSHOT_MAX_BYTES,
+    search_deferred_tools, DeferredToolEntry, partition_mcp_tools, DIFF_SNAPSHOT_MAX_BYTES,
 };
 use crate::util::{lock_unpoison, now_ts};
 
+use super::context_hygiene;
 use super::live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval, PendingQuestion};
 use super::llm::{StepOutcome, StreamStepMetaCtx};
 use super::prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
@@ -50,6 +51,7 @@ struct TurnRunCtx<'a> {
     allow_subagents: bool,
     orchestrator_only: bool,
     mcp_map: HashMap<String, McpToolSpec>,
+    deferred_catalog: Vec<DeferredToolEntry>,
     prompt: &'a str,
     assistant_msg_id: String,
     subagent_run_id: &'a str,
@@ -1076,6 +1078,22 @@ impl AgentManager {
             return out;
         }
 
+        // v5.5.8 lazy tool loading: `mcp_search` returns matching deferred-tool
+        // catalog entries; calling a deferred MCP tool by name still resolves via
+        // ctx.mcp_map above (execution is never blocked, only schema advertising).
+        if fn_name.eq_ignore_ascii_case("mcp_search") {
+            let query = args_val["query"].as_str().unwrap_or("");
+            let matches = search_deferred_tools(&ctx.deferred_catalog, query);
+            if matches.is_empty() {
+                return "Error: no deferred MCP tools matched that query.".to_string();
+            }
+            let rendered: Vec<String> = matches
+                .iter()
+                .map(|m| format!("- {}: {}", m["name"].as_str().unwrap_or(""), m["description"].as_str().unwrap_or("")))
+                .collect();
+            return format!("Deferred MCP tool matches:\n{}", rendered.join("\n"));
+        }
+
         let def_tid = lock_unpoison(&self.term_lru).get(ctx.cid).cloned();
         let ws_clone = ctx.workspace.clone();
         let pool = self.shell_pool.clone();
@@ -1789,13 +1807,73 @@ impl AgentManager {
 
         let allow_subagents = subagent_run_id.is_empty() && self.native_subagents_enabled();
         let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
-        let tool_schemas = builtin_tool_schemas(
-            read_only,
-            allow_subagents,
-            subagent_run_id.is_empty(),
-            orchestrator_only,
-            &mcp_tools,
-        );
+
+        // v5.5.8 lazy tool loading ("Tools Tax" mitigation): when more than
+        // TOOLS_TAX_THRESHOLD MCP tools are attached, advertise only a compact
+        // catalog via the `mcp_search` tool and load full schemas on demand.
+        // Decision is made once per turn BEFORE any request is built and travels
+        // with this turn's tool set, so the KV prefix stays stable within a turn.
+        let deferred_threshold = cfg["agent"]["mcp_defer_threshold"]
+            .as_i64()
+            .filter(|t| *t >= 4)
+            .unwrap_or(10) as usize;
+        let deferred_catalog: Vec<DeferredToolEntry> = if mcp_tools.len() > deferred_threshold
+            && cfg["agent"]["mcp_defer_enabled"]
+                .as_bool()
+                .unwrap_or(true)
+        {
+            let all_names: Vec<String> = mcp_tools
+                .iter()
+                .map(|t| t.exposed_name.clone())
+                .collect();
+            let (_eager, deferred) = partition_mcp_tools(&mcp_tools, &all_names);
+            deferred
+        } else {
+            Vec::new()
+        };
+        let tool_schemas = if !deferred_catalog.is_empty() {
+            // Build schemas with the eager MCP tools only, then append the
+            // `mcp_search` gateway tool whose result carries the deferred catalog.
+            let eager_mcp: Vec<crate::mcp::McpToolSpec> = mcp_tools
+                .iter()
+                .filter(|t| {
+                    !deferred_catalog
+                        .iter()
+                        .any(|d| d.exposed_name == t.exposed_name)
+                })
+                .cloned()
+                .collect();
+            let mut tools = builtin_tool_schemas(
+                read_only,
+                allow_subagents,
+                subagent_run_id.is_empty(),
+                orchestrator_only,
+                &eager_mcp,
+            );
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "mcp_search",
+                    "description": "Search the catalog of lazily-loaded MCP tools by keyword. Returns matching tool names and descriptions; afterwards call a returned tool by its exposed name to execute it (its schema loads on demand). Use this whenever an MCP capability may exist (email, web search, notes, secrets, domain integrations) instead of guessing.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Keyword(s) describing the capability needed"}
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }));
+            tools
+        } else {
+            builtin_tool_schemas(
+                read_only,
+                allow_subagents,
+                subagent_run_id.is_empty(),
+                orchestrator_only,
+                &mcp_tools,
+            )
+        };
 
         let run_ctx = TurnRunCtx {
             cid,
@@ -1808,6 +1886,7 @@ impl AgentManager {
             allow_subagents,
             orchestrator_only,
             mcp_map,
+            deferred_catalog,
             prompt,
             assistant_msg_id: assistant_msg_id.clone(),
             subagent_run_id,
@@ -2249,6 +2328,32 @@ impl AgentManager {
         // turn (background, deduped per conversation, best-effort).
         if subagent_run_id.is_empty() && final_status == "done" {
             self.schedule_conversation_llm_summary(cid);
+        }
+
+        // v5.5.8 context hygiene: shrink stale tool results at the TURN BOUNDARY
+        // (never mid-stream — see context_hygiene module docs) and persist the
+        // shrunk transcript as the new canonical prefix so the next turn starts
+        // smaller with zero extra eviction. The post-turn reflection one-shot runs
+        // as a separate short request, so it cannot touch the conversation KV prefix.
+        if subagent_run_id.is_empty() && final_status == "done" {
+            self.save_live_transcript_hygiene(cid, &messages);
+            if context_hygiene::reflection_enabled(self) && !final_content.trim().is_empty() {
+                let reflection_upstream = upstream.clone();
+                let reply_text = final_content.clone();
+                let this = self.clone();
+                let cid_r = cid.to_string();
+                tokio::spawn(async move {
+                    let prompt = context_hygiene::build_reflection_prompt(&reply_text);
+                    if let Some(reply) = this
+                        .one_shot_completion(&reflection_upstream, &prompt, 256)
+                        .await
+                    {
+                        if let Some(lesson) = context_hygiene::parse_reflection_reply(&reply) {
+                            context_hygiene::store_reflection_note(&this, &cid_r, &lesson);
+                        }
+                    }
+                });
+            }
         }
 
         if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty()

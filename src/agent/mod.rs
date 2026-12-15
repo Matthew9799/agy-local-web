@@ -11,6 +11,13 @@ mod summaries;
 mod transcript;
 mod workflows_bridge;
 
+pub mod context_hygiene;
+
+pub use context_hygiene::{
+    build_reflection_prompt, clear_stale_tool_results, parse_reflection_reply,
+    reflection_enabled, store_reflection_note, CLEAR_MIN_CHARS, CLEAR_KEEP_RECENT,
+};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};

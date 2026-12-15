@@ -324,3 +324,61 @@ pub fn builtin_tool_schemas(
 
     tools
 }
+
+/// v5.5.8: catalog entries for MCP tools deferred out of the request payload.
+/// Only the name + one-line description are advertised (via the `mcp_search`
+/// tool result), never the full JSON schema — that is the whole point of the
+/// "Tools Tax" mitigation.
+#[derive(Clone)]
+pub struct DeferredToolEntry {
+    pub exposed_name: String,
+    pub description: String,
+}
+
+/// v5.5.8: split MCP tool schemas into (eager, deferred). Tools whose exposed
+/// name appears in `deferred_ok` are advertised only through the compact catalog
+/// and loaded on demand by `mcp_search`. Empty `deferred_ok` defers nothing
+/// (default-off; safe for KV-prefix stability because the split is decided
+/// once per conversation turn before any request is built and persisted with
+/// the transcript's tool set).
+pub fn partition_mcp_tools(
+    mcp_tools: &[crate::mcp::McpToolSpec],
+    deferred_ok: &[String],
+) -> (Vec<Value>, Vec<DeferredToolEntry>) {
+    let mut eager = Vec::new();
+    let mut deferred = Vec::new();
+    for mt in mcp_tools {
+        if deferred_ok.iter().any(|d| d == &mt.exposed_name) {
+            deferred.push(DeferredToolEntry {
+                exposed_name: mt.exposed_name.clone(),
+                description: mt
+                    .openai_schema["function"]["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(200)
+                    .collect(),
+            });
+        } else {
+            eager.push(mt.openai_schema.clone());
+        }
+    }
+    (eager, deferred)
+}
+
+/// v5.5.8: render the deferred-tool catalog for the `mcp_search` result.
+/// Simple case-insensitive substring match over name + description; BM25-grade
+/// retrieval is unnecessary at this catalog scale (tens of tools, not thousands).
+pub fn search_deferred_tools(catalog: &[DeferredToolEntry], query: &str) -> Vec<Value> {
+    let q = query.trim().to_ascii_lowercase();
+    catalog
+        .iter()
+        .filter(|t| {
+            q.is_empty()
+                || t.exposed_name.to_ascii_lowercase().contains(&q)
+                || t.description.to_ascii_lowercase().contains(&q)
+        })
+        .map(|t| json!({"name": t.exposed_name, "description": t.description}))
+        .collect()
+}
+
