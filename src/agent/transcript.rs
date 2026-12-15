@@ -244,6 +244,13 @@ fn estimate_msg_chars(m: &Value) -> usize {
     n + m["content"].as_str().unwrap_or("").trim().len()
 }
 
+/// v5.5.8: tool-result bodies larger than this are omitted from the cold-resume
+/// digest (the canonical transcript itself is never rewritten — this only
+/// shapes the fresh context built on a cold start, so there is no KV-prefix
+/// concern). Cleared placeholders stay verbatim so the record that a call
+/// happened survives.
+const COLD_RESUME_RESULT_MAX_CHARS: usize = 600;
+
 pub fn build_resume_history(
     db: &Database,
     cid: &str,
@@ -721,10 +728,36 @@ pub fn build_resume_history_capped(
     let format_msg_block = |m: &Value| -> String {
         let role = if m["role"].as_str() == Some("user") {
             "USER"
+        } else if m["role"].as_str() == Some("tool") {
+            "TOOL RESULT"
         } else {
             "ASSISTANT"
         };
         let mut parts = vec![format!("### {role}")];
+        if m["role"].as_str() == Some("tool") {
+            // v5.5.8 cold-resume clearing: stale (already cleared) results stay
+            // verbatim placeholders; anything big that survived turn-end clearing
+            // is summarized here so the resume digest cannot re-bloat the fresh
+            // cold-start context. The transcript itself is never rewritten.
+            let content = m["content"].as_str().unwrap_or("").trim();
+            if content.starts_with("[cleared stale ") {
+                parts.push(content.to_string());
+            } else {
+                let name = m["tool_name"]
+                    .as_str()
+                    .or_else(|| m["name"].as_str())
+                    .unwrap_or("tool");
+                let chars = content.chars().count();
+                if chars > COLD_RESUME_RESULT_MAX_CHARS {
+                    parts.push(format!(
+                        "[omitted {chars}-char {name} result from cold-resume digest]"
+                    ));
+                } else {
+                    parts.push(format!("[{name}] {content}"));
+                }
+            }
+            return parts.join("\n");
+        }
         if let Some(tools) = m["tools"].as_array() {
             for t in tools {
                 let tname = t["name"].as_str().unwrap_or("tool");

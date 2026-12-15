@@ -431,7 +431,41 @@ pub fn backup_status(db: &Database) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
     use uuid::Uuid;
+
+    /// Serializes the env-var-mutating backup tests within this binary: Rust
+    /// runs lib tests on parallel threads, and process-global env vars are not
+    /// thread-safe. Also snapshots/restores the ambient values so a host-provided
+    /// AGY_WEB_DB_PATH / AGY_DATA_DIR cannot leak between tests.
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn safe_component_blocks_traversal() {
@@ -456,21 +490,22 @@ mod tests {
 
     #[test]
     fn backups_root_prefers_env() {
-        std::env::set_var("AGY_DATA_DIR", "/tmp/agy-test-data");
-        std::env::remove_var("AGY_WEB_DB_PATH");
+        let _guard = lock_unpoison(&ENV_LOCK);
+        let _db_path = EnvVarGuard::remove("AGY_WEB_DB_PATH");
+        let _data_dir = EnvVarGuard::set("AGY_DATA_DIR", "/tmp/agy-test-data");
         assert_eq!(backups_root(), PathBuf::from("/tmp/agy-test-data/file_backups"));
-        std::env::remove_var("AGY_DATA_DIR");
-        std::env::set_var("AGY_WEB_DB_PATH", "/tmp/agy-test-data/agy_local.db");
+        drop(_data_dir);
+        let _db_path2 = EnvVarGuard::set("AGY_WEB_DB_PATH", "/tmp/agy-test-data/agy_local.db");
         assert_eq!(backups_root(), PathBuf::from("/tmp/agy-test-data/file_backups"));
-        std::env::remove_var("AGY_WEB_DB_PATH");
     }
 
     #[test]
     fn record_and_sweep_lifecycle() {
+        let _guard = lock_unpoison(&ENV_LOCK);
         let tmp = std::env::temp_dir().join(format!("agy-bk-fn-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("AGY_DATA_DIR", tmp.display().to_string());
-        std::env::remove_var("AGY_WEB_DB_PATH");
+        let _db_path = EnvVarGuard::remove("AGY_WEB_DB_PATH");
+        let _data_dir = EnvVarGuard::set("AGY_DATA_DIR", &tmp.display().to_string());
 
         let db = Database::open(&tmp.join("test.db")).expect("open db");
         let conv = db
@@ -567,6 +602,8 @@ mod tests {
         assert_eq!(removed, 1, "aged confirmed set should be pruned");
         assert!(!set_dir.exists(), "pruned set directory should be gone");
 
+        drop(_data_dir);
+        drop(_db_path);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

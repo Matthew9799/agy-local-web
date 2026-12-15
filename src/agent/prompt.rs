@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::skills::build_skills_prompt_block;
 
-use super::AgentManager;
+use super::{context_hygiene::build_reflection_notes_block, AgentManager};
 
 pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
 
@@ -76,6 +76,17 @@ impl AgentManager {
             let txt = note["note"].as_str().unwrap_or("").trim();
             if !txt.is_empty() {
                 sections.push(format!("<resume_note>\n{txt}\n</resume_note>"));
+            }
+        }
+
+        // v5.5.8: read-back half of the reflection loop — durable lessons
+        // extracted post-turn are injected here for every subsequent turn.
+        // Stable within a conversation once written (the reflection one-shot is
+        // spawned at turn end, after this prompt is built), so KV-prefix-safe.
+        if subagent_role.is_empty() {
+            let lessons_block = build_reflection_notes_block(self, cid);
+            if !lessons_block.is_empty() {
+                sections.push(lessons_block);
             }
         }
 

@@ -2296,7 +2296,13 @@ impl AgentManager {
         );
 
         let interrupted_for_queue = lock_unpoison(turn).interrupted_for_queue;
-        if subagent_run_id.is_empty() && final_status == "done" {
+        // Persist the canonical transcript once at the turn boundary, ALWAYS
+        // running the hygiene pass (clear stale tool results) first — the
+        // shrunk array becomes the new canonical prefix. `save_live_transcript`
+        // also sanitizes trailing dangling tool_calls, which the hygiene path
+        // relies on; doing both in one write avoids the double-persist race.
+        let final_transcript_saved = subagent_run_id.is_empty() && final_status == "done";
+        if final_transcript_saved {
             let reply_for_transcript = {
                 let raw = if !last_step_text.trim().is_empty() {
                     last_step_text.as_str()
@@ -2321,7 +2327,6 @@ impl AgentManager {
                     messages.push(json!({"role": "assistant", "content": reply_for_transcript}));
                 }
             }
-            self.save_live_transcript(cid, &messages);
         }
 
         // Keep the LLM sidebar summary fresh after every completed top-level
@@ -2335,15 +2340,17 @@ impl AgentManager {
         // shrunk transcript as the new canonical prefix so the next turn starts
         // smaller with zero extra eviction. The post-turn reflection one-shot runs
         // as a separate short request, so it cannot touch the conversation KV prefix.
-        if subagent_run_id.is_empty() && final_status == "done" {
+        if final_transcript_saved {
             self.save_live_transcript_hygiene(cid, &messages);
             if context_hygiene::reflection_enabled(self) && !final_content.trim().is_empty() {
+                // Curate from the turn's actual tool trajectory, not the final
+                // reply text: lessons should be about what was DONE.
+                let trajectory = context_hygiene::build_turn_trajectory_digest(&messages, &final_content);
                 let reflection_upstream = upstream.clone();
-                let reply_text = final_content.clone();
                 let this = self.clone();
                 let cid_r = cid.to_string();
                 tokio::spawn(async move {
-                    let prompt = context_hygiene::build_reflection_prompt(&reply_text);
+                    let prompt = context_hygiene::build_reflection_prompt(&trajectory);
                     if let Some(reply) = this
                         .one_shot_completion(&reflection_upstream, &prompt, 256)
                         .await

@@ -8,7 +8,8 @@
 use serde_json::{json, Value};
 
 use agy_local_web::agent::context_hygiene::{
-    build_reflection_prompt, parse_reflection_reply, CLEAR_MIN_CHARS, CLEAR_KEEP_RECENT,
+    build_reflection_prompt, build_turn_trajectory_digest, parse_reflection_reply,
+    clear_stale_tool_results_named, CLEAR_MIN_CHARS, CLEAR_KEEP_RECENT,
 };
 use agy_local_web::tools::{partition_mcp_tools, search_deferred_tools, DeferredToolEntry};
 
@@ -105,6 +106,72 @@ fn should_keep_tool_call_id_contract_intact() {
 }
 
 // ---------------------------------------------------------------------------
+// Reflection trajectory digest (v5.5.8 follow-up: lessons come from what the
+// agent DID, not what it said)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn should_digest_tool_trajectory_not_final_reply() {
+    let msgs = vec![
+        sys(),
+        json!({"role": "user", "content": "do the thing"}),
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "tc1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"src/agent/runner.rs\"}"}
+            }]
+        }),
+        tool_msg("tc1", "fn main() { println!(\"hi\") } some long source body..."),
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "tc2",
+                "type": "function",
+                "function": {"name": "run_command", "arguments": "{\"cmd\":\"cargo test\"}"}
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": "tc2", "content": "", "error": "cargo: not found"}),
+    ];
+    let digest = build_turn_trajectory_digest(&msgs, "All done, the fix is in.");
+    assert!(digest.contains("[call] read_file"));
+    assert!(digest.contains("src/agent/runner.rs"));
+    assert!(digest.contains("[result] read_file ->"));
+    assert!(digest.contains("[result] run_command ERROR"));
+    assert!(digest.contains("cargo: not found"));
+    // The final reply must NOT leak into a tool-bearing digest.
+    assert!(!digest.contains("All done, the fix is in."));
+}
+
+#[test]
+fn should_fall_back_to_final_reply_when_no_tools_ran() {
+    let msgs = vec![sys(), json!({"role": "user", "content": "hi"})];
+    let digest = build_turn_trajectory_digest(&msgs, "Just answered a question.");
+    assert!(digest.contains("(no tool activity)"));
+    assert!(digest.contains("Just answered a question."));
+}
+
+#[test]
+fn should_leave_trailing_dangling_tool_results_untouched() {
+    // A trailing run of tool results without a preceding assistant tool_calls
+    // is sanitized away by save_live_transcript; clearing must not touch it.
+    let mut msgs = vec![sys()];
+    for i in 0..(CLEAR_KEEP_RECENT + 3) {
+        msgs.push(tool_msg(&format!("t{i}"), &big_text(&format!("result{i}"))));
+    }
+    let cleared = clear_without_db(&msgs);
+    // Only the first 3 of the 5 clearable ranks (13 total - 8 keep = 5, minus
+    // the ones protected as trailing) may change; simplest invariant: nothing
+    // at or beyond the keep-window boundary changes.
+    for i in (msgs.len() - CLEAR_KEEP_RECENT)..msgs.len() {
+        assert_eq!(cleared[i], msgs[i], "trailing tool results must stay byte-identical");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reflection parsing (fail-closed)
 // ---------------------------------------------------------------------------
 
@@ -190,31 +257,11 @@ fn should_search_deferred_catalog_case_insensitively() {
 }
 
 // ---------------------------------------------------------------------------
-// Test-only shim: clearing without a live DB (mirrors clear_stale_tool_results
-// semantics with the "tool" name fallback path).
+// Test-only shim: clearing without a live DB — now the SAME library code path
+// (clear_stale_tool_results_named) with a fallback name resolver, so the shim
+// can never drift from production semantics again.
 // ---------------------------------------------------------------------------
 
 fn clear_without_db(msgs: &[Value]) -> Vec<Value> {
-    let mut tool_positions = Vec::new();
-    for (i, m) in msgs.iter().enumerate() {
-        if m["role"].as_str() == Some("tool") {
-            tool_positions.push(i);
-        }
-    }
-    if tool_positions.len() <= CLEAR_KEEP_RECENT {
-        return msgs.to_vec();
-    }
-    let cutoff = tool_positions.len() - CLEAR_KEEP_RECENT;
-    let mut out = msgs.to_vec();
-    for (rank, &i) in tool_positions.iter().enumerate() {
-        if rank >= cutoff {
-            continue;
-        }
-        let len = out[i]["content"].as_str().map(str::chars).map(|c| c.count()).unwrap_or(0);
-        if len < CLEAR_MIN_CHARS {
-            continue;
-        }
-        out[i]["content"] = json!(format!("[cleared stale tool result ({len} chars)]"));
-    }
-    out
+    clear_stale_tool_results_named(msgs, |m| m["tool_name"].as_str().unwrap_or("tool").to_string())
 }
