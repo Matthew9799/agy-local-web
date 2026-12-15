@@ -187,7 +187,13 @@ impl TestEnv {
         let resp: Response<Body> = self.router.clone().oneshot(req).await.expect("oneshot");
         let status = resp.status();
         let hdrs = resp.headers().clone();
-        let body = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
         (status, hdrs, body)
     }
 
@@ -206,7 +212,8 @@ impl TestEnv {
 
 fn with_connect_info<T>(mut req: Request<T>) -> Request<T> {
     let addr: SocketAddr = "127.0.0.1:43210".parse().unwrap();
-    req.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
     req
 }
 

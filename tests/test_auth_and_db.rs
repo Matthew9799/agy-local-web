@@ -28,6 +28,36 @@ async fn test_password_hashing_and_python_pbkdf2_compat() {
 }
 
 #[tokio::test]
+async fn test_plaintext_env_password_promoted_to_hash() {
+    // Review fix (P1-2): a plaintext AGY_WEB_PASSWORD must be promoted to a
+    // PBKDF2 hash in the DB (v5.5.9 does this at startup via
+    // ensure_initial_credentials, and again defensively on login), so the
+    // plaintext credential stops being the standing compare secret.
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    // TestEnv sets AGY_WEB_PASSWORD=testpass-12345; the DB currently holds a
+    // hash from ensure_initial_credentials, so simulate the plaintext-env path.
+    env.db.delete_setting("password_hash").unwrap();
+    std::env::set_var("AGY_WEB_PASSWORD", "env-plain-pw-123");
+    agy_local_web::auth::reset_rate_limits_and_caches();
+    // Startup promotion: ensure_initial_credentials hashes the env password.
+    agy_local_web::auth::ensure_initial_credentials(&env.db);
+    assert!(verify_password(&env.db, &env.username, "env-plain-pw-123"));
+    let stored = env.db.get_setting("password_hash").unwrap();
+    let stored_s = stored.as_str().unwrap_or("").to_string();
+    assert!(
+        stored_s.starts_with("pbkdf2_sha256:200000:"),
+        "plaintext env password must be promoted to a PBKDF2 hash, got: {stored_s}"
+    );
+    // Later logins verify against the hash, and the old plaintext no longer matches.
+    assert!(verify_password(&env.db, &env.username, "env-plain-pw-123"));
+    assert!(!verify_password(&env.db, &env.username, "wrong"));
+    std::env::remove_var("AGY_WEB_PASSWORD");
+    std::env::set_var("AGY_WEB_PASSWORD", "testpass-12345");
+    agy_local_web::auth::reset_rate_limits_and_caches();
+}
+
+#[tokio::test]
 async fn test_login_rate_limiting_and_client_ip() {
     let _guard = common::ENV_LOCK.lock().await;
     let _env = common::TestEnv::new();
@@ -74,7 +104,9 @@ async fn test_sessions_and_auth_endpoints() {
     let env = common::TestEnv::new();
 
     // Unauthenticated rejected on protected route
-    let (st, _, _) = env.request(Method::GET, "/api/conversations", None, false).await;
+    let (st, _, _) = env
+        .request(Method::GET, "/api/conversations", None, false)
+        .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // /api/auth/me before login -> 401 Unauthorized
@@ -102,24 +134,23 @@ async fn test_sessions_and_auth_endpoints() {
     // Session list & second session revocation
     let (tok2, sid2) = create_session_token(&env.db, "testuser", "10.0.0.2", "Mozilla").unwrap();
     assert!(!tok2.is_empty());
-    let (st, slist, _) = env.request(Method::GET, "/api/auth/sessions", None, true).await;
+    let (st, slist, _) = env
+        .request(Method::GET, "/api/auth/sessions", None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert!(slist["sessions"].as_array().unwrap().len() >= 2);
 
     let (st, _, _) = env
-        .request(
-            Method::POST,
-            "/api/auth/sessions/revoke-others",
-            None,
-            true,
-        )
+        .request(Method::POST, "/api/auth/sessions/revoke-others", None, true)
         .await;
     assert_eq!(st, StatusCode::OK);
     assert!(verify_session_token(&env.db, Some(&tok2)).is_none());
     let _ = sid2;
 
     // Logout clears session
-    let (st, _, _) = env.request(Method::POST, "/api/auth/logout", None, true).await;
+    let (st, _, _) = env
+        .request(Method::POST, "/api/auth/logout", None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
 }
 
@@ -130,9 +161,15 @@ async fn test_db_conversations_messages_pagination_fork_and_backup() {
 
     // Personas / templates / artifacts
     assert!(env.db.list_personas().len() >= 4);
-    let p = env.db.create_persona("Security Auditor", "Check CVEs carefully").unwrap();
+    let p = env
+        .db
+        .create_persona("Security Auditor", "Check CVEs carefully")
+        .unwrap();
     assert!(env.db.delete_persona(p["id"].as_str().unwrap()));
-    let tpl = env.db.create_template("Refactor", "Refactor cleanly").unwrap();
+    let tpl = env
+        .db
+        .create_template("Refactor", "Refactor cleanly")
+        .unwrap();
     assert!(env.db.delete_template(tpl["id"].as_str().unwrap()));
 
     let conv = env
@@ -155,7 +192,10 @@ async fn test_db_conversations_messages_pagination_fork_and_backup() {
     let cid = conv["id"].as_str().unwrap();
 
     // Artifact attached to conversation
-    let art = env.db.create_artifact(cid, "Plan", "# Steps", "doc").unwrap();
+    let art = env
+        .db
+        .create_artifact(cid, "Plan", "# Steps", "doc")
+        .unwrap();
     assert_eq!(env.db.list_artifacts(Some(cid)).len(), 1);
     assert!(env.db.delete_artifact(art["id"].as_str().unwrap()));
 
@@ -196,7 +236,10 @@ async fn test_db_conversations_messages_pagination_fork_and_backup() {
     assert_eq!(env.db.count_messages(fid), 34);
 
     // Context snippet + SQLite backup
-    let snip = env.db.build_conversation_context_snippet(cid, 4000).unwrap();
+    let snip = env
+        .db
+        .build_conversation_context_snippet(cid, 4000)
+        .unwrap();
     assert!(snip["snippet"].as_str().unwrap().contains("msg 34"));
     let bak = env.dir.path().join("backup.db");
     env.db.backup_sqlite_to_file(&bak).unwrap();
@@ -231,16 +274,48 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
 
     // Visible pair + a hidden bookkeeping row (the LLM-authored push summary).
     env.db
-        .add_message(cid, "user", "do the thing", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            cid,
+            "user",
+            "do the thing",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     env.db
-        .add_message(cid, "assistant", "all done", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            cid,
+            "assistant",
+            "all done",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     let hidden = env
         .db
-        .add_message_with_flags(cid, "assistant", "PUSH: did the thing", "", &json!([]), &json!({}), &json!([]), "done", true)
+        .add_message_with_flags(
+            cid,
+            "assistant",
+            "PUSH: did the thing",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+            true,
+        )
         .unwrap();
-    assert_eq!(hidden["hidden"], json!(1), "hidden flag persisted on insert");
+    assert_eq!(
+        hidden["hidden"],
+        json!(1),
+        "hidden flag persisted on insert"
+    );
 
     // Full transcript (LLM context replay) INCLUDES the hidden row...
     let all = env.db.get_messages(cid);
@@ -250,15 +325,27 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
     let page = env.db.get_messages_page(cid, 10, None);
     assert_eq!(page["total_messages"], json!(2));
     assert_eq!(page["messages"].as_array().unwrap().len(), 2);
-    assert!(page["messages"].as_array().unwrap().iter().all(|m| m["hidden"].as_i64().unwrap_or(0) == 0));
+    assert!(page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["hidden"].as_i64().unwrap_or(0) == 0));
 
     // Fork preserves the hidden flag so the forked transcript keeps its
     // bookkeeping rows intact for LLM context replay.
     let forked = env.db.fork_conversation(cid, None).unwrap();
     let fid = forked["id"].as_str().unwrap();
     assert_eq!(env.db.get_messages(fid).len(), 3, "fork keeps hidden rows");
-    assert_eq!(env.db.count_messages(fid), 2, "fork UI count excludes hidden rows");
-    assert!(env.db.get_messages(fid).iter().any(|m| m["hidden"].as_i64().unwrap_or(0) == 1));
+    assert_eq!(
+        env.db.count_messages(fid),
+        2,
+        "fork UI count excludes hidden rows"
+    );
+    assert!(env
+        .db
+        .get_messages(fid)
+        .iter()
+        .any(|m| m["hidden"].as_i64().unwrap_or(0) == 1));
 
     // Regenerate deletes the last VISIBLE pair — and, as of v5.1.6, the
     // trailing hidden bookkeeping row(s) written after that pair too, so a
@@ -276,23 +363,79 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
     // survive regeneration untouched — only bookkeeping rows belonging to the
     // turn being regenerated are dropped.
     env.db
-        .add_message(fid, "user", "older turn", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            fid,
+            "user",
+            "older turn",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     let older_hidden = env
         .db
-        .add_message_with_flags(fid, "assistant", "older push summary", "", &json!([]), &json!({}), &json!([]), "done", true)
+        .add_message_with_flags(
+            fid,
+            "assistant",
+            "older push summary",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+            true,
+        )
         .unwrap();
     env.db
-        .add_message(fid, "assistant", "older reply", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            fid,
+            "assistant",
+            "older reply",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     env.db
-        .add_message(fid, "user", "newer turn", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            fid,
+            "user",
+            "newer turn",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     env.db
-        .add_message(fid, "assistant", "newer reply", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            fid,
+            "assistant",
+            "newer reply",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     env.db
-        .add_message_with_flags(fid, "assistant", "newer push summary", "", &json!([]), &json!({}), &json!([]), "done", true)
+        .add_message_with_flags(
+            fid,
+            "assistant",
+            "newer push summary",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+            true,
+        )
         .unwrap();
     assert!(env.db.delete_last_turn(fid).is_some());
     let after2 = env.db.get_messages(fid);
@@ -312,7 +455,16 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
     // add_message (no flags) still defaults to visible.
     let plain = env
         .db
-        .add_message(fid, "user", "visible again", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            fid,
+            "user",
+            "visible again",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     assert_eq!(plain["hidden"], json!(0));
 }
@@ -344,10 +496,28 @@ async fn test_hidden_rows_replay_into_resume_history_v5_1_6() {
     let cid = conv["id"].as_str().unwrap();
 
     env.db
-        .add_message(cid, "user", "fix the deploy", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            cid,
+            "user",
+            "fix the deploy",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     env.db
-        .add_message(cid, "assistant", "deploy fixed and verified", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            cid,
+            "assistant",
+            "deploy fixed and verified",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     env.db
         .add_message_with_flags(
@@ -366,7 +536,8 @@ async fn test_hidden_rows_replay_into_resume_history_v5_1_6() {
     // The hidden row must replay into the LLM context transcript so the next
     // request carries the conversation prefix (KV warmth) — this is the whole
     // point of the v5.1.6 in-context bookkeeping fix.
-    let (hist, _count, _est) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    let (hist, _count, _est) =
+        build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
     assert!(
         hist.contains("Deploy pipeline repaired and verified end to end"),
         "hidden bookkeeping row replays into resume history: {hist}"

@@ -55,7 +55,10 @@ impl AgentManager {
             ));
         }
         if read_only {
-            sections.push("READ-ONLY MODE: You must not modify files or execute destructive shell commands.".to_string());
+            sections.push(
+                "READ-ONLY MODE: You must not modify files or execute destructive shell commands."
+                    .to_string(),
+            );
         }
 
         let pid = conv["persona_id"].as_str().unwrap_or("");

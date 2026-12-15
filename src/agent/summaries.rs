@@ -15,7 +15,9 @@ use crate::util::lock_unpoison;
 
 use super::live_turn::LiveTurn;
 use super::llm::get_gemini_api_key;
-use super::sanitize::{clean_push_text, format_clean_chat_title, strip_chat_meta_tags, strip_thinking_blocks};
+use super::sanitize::{
+    clean_push_text, format_clean_chat_title, strip_chat_meta_tags, strip_thinking_blocks,
+};
 use super::transcript::build_bookkeeping_messages;
 use super::AgentManager;
 
@@ -64,7 +66,10 @@ impl AgentManager {
                     return;
                 }
                 let busy = this.is_running(&cid_s)
-                    || this.helper_llm_inflight.load(std::sync::atomic::Ordering::SeqCst) > 0;
+                    || this
+                        .helper_llm_inflight
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        > 0;
                 if !busy {
                     let _ = this.generate_conversation_summary(&cid_s).await;
                     lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
@@ -83,13 +88,17 @@ impl AgentManager {
 
     pub fn schedule_conversation_summary_with_force(self: &Arc<Self>, cid: &str, force: bool) {
         if !force {
-            let Some(c) = self.db.get_conversation(cid) else { return };
+            let Some(c) = self.db.get_conversation(cid) else {
+                return;
+            };
             let existing_title = c["title"].as_str().unwrap_or("");
             let is_generic = existing_title.is_empty()
                 || existing_title == "New Chat"
                 || existing_title.starts_with("Chat ");
             if !is_generic {
-                tracing::debug!("schedule_conversation_summary: title already set once; never re-updating");
+                tracing::debug!(
+                    "schedule_conversation_summary: title already set once; never re-updating"
+                );
                 return;
             }
         }
@@ -233,17 +242,32 @@ impl AgentManager {
         }
         let upstream = self.helper_upstream(&cfg).await;
         let prompt = format!(
-            "Summarize this conversation in ONE sentence (max 140 characters, plain text, no quotes, no trailing period spam).\n\
-             Name the concrete task or topic. No preamble like \"The conversation is about\".\n\n{transcript}"
+            "Generate ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
+             Rules:\n\
+             - Preserve acronyms/names (Docker, FFmpeg, GPU, SSH, API, MCP, CI).\n\
+             - No quotes inside the title, no trailing punctuation, no filler (\"Help With\", \"Discussion Of\", \"User Wants\").\n\
+             - Examples: \"Run Docker FFmpeg Version\", \"Web Server Access Troubleshooting\", \"Install Sportarr Docker Container\".\n\
+             Respond with ONLY a valid JSON object matching this exact schema (no markdown fences, no extra text):\n\
+             {{\"title\": \"<3-5 word Title-Case title>\"}}\n\n{transcript}"
         );
         let mut summary = String::new();
         let mut llm_reachable = false;
         for attempt in 0..2 {
-            if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 128).await {
+            if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 64).await {
                 llm_reachable = true;
-                let (t, s) = parse_title_and_summary(&strip_chat_meta_tags(&raw));
-                let cand = if !s.is_empty() { s } else { t };
-                let cand = clean_push_text(&cand, 140);
+                let cleaned = strip_chat_meta_tags(&raw);
+                let parsed = parse_json_or_text_title(&cleaned);
+                let cand = if !parsed.is_empty() {
+                    parsed
+                } else {
+                    let (t, s) = parse_title_and_summary(&cleaned);
+                    if !t.is_empty() {
+                        t
+                    } else {
+                        s
+                    }
+                };
+                let cand = clean_push_text(&cand, 80);
                 if !cand.is_empty() {
                     summary = cand;
                     break;
@@ -332,14 +356,16 @@ impl AgentManager {
 
         if subs.is_empty() {
             tracing::debug!("send_turn_push: no subscriptions; using fallback snippet");
-            self.dispatch_turn_done_push(cid, &conv_title, &fallback).await;
+            self.dispatch_turn_done_push(cid, &conv_title, &fallback)
+                .await;
             return;
         }
 
         let mut ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
         if ctx_messages.is_empty() {
             tracing::warn!("send_turn_push: empty turn transcript; using fallback snippet");
-            self.dispatch_turn_done_push(cid, &conv_title, &fallback).await;
+            self.dispatch_turn_done_push(cid, &conv_title, &fallback)
+                .await;
             return;
         }
 
@@ -380,7 +406,8 @@ impl AgentManager {
             true,
         );
 
-        self.dispatch_turn_done_push(cid, &conv_title, &summary).await;
+        self.dispatch_turn_done_push(cid, &conv_title, &summary)
+            .await;
     }
 
     pub async fn context_usage(&self, cid: &str) -> Value {
@@ -451,10 +478,9 @@ pub fn draft_tool_action_summary(prompt: &str, tool_call: &Value) -> String {
         .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let args: Value = serde_json::from_str(
-        tool_call["function"]["arguments"].as_str().unwrap_or("{}"),
-    )
-    .unwrap_or_else(|_| json!({}));
+    let args: Value =
+        serde_json::from_str(tool_call["function"]["arguments"].as_str().unwrap_or("{}"))
+            .unwrap_or_else(|_| json!({}));
     let target = [
         "Path",
         "path",
@@ -472,7 +498,9 @@ pub fn draft_tool_action_summary(prompt: &str, tool_call: &Value) -> String {
     .trim();
     let short_target = target.rsplit('/').next().unwrap_or(target).trim();
     let action = match fname.as_str() {
-        "read_file" | "view_file" if !short_target.is_empty() => format!("Inspecting {short_target}"),
+        "read_file" | "view_file" if !short_target.is_empty() => {
+            format!("Inspecting {short_target}")
+        }
         "edit_file" | "replace_file_content" if !short_target.is_empty() => {
             format!("Updating {short_target}")
         }

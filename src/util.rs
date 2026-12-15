@@ -42,7 +42,8 @@ pub fn slugify_chars(raw: &str, allow_dot: bool, max_len: usize) -> String {
     let mut prev_dash = true; // suppresses leading '-'
     for ch in raw.trim().chars() {
         let low = ch.to_ascii_lowercase();
-        let allowed = low.is_ascii_alphanumeric() || low == '_' || low == '-' || (allow_dot && low == '.');
+        let allowed =
+            low.is_ascii_alphanumeric() || low == '_' || low == '-' || (allow_dot && low == '.');
         if allowed {
             if low == '-' {
                 if !prev_dash && !out.is_empty() {

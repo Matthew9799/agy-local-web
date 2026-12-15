@@ -31,33 +31,72 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/auth/me", get(auth_me_handler))
         .route("/api/auth/sessions", get(list_sessions_handler))
         .route("/api/auth/sessions/:sid", delete(revoke_session_handler))
-        .route("/api/auth/sessions/revoke-others", post(revoke_other_sessions_handler))
+        .route(
+            "/api/auth/sessions/revoke-others",
+            post(revoke_other_sessions_handler),
+        )
         .route("/api/auth/change-password", post(change_password_handler))
         .route("/api/auth/totp/status", get(totp_status_handler))
         .route("/api/auth/totp/setup", post(totp_setup_handler))
         .route("/api/auth/totp/enable", post(totp_enable_handler))
         .route("/api/auth/totp/disable", post(totp_disable_handler))
         .route("/api/auth/passkeys", get(list_passkeys_handler))
-        .route("/api/auth/passkeys/register/begin", post(passkey_reg_begin_handler))
-        .route("/api/auth/passkeys/register/complete", post(passkey_reg_complete_handler))
-        .route("/api/auth/passkeys/:cred_id", delete(delete_passkey_handler))
-        .route("/api/auth/passkeys/login/begin", post(passkey_login_begin_handler))
-        .route("/api/auth/passkeys/login/complete", post(passkey_login_complete_handler))
+        .route(
+            "/api/auth/passkeys/register/begin",
+            post(passkey_reg_begin_handler),
+        )
+        .route(
+            "/api/auth/passkeys/register/complete",
+            post(passkey_reg_complete_handler),
+        )
+        .route(
+            "/api/auth/passkeys/:cred_id",
+            delete(delete_passkey_handler),
+        )
+        .route(
+            "/api/auth/passkeys/login/begin",
+            post(passkey_login_begin_handler),
+        )
+        .route(
+            "/api/auth/passkeys/login/complete",
+            post(passkey_login_complete_handler),
+        )
         // Exact v4.2.7 /api/security/* and /api/auth/passkey/* route aliases
         .route("/api/security/sessions", get(list_sessions_handler))
-        .route("/api/security/sessions/:sid", delete(revoke_session_handler))
-        .route("/api/security/sessions/revoke-others", post(revoke_other_sessions_handler))
+        .route(
+            "/api/security/sessions/:sid",
+            delete(revoke_session_handler),
+        )
+        .route(
+            "/api/security/sessions/revoke-others",
+            post(revoke_other_sessions_handler),
+        )
         .route("/api/security/password", post(change_password_handler))
         .route("/api/security/totp/status", get(totp_status_handler))
         .route("/api/security/totp/setup", post(totp_setup_handler))
         .route("/api/security/totp/enable", post(totp_enable_handler))
         .route("/api/security/totp/disable", post(totp_disable_handler))
         .route("/api/security/passkeys", get(list_passkeys_handler))
-        .route("/api/security/passkeys/:cred_id", delete(delete_passkey_handler))
-        .route("/api/auth/passkey/login/options", post(passkey_login_begin_handler))
-        .route("/api/auth/passkey/login/verify", post(passkey_login_complete_handler))
-        .route("/api/auth/passkey/register/options", post(passkey_reg_begin_handler))
-        .route("/api/auth/passkey/register/verify", post(passkey_reg_complete_handler))
+        .route(
+            "/api/security/passkeys/:cred_id",
+            delete(delete_passkey_handler),
+        )
+        .route(
+            "/api/auth/passkey/login/options",
+            post(passkey_login_begin_handler),
+        )
+        .route(
+            "/api/auth/passkey/login/verify",
+            post(passkey_login_complete_handler),
+        )
+        .route(
+            "/api/auth/passkey/register/options",
+            post(passkey_reg_begin_handler),
+        )
+        .route(
+            "/api/auth/passkey/register/verify",
+            post(passkey_reg_complete_handler),
+        )
 }
 
 fn cookie_secure_suffix() -> &'static str {
@@ -116,7 +155,10 @@ async fn login_handler(
         .unwrap_or(false);
     if !pw_ok {
         record_login_failure(&ip);
-        return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password",
+        ));
     }
     if is_totp_enabled(&st.db) {
         let code = body.totp_code.as_deref().unwrap_or("").trim();
@@ -139,7 +181,10 @@ async fn login_handler(
     }
     clear_login_failures(&ip);
     let clean_user = body.username.trim();
-    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let (token, _sid) = create_session_token(&st.db, clean_user, &ip, ua)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -256,10 +301,16 @@ async fn change_password_handler(
         .unwrap_or(false);
     if !pw_ok {
         record_login_failure(&ip);
-        return Err(api_err(StatusCode::UNAUTHORIZED, "Current password incorrect"));
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "Current password incorrect",
+        ));
     }
     if body.new_password.len() < 8 {
-        return Err(api_err(StatusCode::BAD_REQUEST, "New password must be at least 8 characters"));
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "New password must be at least 8 characters",
+        ));
     }
     clear_login_failures(&ip);
     let new_pw = body.new_password.clone();
@@ -296,7 +347,9 @@ async fn totp_setup_handler(
     let _ = st.db.set_setting("totp_pending_secret", &json!(secret));
     let uri = build_totp_uri(user, &secret);
     let qr_svg = render_qr_svg(&uri);
-    Ok(Json(json!({"secret": secret, "uri": uri, "qr_svg": qr_svg})))
+    Ok(Json(
+        json!({"secret": secret, "uri": uri, "qr_svg": qr_svg}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -330,17 +383,25 @@ async fn totp_enable_handler(
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
     if pending.is_empty() {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Run /api/auth/totp/setup first"));
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Run /api/auth/totp/setup first",
+        ));
     }
     if !verify_totp_code(&pending, &body.code, 1, true) {
         record_login_failure(&ip);
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid verification code"));
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid verification code",
+        ));
     }
     clear_login_failures(&ip);
     let _ = st.db.set_setting("totp_secret", &json!(pending));
     let _ = st.db.set_setting("totp_enabled", &json!(true));
     let _ = st.db.delete_setting("totp_pending_secret");
-    Ok(Json(json!({"ok": true, "enabled": true, "totp_enabled": true})))
+    Ok(Json(
+        json!({"ok": true, "enabled": true, "totp_enabled": true}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -405,7 +466,9 @@ async fn totp_disable_handler(
     // cannot survive the 2FA teardown.
     let cur = sess_sid(&sess);
     st.db.revoke_other_sessions(&user, cur);
-    Ok(Json(json!({"ok": true, "enabled": false, "totp_enabled": false})))
+    Ok(Json(
+        json!({"ok": true, "enabled": false, "totp_enabled": false}),
+    ))
 }
 
 async fn list_passkeys_handler(
@@ -503,7 +566,10 @@ async fn passkey_login_complete_handler(
         }
     };
     clear_login_failures(&ip);
-    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let (token, _) = create_session_token(&st.db, &user, &ip, ua)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut resp = Json(json!({"ok": true, "username": user})).into_response();

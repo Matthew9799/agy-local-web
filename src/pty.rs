@@ -94,7 +94,9 @@ fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
             sh_quote(default_ws)
         );
         let mut c = Command::new("nsenter");
-        c.args(["--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--"]);
+        c.args([
+            "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--",
+        ]);
         if !host_user.is_empty() {
             c.args(["su", "-s", "/bin/bash", &host_user, "-c", &inner]);
         } else {
@@ -108,7 +110,11 @@ fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
     }
 }
 
-fn spawn_pty_child(fds: PtyFds, workdir: &str, default_ws: &str) -> std::io::Result<(Child, OwnedFd)> {
+fn spawn_pty_child(
+    fds: PtyFds,
+    workdir: &str,
+    default_ws: &str,
+) -> std::io::Result<(Child, OwnedFd)> {
     let slave_raw = fds.slave.as_raw_fd();
     let stdin_fd = dup_owned_fd(slave_raw)?;
     let stdout_fd = dup_owned_fd(slave_raw)?;
@@ -220,7 +226,8 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
             match guard.try_io(|inner| {
                 let fd = inner.get_ref().as_raw_fd();
                 loop {
-                    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    let n =
+                        unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n < 0 {
                         let err = std::io::Error::last_os_error();
                         if err.kind() == std::io::ErrorKind::Interrupted {

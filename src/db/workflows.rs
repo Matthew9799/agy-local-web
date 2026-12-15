@@ -24,7 +24,12 @@ impl Database {
         )?;
         for (i, s) in steps.iter().enumerate() {
             let sid = hex12();
-            let stitle: String = s["title"].as_str().unwrap_or("").chars().take(120).collect();
+            let stitle: String = s["title"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
             let sprompt = s["prompt"].as_str().unwrap_or("");
             let level = s["level"].as_i64().unwrap_or(0);
             let deps_json = if s["depends_on"].is_array() {
@@ -43,8 +48,18 @@ impl Database {
             let on_err = s["on_error"].as_str().unwrap_or("stop");
             let max_retries = s["max_retries"].as_i64().unwrap_or(0);
             let role: String = s["role"].as_str().unwrap_or("").chars().take(60).collect();
-            let model: String = s["model"].as_str().unwrap_or("").chars().take(120).collect();
-            let workspace: String = s["workspace"].as_str().unwrap_or("").chars().take(300).collect();
+            let model: String = s["model"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            let workspace: String = s["workspace"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect();
             let read_only = s["read_only"]
                 .as_bool()
                 .or_else(|| s["read_only"].as_i64().map(|n| n != 0))
@@ -79,14 +94,22 @@ impl Database {
             )?;
         }
         tx.commit()?;
-        conn.query_row("SELECT * FROM workflows WHERE id = ?1", params![wid], row_to_object)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM workflows WHERE id = ?1",
+            params![wid],
+            row_to_object,
+        )
+        .map_err(Into::into)
     }
 
     pub fn workflow_get(&self, wid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM workflows WHERE id = ?1", params![wid], row_to_object)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM workflows WHERE id = ?1",
+            params![wid],
+            row_to_object,
+        )
+        .ok()
     }
 
     pub fn workflow_update(
@@ -116,8 +139,12 @@ impl Database {
             "id = ?",
             [rusqlite::types::Value::Text(wid.to_string())],
         );
-        conn.query_row("SELECT * FROM workflows WHERE id = ?1", params![wid], row_to_object)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM workflows WHERE id = ?1",
+            params![wid],
+            row_to_object,
+        )
+        .ok()
     }
 
     pub fn workflows_list(
@@ -143,7 +170,10 @@ impl Database {
             format!(" WHERE {}", clauses.join(" AND "))
         };
         vals.push(rusqlite::types::Value::Integer(limit as i64));
-        let sql = format!("SELECT * FROM workflows{} ORDER BY created_at DESC LIMIT ?", where_sql);
+        let sql = format!(
+            "SELECT * FROM workflows{} ORDER BY created_at DESC LIMIT ?",
+            where_sql
+        );
         let Ok(mut stmt) = conn.prepare(&sql) else {
             return Vec::new();
         };
@@ -155,8 +185,8 @@ impl Database {
 
     pub fn workflow_steps_list(&self, wid: &str) -> Vec<Value> {
         let conn = self.conn();
-        let Ok(mut stmt) =
-            conn.prepare("SELECT * FROM workflow_steps WHERE workflow_id = ?1 ORDER BY step_no ASC")
+        let Ok(mut stmt) = conn
+            .prepare("SELECT * FROM workflow_steps WHERE workflow_id = ?1 ORDER BY step_no ASC")
         else {
             return Vec::new();
         };
@@ -267,7 +297,10 @@ impl Database {
         let Ok(tx) = conn.transaction() else {
             return false;
         };
-        let _ = tx.execute("DELETE FROM workflow_steps WHERE workflow_id = ?1", params![wid]);
+        let _ = tx.execute(
+            "DELETE FROM workflow_steps WHERE workflow_id = ?1",
+            params![wid],
+        );
         let deleted = tx
             .execute("DELETE FROM workflows WHERE id = ?1", params![wid])
             .unwrap_or(0);

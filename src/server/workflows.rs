@@ -14,20 +14,38 @@ use super::common::{api_err, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/conversations/:cid/workflows", post(create_workflow_handler))
+        .route(
+            "/api/conversations/:cid/workflows",
+            post(create_workflow_handler),
+        )
         .route("/api/workflows", get(list_workflows_handler))
-        .route("/api/workflows/:wid", get(get_workflow_handler).delete(delete_workflow_handler))
-        .route("/api/workflows/:wid/steps/:step_no/steer", post(steer_workflow_step_handler))
-        .route("/api/workflows/:wid/steps/:step_no/retry", post(retry_workflow_step_handler))
+        .route(
+            "/api/workflows/:wid",
+            get(get_workflow_handler).delete(delete_workflow_handler),
+        )
+        .route(
+            "/api/workflows/:wid/steps/:step_no/steer",
+            post(steer_workflow_step_handler),
+        )
+        .route(
+            "/api/workflows/:wid/steps/:step_no/retry",
+            post(retry_workflow_step_handler),
+        )
         .route("/api/workflows/:wid/cancel", post(cancel_workflow_handler))
-        .route("/api/workflow-templates", get(list_wf_templates_handler).post(create_wf_template_handler))
+        .route(
+            "/api/workflow-templates",
+            get(list_wf_templates_handler).post(create_wf_template_handler),
+        )
         .route(
             "/api/workflow-templates/:tid",
             get(get_wf_template_handler)
                 .patch(patch_wf_template_handler)
                 .delete(delete_wf_template_handler),
         )
-        .route("/api/workflow-templates/:tid/launch", post(launch_wf_template_handler))
+        .route(
+            "/api/workflow-templates/:tid/launch",
+            post(launch_wf_template_handler),
+        )
 }
 
 async fn create_workflow_handler(
@@ -40,8 +58,8 @@ async fn create_workflow_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     }
     let steps_raw = body["steps"].as_array().cloned().unwrap_or_default();
-    let normalized = normalize_spec(&steps_raw)
-        .map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let normalized =
+        normalize_spec(&steps_raw).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let title = body["title"].as_str().unwrap_or("Workflow");
     let wf = st
         .db
@@ -119,7 +137,10 @@ async fn steer_workflow_step_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let text = body["text"].as_str().unwrap_or("");
     if text.trim().is_empty() {
-        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "text is required"));
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "text is required",
+        ));
     }
     let step = st
         .manager
@@ -183,11 +204,14 @@ async fn create_wf_template_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let name = body["name"].as_str().unwrap_or("").trim();
     if name.is_empty() {
-        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "Template name is required"));
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Template name is required",
+        ));
     }
     let steps_raw = body["steps"].as_array().cloned().unwrap_or_default();
-    let normalized = normalize_spec(&steps_raw)
-        .map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let normalized =
+        normalize_spec(&steps_raw).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let tpl = st
         .db
         .wf_template_create(name, &normalized)

@@ -15,7 +15,11 @@ use sha1::Sha1;
 
 fn current_totp(secret_b32: &str) -> String {
     let key = BASE32_NOPAD.decode(secret_b32.as_bytes()).unwrap();
-    let step = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 30;
+    let step = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 30;
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&key).unwrap();
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
@@ -50,12 +54,19 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
     env.login().await;
 
     // Enable 2FA via API
-    let (st, setup, _) = env.request(Method::POST, "/api/auth/totp/setup", None, true).await;
+    let (st, setup, _) = env
+        .request(Method::POST, "/api/auth/totp/setup", None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
     let sec = setup["secret"].as_str().unwrap().to_string();
     let code = current_totp(&sec);
     let (st, en, _) = env
-        .request(Method::POST, "/api/auth/totp/enable", Some(json!({"code": code})), true)
+        .request(
+            Method::POST,
+            "/api/auth/totp/enable",
+            Some(json!({"code": code})),
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(en["enabled"], json!(true));
@@ -92,7 +103,11 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
             true,
         )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "empty code must not disable 2FA: {dis_rej}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "empty code must not disable 2FA: {dis_rej}"
+    );
 
     // ...and succeeds with a valid code. The password-change attempt above
     // recorded login failures for this IP, which rate-limits the TOTP verify;
@@ -112,19 +127,33 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
 
     // Personas, Templates, Skills, Files HTTP endpoints
     let (st, pres, _) = env
-        .request(Method::POST, "/api/personas", Some(json!({"name": "QA", "instructions": "Test"})), true)
+        .request(
+            Method::POST,
+            "/api/personas",
+            Some(json!({"name": "QA", "instructions": "Test"})),
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let pid = pres["persona"]["id"].as_str().unwrap().to_string();
-    let (st, _, _) = env.request(Method::DELETE, &format!("/api/personas/{pid}"), None, true).await;
+    let (st, _, _) = env
+        .request(Method::DELETE, &format!("/api/personas/{pid}"), None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
 
     let (st, sk, _) = env
-        .request(Method::POST, "/api/skills", Some(json!({"name": "Rust Audit", "description": "desc", "content": "check unsafe"})), true)
+        .request(
+            Method::POST,
+            "/api/skills",
+            Some(json!({"name": "Rust Audit", "description": "desc", "content": "check unsafe"})),
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let sname = sk["skill"]["name"].as_str().unwrap().to_string();
-    let (st, _, _) = env.request(Method::DELETE, &format!("/api/skills/{sname}"), None, true).await;
+    let (st, _, _) = env
+        .request(Method::DELETE, &format!("/api/skills/{sname}"), None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
 
     let file_target = env.dir.path().join("workspace").join("via_api.txt");
@@ -159,7 +188,11 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
             true,
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "write outside workspace must be refused: {wr}");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "write outside workspace must be refused: {wr}"
+    );
     assert!(!outside.exists());
     let (st, rd, _) = env
         .request(
@@ -169,7 +202,11 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
             true,
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "read outside workspace must be refused: {rd}");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "read outside workspace must be refused: {rd}"
+    );
 }
 
 #[tokio::test]
@@ -193,13 +230,21 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
     .await;
 
     env.db
-        .set_setting("llm_connection", &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock"}))
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock"}),
+        )
         .unwrap();
     agy_local_web::config::invalidate_config_cache();
     env.login().await;
 
     let (_, c, _) = env
-        .request(Method::POST, "/api/conversations", Some(json!({"title": "SSE Chat"})), true)
+        .request(
+            Method::POST,
+            "/api/conversations",
+            Some(json!({"title": "SSE Chat"})),
+            true,
+        )
         .await;
     let cid = c["conversation"]["id"].as_str().unwrap().to_string();
 
@@ -207,16 +252,28 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
         .request_raw(
             Method::POST,
             &format!("/api/conversations/{cid}/chat"),
-            Some(("application/json".to_string(), json!({"prompt": "Hi SSE"}).to_string().into_bytes())),
+            Some((
+                "application/json".to_string(),
+                json!({"prompt": "Hi SSE"}).to_string().into_bytes(),
+            )),
             true,
         )
         .await;
     assert_eq!(st, StatusCode::OK);
     let chat_text = String::from_utf8_lossy(&chat_sse);
-    assert!(chat_text.contains("event: start") && chat_text.contains("event: text") && chat_text.contains("event: done"));
+    assert!(
+        chat_text.contains("event: start")
+            && chat_text.contains("event: text")
+            && chat_text.contains("event: done")
+    );
 
     let (st, _hdrs, sse_bytes) = env
-        .request_raw(Method::GET, &format!("/api/conversations/{cid}/stream"), None, true)
+        .request_raw(
+            Method::GET,
+            &format!("/api/conversations/{cid}/stream"),
+            None,
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let sse_text = String::from_utf8_lossy(&sse_bytes);
@@ -240,7 +297,14 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
     // window, then assert every run reached a terminal state.
     let mut bget = serde_json::Value::Null;
     for _ in 0..600 {
-        let (_, got, _) = env.request(Method::GET, &format!("/api/subagents/batches/{bid}"), None, true).await;
+        let (_, got, _) = env
+            .request(
+                Method::GET,
+                &format!("/api/subagents/batches/{bid}"),
+                None,
+                true,
+            )
+            .await;
         bget = got;
         let stats = &bget["stats"];
         let total = stats["total"].as_u64().unwrap_or(0);
@@ -252,16 +316,31 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let stats = &bget["stats"];
-    assert_eq!(stats["total"].as_u64().unwrap_or(0), 2, "batch should contain 2 runs");
+    assert_eq!(
+        stats["total"].as_u64().unwrap_or(0),
+        2,
+        "batch should contain 2 runs"
+    );
     assert_eq!(
         stats["done"].as_u64().unwrap_or(0) + stats["failed"].as_u64().unwrap_or(0),
         2,
         "both batch runs should reach a terminal state (done or failed)"
     );
-    assert_eq!(stats["running"].as_u64().unwrap_or(1), 0, "no batch run should still be running");
+    assert_eq!(
+        stats["running"].as_u64().unwrap_or(1),
+        0,
+        "no batch run should still be running"
+    );
 
     let rid = bget["runs"][0]["id"].as_str().unwrap().to_string();
-    let (st, syn, _) = env.request(Method::POST, &format!("/api/subagents/{rid}/synthesize"), None, true).await;
+    let (st, syn, _) = env
+        .request(
+            Method::POST,
+            &format!("/api/subagents/{rid}/synthesize"),
+            None,
+            true,
+        )
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(syn["parent_conversation_id"], json!(cid));
 
@@ -272,13 +351,24 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
     );
     let (st, cfg, _) = env.request(Method::GET, "/api/config", None, true).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(cfg["mcp_servers"].as_array().unwrap().iter().any(|s| s["id"] == "demo_mcp" && s["enabled"] == json!(true)));
+    assert!(cfg["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "demo_mcp" && s["enabled"] == json!(true)));
     assert!(!cfg["personas"].as_array().unwrap().is_empty());
     assert!(!cfg["templates"].as_array().unwrap().is_empty());
     assert!(cfg["connection"]["type"].is_string());
 
     // Verify GET /api/conversations/{cid} includes `gen`, `artifacts`, `resume_note`, and live partial overlay
-    let (st, conv_get, _) = env.request(Method::GET, &format!("/api/conversations/{cid}"), None, true).await;
+    let (st, conv_get, _) = env
+        .request(
+            Method::GET,
+            &format!("/api/conversations/{cid}"),
+            None,
+            true,
+        )
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert!(conv_get["gen"].as_u64().unwrap_or(0) >= 1);
     assert!(conv_get.get("artifacts").is_some());

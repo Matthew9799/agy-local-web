@@ -22,12 +22,18 @@ fn test_build_bookkeeping_messages_reuses_turn_prefix_v5_3_9() {
     ];
     let msgs = build_bookkeeping_messages(&turn_messages, "All done and verified.");
     assert_eq!(msgs.len(), 5, "turn prefix + final reply + ask");
-    assert_eq!(msgs[0], turn_messages[0], "system prompt identical to turn's");
+    assert_eq!(
+        msgs[0], turn_messages[0],
+        "system prompt identical to turn's"
+    );
     assert_eq!(msgs[1], turn_messages[1], "pinned root identical to turn's");
     assert_eq!(msgs[2], turn_messages[2], "prompt identical to turn's");
     assert_eq!(msgs[3]["role"], json!("assistant"));
     assert_eq!(msgs[3]["content"], json!("All done and verified."));
-    assert!(msgs[4]["content"].as_str().unwrap().starts_with("[BOOKKEEPING]"));
+    assert!(msgs[4]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("[BOOKKEEPING]"));
     // The turn's prefix is untouched (verbatim replay).
     assert_eq!(turn_messages.len(), 3);
 
@@ -43,7 +49,10 @@ fn test_build_bookkeeping_messages_reuses_turn_prefix_v5_3_9() {
     let msgs2 = build_bookkeeping_messages(&with_reply, "the reply");
     assert_eq!(msgs2.len(), 3);
     assert_eq!(msgs2[1]["content"], json!("the reply"));
-    assert!(msgs2[2]["content"].as_str().unwrap().starts_with("[BOOKKEEPING]"));
+    assert!(msgs2[2]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("[BOOKKEEPING]"));
 }
 
 #[test]
@@ -66,19 +75,31 @@ fn test_warm_continuation_preserves_exact_kv_prefix_v5_4_0() {
 
     // Push bookkeeping appends [user(BOOKKEEPING), assistant(summary)]
     let mut after_push = build_bookkeeping_messages(&turn1_end, "Fixed foo.rs.");
-    assert_eq!(&after_push[..turn1_end.len()], &turn1_end[..], "push prefix identical to turn 1");
+    assert_eq!(
+        &after_push[..turn1_end.len()],
+        &turn1_end[..],
+        "push prefix identical to turn 1"
+    );
     after_push.push(json!({"role": "assistant", "content": "Fixed foo.rs successfully."}));
 
     // Turn 2 continues directly from `after_push`
     let turn2 = prepare_continuation_messages(&after_push, "SYS PROMPT v1", "Now add tests")
         .expect("valid warm continuation");
     assert_eq!(turn2.len(), after_push.len() + 1);
-    assert_eq!(&turn2[..after_push.len()], &after_push[..], "Turn 2 prefix 100% byte-identical");
-    assert_eq!(turn2.last().unwrap(), &json!({"role": "user", "content": "Now add tests"}));
+    assert_eq!(
+        &turn2[..after_push.len()],
+        &after_push[..],
+        "Turn 2 prefix 100% byte-identical"
+    );
+    assert_eq!(
+        turn2.last().unwrap(),
+        &json!({"role": "user", "content": "Now add tests"})
+    );
 
     // If system prompt actually changed (e.g., persona/resume_note edited), messages[0] updates cleanly
-    let turn2_new_sys = prepare_continuation_messages(&after_push, "SYS PROMPT v2", "Now add tests")
-        .expect("valid continuation with updated system prompt");
+    let turn2_new_sys =
+        prepare_continuation_messages(&after_push, "SYS PROMPT v2", "Now add tests")
+            .expect("valid continuation with updated system prompt");
     assert_eq!(turn2_new_sys[0]["content"], json!("SYS PROMPT v2"));
     assert_eq!(&turn2_new_sys[1..after_push.len()], &after_push[1..]);
 
@@ -92,15 +113,20 @@ fn test_warm_continuation_preserves_exact_kv_prefix_v5_4_0() {
             "tool_calls": [{"id": "c9", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]
         }),
     ];
-    let sanitized = prepare_continuation_messages(&dangling, "SYS", "retry")
-        .expect("sanitized continuation");
+    let sanitized =
+        prepare_continuation_messages(&dangling, "SYS", "retry").expect("sanitized continuation");
     assert_eq!(sanitized.len(), 3);
     assert_eq!(sanitized[1]["content"], json!("hi"));
     assert_eq!(sanitized[2]["content"], json!("retry"));
 
     // Invalid / empty transcripts return None so caller falls back to cold DB rebuild
     assert!(prepare_continuation_messages(&[], "SYS", "hi").is_none());
-    assert!(prepare_continuation_messages(&[json!({"role": "user", "content": "hi"})], "SYS", "next").is_none());
+    assert!(prepare_continuation_messages(
+        &[json!({"role": "user", "content": "hi"})],
+        "SYS",
+        "next"
+    )
+    .is_none());
 }
 
 #[test]
@@ -120,12 +146,22 @@ fn test_bookkeeping_request_body_matches_turn_kv_prefix_v5_4_0() {
     let body = build_bookkeeping_request_body("qwen-32b", &msgs, &tools, 128);
     assert_eq!(body["model"], json!("qwen-32b"));
     assert_eq!(body["messages"], json!(msgs));
-    assert_eq!(body["tools"], json!(tools), "tools must be present for KV prefix identity");
+    assert_eq!(
+        body["tools"],
+        json!(tools),
+        "tools must be present for KV prefix identity"
+    );
     assert_eq!(body["tool_choice"], json!("auto"));
     assert_eq!(body["stream"], json!(false));
     assert!(body["max_tokens"].as_i64().unwrap() >= 1024);
-    assert!(body.get("reasoning_effort").is_none(), "must not override reasoning_effort");
-    assert!(body.get("chat_template_kwargs").is_none(), "must not override chat_template_kwargs");
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "must not override reasoning_effort"
+    );
+    assert!(
+        body.get("chat_template_kwargs").is_none(),
+        "must not override chat_template_kwargs"
+    );
 
     // Empty tools -> `tools` omitted (matches stream_openai_step)
     let body_no_tools = build_bookkeeping_request_body("qwen-32b", &msgs, &[], 128);
@@ -140,7 +176,20 @@ fn test_live_transcript_persistence_and_invalidation_v5_4_0() {
 
     let conv = env
         .db
-        .create_conversation("Warm KV", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Warm KV",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
 
@@ -150,7 +199,10 @@ fn test_live_transcript_persistence_and_invalidation_v5_4_0() {
         json!({"role": "assistant", "content": "reply 1"}),
     ];
     env.manager.save_live_transcript(cid, &transcript);
-    assert_eq!(env.manager.load_live_transcript(cid).as_deref(), Some(transcript.as_slice()));
+    assert_eq!(
+        env.manager.load_live_transcript(cid).as_deref(),
+        Some(transcript.as_slice())
+    );
 
     // Simulate web container restart: fresh AgentManager backed by the same DB
     // still loads the persisted `live_transcript:{cid}` so the desktop LLM's
@@ -163,11 +215,35 @@ fn test_live_transcript_persistence_and_invalidation_v5_4_0() {
     );
 
     // Regenerate (`delete_last_turn`) invalidates persisted transcript in DB
-    env.db.add_message(cid, "user", "turn 1", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    env.db.add_message(cid, "assistant", "reply 1", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db
+        .add_message(
+            cid,
+            "user",
+            "turn 1",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    env.db
+        .add_message(
+            cid,
+            "assistant",
+            "reply 1",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
     let _ = env.db.delete_last_turn(cid);
     assert!(
-        env.db.get_setting(&format!("live_transcript:{cid}")).is_none(),
+        env.db
+            .get_setting(&format!("live_transcript:{cid}"))
+            .is_none(),
         "delete_last_turn must clear persisted live_transcript"
     );
 
@@ -175,24 +251,42 @@ fn test_live_transcript_persistence_and_invalidation_v5_4_0() {
     env.manager.save_live_transcript(cid, &transcript);
     env.manager.invalidate_live_transcript(cid);
     assert!(env.manager.load_live_transcript(cid).is_none());
-    assert!(env.db.get_setting(&format!("live_transcript:{cid}")).is_none());
+    assert!(env
+        .db
+        .get_setting(&format!("live_transcript:{cid}"))
+        .is_none());
 
     // Delete conversation clears persisted transcript in DB
     env.manager.save_live_transcript(cid, &transcript);
     assert!(env.db.delete_conversation(cid));
-    assert!(env.db.get_setting(&format!("live_transcript:{cid}")).is_none());
+    assert!(env
+        .db
+        .get_setting(&format!("live_transcript:{cid}"))
+        .is_none());
 }
 
 #[test]
 fn test_is_pinned_root_message_and_anchor_cap_keeps_newest_v5_4_0() {
     // Both wrapped and raw Turn-1 user prompts are recognized as pinned roots
-    assert!(is_pinned_root_message(&json!({"role": "user", "content": "<initial_user_request>\nBuild app\n</initial_user_request>"})));
-    assert!(is_pinned_root_message(&json!({"role": "user", "content": "Build app"})));
+    assert!(is_pinned_root_message(
+        &json!({"role": "user", "content": "<initial_user_request>\nBuild app\n</initial_user_request>"})
+    ));
+    assert!(is_pinned_root_message(
+        &json!({"role": "user", "content": "Build app"})
+    ));
     // Framework wrappers and non-user roles are rejected
-    assert!(!is_pinned_root_message(&json!({"role": "assistant", "content": "Build app"})));
-    assert!(!is_pinned_root_message(&json!({"role": "user", "content": "<prior_conversation_history>\n...</prior_conversation_history>"})));
-    assert!(!is_pinned_root_message(&json!({"role": "user", "content": "[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n..."})));
-    assert!(!is_pinned_root_message(&json!({"role": "user", "content": "[BOOKKEEPING] Internal..."})));
+    assert!(!is_pinned_root_message(
+        &json!({"role": "assistant", "content": "Build app"})
+    ));
+    assert!(!is_pinned_root_message(
+        &json!({"role": "user", "content": "<prior_conversation_history>\n...</prior_conversation_history>"})
+    ));
+    assert!(!is_pinned_root_message(
+        &json!({"role": "user", "content": "[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n..."})
+    ));
+    assert!(!is_pinned_root_message(
+        &json!({"role": "user", "content": "[BOOKKEEPING] Internal..."})
+    ));
 
     // Regression for `.iter().rev().skip(1)` bug: with a compaction anchor and
     // a tight cap that fits only 1 post-anchor message, the NEWEST message must
@@ -201,11 +295,47 @@ fn test_is_pinned_root_message_and_anchor_cap_keeps_newest_v5_4_0() {
     let env = common::TestEnv::new();
     let conv = env
         .db
-        .create_conversation("Anchor Tail", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Anchor Tail",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
-    env.db.add_message(cid, "user", "root ask", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let anc = env.db.add_message(cid, "assistant", "old", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db
+        .add_message(
+            cid,
+            "user",
+            "root ask",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let anc = env
+        .db
+        .add_message(
+            cid,
+            "assistant",
+            "old",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
     env.db
         .set_setting(
             &format!("compaction_anchor:{cid}"),
@@ -213,13 +343,42 @@ fn test_is_pinned_root_message_and_anchor_cap_keeps_newest_v5_4_0() {
         )
         .unwrap();
     // 2 post-anchor messages, ~900 chars each; cap fits root + anchor + 1 message
-    env.db.add_message(cid, "user", &format!("older-post {}", "a".repeat(900)), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    env.db.add_message(cid, "assistant", &format!("newest-post {}", "b".repeat(900)), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db
+        .add_message(
+            cid,
+            "user",
+            &format!("older-post {}", "a".repeat(900)),
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    env.db
+        .add_message(
+            cid,
+            "assistant",
+            &format!("newest-post {}", "b".repeat(900)),
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
 
-    let (capped, _, _) = build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 500);
+    let (capped, _, _) =
+        build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 500);
     assert!(capped.contains("SNAP-1"), "anchor survives: {capped}");
-    assert!(capped.contains("newest-post"), "newest post-anchor message must survive: {capped}");
-    assert!(!capped.contains("older-post"), "older post-anchor message trimmed first: {capped}");
+    assert!(
+        capped.contains("newest-post"),
+        "newest post-anchor message must survive: {capped}"
+    );
+    assert!(
+        !capped.contains("older-post"),
+        "older post-anchor message trimmed first: {capped}"
+    );
 }
 
 #[test]
@@ -230,8 +389,13 @@ fn test_leaked_markup_helpers_v5_0_8() {
     assert_eq!(floor_char_boundary("abc", 1), 1);
 
     // contains_leaked_tool_markup catches complete + partial fragments
-    assert!(contains_leaked_tool_markup(&format!("text ${}", "<tool".to_string() + "_call> ...")));
-    assert!(contains_leaked_tool_markup(&("partial fragment ".to_string() + "<fun" + "ction=")));
+    assert!(contains_leaked_tool_markup(&format!(
+        "text ${}",
+        "<tool".to_string() + "_call> ..."
+    )));
+    assert!(contains_leaked_tool_markup(
+        &("partial fragment ".to_string() + "<fun" + "ction=")
+    ));
     assert!(!contains_leaked_tool_markup("Normal reply with no markup."));
 
     // strip_complete_leaked_calls_from_turn removes well-formed blocks only
@@ -250,13 +414,20 @@ fn test_leaked_markup_helpers_v5_0_8() {
     turn2.content = format!("Working... {open}\n<function=run_command>");
     let before = turn2.content.clone();
     strip_complete_leaked_calls_from_turn(&mut turn2);
-    assert_eq!(turn2.content, before, "unclosed fragment must survive for the nudge path");
+    assert_eq!(
+        turn2.content, before,
+        "unclosed fragment must survive for the nudge path"
+    );
 
     // strip_leaked_tool_call_from_turn truncates at the LAST marker, char-boundary safe
     let mut turn3 = LiveTurn::new("c3", 1, "p", false);
     turn3.content = format!("café done {open}\n<function=edit_file>trunc");
     strip_leaked_tool_call_from_turn(&mut turn3);
-    assert!(turn3.content.ends_with("café done"), "got: {}", turn3.content);
+    assert!(
+        turn3.content.ends_with("café done"),
+        "got: {}",
+        turn3.content
+    );
 }
 
 #[test]
@@ -266,7 +437,10 @@ fn test_strip_thinking_blocks_v5_3_5() {
     // Case-insensitive match.
     assert_eq!(strip_thinking_blocks("a<THINK>hidden</THINK>b"), "ab");
     // Multiple blocks.
-    assert_eq!(strip_thinking_blocks("a<think>1</think>b<think>2</think>c"), "abc");
+    assert_eq!(
+        strip_thinking_blocks("a<think>1</think>b<think>2</think>c"),
+        "abc"
+    );
     // Unclosed block drops the tail.
     assert_eq!(strip_thinking_blocks("keep<think>forever"), "keep");
     // No markers: unchanged (trimmed).
@@ -281,7 +455,14 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     let env = common::TestEnv::new();
 
     // Shared skills CRUD & prompt block
-    let sk = save_skill(&env.db, "Code Reviewer", "Audit diffs cleanly", "Always inspect edge cases.", true).unwrap();
+    let sk = save_skill(
+        &env.db,
+        "Code Reviewer",
+        "Audit diffs cleanly",
+        "Always inspect edge cases.",
+        true,
+    )
+    .unwrap();
     assert_eq!(sk.name, "code-reviewer");
     assert_eq!(list_skills(&env.db).len(), 1);
     let block = build_skills_prompt_block(&env.db, 8000);
@@ -340,15 +521,65 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     // the cap and the anchor splice (agy CLI INITIAL_USER_REQUEST parity).
     let conv = env
         .db
-        .create_conversation("Compact", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Compact",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
-    let _m1 = env.db.add_message(cid, "user", "first prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let m2 = env.db.add_message(cid, "assistant", "first reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let _m3 = env.db.add_message(cid, "user", "after compact", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m1 = env
+        .db
+        .add_message(
+            cid,
+            "user",
+            "first prompt",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let m2 = env
+        .db
+        .add_message(
+            cid,
+            "assistant",
+            "first reply",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let _m3 = env
+        .db
+        .add_message(
+            cid,
+            "user",
+            "after compact",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
 
     // Fresh, no anchor: everything is replayed, nothing omitted.
-    let (fresh, fresh_count, _) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    let (fresh, fresh_count, _) =
+        build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
     assert!(fresh.contains("first prompt"));
     assert!(fresh.contains("first reply"));
     assert!(fresh.contains("after compact"));
@@ -365,7 +596,10 @@ fn test_skills_extract_diffs_steps_and_compaction_history() {
     assert!(hist.contains("STATE=v1"));
     // v5.3.3: the root request survives the anchor splice verbatim (pinned at
     // the head); only the middle assistant reply is replaced by the snapshot.
-    assert!(hist.contains("first prompt"), "root request must survive anchor splice: {hist}");
+    assert!(
+        hist.contains("first prompt"),
+        "root request must survive anchor splice: {hist}"
+    );
     assert!(!hist.contains("first reply"));
     assert!(hist.contains("after compact"));
     // root (pinned) + snapshot + post-anchor message
@@ -382,17 +616,48 @@ fn test_cold_resume_cap_limits_history_to_75_percent_of_compaction_limit() {
     // otherwise blow the context window when the chat is picked up again.
     let conv = env
         .db
-        .create_conversation("Cold Resume", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Cold Resume",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
     let mut last = env
         .db
-        .add_message(cid, "user", "first", "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            cid,
+            "user",
+            "first",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     for i in 0..3 {
         last = env
             .db
-            .add_message(cid, "assistant", &format!("reply {i}"), "", &json!([]), &json!({}), &json!([]), "done")
+            .add_message(
+                cid,
+                "assistant",
+                &format!("reply {i}"),
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            )
             .unwrap();
     }
     env.db
@@ -405,7 +670,16 @@ fn test_cold_resume_cap_limits_history_to_75_percent_of_compaction_limit() {
     for i in 0..40 {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
         env.db
-            .add_message(cid, role, &format!("msg {i} {}", "x".repeat(500)), "", &json!([]), &json!({}), &json!([]), "done")
+            .add_message(
+                cid,
+                role,
+                &format!("msg {i} {}", "x".repeat(500)),
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            )
             .unwrap();
     }
 
@@ -419,7 +693,10 @@ fn test_cold_resume_cap_limits_history_to_75_percent_of_compaction_limit() {
     // the anchor splice, so the uncapped replay is snapshot + root + 40 = 42.
     let (uncapped, uncapped_count, _) =
         build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 0);
-    assert_eq!(uncapped_count, 42, "anchor snapshot + pinned root + 40 post-anchor messages");
+    assert_eq!(
+        uncapped_count, 42,
+        "anchor snapshot + pinned root + 40 post-anchor messages"
+    );
     assert!(uncapped.contains("STATE=v9-compacted"));
     assert!(uncapped.contains("msg 39"));
     assert!(uncapped.contains("msg 0"));
@@ -434,11 +711,26 @@ fn test_cold_resume_cap_limits_history_to_75_percent_of_compaction_limit() {
         false,
         cold_start_cap,
     );
-    assert!(capped.contains("STATE=v9-compacted"), "snapshot must always survive the cap");
-    assert!(capped.contains("msg 39"), "newest messages must survive the cap");
-    assert!(capped_count < uncapped_count, "cap must trim older messages: {capped_count} vs {uncapped_count}");
-    assert!(capped_toks <= cold_start_cap, "capped transcript must fit the cold-start cap: {capped_toks} > {cold_start_cap}");
-    assert!(capped.contains("older message(s) omitted"), "omission note expected: {capped}");
+    assert!(
+        capped.contains("STATE=v9-compacted"),
+        "snapshot must always survive the cap"
+    );
+    assert!(
+        capped.contains("msg 39"),
+        "newest messages must survive the cap"
+    );
+    assert!(
+        capped_count < uncapped_count,
+        "cap must trim older messages: {capped_count} vs {uncapped_count}"
+    );
+    assert!(
+        capped_toks <= cold_start_cap,
+        "capped transcript must fit the cold-start cap: {capped_toks} > {cold_start_cap}"
+    );
+    assert!(
+        capped.contains("older message(s) omitted"),
+        "omission note expected: {capped}"
+    );
 }
 
 #[test]
@@ -450,13 +742,35 @@ fn test_cold_resume_cap_preserves_recent_window_when_anchor_missing() {
     // the most recent window intact.
     let conv = env
         .db
-        .create_conversation("Cold Resume No Anchor", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Cold Resume No Anchor",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
     for i in 0..40 {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
         env.db
-            .add_message(cid, role, &format!("msg {i} {}", "y".repeat(500)), "", &json!([]), &json!({}), &json!([]), "done")
+            .add_message(
+                cid,
+                role,
+                &format!("msg {i} {}", "y".repeat(500)),
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            )
             .unwrap();
     }
 
@@ -470,15 +784,33 @@ fn test_cold_resume_cap_preserves_recent_window_when_anchor_missing() {
         cold_start_cap,
     );
     assert!(capped.contains("msg 39"), "newest message must survive");
-    assert!(capped_count < 40, "older messages must be trimmed: {capped_count}");
-    assert!(capped_toks <= cold_start_cap + 600, "cap leaves formatter slack only: {capped_toks}");
+    assert!(
+        capped_count < 40,
+        "older messages must be trimmed: {capped_count}"
+    );
+    assert!(
+        capped_toks <= cold_start_cap + 600,
+        "cap leaves formatter slack only: {capped_toks}"
+    );
     // v5.3.3: msg 0 is the conversation ROOT (first user request) — it is pinned
     // verbatim and must survive the cap (agy CLI INITIAL_USER_REQUEST parity).
     // The middle (msg 1..29) is dropped; the newest contiguous tail survives.
-    assert!(capped.contains("msg 0"), "root request must be pinned through the cap: {capped}");
-    assert!(capped.contains("msg 30 "), "contiguous tail above the dropped middle survives: {capped}");
-    assert!(!capped.contains("msg 15 "), "middle messages are dropped by the cap: {capped}");
-    assert!(!capped.contains("msg 1 \n"), "oldest middle message dropped: {capped}");
+    assert!(
+        capped.contains("msg 0"),
+        "root request must be pinned through the cap: {capped}"
+    );
+    assert!(
+        capped.contains("msg 30 "),
+        "contiguous tail above the dropped middle survives: {capped}"
+    );
+    assert!(
+        !capped.contains("msg 15 "),
+        "middle messages are dropped by the cap: {capped}"
+    );
+    assert!(
+        !capped.contains("msg 1 \n"),
+        "oldest middle message dropped: {capped}"
+    );
 }
 
 #[test]
@@ -493,36 +825,100 @@ fn test_cold_resume_cap_user_preference_pass_keeps_older_user_messages() {
     // USER_MESSAGES parity), while the huge assistant message stays dropped.
     let conv = env
         .db
-        .create_conversation("Pref Pass", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Pref Pass",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
-    env.db.add_message(cid, "assistant", "intro a0", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db
+        .add_message(
+            cid,
+            "assistant",
+            "intro a0",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
     for i in 0..6 {
-        env.db.add_message(cid, "user", &format!("user msg {i}"), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+        env.db
+            .add_message(
+                cid,
+                "user",
+                &format!("user msg {i}"),
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            )
+            .unwrap();
     }
     env.db
-        .add_message(cid, "assistant", &format!("huge {}", "z".repeat(3000)), "", &json!([]), &json!({}), &json!([]), "done")
+        .add_message(
+            cid,
+            "assistant",
+            &format!("huge {}", "z".repeat(3000)),
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
         .unwrap();
     for i in 6..12 {
-        env.db.add_message(cid, "user", &format!("user msg {i}"), "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+        env.db
+            .add_message(
+                cid,
+                "user",
+                &format!("user msg {i}"),
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            )
+            .unwrap();
     }
 
     // Tiny cap: the tail keeps only the newest small user messages; the huge
     // assistant message blocks the contiguous walk.
-    let (capped, _count, _toks) = build_resume_history_capped(
-        &env.db,
-        cid,
-        &HashSet::new(),
-        usize::MAX,
-        false,
-        1_000,
+    let (capped, _count, _toks) =
+        build_resume_history_capped(&env.db, cid, &HashSet::new(), usize::MAX, false, 1_000);
+    assert!(
+        capped.contains("user msg 0"),
+        "root user request pinned: {capped}"
     );
-    assert!(capped.contains("user msg 0"), "root user request pinned: {capped}");
     assert!(capped.contains("user msg 11"), "newest tail kept: {capped}");
-    assert!(capped.contains("user msg 1"), "preference pass keeps older user msg 1: {capped}");
-    assert!(capped.contains("user msg 5"), "preference pass keeps older user msg 5: {capped}");
-    assert!(!capped.contains("zzzz"), "huge assistant message must stay dropped: {capped}");
-    assert!(!capped.contains("intro a0"), "assistant intro dropped: {capped}");
+    assert!(
+        capped.contains("user msg 1"),
+        "preference pass keeps older user msg 1: {capped}"
+    );
+    assert!(
+        capped.contains("user msg 5"),
+        "preference pass keeps older user msg 5: {capped}"
+    );
+    assert!(
+        !capped.contains("zzzz"),
+        "huge assistant message must stay dropped: {capped}"
+    );
+    assert!(
+        !capped.contains("intro a0"),
+        "assistant intro dropped: {capped}"
+    );
 }
 
 #[test]
@@ -540,18 +936,42 @@ fn test_compaction_digest_preserves_user_messages_verbatim() {
     let digest = build_compaction_digest(&middle);
     // User's own words survive verbatim.
     assert!(digest.contains("Please refactor the auth module to use argon2 and keep the session TTL at 3600 seconds"), "user message must be verbatim: {digest}");
-    assert!(digest.contains("<user_message>"), "user message wrapped in user_message tag: {digest}");
+    assert!(
+        digest.contains("<user_message>"),
+        "user message wrapped in user_message tag: {digest}"
+    );
     // Framework-injected context is condensed to an action-log line (the raw
     // content must not appear as a verbatim <user_message> block).
-    assert!(!digest.contains("<user_message>\n[LOOP-RECOVERY NOTICE]"), "framework context not verbatim: {digest}");
-    assert!(digest.contains("user: [LOOP-RECOVERY NOTICE]"), "framework context condensed to action log: {digest}");
+    assert!(
+        !digest.contains("<user_message>\n[LOOP-RECOVERY NOTICE]"),
+        "framework context not verbatim: {digest}"
+    );
+    assert!(
+        digest.contains("user: [LOOP-RECOVERY NOTICE]"),
+        "framework context condensed to action log: {digest}"
+    );
     // Assistant text condensed but present.
-    assert!(digest.contains("argon2 dependency needs adding"), "assistant state kept: {digest}");
+    assert!(
+        digest.contains("argon2 dependency needs adding"),
+        "assistant state kept: {digest}"
+    );
     // Tool output bulk omitted — only a size marker remains.
-    assert!(!digest.contains("xxxxx"), "tool output bulk must be omitted: {digest}");
-    assert!(digest.contains("tool_result("), "tool result marker kept: {digest}");
-    assert!(digest.contains("call edit_file"), "tool call logged: {digest}");
-    assert!(digest.contains("<action_log>"), "action log present: {digest}");
+    assert!(
+        !digest.contains("xxxxx"),
+        "tool output bulk must be omitted: {digest}"
+    );
+    assert!(
+        digest.contains("tool_result("),
+        "tool result marker kept: {digest}"
+    );
+    assert!(
+        digest.contains("call edit_file"),
+        "tool call logged: {digest}"
+    );
+    assert!(
+        digest.contains("<action_log>"),
+        "action log present: {digest}"
+    );
 }
 
 #[test]
@@ -570,15 +990,30 @@ fn test_rebuild_compacted_messages_preserves_root_and_system() {
     ];
     rebuild_compacted_messages(&mut messages, &sys, Some(&root), "SUMMARY TEXT", &tail);
     assert_eq!(messages.len(), 5);
-    assert_eq!(messages[0]["content"], json!("SYS"), "system prompt preserved");
+    assert_eq!(
+        messages[0]["content"],
+        json!("SYS"),
+        "system prompt preserved"
+    );
     assert_eq!(messages[1], root, "pinned root preserved verbatim");
-    assert!(messages[2]["content"].as_str().unwrap().contains("SUMMARY TEXT"));
-    assert!(messages[2]["content"].as_str().unwrap().starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]"));
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("SUMMARY TEXT"));
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]"));
     assert_eq!(messages[3]["role"], json!("assistant"));
     assert_eq!(messages[4], tail[0], "tail preserved");
 
     // No-root variant: [system, snapshot, ack, tail]
-    let mut messages2 = vec![sys.clone(), json!({"role": "user", "content": "x"}), json!({"role": "user", "content": "y"}), tail[0].clone()];
+    let mut messages2 = vec![
+        sys.clone(),
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "user", "content": "y"}),
+        tail[0].clone(),
+    ];
     rebuild_compacted_messages(&mut messages2, &sys, None, "S2", &tail);
     assert_eq!(messages2.len(), 4);
     assert_eq!(messages2[0]["content"], json!("SYS"));
@@ -700,14 +1135,87 @@ fn test_manual_compact_anchor_preserves_later_user_messages_v5_4_3() {
     let env = common::TestEnv::new();
     let conv = env
         .db
-        .create_conversation("ManualCompact", "/tmp", "auto", "auto", "", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "ManualCompact",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap();
-    let _m1 = env.db.add_message(cid, "user", "Initial ask: migrate DB", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let _m2 = env.db.add_message(cid, "assistant", "migrated step 1", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let _m3 = env.db.add_message(cid, "user", "Second ask: add WAL index", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let m4 = env.db.add_message(cid, "assistant", "added WAL index", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    let _m5 = env.db.add_message(cid, "user", "Third ask: verify backups", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    let _m1 = env
+        .db
+        .add_message(
+            cid,
+            "user",
+            "Initial ask: migrate DB",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let _m2 = env
+        .db
+        .add_message(
+            cid,
+            "assistant",
+            "migrated step 1",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let _m3 = env
+        .db
+        .add_message(
+            cid,
+            "user",
+            "Second ask: add WAL index",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let m4 = env
+        .db
+        .add_message(
+            cid,
+            "assistant",
+            "added WAL index",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    let _m5 = env
+        .db
+        .add_message(
+            cid,
+            "user",
+            "Third ask: verify backups",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
 
     // Anchor placed at m4 with preserved_user_messages (and also works via backfill if omitted).
     env.db
@@ -721,13 +1229,32 @@ fn test_manual_compact_anchor_preserves_later_user_messages_v5_4_3() {
         )
         .unwrap();
 
-    let (hist, _count, _toks) = build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
-    assert!(hist.contains("Initial ask: migrate DB"), "root user ask preserved: {hist}");
-    assert!(hist.contains("Second ask: add WAL index"), "pre-anchor later user ask preserved verbatim: {hist}");
-    assert!(hist.contains("DB migrated and WAL index added."), "compacted work summary preserved: {hist}");
-    assert!(!hist.contains("migrated step 1"), "pre-anchor assistant work compacted away: {hist}");
-    assert!(!hist.contains("added WAL index"), "pre-anchor assistant work compacted away: {hist}");
-    assert!(hist.contains("Third ask: verify backups"), "post-anchor user ask preserved: {hist}");
+    let (hist, _count, _toks) =
+        build_resume_history(&env.db, cid, &HashSet::new(), usize::MAX, false);
+    assert!(
+        hist.contains("Initial ask: migrate DB"),
+        "root user ask preserved: {hist}"
+    );
+    assert!(
+        hist.contains("Second ask: add WAL index"),
+        "pre-anchor later user ask preserved verbatim: {hist}"
+    );
+    assert!(
+        hist.contains("DB migrated and WAL index added."),
+        "compacted work summary preserved: {hist}"
+    );
+    assert!(
+        !hist.contains("migrated step 1"),
+        "pre-anchor assistant work compacted away: {hist}"
+    );
+    assert!(
+        !hist.contains("added WAL index"),
+        "pre-anchor assistant work compacted away: {hist}"
+    );
+    assert!(
+        hist.contains("Third ask: verify backups"),
+        "post-anchor user ask preserved: {hist}"
+    );
 }
 
 #[test]
@@ -835,7 +1362,10 @@ fn test_run_command_blocks_shell_file_crud_v5_5_3() {
             Some(env.db.db_dir()),
         );
         assert!(out.contains("may NOT perform file CRUD"), "{cmd} -> {out}");
-        assert!(out.contains("create_file") || out.contains("edit_file") || out.contains("delete_file"), "{cmd} -> {out}");
+        assert!(
+            out.contains("create_file") || out.contains("edit_file") || out.contains("delete_file"),
+            "{cmd} -> {out}"
+        );
     }
 
     // Directory-level and non-CRUD commands still run.
@@ -880,7 +1410,12 @@ fn test_file_tools_directory_and_noop_handling_v5_5_3() {
         "create_file",
         &json!({"path": "nested/deep/f.txt", "Content": "alpha
 "}),
-        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
     );
     assert!(w.contains("Wrote"), "{w}");
 
@@ -888,7 +1423,12 @@ fn test_file_tools_directory_and_noop_handling_v5_5_3() {
     let (d1, _) = execute_sync_fs_tool(
         "delete_file",
         &json!({"path": "nested"}),
-        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
     );
     assert!(d1.contains("is a directory"), "{d1}");
 
@@ -896,7 +1436,12 @@ fn test_file_tools_directory_and_noop_handling_v5_5_3() {
     let (d2, _) = execute_sync_fs_tool(
         "delete_file",
         &json!({"path": "nested", "Recursive": true}),
-        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
     );
     assert!(d2.contains("Deleted directory"), "{d2}");
     assert!(!ws.join("nested").exists());
@@ -906,7 +1451,12 @@ fn test_file_tools_directory_and_noop_handling_v5_5_3() {
     let (w2, _) = execute_sync_fs_tool(
         "create_file",
         &json!({"path": "adir", "Content": "x"}),
-        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
     );
     assert!(w2.contains("is a directory"), "{w2}");
 
@@ -914,13 +1464,23 @@ fn test_file_tools_directory_and_noop_handling_v5_5_3() {
     let (e0, _) = execute_sync_fs_tool(
         "edit_file",
         &json!({"path": "f2.txt", "Target": "nope", "Replacement": "x"}),
-        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
     );
     assert!(e0.contains("Error reading"), "{e0}");
     let (e1, _) = execute_sync_fs_tool(
         "edit_file",
         &json!({"path": "adir/x.txt", "Target": "nope", "Replacement": "x"}),
-        ws_str, false, false, &pool, None, Some(env.db.db_dir()),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
     );
     assert!(e1.contains("Error reading"), "{e1}");
 }
@@ -963,7 +1523,20 @@ async fn test_mock_openai_turn_summaries_and_subagents() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -983,7 +1556,16 @@ async fn test_mock_openai_turn_summaries_and_subagents() {
     // Launch a subagent run
     let run = env
         .manager
-        .launch_subagent(&cid, "Audit readme", "Audit", "", "Reviewer", "mock-model", "", true)
+        .launch_subagent(
+            &cid,
+            "Audit readme",
+            "Audit",
+            "",
+            "Reviewer",
+            "mock-model",
+            "",
+            true,
+        )
         .unwrap();
     let rid = run["id"].as_str().unwrap().to_string();
     for _ in 0..40 {
@@ -1000,11 +1582,26 @@ async fn test_mock_openai_turn_summaries_and_subagents() {
 #[test]
 fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
     // Title-Case normalization with technical acronyms
-    assert_eq!(format_clean_chat_title("run docker ffmpeg version."), "Run Docker FFmpeg Version");
-    assert_eq!(format_clean_chat_title("uninstall unsloth and daemon"), "Uninstall Unsloth And Daemon");
-    assert_eq!(format_clean_chat_title("web server access troubleshooting"), "Web Server Access Troubleshooting");
-    assert_eq!(format_clean_chat_title("install sportarr docker container"), "Install Sportarr Docker Container");
-    assert_eq!(format_clean_chat_title("Install Sportarr Docker Container"), "Install Sportarr Docker Container");
+    assert_eq!(
+        format_clean_chat_title("run docker ffmpeg version."),
+        "Run Docker FFmpeg Version"
+    );
+    assert_eq!(
+        format_clean_chat_title("uninstall unsloth and daemon"),
+        "Uninstall Unsloth And Daemon"
+    );
+    assert_eq!(
+        format_clean_chat_title("web server access troubleshooting"),
+        "Web Server Access Troubleshooting"
+    );
+    assert_eq!(
+        format_clean_chat_title("install sportarr docker container"),
+        "Install Sportarr Docker Container"
+    );
+    assert_eq!(
+        format_clean_chat_title("Install Sportarr Docker Container"),
+        "Install Sportarr Docker Container"
+    );
 
     // Plain text must flush immediately on first non-`[` token with zero buffering
     let mut plain = StreamMetaParser::new(true);
@@ -1017,7 +1614,14 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
 
     // Split [[CHAT_TITLE: ...]] across arbitrary chunk boundaries + leading whitespace/newline
     let mut tagged = StreamMetaParser::new(true);
-    for ch in ["  [", "[CHAT_", "TITLE: run docker ", "ffmpeg version", "]]\nActual ", "answer"] {
+    for ch in [
+        "  [",
+        "[CHAT_",
+        "TITLE: run docker ",
+        "ffmpeg version",
+        "]]\nActual ",
+        "answer",
+    ] {
         let (meta, vis) = tagged.push(ch);
         if ch.contains("Actual") {
             let (t, s) = meta.expect("expected parsed title when ]] arrives");
@@ -1036,7 +1640,9 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
 
     // Legacy [[CHAT_META: ...]] also still parses & strips cleanly without emitting description
     let mut legacy = StreamMetaParser::new(true);
-    let (lm, lv) = legacy.push("[[CHAT_META: title=\"web server access troubleshooting\" | summary=\"Ignored\"]]\nOK");
+    let (lm, lv) = legacy.push(
+        "[[CHAT_META: title=\"web server access troubleshooting\" | summary=\"Ignored\"]]\nOK",
+    );
     assert_eq!(lm.unwrap().0, "Web Server Access Troubleshooting");
     assert_eq!(lv, "OK");
 
@@ -1050,11 +1656,16 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
 fn test_strip_chat_meta_tags_v5_3_8() {
     // Leading tag + trailing newlines removed; prose kept verbatim
     assert_eq!(
-        strip_chat_meta_tags("[[CHAT_TITLE: Workspace Directory Summary]]\n\n## Workspace Overview"),
+        strip_chat_meta_tags(
+            "[[CHAT_TITLE: Workspace Directory Summary]]\n\n## Workspace Overview"
+        ),
         "## Workspace Overview"
     );
     // Case-insensitive, leading whitespace tolerated
-    assert_eq!(strip_chat_meta_tags("  [[chat_title: some title]]\nHello"), "Hello");
+    assert_eq!(
+        strip_chat_meta_tags("  [[chat_title: some title]]\nHello"),
+        "Hello"
+    );
     // Legacy CHAT_META also stripped
     assert_eq!(
         strip_chat_meta_tags("[[CHAT_META: title=\"web server access\" | summary=\"x\"]]\nOK"),
@@ -1069,10 +1680,16 @@ fn test_strip_chat_meta_tags_v5_3_8() {
     let unterminated = "[[CHAT_TITLE: partial never closes prose stays";
     assert_eq!(strip_chat_meta_tags(unterminated), unterminated);
     // Untouched passthrough (no tag marker at all)
-    assert_eq!(strip_chat_meta_tags("Plain answer [[not a meta"), "Plain answer [[not a meta");
+    assert_eq!(
+        strip_chat_meta_tags("Plain answer [[not a meta"),
+        "Plain answer [[not a meta"
+    );
     // clean_push_text no longer leaks a raw header into notifications
     assert_eq!(
-        clean_push_text("[[CHAT_TITLE: Workspace Directory Summary]]\nVerified workspace layout.", 140),
+        clean_push_text(
+            "[[CHAT_TITLE: Workspace Directory Summary]]\nVerified workspace layout.",
+            140
+        ),
         "Verified workspace layout."
     );
     // parse_title_and_summary tolerates a stray header line before TITLE:
@@ -1084,7 +1701,10 @@ fn test_strip_chat_meta_tags_v5_3_8() {
     // slot, not the title slot — unprefixed + empty summary means summary text.
     assert_eq!(
         parse_title_and_summary("Delivered capybara overview covering size and habitat."),
-        (String::new(), "Delivered capybara overview covering size and habitat.".to_string())
+        (
+            String::new(),
+            "Delivered capybara overview covering size and habitat.".to_string()
+        )
     );
     // Explicit TITLE: prefix still wins for the title slot with no summary.
     assert_eq!(
@@ -1110,9 +1730,14 @@ fn test_strip_and_stream_leaked_plan_tags() {
         strip_chat_meta_tags("Intro [[STEPS: 1 a done]] body [[planet]] end"),
         "Intro  body [[planet]] end"
     );
-    assert!(!contains_leaked_meta_tag("Normal text with [[planet]] wiki link"));
+    assert!(!contains_leaked_meta_tag(
+        "Normal text with [[planet]] wiki link"
+    ));
     assert_eq!(
-        clean_push_text("[[PLAN: 1 a done · 2 b done]]\nVerified refactor details.", 140),
+        clean_push_text(
+            "[[PLAN: 1 a done · 2 b done]]\nVerified refactor details.",
+            140
+        ),
         "Verified refactor details."
     );
 
@@ -1187,12 +1812,28 @@ async fn test_streamed_leaked_plan_tag_is_stripped_from_sse_and_db() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
     let (_queued, handle) = env.manager.start_or_queue(&cid, "review latest commit");
-    let turn = env.manager.get_live_turn(&cid).expect("expected active live turn");
+    let turn = env
+        .manager
+        .get_live_turn(&cid)
+        .expect("expected active live turn");
     if let Some(h) = handle {
         h.await.unwrap();
     }
@@ -1207,11 +1848,17 @@ async fn test_streamed_leaked_plan_tag_is_stripped_from_sse_and_db() {
     assert!(!streamed_text.contains("[[PLAN"));
 
     let msgs = env.db.get_messages(&cid);
-    assert_eq!(msgs[1]["content"], json!("Here is the detailed commit summary."));
+    assert_eq!(
+        msgs[1]["content"],
+        json!("Here is the detailed commit summary.")
+    );
     let conv_after = env.db.get_conversation(&cid).unwrap();
     assert_eq!(conv_after["title"], json!("Agy Web Commit Review"));
 
-    let transcript = env.manager.load_live_transcript(&cid).expect("saved live transcript");
+    let transcript = env
+        .manager
+        .load_live_transcript(&cid)
+        .expect("saved live transcript");
     let last_asst = transcript
         .iter()
         .rev()
@@ -1262,25 +1909,52 @@ async fn test_streamed_chat_meta_updates_title_and_summary_live() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
-    let (_queued, handle) = env.manager.start_or_queue(&cid, "install sportarr container please");
-    let turn = env.manager.get_live_turn(&cid).expect("expected active live turn");
+    let (_queued, handle) = env
+        .manager
+        .start_or_queue(&cid, "install sportarr container please");
+    let turn = env
+        .manager
+        .get_live_turn(&cid)
+        .expect("expected active live turn");
     if let Some(h) = handle {
         h.await.unwrap();
     }
 
     let events = turn.lock().unwrap().history.clone();
-    let idx_title = events.iter().position(|(k, v)| k == "title" && v["title"] == "Install Sportarr Docker Container").expect("live AI Title-Case event");
-    let idx_end = events.iter().position(|(k, _)| k == "done").expect("done event");
+    let idx_title = events
+        .iter()
+        .position(|(k, v)| k == "title" && v["title"] == "Install Sportarr Docker Container")
+        .expect("live AI Title-Case event");
+    let idx_end = events
+        .iter()
+        .position(|(k, _)| k == "done")
+        .expect("done event");
     assert!(idx_title < idx_end, "title must emit before done");
 
     let msgs = env.db.get_messages(&cid);
     assert_eq!(msgs[1]["content"], json!("All services are healthy."));
     let conv_after = env.db.get_conversation(&cid).unwrap();
-    assert_eq!(conv_after["title"], json!("Install Sportarr Docker Container"));
+    assert_eq!(
+        conv_after["title"],
+        json!("Install Sportarr Docker Container")
+    );
     assert_eq!(conv_after["summary"], json!(""));
 }
 
@@ -1304,10 +1978,17 @@ fn test_extract_leaked_tool_calls_recovers_large_xml_and_json_calls() {
     assert_eq!(cleaned, "Applying edits now.");
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["function"]["name"], json!("edit_file"));
-    let parsed_args: serde_json::Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
-    assert_eq!(parsed_args["path"], json!("/home/matt/agy-local-win/src/agent.rs"));
+    let parsed_args: serde_json::Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        parsed_args["path"],
+        json!("/home/matt/agy-local-win/src/agent.rs")
+    );
     assert_eq!(parsed_args["Edits"].as_array().unwrap().len(), 1);
-    assert!(parsed_args["Edits"][0]["Replacement"].as_str().unwrap().contains("<think>strip</think>"));
+    assert!(parsed_args["Edits"][0]["Replacement"]
+        .as_str()
+        .unwrap()
+        .contains("<think>strip</think>"));
 
     // 2. JSON-style <tool_call>{"name": ...}</tool_call>
     let leaked_json = "<tool_call>{\"name\": \"run_command\", \"arguments\": {\"CommandLine\": \"git status\"}}</tool_call>";
@@ -1320,7 +2001,10 @@ fn test_extract_leaked_tool_calls_recovers_large_xml_and_json_calls() {
     let trunc = "<tool_call>\n<function=edit_file>\n<parameter=Edits>\n[{\"Target\": \"broken";
     let (_ct, empty_calls) = extract_leaked_tool_calls(trunc);
     assert!(empty_calls.is_empty());
-    assert_eq!(detect_leaked_tool_call(trunc), Some("edit_file".to_string()));
+    assert_eq!(
+        detect_leaked_tool_call(trunc),
+        Some("edit_file".to_string())
+    );
 }
 
 #[tokio::test]
@@ -1380,7 +2064,20 @@ async fn test_agent_waits_for_background_command_instead_of_ending_early() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -1389,10 +2086,16 @@ async fn test_agent_waits_for_background_command_instead_of_ending_early() {
         h.await.unwrap();
     }
 
-    assert!(seen_completion.load(std::sync::atomic::Ordering::SeqCst), "expected backend to wait for background command and feed TESTS_PASSED_99 back to model");
+    assert!(
+        seen_completion.load(std::sync::atomic::Ordering::SeqCst),
+        "expected backend to wait for background command and feed TESTS_PASSED_99 back to model"
+    );
     assert!(call_count.load(std::sync::atomic::Ordering::SeqCst) >= 3);
     let msgs = env.db.get_messages(&cid);
-    assert!(msgs[1]["content"].as_str().unwrap().contains("TESTS_PASSED_99"));
+    assert!(msgs[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("TESTS_PASSED_99"));
 
     // Also test bare <function=edit_file> recovery without <tool_call> wrapper
     let bare = "<function=edit_file>\n<parameter=path>\n/tmp/x.rs\n</parameter>\n<parameter=Target>\na\n</parameter>\n<parameter=Replacement>\nb\n</parameter>\n</function>";
@@ -1468,7 +2171,20 @@ async fn test_agent_enforces_holistic_completion_when_plan_steps_remain_pending(
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -1479,7 +2195,10 @@ async fn test_agent_enforces_holistic_completion_when_plan_steps_remain_pending(
 
     assert!(step_no.load(std::sync::atomic::Ordering::SeqCst) >= 4);
     let msgs = env.db.get_messages(&cid);
-    assert!(msgs[1]["content"].as_str().unwrap().contains("All tasks completed and verified."));
+    assert!(msgs[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("All tasks completed and verified."));
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,7 +2217,23 @@ fn test_thinking_loop_detector_v5_2_1() {
 
     // Varied prose must NOT trigger.
     let mut d2 = ThinkingLoopDetector::new();
-    let words = ["The", "quick", "brown", "fox", "jumps", "over", "lazy", "dogs", "while", "analyzing", "the", "code", "base", "carefully", "."];
+    let words = [
+        "The",
+        "quick",
+        "brown",
+        "fox",
+        "jumps",
+        "over",
+        "lazy",
+        "dogs",
+        "while",
+        "analyzing",
+        "the",
+        "code",
+        "base",
+        "carefully",
+        ".",
+    ];
     let mut text = String::new();
     // Deterministic pseudo-random pick (no rand crate needed in tests).
     let mut seed = 7u32;
@@ -1508,14 +2243,20 @@ fn test_thinking_loop_detector_v5_2_1() {
         text.push(' ');
     }
     d2.feed(&text);
-    assert!(d2.scan().is_none(), "varied prose must not trip the detector");
+    assert!(
+        d2.scan().is_none(),
+        "varied prose must not trip the detector"
+    );
 
     // Cooldown: an immediate re-scan of the SAME episode is suppressed, but a
     // scan after the cooldown window fires again.
     let mut d3 = ThinkingLoopDetector::new();
     d3.feed(&"ab".repeat(150));
     assert!(d3.scan().is_some(), "first scan must report");
-    assert!(d3.scan().is_none(), "cooldown must suppress the immediate re-scan");
+    assert!(
+        d3.scan().is_none(),
+        "cooldown must suppress the immediate re-scan"
+    );
 
     // Rolling window trims to LOOP_DETECTION_WINDOW chars.
     let mut d4 = ThinkingLoopDetector::new();
@@ -1600,12 +2341,28 @@ async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
     let (_q, handle) = env.manager.start_or_queue(&cid, "probe the loop detector");
-    let turn = env.manager.get_live_turn(&cid).expect("expected active live turn");
+    let turn = env
+        .manager
+        .get_live_turn(&cid)
+        .expect("expected active live turn");
     if let Some(h) = handle {
         h.await.unwrap();
     }
@@ -1615,14 +2372,26 @@ async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_
         .iter()
         .position(|(k, _)| k == "loop_detected")
         .expect("loop_detected event must be emitted");
-    let idx_done = events.iter().position(|(k, _)| k == "done").expect("done event");
-    assert!(idx_loop < idx_done, "loop_detected must fire before the turn ends");
+    let idx_done = events
+        .iter()
+        .position(|(k, _)| k == "done")
+        .expect("done event");
+    assert!(
+        idx_loop < idx_done,
+        "loop_detected must fire before the turn ends"
+    );
     let (_, payload) = &events[idx_loop];
     assert_eq!(payload["active"], json!(true));
     assert!(payload["confidence"].as_f64().unwrap_or(0.0) >= LOOP_DETECTION_THRESHOLD);
-    assert!(call_count.load(std::sync::atomic::Ordering::SeqCst) >= 2, "turn must continue into a second LLM round after detection");
+    assert!(
+        call_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "turn must continue into a second LLM round after detection"
+    );
     let msgs = env.db.get_messages(&cid);
-    assert!(msgs.iter().any(|m| m["content"].as_str().unwrap_or("").contains("Recovered and finished.")));
+    assert!(msgs.iter().any(|m| m["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Recovered and finished.")));
 }
 
 #[test]
@@ -1652,8 +2421,14 @@ fn test_ask_user_args_normalization_and_answer_formatting() {
     assert_eq!(title, "Database Setup");
     assert_eq!(qs.len(), 2);
     assert_eq!(qs[0]["id"], json!("db"));
-    assert_eq!(qs[0]["options"][0]["label"], json!("PostgreSQL (Recommended)"));
-    assert_eq!(qs[0]["options"][0]["description"], json!("Managed ACID store"));
+    assert_eq!(
+        qs[0]["options"][0]["label"],
+        json!("PostgreSQL (Recommended)")
+    );
+    assert_eq!(
+        qs[0]["options"][0]["description"],
+        json!("Managed ACID store")
+    );
     assert_eq!(qs[0]["options"][1]["label"], json!("SQLite"));
     assert_eq!(qs[1]["multi_select"], json!(true));
 
@@ -1683,8 +2458,14 @@ fn test_ask_user_args_normalization_and_answer_formatting() {
     );
     let parsed: serde_json::Value = serde_json::from_str(&res_str).unwrap();
     assert_eq!(parsed["status"], json!("answered"));
-    assert_eq!(parsed["answers"][0]["answer"], json!("PostgreSQL (Recommended)"));
-    assert_eq!(parsed["answers"][1]["answer"], json!("Metrics, Backups, Alerting"));
+    assert_eq!(
+        parsed["answers"][0]["answer"],
+        json!("PostgreSQL (Recommended)")
+    );
+    assert_eq!(
+        parsed["answers"][1]["answer"],
+        json!("Metrics, Backups, Alerting")
+    );
 }
 
 #[tokio::test]
@@ -1748,7 +2529,20 @@ async fn test_ask_user_in_turn_roundtrip_and_skip() {
 
     let conv = env
         .db
-        .create_conversation("Ask User Test", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Ask User Test",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -1761,7 +2555,10 @@ async fn test_ask_user_in_turn_roundtrip_and_skip() {
             let list = env.manager.list_pending_questions(&cid);
             if !list.is_empty() {
                 assert_eq!(list[0]["title"], json!("Deploy Target"));
-                assert_eq!(list[0]["questions"][0]["question"], json!("Where should I deploy?"));
+                assert_eq!(
+                    list[0]["questions"][0]["question"],
+                    json!("Where should I deploy?")
+                );
                 found = list[0]["question_id"].as_str().map(str::to_string);
                 break;
             }
@@ -1780,14 +2577,19 @@ async fn test_ask_user_in_turn_roundtrip_and_skip() {
     }
 
     let req2 = seen_tool_body.lock().unwrap().clone();
-    assert!(req2.contains("Staging (Recommended)"), "tool result must carry user answer: {req2}");
+    assert!(
+        req2.contains("Staging (Recommended)"),
+        "tool result must carry user answer: {req2}"
+    );
     let msgs = env.db.get_messages(&cid);
     assert_eq!(msgs[1]["content"], json!("Deploying to Staging now."));
 
     let turn = env.manager.get_live_turn(&cid).unwrap();
     let events = turn.lock().unwrap().history.clone();
     assert!(events.iter().any(|(k, _)| k == "question_required"));
-    assert!(events.iter().any(|(k, v)| k == "question_resolved" && v["answered"] == json!(true)));
+    assert!(events
+        .iter()
+        .any(|(k, v)| k == "question_resolved" && v["answered"] == json!(true)));
 }
 
 #[tokio::test]
@@ -1803,15 +2605,45 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
     let ws = env.dir.path().join("workspace");
     let repo = ws.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo).args(["config", "user.email", "t@e.st"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo).args(["config", "user.name", "Test"]).status().unwrap().success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["config", "user.email", "t@e.st"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["config", "user.name", "Test"])
+        .status()
+        .unwrap()
+        .success());
 
     std::fs::write(repo.join("tracked.rs"), "fn a() -> i32 { 1 }\n").unwrap();
     std::fs::write(repo.join("pre_dirty.txt"), "initial\n").unwrap();
     std::fs::write(repo.join("sub_target.rs"), "pub fn s() -> i32 { 10 }\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo).args(["add", "."]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo).args(["commit", "-q", "-m", "init"]).status().unwrap().success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["commit", "-q", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
     // Leave pre_dirty.txt dirty BEFORE the turn starts; turn must NOT report it unless modified during turn.
     std::fs::write(repo.join("pre_dirty.txt"), "dirty before turn\n").unwrap();
     // Non-git file in workspace root.
@@ -1862,9 +2694,17 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
                 let mut parts = raw.splitn(2, "\r\n\r\n");
                 let head = parts.next().unwrap_or("");
                 let body = parts.next().unwrap_or("");
-                let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
 
-                let (code, ct, resp_body) = if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+                let (code, ct, resp_body) = if path.ends_with("/chat/completions")
+                    && !body.contains("\"stream\":false")
+                {
                     if body.contains("Your assigned subagent role:") {
                         let s_idx = sub_c.fetch_add(1, Ordering::SeqCst);
                         if s_idx == 0 {
@@ -1896,10 +2736,18 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
                                 }),
                             ];
                             let c1 = json!({"choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 15}});
-                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                            (
+                                200,
+                                "text/event-stream",
+                                format!("data: {c1}\n\ndata: [DONE]\n\n"),
+                            )
                         } else {
                             let c1 = json!({"choices": [{"index": 0, "delta": {"content": "Subagent edits applied."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 12, "completion_tokens": 6}});
-                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                            (
+                                200,
+                                "text/event-stream",
+                                format!("data: {c1}\n\ndata: [DONE]\n\n"),
+                            )
                         }
                     } else {
                         let r_idx = root_c.fetch_add(1, Ordering::SeqCst);
@@ -1969,16 +2817,28 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
                                 }),
                             ];
                             let c1 = json!({"choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 20, "completion_tokens": 30}});
-                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                            (
+                                200,
+                                "text/event-stream",
+                                format!("data: {c1}\n\ndata: [DONE]\n\n"),
+                            )
                         } else {
                             let c1 = json!({"choices": [{"index": 0, "delta": {"content": "All edits complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 25, "completion_tokens": 8}});
-                            (200, "text/event-stream", format!("data: {c1}\n\ndata: [DONE]\n\n"))
+                            (
+                                200,
+                                "text/event-stream",
+                                format!("data: {c1}\n\ndata: [DONE]\n\n"),
+                            )
                         }
                     }
                 } else if path.ends_with("/chat/completions") {
                     (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: File Changes\nSUMMARY: Tested file changes."}}]}).to_string())
                 } else {
-                    (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+                    (
+                        200,
+                        "application/json",
+                        json!({"data": [{"id": "mock-model"}]}).to_string(),
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {code} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -1995,10 +2855,18 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
             &json!({"type": "openai_compat", "base_url": format!("http://{addr}/v1"), "model": "mock-model"}),
         )
         .unwrap();
-    env.db.set_setting("subagents_enabled", &json!(true)).unwrap();
-    env.db.set_setting("native_subagents_enabled", &json!(true)).unwrap();
-    env.db.set_setting("subagents_orchestrator_only", &json!(false)).unwrap();
-    env.db.set_setting("subagents_max_parallel", &json!(4)).unwrap();
+    env.db
+        .set_setting("subagents_enabled", &json!(true))
+        .unwrap();
+    env.db
+        .set_setting("native_subagents_enabled", &json!(true))
+        .unwrap();
+    env.db
+        .set_setting("subagents_orchestrator_only", &json!(false))
+        .unwrap();
+    env.db
+        .set_setting("subagents_max_parallel", &json!(4))
+        .unwrap();
     agy_local_web::config::invalidate_config_cache();
 
     let conv = env
@@ -2020,7 +2888,9 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
-    let (_q, handle) = env.manager.start_or_queue(&cid, "Apply direct, shell, and subagent edits");
+    let (_q, handle) = env
+        .manager
+        .start_or_queue(&cid, "Apply direct, shell, and subagent edits");
     if let Some(h) = handle {
         h.await.unwrap();
     }
@@ -2051,11 +2921,14 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
     let fc_files = history[fc_positions[0]].1["files"]
         .as_array()
         .expect("files array in file_changes");
-    let names: Vec<&str> = fc_files
-        .iter()
-        .filter_map(|f| f["name"].as_str())
-        .collect();
-    for expected in ["tracked.rs", ".gitkeep", "plain.txt", "sub_target.rs", "sub_created.txt"] {
+    let names: Vec<&str> = fc_files.iter().filter_map(|f| f["name"].as_str()).collect();
+    for expected in [
+        "tracked.rs",
+        ".gitkeep",
+        "plain.txt",
+        "sub_target.rs",
+        "sub_created.txt",
+    ] {
         assert!(
             names.contains(&expected),
             "expected '{expected}' in file_changes; got {names:?}"
@@ -2095,7 +2968,11 @@ async fn test_first_turn_llm_summary_lands_even_with_stale_summary() {
                 json!({"choices": [{"message": {"content": "Fresh Sidebar Summary"}}]}).to_string(),
             )
         } else {
-            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+            (
+                200,
+                "application/json",
+                json!({"data": [{"id": "mock-model"}]}).to_string(),
+            )
         }
     })
     .await;
@@ -2110,7 +2987,20 @@ async fn test_first_turn_llm_summary_lands_even_with_stale_summary() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -2165,10 +3055,15 @@ async fn test_second_turn_does_not_regenerate_existing_summary() {
             (
                 200,
                 "application/json",
-                json!({"choices": [{"message": {"content": "Should Not Be Regenerated"}}]}).to_string(),
+                json!({"choices": [{"message": {"content": "Should Not Be Regenerated"}}]})
+                    .to_string(),
             )
         } else {
-            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+            (
+                200,
+                "application/json",
+                json!({"data": [{"id": "mock-model"}]}).to_string(),
+            )
         }
     })
     .await;
@@ -2183,7 +3078,20 @@ async fn test_second_turn_does_not_regenerate_existing_summary() {
 
     let conv = env
         .db
-        .create_conversation("Existing Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Existing Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -2193,8 +3101,30 @@ async fn test_second_turn_does_not_regenerate_existing_summary() {
 
     // Seed a prior user+assistant exchange so THIS turn is not the first user
     // message (the only case that forces regeneration).
-    env.db.add_message(&cid, "user", "Earlier prompt", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
-    env.db.add_message(&cid, "assistant", "Earlier reply", "", &json!([]), &json!({}), &json!([]), "done").unwrap();
+    env.db
+        .add_message(
+            &cid,
+            "user",
+            "Earlier prompt",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
+    env.db
+        .add_message(
+            &cid,
+            "assistant",
+            "Earlier reply",
+            "",
+            &json!([]),
+            &json!({}),
+            &json!([]),
+            "done",
+        )
+        .unwrap();
 
     let (_, handle) = env.manager.start_or_queue(&cid, "Do another thing");
     if let Some(h) = handle {

@@ -99,7 +99,8 @@ async fn test_web_push_vapid_aes128gcm_and_pruning() {
     )
     .unwrap();
 
-    let encrypted = encrypt_webpush_aes128gcm(&ua_pub_b64, &auth_b64, b"{\"title\":\"Hi\"}").unwrap();
+    let encrypted =
+        encrypt_webpush_aes128gcm(&ua_pub_b64, &auth_b64, b"{\"title\":\"Hi\"}").unwrap();
     assert!(encrypted.len() > 86);
 
     let client = reqwest::Client::new();
@@ -151,7 +152,8 @@ async fn test_strata_and_providers_mock_endpoints() {
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
 
-    let (levels, def_lvl) = parse_reasoning_levels_from_template("reasoning_effort: low | medium | high");
+    let (levels, def_lvl) =
+        parse_reasoning_levels_from_template("reasoning_effort: low | medium | high");
     assert!(!levels.is_empty() || def_lvl.is_empty());
 
     assert_eq!(
@@ -164,7 +166,8 @@ async fn test_strata_and_providers_mock_endpoints() {
             (
                 200,
                 "application/json",
-                json!({"data": [{"id": "qwen3-coder-32b", "meta": {"n_ctx_train": 131072}}]}).to_string(),
+                json!({"data": [{"id": "qwen3-coder-32b", "meta": {"n_ctx_train": 131072}}]})
+                    .to_string(),
             )
         } else if path.ends_with("/v1/status") {
             (
@@ -182,7 +185,8 @@ async fn test_strata_and_providers_mock_endpoints() {
             (
                 200,
                 "application/json",
-                json!([{"id": 0, "is_processing": false, "n_ctx": 131072, "n_past": 512}]).to_string(),
+                json!([{"id": 0, "is_processing": false, "n_ctx": 131072, "n_past": 512}])
+                    .to_string(),
             )
         } else {
             (200, "application/json", "{}".to_string())

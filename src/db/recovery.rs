@@ -103,7 +103,10 @@ impl Database {
                     )
                     .unwrap_or(0);
                 c_msg = tx
-                    .execute("UPDATE messages SET status = 'error' WHERE status = 'streaming'", [])
+                    .execute(
+                        "UPDATE messages SET status = 'error' WHERE status = 'streaming'",
+                        [],
+                    )
                     .unwrap_or(0);
                 let _ = tx.commit();
             } else {
@@ -165,7 +168,8 @@ impl Database {
     }
 
     fn plan_steps_get_inner(&self, conn: &Connection, cid: &str) -> rusqlite::Result<Vec<Value>> {
-        let mut stmt = conn.prepare("SELECT steps_json FROM plan_steps WHERE conversation_id = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT steps_json FROM plan_steps WHERE conversation_id = ?1")?;
         let raw: String = stmt
             .query_row(params![cid], |r| r.get::<_, String>(0))
             .unwrap_or_else(|_| "[]".to_string());

@@ -86,7 +86,9 @@ pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool
                     while map.len() >= MAX_USED_TOTP_ENTRIES {
                         if let Some(oldest_k) = map
                             .iter()
-                            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                            .min_by(|a, b| {
+                                a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)
+                            })
                             .map(|(k, _)| k.clone())
                         {
                             map.remove(&oldest_k);

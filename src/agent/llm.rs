@@ -26,12 +26,18 @@ pub fn get_gemini_api_key(db: &Database) -> String {
             }
         }
     }
-    if let Some(v) = db.get_setting("gemini_api_key").and_then(|v| v.as_str().map(str::to_string)) {
+    if let Some(v) = db
+        .get_setting("gemini_api_key")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
         if !v.trim().is_empty() {
             return v.trim().to_string();
         }
     }
-    std::env::var("GEMINI_API_KEY").unwrap_or_default().trim().to_string()
+    std::env::var("GEMINI_API_KEY")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// v5.1.3: RAII guard that marks a background one-shot LLM helper call as in-flight.
@@ -127,7 +133,9 @@ fn build_gemini_payload(messages: &[Value], tools: &[Value]) -> Value {
             push_content(
                 &mut contents,
                 "user",
-                vec![json!({"functionResponse": {"name": name, "response": {"output": m["content"]}}})],
+                vec![
+                    json!({"functionResponse": {"name": name, "response": {"output": m["content"]}}}),
+                ],
             );
             continue;
         }
@@ -141,10 +149,9 @@ fn build_gemini_payload(messages: &[Value], tools: &[Value]) -> Value {
         if let Some(tcs) = m["tool_calls"].as_array() {
             for tc in tcs {
                 let fname = tc["function"]["name"].as_str().unwrap_or("tool");
-                let fargs: Value = serde_json::from_str(
-                    tc["function"]["arguments"].as_str().unwrap_or("{}"),
-                )
-                .unwrap_or_else(|_| json!({}));
+                let fargs: Value =
+                    serde_json::from_str(tc["function"]["arguments"].as_str().unwrap_or("{}"))
+                        .unwrap_or_else(|_| json!({}));
                 parts.push(json!({"functionCall": {"name": fname, "args": fargs}}));
             }
         }
@@ -306,7 +313,10 @@ impl AgentManager {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().await.unwrap_or_default();
-            return Err(format!("LLM HTTP {status}: {}", truncate_chars(&err_txt, 500)));
+            return Err(format!(
+                "LLM HTTP {status}: {}",
+                truncate_chars(&err_txt, 500)
+            ));
         }
 
         let mut stream = resp.bytes_stream();
@@ -358,8 +368,11 @@ impl AgentManager {
                         saw_done = true;
                     } else if let Ok(v) = serde_json::from_str::<Value>(payload) {
                         if let Some(usage) = v.get("usage") {
-                            prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
-                            completion_tokens = usage["completion_tokens"].as_i64().unwrap_or(completion_tokens);
+                            prompt_tokens =
+                                usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
+                            completion_tokens = usage["completion_tokens"]
+                                .as_i64()
+                                .unwrap_or(completion_tokens);
                         }
                         if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
                             if !fr.is_empty() {
@@ -377,7 +390,9 @@ impl AgentManager {
             let mut consumed = 0usize;
             while let Some(rel_nl) = raw_buf[consumed..].iter().position(|&b| b == b'\n') {
                 let nl = consumed + rel_nl;
-                let line = String::from_utf8_lossy(&raw_buf[consumed..nl]).trim().to_string();
+                let line = String::from_utf8_lossy(&raw_buf[consumed..nl])
+                    .trim()
+                    .to_string();
                 consumed = nl + 1;
                 if !line.starts_with("data:") {
                     continue;
@@ -393,7 +408,9 @@ impl AgentManager {
                 };
                 if let Some(usage) = v.get("usage") {
                     prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
-                    completion_tokens = usage["completion_tokens"].as_i64().unwrap_or(completion_tokens);
+                    completion_tokens = usage["completion_tokens"]
+                        .as_i64()
+                        .unwrap_or(completion_tokens);
                 }
                 let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
                     continue;
@@ -415,7 +432,14 @@ impl AgentManager {
                 }
                 if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
                     if !c.is_empty() {
-                        self.apply_stream_text_chunk(cid, turn, meta_ctx, &mut meta_parser, c, &mut text);
+                        self.apply_stream_text_chunk(
+                            cid,
+                            turn,
+                            meta_ctx,
+                            &mut meta_parser,
+                            c,
+                            &mut text,
+                        );
                     }
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
@@ -551,7 +575,8 @@ impl AgentManager {
                     if let Some(payload_str) = line.strip_prefix("data:").map(str::trim) {
                         if let Ok(v) = serde_json::from_str::<Value>(payload_str) {
                             if let Some(um) = v.get("usageMetadata") {
-                                prompt_tokens = um["promptTokenCount"].as_i64().unwrap_or(prompt_tokens);
+                                prompt_tokens =
+                                    um["promptTokenCount"].as_i64().unwrap_or(prompt_tokens);
                                 completion_tokens = um["candidatesTokenCount"]
                                     .as_i64()
                                     .unwrap_or(completion_tokens);
@@ -572,7 +597,9 @@ impl AgentManager {
             let mut consumed = 0usize;
             while let Some(rel_nl) = raw_buf[consumed..].iter().position(|&b| b == b'\n') {
                 let nl = consumed + rel_nl;
-                let line = String::from_utf8_lossy(&raw_buf[consumed..nl]).trim().to_string();
+                let line = String::from_utf8_lossy(&raw_buf[consumed..nl])
+                    .trim()
+                    .to_string();
                 consumed = nl + 1;
                 if !line.starts_with("data:") {
                     continue;
@@ -593,21 +620,31 @@ impl AgentManager {
                 }
                 if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
                     for p in parts {
-                        let is_thought = p.get("thought").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let is_thought =
+                            p.get("thought").and_then(|x| x.as_bool()).unwrap_or(false);
                         if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                             if !t.is_empty() {
                                 if is_thought {
                                     self.push_thought_delta(cid, turn, t, &mut loop_reported);
                                 } else {
-                                    self.apply_stream_text_chunk(cid, turn, meta_ctx, &mut meta_parser, t, &mut text);
+                                    self.apply_stream_text_chunk(
+                                        cid,
+                                        turn,
+                                        meta_ctx,
+                                        &mut meta_parser,
+                                        t,
+                                        &mut text,
+                                    );
                                 }
                             }
                         }
                         if let Some(fc) = p.get("functionCall") {
                             let fname = fc["name"].as_str().unwrap_or("tool");
                             let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                            let call_id =
-                                format!("call_gm_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+                            let call_id = format!(
+                                "call_gm_{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..10]
+                            );
                             tool_calls.push(json!({
                                 "id": call_id,
                                 "type": "function",
@@ -640,7 +677,8 @@ impl AgentManager {
         max_tokens: i64,
     ) -> Option<String> {
         let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
-        self.one_shot_completion_inner(upstream, prompt, max_tokens).await
+        self.one_shot_completion_inner(upstream, prompt, max_tokens)
+            .await
     }
 
     async fn one_shot_completion_inner(
@@ -684,7 +722,10 @@ impl AgentManager {
             return parse_gemini_candidate_text(&v);
         }
 
-        let base_url = upstream["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+        let base_url = upstream["base_url"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end_matches('/');
         if base_url.is_empty() {
             tracing::warn!("one_shot_completion skipped: empty base_url");
             return None;
@@ -751,7 +792,10 @@ impl AgentManager {
         let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
         let cleaned = strip_thinking_blocks(raw);
         if cleaned.is_empty() {
-            tracing::warn!("one_shot_completion returned empty visible content (model={})", model);
+            tracing::warn!(
+                "one_shot_completion returned empty visible content (model={})",
+                model
+            );
             None
         } else {
             Some(cleaned)
@@ -795,20 +839,27 @@ impl AgentManager {
                 .await
                 .ok()?;
             if !resp.status().is_success() {
-                tracing::warn!("context_bookkeeping_completion Gemini HTTP {}", resp.status());
+                tracing::warn!(
+                    "context_bookkeeping_completion Gemini HTTP {}",
+                    resp.status()
+                );
                 return None;
             }
             let v: Value = resp.json().await.ok()?;
             return parse_gemini_candidate_text(&v);
         }
 
-        let base_url = upstream["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+        let base_url = upstream["base_url"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end_matches('/');
         if base_url.is_empty() {
             tracing::warn!("context_bookkeeping_completion skipped: empty base_url");
             return None;
         }
         let url = format!("{base_url}/chat/completions");
-        let body = super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
+        let body =
+            super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
         let mut req = self.http.post(&url).json(&body);
         if !api_key.is_empty() && api_key != "none" {
             req = req.bearer_auth(api_key);

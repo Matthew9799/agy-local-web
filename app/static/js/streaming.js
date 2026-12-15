@@ -1124,7 +1124,13 @@
               renderQueueBanner();
             }
             settleLiveUi("done");
-            setTimeout(() => { loadConversations($("conv-search").value).catch(() => {}); }, 1200);
+            // Sidebar metadata (title/summary) is refreshed by the `title` and
+            // `summary` SSE events during the turn. One deferred refetch is kept
+            // only to catch a summary that lands after `done` but before the
+            // live turn object is torn down; no polling timers.
+            setTimeout(() => {
+              loadConversations($("conv-search").value).catch(() => {});
+            }, 1200);
           } else if (evName === "error") {
             terminalEvent = "error";
             for (const t of asstMsg.tools) {

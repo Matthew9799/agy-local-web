@@ -35,7 +35,10 @@ pub fn schedule_inflight(sid: &str) -> bool {
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/schedules", get(list_schedules_handler).post(create_schedule_handler))
+        .route(
+            "/api/schedules",
+            get(list_schedules_handler).post(create_schedule_handler),
+        )
         .route(
             "/api/schedules/:sid",
             patch(patch_schedule_handler).delete(delete_schedule_handler),
@@ -176,7 +179,9 @@ async fn run_schedule_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
     };
     if schedule_inflight(&sid) {
-        return Ok(Json(json!({"ok": true, "triggered": false, "already_running": true})));
+        return Ok(Json(
+            json!({"ok": true, "triggered": false, "already_running": true}),
+        ));
     }
     let st_c = st.clone();
     tokio::spawn(async move {
@@ -211,7 +216,9 @@ async fn list_automation_runs_handler(
     State(st): State<AppState>,
     Query(q): Query<RunListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"runs": st.db.list_schedule_runs(q.schedule_id.as_deref(), q.limit.clamp(1, 500))})))
+    Ok(Json(
+        json!({"runs": st.db.list_schedule_runs(q.schedule_id.as_deref(), q.limit.clamp(1, 500))}),
+    ))
 }
 
 pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
@@ -231,7 +238,11 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
         .map(str::to_string)
         .unwrap_or_else(get_default_workspace);
     let run = st.db.create_schedule_run(sid, sname, "running").ok();
-    let run_id = run.as_ref().and_then(|r| r["id"].as_str()).unwrap_or("").to_string();
+    let run_id = run
+        .as_ref()
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or("")
+        .to_string();
 
     let conv = st.db.create_conversation(
         &format!("[Cron] {sname}"),
@@ -252,7 +263,10 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
             let mut ru = serde_json::Map::new();
             ru.insert("status".to_string(), json!("error"));
             ru.insert("finished_at".to_string(), json!(now_ts()));
-            ru.insert("output".to_string(), json!("Failed to create schedule conversation"));
+            ru.insert(
+                "output".to_string(),
+                json!("Failed to create schedule conversation"),
+            );
             st.db.update_schedule_run(&run_id, &ru);
         }
         return;
@@ -284,7 +298,13 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
                 let wid = wf["id"].as_str().unwrap_or("").to_string();
                 if !wid.is_empty() {
                     workflow_id_opt = Some(wid.clone());
-                    crate::workflows::run_workflow(st.manager.clone(), st.db.clone(), wid.clone(), false).await;
+                    crate::workflows::run_workflow(
+                        st.manager.clone(),
+                        st.db.clone(),
+                        wid.clone(),
+                        false,
+                    )
+                    .await;
                     if let Some(wf_after) = st.db.workflow_get(&wid) {
                         status = wf_after["status"].as_str().unwrap_or("done").to_string();
                     }
@@ -301,7 +321,11 @@ pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
         } else if let Some(h) = handle {
             let _ = h.await;
             let msgs = st.db.get_messages(&cid);
-            if let Some(last_asst) = msgs.iter().rev().find(|m| m["role"].as_str() == Some("assistant")) {
+            if let Some(last_asst) = msgs
+                .iter()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("assistant"))
+            {
                 match last_asst["status"].as_str() {
                     Some("error") => status = "error".to_string(),
                     Some("cancelled") => status = "cancelled".to_string(),

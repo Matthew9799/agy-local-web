@@ -9,11 +9,15 @@ use serde_json::{json, Value};
 
 use crate::cache::{cache_delete, cache_get, cache_set};
 
-const REASONING_ORDER: &[&str] = &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const REASONING_ORDER: &[&str] = &[
+    "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 const PROBE_CACHE_TTL: f64 = 3.0;
 
 pub fn strata_base_url(cfg: &Value) -> String {
-    let host = cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal");
+    let host = cfg["desktop"]["host"]
+        .as_str()
+        .unwrap_or("host.docker.internal");
     let port = cfg["desktop"]["port"].as_u64().unwrap_or(1234);
     format!("http://{}:{}", host, port)
 }
@@ -22,7 +26,9 @@ fn probe_key(cfg: &Value, kind: &str) -> String {
     format!(
         "strata_probe:{}|{}:{}|{}",
         kind,
-        cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+        cfg["desktop"]["host"]
+            .as_str()
+            .unwrap_or("host.docker.internal"),
         cfg["desktop"]["port"].as_u64().unwrap_or(1234),
         cfg["proxy"]["mode"].as_str().unwrap_or("auto")
     )
@@ -248,7 +254,11 @@ pub async fn send_wol(cfg: &Value) -> Result<Value> {
     let mac = cfg["desktop"]["mac"].as_str().unwrap_or("").to_string();
     let broadcasts: Vec<String> = cfg["desktop"]["wol_broadcasts"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec!["255.255.255.255".to_string()]);
     tokio::task::spawn_blocking(move || send_wol_sync(&mac, &broadcasts)).await?
@@ -332,13 +342,28 @@ pub async fn get_full_status(
     let status_url = format!("{}/v1/status", base);
     let ((code, st_opt, raw), lms2_ok, lms_ok) = if skip_proxy_probes {
         (
-            http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0).await,
+            http_json(
+                client,
+                &status_url,
+                reqwest::Method::GET,
+                api_key,
+                None,
+                3.0,
+            )
+            .await,
             false,
             false,
         )
     } else {
         tokio::join!(
-            http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0),
+            http_json(
+                client,
+                &status_url,
+                reqwest::Method::GET,
+                api_key,
+                None,
+                3.0
+            ),
             tcp_reachable(lms2_url, 1500),
             tcp_reachable(lms_url, 1500)
         )
@@ -412,7 +437,14 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
     let status_url = format!("{}/v1/status", base);
     let slots_url = format!("{}/slots", base);
     let ((c_st, st_opt, _), (c_sl, sl_opt, _)) = tokio::join!(
-        http_json(client, &status_url, reqwest::Method::GET, api_key, None, 3.0),
+        http_json(
+            client,
+            &status_url,
+            reqwest::Method::GET,
+            api_key,
+            None,
+            3.0
+        ),
         http_json(client, &slots_url, reqwest::Method::GET, api_key, None, 3.0)
     );
 
@@ -483,15 +515,17 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
     if code == 401 || code == 403 {
         anyhow::bail!("Strata rejected API key (HTTP {})", code);
     }
-    let st = st_opt
-        .filter(|_| code == 200)
-        .ok_or_else(|| anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw))?;
+    let st = st_opt.filter(|_| code == 200).ok_or_else(|| {
+        anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw)
+    })?;
     if st["loaded"].as_bool().unwrap_or(false) {
         return Ok(st);
     }
 
     let t0 = std::time::Instant::now();
-    let timeout_secs = cfg["strata"]["load_timeout_seconds"].as_f64().unwrap_or(300.0);
+    let timeout_secs = cfg["strata"]["load_timeout_seconds"]
+        .as_f64()
+        .unwrap_or(300.0);
     let (lcode, lobj, lraw) = http_json(
         client,
         &format!("{}/v1/load", base),
@@ -533,7 +567,10 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    anyhow::bail!("Strata model did not finish loading within {}s", timeout_secs as u64)
+    anyhow::bail!(
+        "Strata model did not finish loading within {}s",
+        timeout_secs as u64
+    )
 }
 
 pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
@@ -555,13 +592,22 @@ pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
     })
 }
 
-pub async fn resolve_proxy_url(cfg: &Value, preferred_mode: Option<&str>) -> Result<(String, String)> {
+pub async fn resolve_proxy_url(
+    cfg: &Value,
+    preferred_mode: Option<&str>,
+) -> Result<(String, String)> {
     let mode = preferred_mode
         .filter(|s| !s.trim().is_empty())
         .or_else(|| cfg["proxy"]["mode"].as_str())
         .unwrap_or("lms2-proxy");
-    let lms2_url = cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or("").to_string();
-    let lms_url = cfg["proxy"]["lms_proxy_url"].as_str().unwrap_or("").to_string();
+    let lms2_url = cfg["proxy"]["lms2_proxy_url"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let lms_url = cfg["proxy"]["lms_proxy_url"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let direct_url = cfg["proxy"]["direct_url"]
         .as_str()
         .filter(|s| !s.trim().is_empty())

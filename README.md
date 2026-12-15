@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly agentic web console for **llama.cpp (`llama-server`)**, **Ollama**, **LM Studio**, **vLLM / OpenAI / OpenRouter / any OpenAI-compatible endpoint**, **Strata**, and **Google Gemini** — with a native Rust backend and a zero-build vanilla JS/CSS PWA frontend.
 
-> Current release: **v5.5.0** (dependency CVE sweep: zip 9.x, lopdf 0.42, rusqlite 0.39, ed25519-dalek 3, quick-xml 0.42, p256 0.14; 2FA disable now requires a valid TOTP code; loopback default bind) — screenshots below captured live from the shipped app with Playwright against a sandboxed instance (`scripts/capture_readme_screenshots_e2e.py`; 1440×900 @2x desktop, 390×844 mobile).
+> Current release: **v5.5.9** (review hardening: plaintext env password promoted to PBKDF2 at first login, `/api/build` version details moved behind auth, vendored frontend assets committed with SHA-256 checksum gate, CI gains cargo-audit + fmt gates, sidebar summary metadata driven purely by SSE events) — screenshots below captured live from the shipped app with Playwright against a sandboxed instance (`scripts/capture_readme_screenshots_e2e.py`; 1440×900 @2x desktop, 390×844 mobile).
 
 ## Screenshots
 
@@ -26,9 +26,7 @@ A self-hosted, mobile-friendly agentic web console for **llama.cpp (`llama-serve
 | --- | --- |
 | ![Login](docs/screenshots/01-login.jpg) | ![Chat](docs/screenshots/02-chat-main.jpg) |
 
-Built-in auth with first-run credential generation, Passkeys (Face ID / Touch ID) and TOTP 2FA:
-
-![Settings](docs/screenshots/04-settings.jpg)
+Built-in auth with first-run credential generation, Passkeys (Face ID / Touch ID) and TOTP 2FA — see the Settings screenshot above.
 
 A live conversation with the persisted plan-steps card, context-usage pill and per-turn file-changes cards:
 
@@ -113,14 +111,14 @@ Mobile — the full console on a 390×844 phone viewport:
 ## Quick Start (60 seconds)
 
 ### Option A: `docker compose` (Recommended)
-1. Save `docker-compose.portable.yml` as `docker-compose.yml` (and optionally copy `.env.example` to `.env`).
+1. `docker compose up -d` (the default `docker-compose.yml` is the safe, isolated portable stack; for the privileged homelab deployment use `docker compose -f docker-compose.homelab.yml up -d`).
 2. Start the container:
    ```bash
    docker compose up -d
    ```
-3. Check the generated first-run login password (if you didn't set `AGY_WEB_PASSWORD`):
+3. If you did not set `AGY_WEB_PASSWORD` (or `AGY_WEB_PASSWORD_HASH`), a random password is generated on first boot and written to `initial_password.txt` inside the data volume — read it with:
    ```bash
-   docker logs agy-local-web
+   docker exec agy-local-web cat /data/initial_password.txt
    ```
 4. Open **`http://localhost:8090`**, sign in, click **Settings → LLM Connection**, pick your provider, click **⚡ Test Connection**, and **Save Connection**.
 

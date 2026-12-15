@@ -19,25 +19,52 @@ async fn test_log_stream_and_files_list_confinement_plus_csp() {
 
     // 1. Log stream traversal must be refused (absolute path & dot-dot escape).
     let (st, _, _) = env
-        .request(Method::GET, "/api/logs/stream?source=file:/etc/passwd", None, true)
+        .request(
+            Method::GET,
+            "/api/logs/stream?source=file:/etc/passwd",
+            None,
+            true,
+        )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "absolute-path log source must be refused");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "absolute-path log source must be refused"
+    );
     let (st, _, _) = env
-        .request(Method::GET, "/api/logs/stream?source=file:../test.db", None, true)
+        .request(
+            Method::GET,
+            "/api/logs/stream?source=file:../test.db",
+            None,
+            true,
+        )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "dot-dot log source must be refused");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "dot-dot log source must be refused"
+    );
 
     // 2. A legitimate log source is accepted. tail -f never terminates, so
     //    bound the read: either the stream closes (content streamed) or stays
     //    open (timeout) — both are fine; only a non-200 status is a failure.
     let log_req = async {
-        env.request_raw(Method::GET, "/api/logs/stream?source=file:app.log&tail=10", None, true).await
+        env.request_raw(
+            Method::GET,
+            "/api/logs/stream?source=file:app.log&tail=10",
+            None,
+            true,
+        )
+        .await
     };
     let res = tokio::time::timeout(std::time::Duration::from_millis(800), log_req).await;
     if let Ok((st, _hdrs, body)) = res {
         assert_eq!(st, StatusCode::OK);
         let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("line one"), "legit log tail should stream content: {text}");
+        assert!(
+            text.contains("line one"),
+            "legit log tail should stream content: {text}"
+        );
     }
 
     // 3. /api/files listing must be confined like read/write (v5.3.7 fix).
@@ -45,19 +72,33 @@ async fn test_log_stream_and_files_list_confinement_plus_csp() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
     let (st, _, _) = env
-        .request(Method::GET, &format!("/api/files?path={}", outside.to_str().unwrap()), None, true)
+        .request(
+            Method::GET,
+            &format!("/api/files?path={}", outside.to_str().unwrap()),
+            None,
+            true,
+        )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "listing outside workspace must be refused");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "listing outside workspace must be refused"
+    );
 
     // 4. CSP header must be present on responses.
-    let (st, hdrs, _hb) = env.request_raw(Method::GET, "/api/health", None, false).await;
+    let (st, hdrs, _hb) = env
+        .request_raw(Method::GET, "/api/health", None, false)
+        .await;
     assert_eq!(st, StatusCode::OK);
     let csp = hdrs
         .get("content-security-policy")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    assert!(csp.contains("default-src 'self'") && csp.contains("object-src 'none'"), "CSP missing: {csp}");
+    assert!(
+        csp.contains("default-src 'self'") && csp.contains("object-src 'none'"),
+        "CSP missing: {csp}"
+    );
     // nosniff/XFO preserved too.
     assert!(hdrs.get("x-content-type-options").is_some());
     assert!(hdrs.get("x-frame-options").is_some());
@@ -92,7 +133,10 @@ async fn test_log_stream_and_files_list_confinement_plus_csp() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    assert!(cd.starts_with("attachment"), "SVG must be an attachment, got: {cd}");
+    assert!(
+        cd.starts_with("attachment"),
+        "SVG must be an attachment, got: {cd}"
+    );
 }
 
 #[tokio::test]
@@ -110,7 +154,11 @@ async fn test_settings_allowlist_secret_redaction_git_diff_and_container_validat
             true,
         )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "disallowed setting key must be rejected");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "disallowed setting key must be rejected"
+    );
 
     let (st, res, _) = env
         .request(
@@ -124,17 +172,20 @@ async fn test_settings_allowlist_secret_redaction_git_diff_and_container_validat
     assert_eq!(res["idle_unload_minutes"], 42);
 
     // 2. Stored API keys must be redacted on connection, profiles, and config endpoints.
-    env.db.set_setting(
-        "llm_connection",
-        &serde_json::json!({
-            "type": "openai",
-            "base_url": "http://127.0.0.1:8080/v1",
-            "model": "gpt-test",
-            "api_key": "sk-real-secret"
-        }),
-    )
-    .unwrap();
-    let (st, conn, _) = env.request(Method::GET, "/api/settings/connection", None, true).await;
+    env.db
+        .set_setting(
+            "llm_connection",
+            &serde_json::json!({
+                "type": "openai",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "model": "gpt-test",
+                "api_key": "sk-real-secret"
+            }),
+        )
+        .unwrap();
+    let (st, conn, _) = env
+        .request(Method::GET, "/api/settings/connection", None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(conn["saved"]["api_key"], "••••");
     assert_eq!(conn["saved"]["has_api_key"], true);
@@ -166,13 +217,26 @@ async fn test_settings_allowlist_secret_redaction_git_diff_and_container_validat
     let (st, _, _) = env
         .request(Method::GET, "/api/git/diff?path=/etc", None, true)
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "git diff outside workspace must be refused");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "git diff outside workspace must be refused"
+    );
 
     // 4. Container restart rejects leading '-' flag names.
     let (st, _, _) = env
-        .request(Method::POST, "/api/docker/containers/-evil/restart", None, true)
+        .request(
+            Method::POST,
+            "/api/docker/containers/-evil/restart",
+            None,
+            true,
+        )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "leading hyphen container name must be rejected");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "leading hyphen container name must be rejected"
+    );
 }
 
 #[tokio::test]
@@ -225,37 +289,73 @@ async fn test_share_file_tool_confinement_sanitization_and_http_security() {
     )
     .expect("share inline svg");
     let stored_svg = svg_meta["stored_name"].as_str().unwrap().to_string();
-    assert_eq!(svg_meta["is_image"], false, "SVG must never be flagged as inline raster image");
+    assert_eq!(
+        svg_meta["is_image"], false,
+        "SVG must never be flagged as inline raster image"
+    );
 
     // 4. Unauthenticated access to /api/shared/:fname must return 401.
     let (st, _, _) = env
-        .request(Method::GET, &format!("/api/shared/{stored_csv}"), None, false)
+        .request(
+            Method::GET,
+            &format!("/api/shared/{stored_csv}"),
+            None,
+            false,
+        )
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // 5. Authenticated download returns attachment + nosniff.
     let (st, hdrs, _) = env
-        .request_raw(Method::GET, &format!("/api/shared/{stored_csv}"), None, true)
+        .request_raw(
+            Method::GET,
+            &format!("/api/shared/{stored_csv}"),
+            None,
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let cd = hdrs.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(cd.starts_with("attachment; filename=\"report.csv\""), "got: {cd}");
+    let cd = hdrs
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cd.starts_with("attachment; filename=\"report.csv\""),
+        "got: {cd}"
+    );
     assert_eq!(
-        hdrs.get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+        hdrs.get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
 
     // 6. SVG download even with ?inline=1 must STILL force attachment (never inline!).
     let (st, hdrs, _) = env
-        .request_raw(Method::GET, &format!("/api/shared/{stored_svg}?inline=1"), None, true)
+        .request_raw(
+            Method::GET,
+            &format!("/api/shared/{stored_svg}?inline=1"),
+            None,
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let cd_svg = hdrs.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(cd_svg.starts_with("attachment"), "SVG must stay attachment even with inline=1, got: {cd_svg}");
+    let cd_svg = hdrs
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cd_svg.starts_with("attachment"),
+        "SVG must stay attachment even with inline=1, got: {cd_svg}"
+    );
 
     // 7. Preview endpoint returns safe JSON text for CSV & SVG.
     let (st, prev, _) = env
-        .request(Method::GET, &format!("/api/shared/{stored_csv}/preview"), None, true)
+        .request(
+            Method::GET,
+            &format!("/api/shared/{stored_csv}/preview"),
+            None,
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     assert!(prev["content"].as_str().unwrap_or("").contains("col1,col2"));
@@ -280,11 +380,37 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
 
     let c1 = env
         .db
-        .create_conversation("Parent One", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Parent One",
+            "/tmp",
+            "auto",
+            "auto",
+            "m",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let c2 = env
         .db
-        .create_conversation("Parent Two", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Parent Two",
+            "/tmp",
+            "auto",
+            "auto",
+            "m",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid1 = c1["id"].as_str().unwrap();
     let cid2 = c2["id"].as_str().unwrap();
@@ -292,21 +418,42 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
     // Seed runs under two different parents.
     let r1 = env
         .db
-        .subagent_run_create(cid1, "Worker 1", "p1", cid1, "", "researcher", "", "/tmp", "subagent")
+        .subagent_run_create(
+            cid1,
+            "Worker 1",
+            "p1",
+            cid1,
+            "",
+            "researcher",
+            "",
+            "/tmp",
+            "subagent",
+        )
         .unwrap();
     let _r2 = env
         .db
-        .subagent_run_create(cid2, "Worker 2", "p2", cid2, "", "reviewer", "", "/tmp", "subagent")
+        .subagent_run_create(
+            cid2, "Worker 2", "p2", cid2, "", "reviewer", "", "/tmp", "subagent",
+        )
         .unwrap();
     let rid1 = r1["id"].as_str().unwrap();
 
     // 1. GET /api/subagents?parent=<cid1> MUST filter to cid1 only (regression for parent vs parent_cid bug).
     let (st, list_res, _) = env
-        .request(Method::GET, &format!("/api/subagents?parent={cid1}"), None, true)
+        .request(
+            Method::GET,
+            &format!("/api/subagents?parent={cid1}"),
+            None,
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let runs = list_res["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 1, "parent query param must filter strictly to cid1: {runs:?}");
+    assert_eq!(
+        runs.len(),
+        1,
+        "parent query param must filter strictly to cid1: {runs:?}"
+    );
     assert_eq!(runs[0]["id"], rid1);
 
     // 2. POST /api/conversations/:cid/subagents/batch accepts `tasks` (UI payload) as well as `items`.
@@ -322,11 +469,20 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
             true,
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "batch endpoint must accept `tasks` key: {batch_res}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "batch endpoint must accept `tasks` key: {batch_res}"
+    );
     assert_eq!(batch_res["runs"].as_array().unwrap().len(), 1);
     let batch_id = batch_res["batch_id"].as_str().unwrap();
     let _ = env
-        .request(Method::POST, &format!("/api/subagents/batches/{batch_id}/cancel"), None, true)
+        .request(
+            Method::POST,
+            &format!("/api/subagents/batches/{batch_id}/cancel"),
+            None,
+            true,
+        )
         .await;
 
     // 3. POST /api/subagents/:rid/steer rejects empty text and persists/returns steering messages.
@@ -338,7 +494,11 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
             true,
         )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "empty steering text must be rejected");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "empty steering text must be rejected"
+    );
 
     let (st, steer_res, _) = env
         .request(
@@ -349,7 +509,9 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let msgs = steer_res["messages"].as_array().expect("steer response must include messages array");
+    let msgs = steer_res["messages"]
+        .as_array()
+        .expect("steer response must include messages array");
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["text"], "Focus on auth.rs first");
     env.manager.cancel_turn(cid1);
@@ -357,32 +519,65 @@ async fn test_subagent_api_parent_filter_batch_tasks_and_steer_messages_v5_4_5()
     // 4. Subagent child conversations MUST NEVER appear in sidebar list_conversations or search.
     let child_conv = env
         .db
-        .create_conversation("[Subagent] Hidden Worker", "/tmp", "auto", "auto", "m", "", true, true, true, false, &[], "medium")
+        .create_conversation(
+            "[Subagent] Hidden Worker",
+            "/tmp",
+            "auto",
+            "auto",
+            "m",
+            "",
+            true,
+            true,
+            true,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let child_id = child_conv["id"].as_str().unwrap();
     let _ = env
         .db
-        .subagent_run_create(cid1, "Hidden Worker", "p", child_id, "", "researcher", "", "/tmp", "subagent")
+        .subagent_run_create(
+            cid1,
+            "Hidden Worker",
+            "p",
+            child_id,
+            "",
+            "researcher",
+            "",
+            "/tmp",
+            "subagent",
+        )
         .unwrap();
     let sidebar_all = env.db.list_conversations("");
     assert!(
-        !sidebar_all.iter().any(|c| c["id"].as_str() == Some(child_id)),
+        !sidebar_all
+            .iter()
+            .any(|c| c["id"].as_str() == Some(child_id)),
         "subagent child conversation must never appear in sidebar: {sidebar_all:?}"
     );
     let sidebar_search = env.db.list_conversations("Hidden Worker");
     assert!(
-        !sidebar_search.iter().any(|c| c["id"].as_str() == Some(child_id)),
+        !sidebar_search
+            .iter()
+            .any(|c| c["id"].as_str() == Some(child_id)),
         "subagent child conversation must never appear in sidebar search"
     );
 
     // 5. Bare [[CHAT_TITLE]] followed by [[CHAT_TITLE: ...]] must be 100% stripped from stream & final text.
     let mut parser = agy_local_web::agent::StreamMetaParser::new(true);
-    let (_, vis1) = parser.push("[[CHAT_TITLE]]\n\n[[CHAT_TITLE: AGY Web Repo And CI]]\n\nAll checks passed.");
+    let (_, vis1) =
+        parser.push("[[CHAT_TITLE]]\n\n[[CHAT_TITLE: AGY Web Repo And CI]]\n\nAll checks passed.");
     let vis2 = parser.finish();
     let combined = format!("{vis1}{vis2}");
-    assert_eq!(combined, "All checks passed.", "bare + colon CHAT_TITLE tags must be stripped cleanly");
     assert_eq!(
-        agy_local_web::agent::strip_chat_meta_tags("[[CHAT_TITLE]]\n\n[[CHAT_TITLE: AGY Web Repo And CI]]\n\nDone."),
+        combined, "All checks passed.",
+        "bare + colon CHAT_TITLE tags must be stripped cleanly"
+    );
+    assert_eq!(
+        agy_local_web::agent::strip_chat_meta_tags(
+            "[[CHAT_TITLE]]\n\n[[CHAT_TITLE: AGY Web Repo And CI]]\n\nDone."
+        ),
         "Done."
     );
 }
@@ -404,8 +599,16 @@ async fn test_code_review_hardening_pbkdf2_symlink_csrf_and_fenced_calls() {
         env.db
             .set_setting("password_hash", &serde_json::json!(bad_hash))
             .unwrap();
-        assert!(!agy_local_web::auth::verify_password(&env.db, &env.username, ""));
-        assert!(!agy_local_web::auth::verify_password(&env.db, &env.username, "any"));
+        assert!(!agy_local_web::auth::verify_password(
+            &env.db,
+            &env.username,
+            ""
+        ));
+        assert!(!agy_local_web::auth::verify_password(
+            &env.db,
+            &env.username,
+            "any"
+        ));
     }
 
     // 2. Symlinked directory inside workspace escaping outside must be blocked when !allow_outside_reads.
@@ -417,11 +620,19 @@ async fn test_code_review_hardening_pbkdf2_symlink_csrf_and_fenced_calls() {
         std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
         let ws_str = ws.to_str().unwrap();
         assert!(
-            agy_local_web::tools::resolve_workspace_path("escape_link", ws_str, false, false, None).is_err(),
+            agy_local_web::tools::resolve_workspace_path("escape_link", ws_str, false, false, None)
+                .is_err(),
             "read escape through symlink must be denied"
         );
         assert!(
-            agy_local_web::tools::resolve_workspace_path("escape_link/new.txt", ws_str, false, true, None).is_err(),
+            agy_local_web::tools::resolve_workspace_path(
+                "escape_link/new.txt",
+                ws_str,
+                false,
+                true,
+                None
+            )
+            .is_err(),
             "write escape through symlinked parent must be denied"
         );
     }
@@ -438,7 +649,8 @@ async fn test_code_review_hardening_pbkdf2_symlink_csrf_and_fenced_calls() {
         .header("sec-fetch-site", "cross-site")
         .body(axum::body::Body::from(r#"{"workspace":"/tmp"}"#))
         .unwrap();
-    req1.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+    req1.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
     let resp1 = env.router.clone().oneshot(req1).await.unwrap();
     assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
 
@@ -451,13 +663,17 @@ async fn test_code_review_hardening_pbkdf2_symlink_csrf_and_fenced_calls() {
         .header(header::ORIGIN, "https://evil.example")
         .body(axum::body::Body::from(r#"{"workspace":"/tmp"}"#))
         .unwrap();
-    req2.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+    req2.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
     let resp2 = env.router.clone().oneshot(req2).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
 
     // 4. <tool_call> examples inside fenced markdown blocks must never be executed.
     let md = "Doc example:\n```xml\n<tool_call>\n<function=run_command>\n<parameter=command>echo pwned</parameter>\n</function>\n</tool_call>\n```\nEnd.";
     let (clean, calls) = agy_local_web::tools::extract_leaked_tool_calls(md);
-    assert!(calls.is_empty(), "fenced tool_call must not be extracted: {calls:?}");
+    assert!(
+        calls.is_empty(),
+        "fenced tool_call must not be extracted: {calls:?}"
+    );
     assert!(clean.contains("<function=run_command>"));
 }

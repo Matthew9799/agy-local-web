@@ -14,8 +14,8 @@ mod workflows_bridge;
 pub mod context_hygiene;
 
 pub use context_hygiene::{
-    build_reflection_prompt, clear_stale_tool_results, parse_reflection_reply,
-    reflection_enabled, store_reflection_note, CLEAR_MIN_CHARS, CLEAR_KEEP_RECENT,
+    build_reflection_prompt, clear_stale_tool_results, parse_reflection_reply, reflection_enabled,
+    store_reflection_note, CLEAR_KEEP_RECENT, CLEAR_MIN_CHARS,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -37,15 +37,14 @@ pub type SubagentCancelEntry = (Arc<AtomicBool>, Arc<Notify>);
 pub use llm::get_gemini_api_key;
 pub use loop_detector::{
     LoopScanInfo, ThinkingLoopDetector, LOOP_DETECTION_COOLDOWN_SECS, LOOP_DETECTION_MAX_CYCLE,
-    LOOP_DETECTION_MIN_CYCLE, LOOP_DETECTION_THRESHOLD, LOOP_DETECTION_WINDOW,
-    LOOP_RESTART_NOTICE,
+    LOOP_DETECTION_MIN_CYCLE, LOOP_DETECTION_THRESHOLD, LOOP_DETECTION_WINDOW, LOOP_RESTART_NOTICE,
 };
 pub use prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
 pub use sanitize::{
     clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup, floor_char_boundary,
     format_clean_chat_title, parse_chat_meta_tag, strip_chat_meta_tags,
-    strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
-    strip_thinking_blocks, StreamMetaParser,
+    strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn, strip_thinking_blocks,
+    StreamMetaParser,
 };
 pub use summaries::{
     conversation_summary_transcript, draft_tool_action_summary, fallback_conversation_summary,

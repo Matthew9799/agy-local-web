@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 use crate::agent::get_gemini_api_key;
 use crate::auth::constant_time_eq;
 use crate::config::load_config_cached;
-use crate::providers::{get_provider_upstream, get_unified_status, get_unified_status_fresh, internal_proxy_token};
+use crate::providers::{
+    get_provider_upstream, get_unified_status, get_unified_status_fresh, internal_proxy_token,
+};
 use crate::strata::{ensure_loaded, send_wol, unload_model};
 use crate::util::json_string_map;
 use crate::AppState;
@@ -101,8 +103,8 @@ async fn internal_llm_proxy_handler(
         match req.send().await {
             Ok(resp) if resp.status().as_u16() != 503 || attempt == 2 => {
                 last_status = resp.status().as_u16();
-                let st_code = StatusCode::from_u16(resp.status().as_u16())
-                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                let st_code =
+                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                 let ct = resp
                     .headers()
                     .get("content-type")

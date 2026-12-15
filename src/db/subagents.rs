@@ -39,8 +39,12 @@ impl Database {
                 source.chars().take(30).collect::<String>()
             ],
         )?;
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM subagent_runs WHERE id = ?1",
+            params![rid],
+            row_to_subagent_run,
+        )
+        .map_err(Into::into)
     }
 
     pub fn subagent_run_set_read_only(&self, rid: &str, read_only: bool) {
@@ -53,8 +57,12 @@ impl Database {
 
     pub fn subagent_run_get(&self, rid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM subagent_runs WHERE id = ?1",
+            params![rid],
+            row_to_subagent_run,
+        )
+        .ok()
     }
 
     pub fn subagent_run_update(
@@ -95,8 +103,12 @@ impl Database {
             "id = ?",
             [rusqlite::types::Value::Text(rid.to_string())],
         );
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM subagent_runs WHERE id = ?1",
+            params![rid],
+            row_to_subagent_run,
+        )
+        .ok()
     }
 
     pub fn subagent_runs_list(
@@ -209,8 +221,12 @@ impl Database {
             "UPDATE subagent_runs SET messages_json = ?1 WHERE id = ?2",
             params![js, rid],
         );
-        conn.query_row("SELECT * FROM subagent_runs WHERE id = ?1", params![rid], row_to_subagent_run)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM subagent_runs WHERE id = ?1",
+            params![rid],
+            row_to_subagent_run,
+        )
+        .ok()
     }
 
     pub fn subagent_run_messages(&self, rid: &str) -> Vec<Value> {

@@ -59,7 +59,11 @@ impl AgentManager {
             .into_iter()
             .filter(|m| m["status"].as_str() != Some("streaming"))
             .collect();
-        let Some(last_id) = msgs.last().and_then(|m| m["id"].as_str()).map(str::to_string) else {
+        let Some(last_id) = msgs
+            .last()
+            .and_then(|m| m["id"].as_str())
+            .map(str::to_string)
+        else {
             return;
         };
         let root_id: Option<String> = msgs
@@ -77,7 +81,10 @@ impl AgentManager {
         let mut preserved_users: Vec<String> = Vec::new();
         let mut seen_users: HashSet<String> = HashSet::new();
         if let Some(prev_anchor) = self.db.get_setting(&format!("compaction_anchor:{cid}")) {
-            if let Some(arr) = prev_anchor.get("preserved_user_messages").and_then(|v| v.as_array()) {
+            if let Some(arr) = prev_anchor
+                .get("preserved_user_messages")
+                .and_then(|v| v.as_array())
+            {
                 for u in arr.iter().filter_map(|v| v.as_str()) {
                     let t = u.trim();
                     if !t.is_empty() && seen_users.insert(t.to_string()) {
@@ -94,7 +101,9 @@ impl AgentManager {
                 continue;
             }
             let content = m["content"].as_str().unwrap_or("").trim();
-            if !is_framework_injected_user_message(content) && seen_users.insert(content.to_string()) {
+            if !is_framework_injected_user_message(content)
+                && seen_users.insert(content.to_string())
+            {
                 preserved_users.push(content.to_string());
             }
         }
@@ -162,7 +171,10 @@ impl AgentManager {
         let old_tokens = estimate_messages_tokens(messages);
         {
             let mut g = lock_unpoison(turn);
-            g.emit("compaction", json!({"active": true, "mode": "auto", "detail": "Compacting mid-turn context…"}));
+            g.emit(
+                "compaction",
+                json!({"active": true, "mode": "auto", "detail": "Compacting mid-turn context…"}),
+            );
         }
         let middle = &messages[body_start..split_at];
         let preserved_users = extract_preserved_user_messages(middle);
@@ -258,7 +270,14 @@ pub fn build_resume_history(
     token_budget: usize,
     compact_digest: bool,
 ) -> (String, usize, usize) {
-    build_resume_history_capped(db, cid, exclude_ids, token_budget, compact_digest, usize::MAX)
+    build_resume_history_capped(
+        db,
+        cid,
+        exclude_ids,
+        token_budget,
+        compact_digest,
+        usize::MAX,
+    )
 }
 
 /// Returns true when a `role: "user"` message was synthesized by the agent
@@ -399,10 +418,8 @@ pub fn build_compaction_digest(middle: &[Value]) -> String {
                             action_log.push(format!("call {name}"));
                         } else {
                             let one_line = raw_args.replace(['\n', '\r'], " ");
-                            action_log.push(format!(
-                                "call {name}({})",
-                                truncate_chars(&one_line, 160)
-                            ));
+                            action_log
+                                .push(format!("call {name}({})", truncate_chars(&one_line, 160)));
                         }
                     }
                 }
@@ -427,7 +444,10 @@ pub fn build_compaction_digest(middle: &[Value]) -> String {
     }
     if !action_log.is_empty() {
         let log = action_log.join("; ");
-        digest_parts.push(format!("<action_log>\n{}\n</action_log>", truncate_chars(&log, 4_000)));
+        digest_parts.push(format!(
+            "<action_log>\n{}\n</action_log>",
+            truncate_chars(&log, 4_000)
+        ));
     }
     digest_parts.join("\n\n")
 }
@@ -610,11 +630,8 @@ pub fn build_resume_history_capped(
                         }
                     }
                 }
-                let snapshot_text = format_compacted_snapshot_body(
-                    "[COMPACTED STATE SNAPSHOT]",
-                    &preserved,
-                    sum,
-                );
+                let snapshot_text =
+                    format_compacted_snapshot_body("[COMPACTED STATE SNAPSHOT]", &preserved, sum);
                 let mut sliced = vec![json!({
                     "role": "assistant",
                     "content": snapshot_text,
@@ -661,7 +678,11 @@ pub fn build_resume_history_capped(
         if anchor_present {
             used += estimate_msg_chars(&msgs[0]) + 4;
         }
-        let tail_slice = if anchor_present { &msgs[1..] } else { &msgs[..] };
+        let tail_slice = if anchor_present {
+            &msgs[1..]
+        } else {
+            &msgs[..]
+        };
         let mut kept_tail = 0usize;
         for m in tail_slice.iter().rev() {
             let block = estimate_msg_chars(m) + 4;
@@ -715,7 +736,9 @@ pub fn build_resume_history_capped(
     let max_chars = if capped {
         (((effective_budget as f64) * chars_per_tok) as usize).saturating_sub(420)
     } else {
-        ((effective_budget as f64) * chars_per_tok).round().max(4000.0) as usize
+        ((effective_budget as f64) * chars_per_tok)
+            .round()
+            .max(4000.0) as usize
     };
     let anchor_head = capped
         && msgs.iter().take(2).any(|m| {

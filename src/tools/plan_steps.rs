@@ -41,7 +41,9 @@ pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<Value> {
             continue;
         }
         let mut st = normalize_step_status(
-            obj.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+            obj.get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending"),
         );
         if st == "in_progress" {
             if active_seen >= cap {
@@ -129,7 +131,9 @@ pub fn parse_step_operations(args: &Value) -> Vec<StepOp> {
             }
             continue;
         }
-        let Some(obj) = item.as_object() else { continue };
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
         let kind_raw = obj
             .get("op")
             .or_else(|| obj.get("operation"))
@@ -142,13 +146,7 @@ pub fn parse_step_operations(args: &Value) -> Vec<StepOp> {
             .get("index")
             .or_else(|| obj.get("Index"))
             .and_then(|v| v.as_i64())
-            .map(|n| {
-                if n >= 1 {
-                    (n - 1) as usize
-                } else {
-                    usize::MAX
-                }
-            });
+            .map(|n| if n >= 1 { (n - 1) as usize } else { usize::MAX });
         let title = obj
             .get("title")
             .or_else(|| obj.get("Title"))
@@ -166,7 +164,12 @@ pub fn parse_step_operations(args: &Value) -> Vec<StepOp> {
             "delete" | "remove" | "rm" => StepOpKind::Delete,
             _ => StepOpKind::Update,
         };
-        ops.push(StepOp { kind, index, title, status });
+        ops.push(StepOp {
+            kind,
+            index,
+            title,
+            status,
+        });
     }
     ops
 }
@@ -178,8 +181,13 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
         if needle.is_empty() {
             return None;
         }
-        rows.iter()
-            .position(|r| r["title"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(needle))
+        rows.iter().position(|r| {
+            r["title"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(needle)
+        })
     };
 
     let single_title_match = ops.len() == 1
@@ -194,7 +202,9 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
 
     let full_card = !ops.is_empty()
         && !single_title_match
-        && ops.iter().all(|o| o.index.is_none() && o.kind == StepOpKind::Update);
+        && ops
+            .iter()
+            .all(|o| o.index.is_none() && o.kind == StepOpKind::Update);
     if full_card {
         let mut rows = Vec::new();
         for o in ops {
@@ -206,7 +216,10 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
             rows.push(json!({"title": title, "status": status}));
         }
         if !rows.is_empty() {
-            return (cap_one_active(rows), Some("Plan replaced via full-card update.".to_string()));
+            return (
+                cap_one_active(rows),
+                Some("Plan replaced via full-card update.".to_string()),
+            );
         }
     }
 
@@ -316,18 +329,27 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
         }
     }
     let rows = cap_one_active_prefer(rows, last_activated);
-    let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
+    let note = if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join(" "))
+    };
     (rows, note)
 }
 
 /// v5.4.1: auto-start the next `pending` step when no row is `in_progress`,
 /// returning its real 1-based index and title.
 pub fn auto_start_next_pending_step(rows: &[Value]) -> (Vec<Value>, Option<(usize, String)>) {
-    let any_active = rows.iter().any(|s| s["status"].as_str() == Some("in_progress"));
+    let any_active = rows
+        .iter()
+        .any(|s| s["status"].as_str() == Some("in_progress"));
     if any_active {
         return (rows.to_vec(), None);
     }
-    let Some(first) = rows.iter().position(|s| s["status"].as_str() == Some("pending")) else {
+    let Some(first) = rows
+        .iter()
+        .position(|s| s["status"].as_str() == Some("pending"))
+    else {
         return (rows.to_vec(), None);
     };
     let mut out = rows.to_vec();
@@ -445,7 +467,10 @@ pub fn finalize_steps(steps: &[Value], final_status: &str) -> Vec<Value> {
         .iter()
         .map(|s| {
             let title = s.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let mut st = s.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+            let mut st = s
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending");
             if st == "in_progress" {
                 st = replacement;
             }
@@ -461,7 +486,10 @@ pub fn format_plan_status(steps: &[Value]) -> String {
         return "No plan has been declared for this conversation yet. Call `update_steps` first when starting multi-stage work.".to_string();
     }
     let total = steps.len();
-    let done = steps.iter().filter(|s| s["status"].as_str() == Some("done")).count();
+    let done = steps
+        .iter()
+        .filter(|s| s["status"].as_str() == Some("done"))
+        .count();
     let open = steps
         .iter()
         .filter(|s| !is_complete_step_status(s["status"].as_str().unwrap_or("")))

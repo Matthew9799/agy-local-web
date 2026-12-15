@@ -24,7 +24,9 @@ struct SubagentSlotGuard {
 
 impl Drop for SubagentSlotGuard {
     fn drop(&mut self) {
-        self.mgr.subagent_running_count.fetch_sub(1, Ordering::SeqCst);
+        self.mgr
+            .subagent_running_count
+            .fetch_sub(1, Ordering::SeqCst);
         self.mgr.subagent_slot_notify.notify_waiters();
     }
 }
@@ -119,7 +121,11 @@ impl AgentManager {
         };
         let parent_mcps: Vec<String> = parent["mcp_servers"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         let child_conv = self
             .db
@@ -142,15 +148,7 @@ impl AgentManager {
         let run = self
             .db
             .subagent_run_create(
-                parent_cid,
-                &eff_title,
-                prompt,
-                &child_cid,
-                batch_id,
-                role,
-                model,
-                &ws,
-                "subagent",
+                parent_cid, &eff_title, prompt, &child_cid, batch_id, role, model, &ws, "subagent",
             )
             .map_err(|e| e.to_string())?;
         let rid = run["id"].as_str().unwrap_or("").to_string();
@@ -190,7 +188,10 @@ impl AgentManager {
         });
         lock_unpoison(&self.subagent_tasks).insert(rid.clone(), handle);
 
-        Ok(self.db.subagent_run_get(&rid).unwrap_or_else(|| json!({"id": rid})))
+        Ok(self
+            .db
+            .subagent_run_get(&rid)
+            .unwrap_or_else(|| json!({"id": rid})))
     }
 
     fn emit_subagent_update_to_parent(&self, parent_cid: &str, rid: &str) {
@@ -245,9 +246,7 @@ impl AgentManager {
                     .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    return Some(SubagentSlotGuard {
-                        mgr: self.clone(),
-                    });
+                    return Some(SubagentSlotGuard { mgr: self.clone() });
                 }
                 continue;
             }
@@ -403,7 +402,12 @@ impl AgentManager {
                 gens.insert(child_cid.clone(), n);
                 n
             };
-            let turn = Arc::new(Mutex::new(LiveTurn::new(&child_cid, gen, &cur_prompt, false)));
+            let turn = Arc::new(Mutex::new(LiveTurn::new(
+                &child_cid,
+                gen,
+                &cur_prompt,
+                false,
+            )));
             lock_unpoison(&self.turns).insert(child_cid.clone(), turn.clone());
             cleanup.inserted_turns.push(turn.clone());
 
@@ -430,7 +434,11 @@ impl AgentManager {
                 &turn,
                 &cur_prompt,
                 false,
-                if model.is_empty() { None } else { Some(model.as_str()) },
+                if model.is_empty() {
+                    None
+                } else {
+                    Some(model.as_str())
+                },
                 read_only,
                 &role,
                 &rid,
@@ -524,7 +532,11 @@ impl AgentManager {
         self.db.subagent_run_update(
             &rid,
             Some(status),
-            if status == "done" { Some(&out_text) } else { None },
+            if status == "done" {
+                Some(&out_text)
+            } else {
+                None
+            },
             if status == "error" {
                 Some(&final_err)
             } else if status == "cancelled" {
@@ -533,7 +545,11 @@ impl AgentManager {
                 None
             },
             Some(status),
-            if total_tokens > 0 { Some(total_tokens) } else { None },
+            if total_tokens > 0 {
+                Some(total_tokens)
+            } else {
+                None
+            },
         );
 
         self.emit_subagent_update_to_parent(&parent_cid, &rid);
@@ -597,7 +613,10 @@ impl AgentManager {
             n.notify_waiters();
         }
         if let Some(run) = self.db.subagent_run_get(rid) {
-            let parent_cid = run["parent_conversation_id"].as_str().unwrap_or("").to_string();
+            let parent_cid = run["parent_conversation_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
             if let Some(cid) = run["child_conversation_id"].as_str() {
                 self.cancel_turn(cid);
             }
@@ -626,7 +645,10 @@ impl AgentManager {
             .db
             .subagent_run_get(rid)
             .ok_or_else(|| "Subagent run not found".to_string())?;
-        let cid = run["child_conversation_id"].as_str().unwrap_or("").to_string();
+        let cid = run["child_conversation_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         if cid.is_empty() {
             return Err("Subagent has no conversation".to_string());
         }

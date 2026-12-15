@@ -19,8 +19,12 @@ impl Database {
 
     pub fn get_schedule(&self, sid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_schedule)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM schedules WHERE id = ?1",
+            params![sid],
+            row_to_schedule,
+        )
+        .ok()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -57,8 +61,12 @@ impl Database {
                 steps_json
             ],
         )?;
-        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_schedule)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM schedules WHERE id = ?1",
+            params![sid],
+            row_to_schedule,
+        )
+        .map_err(Into::into)
     }
 
     pub fn update_schedule_fields(
@@ -109,8 +117,12 @@ impl Database {
         ) {
             tracing::warn!("update_schedule_fields failed for {sid}: {e}");
         }
-        conn.query_row("SELECT * FROM schedules WHERE id = ?1", params![sid], row_to_schedule)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM schedules WHERE id = ?1",
+            params![sid],
+            row_to_schedule,
+        )
+        .ok()
     }
 
     pub fn delete_schedule(&self, sid: &str) -> bool {
@@ -118,7 +130,10 @@ impl Database {
         let Ok(tx) = conn.transaction() else {
             return false;
         };
-        let _ = tx.execute("DELETE FROM schedule_runs WHERE schedule_id = ?1", params![sid]);
+        let _ = tx.execute(
+            "DELETE FROM schedule_runs WHERE schedule_id = ?1",
+            params![sid],
+        );
         let count = tx
             .execute("DELETE FROM schedules WHERE id = ?1", params![sid])
             .unwrap_or(0);
@@ -140,8 +155,12 @@ impl Database {
              VALUES (?1,?2,?3,'',?4,?5,'','')",
             params![rid, schedule_id, schedule_name, status, now],
         )?;
-        conn.query_row("SELECT * FROM schedule_runs WHERE id = ?1", params![rid], row_to_object)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM schedule_runs WHERE id = ?1",
+            params![rid],
+            row_to_object,
+        )
+        .map_err(Into::into)
     }
 
     pub fn update_schedule_run(&self, run_id: &str, updates: &serde_json::Map<String, Value>) {

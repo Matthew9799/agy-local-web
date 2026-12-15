@@ -156,7 +156,7 @@ impl Database {
                 name TEXT NOT NULL,
                 cron_expr TEXT NOT NULL,
                 prompt TEXT NOT NULL,
-                workspace TEXT NOT NULL DEFAULT '/home/matt',
+                workspace TEXT NOT NULL DEFAULT '',
                 backend TEXT NOT NULL DEFAULT 'strata',
                 persona_id TEXT NOT NULL DEFAULT 'homelab-ops',
                 enabled INTEGER NOT NULL DEFAULT 1,
@@ -253,34 +253,139 @@ impl Database {
             "#,
         )?;
 
-        ensure_column(&conn, "subagent_runs", "child_conversation_id", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "subagent_runs", "batch_id", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "child_conversation_id",
+            "TEXT NOT NULL DEFAULT ''",
+        );
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "batch_id",
+            "TEXT NOT NULL DEFAULT ''",
+        );
         ensure_column(&conn, "subagent_runs", "stage", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "subagent_runs", "messages_json", "TEXT NOT NULL DEFAULT '[]'");
-        ensure_column(&conn, "subagent_runs", "tokens", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "messages_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        );
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        );
         ensure_column(&conn, "subagent_runs", "role", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "subagent_runs", "model", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "subagent_runs", "workspace", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "subagent_runs", "source", "TEXT NOT NULL DEFAULT 'orchestrator'");
-        ensure_column(&conn, "subagent_runs", "read_only", "INTEGER NOT NULL DEFAULT 0");
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "workspace",
+            "TEXT NOT NULL DEFAULT ''",
+        );
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "source",
+            "TEXT NOT NULL DEFAULT 'orchestrator'",
+        );
+        ensure_column(
+            &conn,
+            "subagent_runs",
+            "read_only",
+            "INTEGER NOT NULL DEFAULT 0",
+        );
         ensure_column(&conn, "workflow_steps", "role", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "workflow_steps", "model", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "workflow_steps", "workspace", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "workflow_steps", "read_only", "INTEGER NOT NULL DEFAULT 0");
-        ensure_column(&conn, "workflow_steps", "conversation", "TEXT NOT NULL DEFAULT 'self'");
+        ensure_column(
+            &conn,
+            "workflow_steps",
+            "workspace",
+            "TEXT NOT NULL DEFAULT ''",
+        );
+        ensure_column(
+            &conn,
+            "workflow_steps",
+            "read_only",
+            "INTEGER NOT NULL DEFAULT 0",
+        );
+        ensure_column(
+            &conn,
+            "workflow_steps",
+            "conversation",
+            "TEXT NOT NULL DEFAULT 'self'",
+        );
 
-        ensure_column(&conn, "conversations", "mcp_servers_json", "TEXT NOT NULL DEFAULT '[]'");
-        ensure_column(&conn, "conversations", "backend", "TEXT NOT NULL DEFAULT 'strata'");
-        ensure_column(&conn, "conversations", "persona_id", "TEXT NOT NULL DEFAULT 'default'");
-        ensure_column(&conn, "conversations", "pinned", "INTEGER NOT NULL DEFAULT 0");
-        ensure_column(&conn, "conversations", "allow_outside_reads", "INTEGER NOT NULL DEFAULT 1");
-        ensure_column(&conn, "conversations", "review_file_edits", "INTEGER NOT NULL DEFAULT 1");
-        ensure_column(&conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "conversations", "summary_updated_at", "REAL NOT NULL DEFAULT 0");
-        ensure_column(&conn, "conversations", "reasoning_level", "TEXT NOT NULL DEFAULT 'medium'");
+        ensure_column(
+            &conn,
+            "conversations",
+            "mcp_servers_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "backend",
+            "TEXT NOT NULL DEFAULT 'strata'",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "persona_id",
+            "TEXT NOT NULL DEFAULT 'default'",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "pinned",
+            "INTEGER NOT NULL DEFAULT 0",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "allow_outside_reads",
+            "INTEGER NOT NULL DEFAULT 1",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "review_file_edits",
+            "INTEGER NOT NULL DEFAULT 1",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "summary",
+            "TEXT NOT NULL DEFAULT ''",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "summary_updated_at",
+            "REAL NOT NULL DEFAULT 0",
+        );
+        ensure_column(
+            &conn,
+            "conversations",
+            "reasoning_level",
+            "TEXT NOT NULL DEFAULT 'medium'",
+        );
 
-        ensure_column(&conn, "messages", "usage_json", "TEXT NOT NULL DEFAULT '{}'");
-        ensure_column(&conn, "messages", "segments_json", "TEXT NOT NULL DEFAULT '[]'");
+        ensure_column(
+            &conn,
+            "messages",
+            "usage_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        );
+        ensure_column(
+            &conn,
+            "messages",
+            "segments_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        );
         ensure_column(&conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0");
 
         use rusqlite::OptionalExtension;
@@ -302,8 +407,28 @@ impl Database {
             )?;
         }
 
-        ensure_column(&conn, "schedules", "workflow_id", "TEXT NOT NULL DEFAULT ''");
-        ensure_column(&conn, "schedules", "steps_json", "TEXT NOT NULL DEFAULT '[]'");
+        ensure_column(
+            &conn,
+            "schedules",
+            "workflow_id",
+            "TEXT NOT NULL DEFAULT ''",
+        );
+        ensure_column(
+            &conn,
+            "schedules",
+            "steps_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        );
+
+        // v5.5.9: neutralize the machine-specific default workspace baked into
+        // old schema DDL — new rows always get an explicit workspace from the
+        // API, but legacy rows pointing at one operator's home fall back to the
+        // configured default at read time (see schedules handlers).
+        conn.execute(
+            "UPDATE schedules SET workspace = '' WHERE workspace LIKE '/home/%'",
+            [],
+        )
+        .ok();
 
         conn.execute_batch(
             r#"

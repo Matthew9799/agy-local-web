@@ -83,8 +83,14 @@ pub fn ensure_vapid_keys(db: &Database, origin_host: &str) -> Result<Value> {
     let host_only = extract_host_only(origin_host);
     let host_usable = !is_loopback_host(&host_only);
     if let Some(mut saved) = db.get_setting(VAPID_KEY_SETTING) {
-        if saved["public_key"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
-            && saved["private_pem"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
+        if saved["public_key"]
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+            && saved["private_pem"]
+                .as_str()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
         {
             let cur_sub = saved["subject"].as_str().unwrap_or("");
             if (cur_sub.contains("localhost")
@@ -135,7 +141,12 @@ pub fn list_subscriptions(db: &Database) -> Vec<Value> {
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| s["endpoint"].as_str().map(|e| !e.is_empty()).unwrap_or(false))
+        .filter(|s| {
+            s["endpoint"]
+                .as_str()
+                .map(|e| !e.is_empty())
+                .unwrap_or(false)
+        })
         .collect()
 }
 
@@ -167,8 +178,16 @@ pub fn add_subscription(
     } else {
         anyhow::bail!("Push subscription URL missing host");
     }
-    let p256dh = sub["keys"]["p256dh"].as_str().unwrap_or("").trim().to_string();
-    let auth = sub["keys"]["auth"].as_str().unwrap_or("").trim().to_string();
+    let p256dh = sub["keys"]["p256dh"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let auth = sub["keys"]["auth"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if p256dh.is_empty() || auth.is_empty() {
         anyhow::bail!("Missing push subscription keys (p256dh / auth)");
     }
@@ -215,16 +234,20 @@ pub fn encrypt_webpush_aes128gcm(
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
     if plaintext.len() > MAX_AES128GCM_PLAINTEXT {
-        anyhow::bail!("Web push payload exceeds single-record limit ({} bytes)", MAX_AES128GCM_PLAINTEXT);
+        anyhow::bail!(
+            "Web push payload exceeds single-record limit ({} bytes)",
+            MAX_AES128GCM_PLAINTEXT
+        );
     }
     let ua_pub_bytes = decode_b64u_flex(ua_pub_b64)?;
     let auth_secret = decode_b64u_flex(auth_b64)?;
-    let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).context("invalid subscriber p256dh key")?;
+    let ua_pub =
+        PublicKey::from_sec1_bytes(&ua_pub_bytes).context("invalid subscriber p256dh key")?;
     // v5.5.0 (p256 0.14): subscriber public point is the raw uncompressed SEC1
     // bytes themselves (0x04||X||Y); to_sec1_bytes replaces to_encoded_point.
     let ua_pub_info: &[u8] = &ua_pub_bytes;
 
-        // v5.5.0 (elliptic-curve 0.14): EphemeralSecret::random requires the
+    // v5.5.0 (elliptic-curve 0.14): EphemeralSecret::random requires the
     // crate-local rand_core 0.10 CryptoRng; bridge via a getrandom shim.
     struct GetRandomShim;
     impl rand_core010::TryCryptoRng for GetRandomShim {}
@@ -409,16 +432,9 @@ pub async fn send_push(
     });
     let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
 
-    let futs = subs.iter().map(|s| {
-        deliver_single_push(
-            client,
-            &signing_key,
-            pub_key,
-            &sub_claim,
-            &payload_bytes,
-            s,
-        )
-    });
+    let futs = subs
+        .iter()
+        .map(|s| deliver_single_push(client, &signing_key, pub_key, &sub_claim, &payload_bytes, s));
     let outcomes = futures_util::future::join_all(futs).await;
 
     let mut sent = 0u64;

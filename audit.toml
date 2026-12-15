@@ -1,0 +1,14 @@
+# cargo-audit configuration (v5.5.9 review).
+# `cargo audit` fails the CI job on vulnerabilities only; unmaintained warnings
+# below are triaged, have no fixed upgrade available, and must be re-checked
+# whenever the dependency tree changes.
+
+[advisories]
+ignore = [
+    # Direct dep, no replacement release yet (RUSTSEC-2026-0543, 2026-09-14).
+    # Re-check on the next dependency bump; migrate off chrono when a release lands.
+    "RUSTSEC-2026-0543",
+    # Transitive via lopdf 0.42 (lopdf -> ttf-parser). PDF text extraction only,
+    # no untrusted-font rendering path. No fixed upgrade (RUSTSEC-2026-0192).
+    "RUSTSEC-2026-0192",
+]

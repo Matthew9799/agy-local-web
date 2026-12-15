@@ -14,12 +14,24 @@ use super::common::{api_err, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/personas", get(list_personas_handler).post(create_persona_handler))
+        .route(
+            "/api/personas",
+            get(list_personas_handler).post(create_persona_handler),
+        )
         .route("/api/personas/:pid", delete(delete_persona_handler))
-        .route("/api/templates", get(list_templates_handler).post(create_template_handler))
+        .route(
+            "/api/templates",
+            get(list_templates_handler).post(create_template_handler),
+        )
         .route("/api/templates/:tid", delete(delete_template_handler))
-        .route("/api/skills", get(list_skills_handler).post(create_skill_handler))
-        .route("/api/skills/:name", patch(patch_skill_handler).delete(delete_skill_handler))
+        .route(
+            "/api/skills",
+            get(list_skills_handler).post(create_skill_handler),
+        )
+        .route(
+            "/api/skills/:name",
+            patch(patch_skill_handler).delete(delete_skill_handler),
+        )
 }
 
 async fn list_personas_handler(
@@ -127,8 +139,14 @@ async fn create_skill_handler(
     State(st): State<AppState>,
     Json(body): Json<SkillCreateReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let sk = save_skill(&st.db, &body.name, &body.description, &body.content, body.enabled)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let sk = save_skill(
+        &st.db,
+        &body.name,
+        &body.description,
+        &body.content,
+        body.enabled,
+    )
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({"ok": true, "skill": sk})))
 }
 

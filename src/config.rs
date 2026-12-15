@@ -108,9 +108,12 @@ pub fn get_default_workspaces() -> Vec<String> {
     if !env_items.is_empty() {
         return env_items;
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/matt".to_string());
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Review fix (P2): no machine-specific fallbacks — probe generic candidates
+    // plus the actual $HOME (only if set), instead of silently defaulting to one
+    // operator's home directory.
     let mut out = Vec::new();
-    for cand in ["/workspace", "/home/matt", home.as_str()] {
+    for cand in ["/workspace", home.as_str()] {
         if !cand.is_empty() && Path::new(cand).is_dir() && !out.iter().any(|x| x == cand) {
             out.push(cand.to_string());
         }
@@ -246,7 +249,9 @@ pub fn host_exec_available() -> bool {
         return v;
     }
     let ok = Command::new("nsenter")
-        .args(["--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--", "true"])
+        .args([
+            "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--", "true",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -346,15 +351,23 @@ fn apply_legacy_file_layer(cfg: &mut Value) -> bool {
 
     let has_prov = user_cfg.get("provider").is_some();
     if !has_prov && (user_cfg.get("strata").is_some() || user_cfg.get("desktop").is_some()) {
-        let direct = cfg["proxy"]["direct_url"].as_str().unwrap_or("").to_string();
+        let direct = cfg["proxy"]["direct_url"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         let fallback_direct = format!(
             "http://{}:{}/v1",
-            cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+            cfg["desktop"]["host"]
+                .as_str()
+                .unwrap_or("host.docker.internal"),
             cfg["desktop"]["port"].as_u64().unwrap_or(1234)
         );
         cfg["provider"]["type"] = json!("strata");
-        cfg["provider"]["base_url"] =
-            json!(if direct.is_empty() { fallback_direct } else { direct });
+        cfg["provider"]["base_url"] = json!(if direct.is_empty() {
+            fallback_direct
+        } else {
+            direct
+        });
         cfg["provider"]["api_key"] = cfg["strata"]["api_key"].clone();
         cfg["provider"]["model"] = cfg["strata"]["model"].clone();
     }
@@ -391,7 +404,8 @@ fn apply_env_layer(cfg: &mut Value, has_legacy_file: bool) {
     if let Some(m) = non_empty_env("LLM_MODEL") {
         cfg["provider"]["model"] = json!(m);
     }
-    if let Some(thr) = non_empty_env("LLM_COMPACTION_THRESHOLD").and_then(|s| s.parse::<u64>().ok()) {
+    if let Some(thr) = non_empty_env("LLM_COMPACTION_THRESHOLD").and_then(|s| s.parse::<u64>().ok())
+    {
         cfg["provider"]["compaction_token_threshold"] = json!(thr);
         cfg["agent"]["compaction_token_threshold"] = json!(thr);
     }
@@ -445,7 +459,12 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg["provider"]["type"].as_str().unwrap_or("llama_cpp").to_string());
+        .unwrap_or_else(|| {
+            cfg["provider"]["type"]
+                .as_str()
+                .unwrap_or("llama_cpp")
+                .to_string()
+        });
     cfg["provider"]["type"] = json!(ptype);
 
     if let Some(u) = saved.get("base_url").and_then(|v| v.as_str()) {
@@ -455,13 +474,20 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         cfg["provider"]["api_key"] = json!(k);
     }
     if let Some(m) = saved.get("model").and_then(|v| v.as_str()) {
-        let clean_m = if m.trim().is_empty() { "auto" } else { m.trim() };
+        let clean_m = if m.trim().is_empty() {
+            "auto"
+        } else {
+            m.trim()
+        };
         cfg["provider"]["model"] = json!(clean_m);
     }
     if let Some(hdrs) = saved.get("extra_headers").filter(|v| v.is_object()) {
         cfg["provider"]["extra_headers"] = json!(json_string_map(hdrs));
     }
-    if let Some(thr) = saved.get("compaction_token_threshold").and_then(|v| v.as_u64()) {
+    if let Some(thr) = saved
+        .get("compaction_token_threshold")
+        .and_then(|v| v.as_u64())
+    {
         cfg["provider"]["compaction_token_threshold"] = json!(thr);
         cfg["agent"]["compaction_token_threshold"] = json!(thr);
     }
@@ -522,7 +548,9 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         }
         let direct = format!(
             "http://{}:{}/v1",
-            cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+            cfg["desktop"]["host"]
+                .as_str()
+                .unwrap_or("host.docker.internal"),
             cfg["desktop"]["port"].as_u64().unwrap_or(1234)
         );
         cfg["proxy"]["direct_url"] = json!(direct);

@@ -106,10 +106,7 @@ async fn manifest_handler(State(st): State<AppState>) -> Response {
     serve_static_rel(&st, "manifest.json", "no-cache", &[])
 }
 
-async fn static_handler(
-    State(st): State<AppState>,
-    AxumPath(path): AxumPath<String>,
-) -> Response {
+async fn static_handler(State(st): State<AppState>, AxumPath(path): AxumPath<String>) -> Response {
     let rel = path.trim_start_matches('/');
     if !validate_static_rel(rel) {
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
@@ -123,19 +120,23 @@ async fn static_handler(
 }
 
 async fn health_handler(State(st): State<AppState>) -> Json<Value> {
+    // Review fix (P2): keep the unauthenticated liveness probe minimal — the
+    // Docker healthcheck only needs a 200 + service name. Version/build details
+    // are disclosed via the authenticated /api/build endpoint instead.
     Json(json!({
         "ok": true,
         "service": "agy-local-web",
-        "version": st.version,
-        "build_id": st.build_id,
         "active_turns": st.manager.active_turns_count(),
     }))
 }
 
-async fn build_handler(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({
+async fn build_handler(
+    _auth: super::common::AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, super::common::ApiErr> {
+    Ok(Json(json!({
         "service": "agy-local-web",
         "version": st.version,
         "build_id": st.build_id,
-    }))
+    })))
 }

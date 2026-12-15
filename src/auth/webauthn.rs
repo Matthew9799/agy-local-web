@@ -115,7 +115,11 @@ fn store_challenge_in(
     if map.len() >= MAX_CHALLENGES {
         if let Some(oldest_key) = map
             .iter()
-            .min_by(|a, b| a.1.ts.partial_cmp(&b.1.ts).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| {
+                a.1.ts
+                    .partial_cmp(&b.1.ts)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .map(|(k, _)| k.clone())
         {
             map.remove(&oldest_key);
@@ -147,7 +151,12 @@ pub fn begin_passkey_registration(db: &Database, username: &str, headers: &Heade
     let (rp_id, _) = get_rp_info(headers);
     let mut chal = [0u8; 32];
     OsRng.fill_bytes(&mut chal);
-    store_challenge_in(&WEBAUTHN_REG_CHALS, &format!("reg:{}", username), chal.to_vec(), username);
+    store_challenge_in(
+        &WEBAUTHN_REG_CHALS,
+        &format!("reg:{}", username),
+        chal.to_vec(),
+        username,
+    );
 
     let existing = db.list_passkeys(username);
     let exclude: Vec<Value> = existing
@@ -393,7 +402,12 @@ pub fn begin_passkey_login(db: &Database, username: &str, headers: &HeaderMap) -
     let mut chal_id_b = [0u8; 12];
     OsRng.fill_bytes(&mut chal_id_b);
     let chal_id = hex::encode(chal_id_b);
-    store_challenge_in(&WEBAUTHN_AUTH_CHALS, &format!("auth:{}", chal_id), chal.to_vec(), username);
+    store_challenge_in(
+        &WEBAUTHN_AUTH_CHALS,
+        &format!("auth:{}", chal_id),
+        chal.to_vec(),
+        username,
+    );
 
     let allow: Vec<Value> = creds
         .iter()
@@ -496,15 +510,24 @@ mod tests {
     #[test]
     fn loopback_and_origin_extraction_handles_portless_domains_and_ipv6() {
         let mut h_domain = HeaderMap::new();
-        h_domain.insert(axum::http::header::HOST, HeaderValue::from_static("agy.example.com"));
+        h_domain.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("agy.example.com"),
+        );
         assert!(!is_loopback_request(&h_domain));
         assert_eq!(
             get_rp_info(&h_domain),
-            ("agy.example.com".to_string(), "https://agy.example.com".to_string())
+            (
+                "agy.example.com".to_string(),
+                "https://agy.example.com".to_string()
+            )
         );
 
         let mut h_local = HeaderMap::new();
-        h_local.insert(axum::http::header::HOST, HeaderValue::from_static("127.0.0.1:8090"));
+        h_local.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:8090"),
+        );
         assert!(is_loopback_request(&h_local));
         assert_eq!(
             get_rp_info(&h_local),
@@ -512,7 +535,10 @@ mod tests {
         );
 
         let mut h_v6 = HeaderMap::new();
-        h_v6.insert(axum::http::header::HOST, HeaderValue::from_static("[::1]:8090"));
+        h_v6.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("[::1]:8090"),
+        );
         assert!(is_loopback_request(&h_v6));
         assert_eq!(
             get_rp_info(&h_v6),

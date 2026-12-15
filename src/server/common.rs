@@ -38,11 +38,17 @@ impl FromRequestParts<AppState> for AuthSession {
 }
 
 pub(super) fn sess_user(sess: &Value) -> &str {
-    sess["u"].as_str().or_else(|| sess["username"].as_str()).unwrap_or("admin")
+    sess["u"]
+        .as_str()
+        .or_else(|| sess["username"].as_str())
+        .unwrap_or("admin")
 }
 
 pub(super) fn sess_sid(sess: &Value) -> &str {
-    sess["sid"].as_str().or_else(|| sess["session_id"].as_str()).unwrap_or("")
+    sess["sid"]
+        .as_str()
+        .or_else(|| sess["session_id"].as_str())
+        .unwrap_or("")
 }
 
 pub(super) fn json_extra_headers(v: &Value) -> BTreeMap<String, String> {
@@ -60,7 +66,9 @@ where
     let mut resp = Sse::new(stream).into_response();
     resp.headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
     resp
 }

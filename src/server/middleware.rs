@@ -8,7 +8,10 @@ use axum::response::{IntoResponse, Response};
 use crate::auth::{extract_cookie, get_rp_info, SESSION_COOKIE_NAME};
 
 fn is_mutating_method(m: &Method) -> bool {
-    matches!(*m, Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+    matches!(
+        *m,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
 }
 
 fn origin_matches_server(headers: &HeaderMap, origin: &str) -> bool {
@@ -70,16 +73,27 @@ pub(super) async fn security_headers_mw(req: Request<Body>, next: Next) -> Respo
 
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
-    h.insert("referrer-policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
+    h.insert(
+        "referrer-policy",
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
     // v5.3.7 security fix (restores the CSP the deleted Python backend emitted):
     //   - script/style: self only, plus 'unsafe-inline' for styles because
     //     index.html uses inline `style=` attributes (no inline <script>
     //     exists anywhere in the frontend).
     //   - img: self + data: (the TOTP QR is a data: SVG) + blob:
     //   - frame: 'self' for the upload PDF preview iframe.
-    //   - connect: self + ws: for the terminal WebSocket.
+    //   - connect: self + ws: for the terminal WebSocket. (The bare ws:/wss:
+    //     schemes deliberately stay: CSP3 'self' is NOT reliably matched
+    //     against same-host ws:// URLs across browsers, and the terminal
+    //     connects to `location.host`. script-src 'self' already blocks the
+    //     only realistic path to opening such a socket. See THREAT_MODEL
+    //     residual-risk register.)
     //   - worker: 'self' for the /sw.js service worker.
     h.insert(
         "content-security-policy",

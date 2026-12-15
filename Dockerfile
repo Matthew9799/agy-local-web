@@ -47,7 +47,7 @@ FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.description="Memory-efficient Rust self-hosted Antigravity agentic web console for llama.cpp, Ollama, LM Studio, OpenAI-compatible APIs, Strata, and Gemini." \
-      org.opencontainers.image.version="5.5.8"
+      org.opencontainers.image.version="5.5.9"
 
 ENV IN_DOCKER=1 \
     HOST=0.0.0.0 \
@@ -75,9 +75,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     nodejs \
     && python3 -m venv /opt/mcp-venv \
-    && /opt/mcp-venv/bin/pip install --no-cache-dir mcp httpx cryptography \
+    && /opt/mcp-venv/bin/pip install --no-cache-dir mcp==1.26.0 httpx==0.28.1 cryptography==46.0.1 \
     && python3 -m venv /opt/plex-venv \
-    && /opt/plex-venv/bin/pip install --no-cache-dir 'mcp==1.26.0' plexapi==4.18.0 aiohttp python-dotenv requests \
+    && /opt/plex-venv/bin/pip install --no-cache-dir 'mcp==1.26.0' plexapi==4.18.0 aiohttp==3.12.15 python-dotenv==1.1.1 requests==2.32.4 \
     && find /opt/mcp-venv /opt/plex-venv -type d -name '__pycache__' -exec rm -rf {} + \
     && apt-get purge -y --auto-remove python3-venv \
     && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/*
@@ -86,18 +86,17 @@ COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=builder /build/target/release/agy-local-web /usr/local/bin/agy-local-web
 
 WORKDIR /opt/agy-local-web
+
+# Vendor frontend assets are committed under app/static/vendor/ with pinned SHA-256
+# checksums (VENDOR_CHECKSUMS.sha256) — no CDN dependency at build or runtime.
+# The checksum gate fails the build if any vendored file is missing or tampered
+# with; the COPY then ships them into the runtime image.
+COPY app/static/vendor/VENDOR_CHECKSUMS.sha256 ./app/static/vendor/VENDOR_CHECKSUMS.sha256
+RUN sha256sum -c app/static/vendor/VENDOR_CHECKSUMS.sha256
 COPY app/static ./app/static
 COPY scripts ./scripts
 
-# Vendor frontend assets locally (zero runtime CDN dependency)
-RUN mkdir -p /opt/agy-local-web/app/static/vendor /data /data/uploads /workspace /var/log/agy \
-    && curl -fsSL https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js -o /opt/agy-local-web/app/static/vendor/xterm.min.js \
-    && curl -fsSL https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css -o /opt/agy-local-web/app/static/vendor/xterm.min.css \
-    && curl -fsSL https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js -o /opt/agy-local-web/app/static/vendor/addon-fit.min.js \
-    && curl -fsSL https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js -o /opt/agy-local-web/app/static/vendor/highlight.min.js \
-    && curl -fsSL https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/styles/github-dark.min.css -o /opt/agy-local-web/app/static/vendor/highlight-dark.min.css \
-    && curl -fsSL https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js -o /opt/agy-local-web/app/static/vendor/mermaid.min.js \
-    && curl -fsSL https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js -o /opt/agy-local-web/app/static/vendor/chart.umd.min.js
+RUN mkdir -p /data /workspace /var/log/agy
 
 VOLUME ["/data", "/workspace"]
 

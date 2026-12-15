@@ -26,7 +26,18 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
     // Strip heredoc bodies is NOT done: even heredocs feeding cat/tar are flagged
     // when the leading command is a CRUD verb.
     let t = cmd;
-    let writes = ["sed -i", "sed -i ", "perl -i", "perl -pi", "echo >" , "echo >>", "printf >", "tee ", "dd of=", "truncate -s"];
+    let writes = [
+        "sed -i",
+        "sed -i ",
+        "perl -i",
+        "perl -pi",
+        "echo >",
+        "echo >>",
+        "printf >",
+        "tee ",
+        "dd of=",
+        "truncate -s",
+    ];
     for w in writes {
         if t.contains(w) {
             return Some("in-place file modification (sed -i / perl -i / echo> / tee / dd)");
@@ -47,7 +58,9 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
             }
             let target: String = bytes[j.min(bytes.len())..]
                 .iter()
-                .take_while(|c| !matches!(c, b' ' | b'\t' | b'&' | b'|' | b';' | b'\n' | b'<' | b'>' ))
+                .take_while(|c| {
+                    !matches!(c, b' ' | b'\t' | b'&' | b'|' | b';' | b'\n' | b'<' | b'>')
+                })
                 .map(|c| *c as char)
                 .collect();
             if !target.is_empty()
@@ -78,7 +91,10 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
         i += 1;
     }
     let toks: Vec<&str> = t.split_whitespace().collect();
-    let is_tree_rm = t.contains("rm -r") || t.contains("rm -rf") || t.contains("rm --recursive") || t.contains("rm -fr");
+    let is_tree_rm = t.contains("rm -r")
+        || t.contains("rm -rf")
+        || t.contains("rm --recursive")
+        || t.contains("rm -fr");
     let mut i = 0usize;
     while i < toks.len() {
         let base = toks[i].rsplit('/').next().unwrap_or(toks[i]);
@@ -101,7 +117,6 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
     }
     None
 }
-
 
 fn kill_pgid_or_pid(pid: u32, sig: libc::c_int) {
     unsafe {
@@ -190,7 +205,10 @@ pub struct BgCmdState {
 /// Finished bg commands / idle persistent terminals older than this are pruned (1h window).
 const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
 
-fn spawn_pipe_reader<R, F>(pipe: Option<R>, mut append_chunk: F) -> Option<std::thread::JoinHandle<()>>
+fn spawn_pipe_reader<R, F>(
+    pipe: Option<R>,
+    mut append_chunk: F,
+) -> Option<std::thread::JoinHandle<()>>
 where
     R: Read + Send + 'static,
     F: FnMut(&str) + Send + 'static,
@@ -266,11 +284,7 @@ impl ShellPool {
         let mut pool = lock_unpoison(&self.bg_tasks);
         pool.retain(|_, s| {
             let g = lock_unpoison(s);
-            !g.done
-                || g.finished_at
-                    .unwrap_or(g.created_at)
-                    .elapsed()
-                    < BG_TASK_GRACE
+            !g.done || g.finished_at.unwrap_or(g.created_at).elapsed() < BG_TASK_GRACE
         });
         drop(pool);
 
@@ -548,7 +562,11 @@ impl ShellPool {
             term.last_used = Instant::now();
             lock_unpoison(&term.output_buf).clear();
             let script = format!("{cmd}\necho {marker}:$?\n");
-            if let Err(e) = term.stdin.write_all(script.as_bytes()).and_then(|_| term.stdin.flush()) {
+            if let Err(e) = term
+                .stdin
+                .write_all(script.as_bytes())
+                .and_then(|_| term.stdin.flush())
+            {
                 return format!("Error writing to persistent terminal {tid}: {e}");
             }
             term.output_buf.clone()
@@ -575,7 +593,8 @@ impl ShellPool {
             }
             if let Some(status_opt) = {
                 let mut pool = lock_unpoison(&self.terms);
-                pool.get_mut(tid).and_then(|t| t.child.try_wait().ok().flatten())
+                pool.get_mut(tid)
+                    .and_then(|t| t.child.try_wait().ok().flatten())
             } {
                 let code = status_opt.code().unwrap_or(-1);
                 lock_unpoison(&self.terms).remove(tid);
@@ -641,7 +660,9 @@ impl ShellPool {
         let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
             return format!("Error: unknown CommandId '{id}'");
         };
-        if let Some(shape) = detect_shell_file_crud(args.get("Input").and_then(|v| v.as_str()).unwrap_or("")) {
+        if let Some(shape) =
+            detect_shell_file_crud(args.get("Input").and_then(|v| v.as_str()).unwrap_or(""))
+        {
             return format!(
                 "Error: send_command_input may NOT perform file CRUD ({shape}). Use the dedicated file tools (`create_file`, `edit_file`, `delete_file`) instead."
             );
@@ -653,7 +674,11 @@ impl ShellPool {
         if terminate {
             let pid_opt = {
                 let g = lock_unpoison(&state);
-                if g.done { None } else { g.pid }
+                if g.done {
+                    None
+                } else {
+                    g.pid
+                }
             };
             if let Some(pid) = pid_opt {
                 kill_pgid_or_pid(pid, libc::SIGTERM);
@@ -664,7 +689,10 @@ impl ShellPool {
         let mut g = lock_unpoison(&state);
         let input = args.get("Input").and_then(|v| v.as_str()).unwrap_or("");
         if let Some(stdin) = g.stdin.as_mut() {
-            if let Err(e) = stdin.write_all(input.as_bytes()).and_then(|_| stdin.flush()) {
+            if let Err(e) = stdin
+                .write_all(input.as_bytes())
+                .and_then(|_| stdin.flush())
+            {
                 return format!("Error sending input: {e}");
             }
             return format!("Sent {} bytes to command {id}.", input.len());
@@ -682,7 +710,11 @@ impl ShellPool {
         if let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() {
             let pid_opt = {
                 let g = lock_unpoison(&state);
-                if !g.done { g.pid } else { None }
+                if !g.done {
+                    g.pid
+                } else {
+                    None
+                }
             };
             if let Some(pid) = pid_opt {
                 kill_pgid_or_pid(pid, libc::SIGTERM);

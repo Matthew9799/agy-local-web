@@ -64,7 +64,11 @@ impl Database {
         let val = {
             let conn = self.conn();
             let row = conn
-                .query_row("SELECT * FROM sessions WHERE id = ?1", params![sid], row_to_map)
+                .query_row(
+                    "SELECT * FROM sessions WHERE id = ?1",
+                    params![sid],
+                    row_to_map,
+                )
                 .ok()?;
             let v = Value::Object(row);
             let revoked = v["revoked"].as_i64().unwrap_or(0) != 0;
@@ -77,7 +81,10 @@ impl Database {
                 cache.insert(sid.to_string(), (Instant::now(), None));
                 return None;
             }
-            let _ = conn.execute("UPDATE sessions SET last_seen = ?1 WHERE id = ?2", params![now, sid]);
+            let _ = conn.execute(
+                "UPDATE sessions SET last_seen = ?1 WHERE id = ?2",
+                params![now, sid],
+            );
             cache.insert(sid.to_string(), (Instant::now(), Some(v.clone())));
             v
         };
@@ -102,7 +109,10 @@ impl Database {
     pub fn revoke_session(&self, sid: &str) -> bool {
         let conn = self.conn();
         let changed = conn
-            .execute("UPDATE sessions SET revoked = 1 WHERE id = ?1", params![sid])
+            .execute(
+                "UPDATE sessions SET revoked = 1 WHERE id = ?1",
+                params![sid],
+            )
             .unwrap_or(0);
         self.invalidate_session_cache(Some(sid));
         changed > 0
@@ -171,19 +181,29 @@ impl Database {
             params![cred_id, username, clean_name, public_key, sign_count as i64, tj, now],
         )?;
         Ok(conn
-            .query_row("SELECT * FROM passkeys WHERE id = ?1", params![cred_id], row_to_passkey)
+            .query_row(
+                "SELECT * FROM passkeys WHERE id = ?1",
+                params![cred_id],
+                row_to_passkey,
+            )
             .unwrap_or_else(|_| json!({"id": cred_id})))
     }
 
     pub fn get_passkey(&self, cred_id: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM passkeys WHERE id = ?1", params![cred_id], row_to_passkey)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM passkeys WHERE id = ?1",
+            params![cred_id],
+            row_to_passkey,
+        )
+        .ok()
     }
 
     pub fn list_passkeys(&self, username: &str) -> Vec<Value> {
         let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare("SELECT * FROM passkeys WHERE username = ?1 ORDER BY created_at DESC") else {
+        let Ok(mut stmt) =
+            conn.prepare("SELECT * FROM passkeys WHERE username = ?1 ORDER BY created_at DESC")
+        else {
             return Vec::new();
         };
         stmt.query_map(params![username], row_to_passkey)

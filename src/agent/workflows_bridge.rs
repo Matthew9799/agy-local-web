@@ -64,9 +64,22 @@ impl AgentManager {
                     self.steer_subagent(rid, trimmed)?;
                     let clip: String = trimmed.chars().take(2000).collect();
                     self.db.workflow_step_update(
-                        wf_id, step_no, None, None, None, None, None, None, None, None, Some(&clip),
+                        wf_id,
+                        step_no,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(&clip),
                     );
-                    return Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})));
+                    return Ok(self
+                        .db
+                        .workflow_step_get(wf_id, step_no)
+                        .unwrap_or_else(|| json!({})));
                 }
             }
         }
@@ -75,9 +88,22 @@ impl AgentManager {
             self.start_or_queue(cid, trimmed);
             let clip: String = trimmed.chars().take(2000).collect();
             self.db.workflow_step_update(
-                wf_id, step_no, None, None, None, None, None, None, None, None, Some(&clip),
+                wf_id,
+                step_no,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&clip),
             );
-            return Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})));
+            return Ok(self
+                .db
+                .workflow_step_get(wf_id, step_no)
+                .unwrap_or_else(|| json!({})));
         }
         Err("Step is not running (nothing to steer)".to_string())
     }
@@ -123,7 +149,10 @@ impl AgentManager {
                 });
             }
         }
-        Ok(self.db.workflow_step_get(wf_id, step_no).unwrap_or_else(|| json!({})))
+        Ok(self
+            .db
+            .workflow_step_get(wf_id, step_no)
+            .unwrap_or_else(|| json!({})))
     }
 
     pub async fn cancel_workflow(&self, wf_id: &str) -> Value {

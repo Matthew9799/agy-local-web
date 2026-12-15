@@ -23,11 +23,7 @@ pub fn sanitize_shared_filename(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Error: filename is required.".to_string());
     }
-    let base = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
     if base.is_empty() || base == "." || base == ".." {
         return Err("Error: invalid filename.".to_string());
     }
@@ -204,8 +200,7 @@ pub fn execute_share_file(
     let id = Uuid::new_v4().simple().to_string()[..10].to_string();
     let stored_name = format!("{id}_{display_name}");
     let dest = shared_dir.join(&stored_name);
-    std::fs::write(&dest, &bytes)
-        .map_err(|e| format!("Error: failed writing shared file: {e}"))?;
+    std::fs::write(&dest, &bytes).map_err(|e| format!("Error: failed writing shared file: {e}"))?;
 
     let ext = dest
         .extension()

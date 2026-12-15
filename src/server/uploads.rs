@@ -20,9 +20,15 @@ use super::common::{api_err, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/artifacts", get(list_artifacts_handler).post(create_artifact_handler))
+        .route(
+            "/api/artifacts",
+            get(list_artifacts_handler).post(create_artifact_handler),
+        )
         .route("/api/artifacts/:aid", delete(delete_artifact_handler))
-        .route("/api/uploads", post(upload_file_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route(
+            "/api/uploads",
+            post(upload_file_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/uploads/:fname/preview", get(preview_upload_handler))
         .route("/api/uploads/:fname", get(download_upload_handler))
         .route("/api/shared/:fname/preview", get(preview_shared_handler))
@@ -40,7 +46,9 @@ async fn list_artifacts_handler(
     State(st): State<AppState>,
     Query(q): Query<ArtifactQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"artifacts": st.db.list_artifacts(q.conversation_id.as_deref())})))
+    Ok(Json(
+        json!({"artifacts": st.db.list_artifacts(q.conversation_id.as_deref())}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -63,7 +71,12 @@ async fn create_artifact_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let a = st
         .db
-        .create_artifact(&body.conversation_id, &body.title, &body.content, &body.kind)
+        .create_artifact(
+            &body.conversation_id,
+            &body.title,
+            &body.content,
+            &body.kind,
+        )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({"ok": true, "artifact": a})))
 }
@@ -80,13 +93,16 @@ async fn delete_artifact_handler(
 }
 
 fn sanitize_upload_filename(orig_name: &str) -> String {
-    let base_name = orig_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("upload.bin");
+    let base_name = orig_name.rsplit(['/', '\\']).next().unwrap_or("upload.bin");
     let mut cleaned: String = base_name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     while cleaned.contains("..") {
         cleaned = cleaned.replace("..", ".");
@@ -130,16 +146,22 @@ async fn upload_file_handler(
     let mut total_bytes: usize = 0;
     let mut uploaded = Vec::new();
     loop {
-        let next = multipart
-            .next_field()
-            .await
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid multipart payload: {e}")))?;
+        let next = multipart.next_field().await.map_err(|e| {
+            api_err(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid multipart payload: {e}"),
+            )
+        })?;
         let Some(mut field) = next else {
             break;
         };
         let orig_name = field.file_name().unwrap_or("upload.bin").to_string();
         let safe_name = sanitize_upload_filename(&orig_name);
-        let stored_name = format!("{}_{}", &Uuid::new_v4().simple().to_string()[..8], safe_name);
+        let stored_name = format!(
+            "{}_{}",
+            &Uuid::new_v4().simple().to_string()[..8],
+            safe_name
+        );
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = field
             .chunk()
@@ -147,7 +169,10 @@ async fn upload_file_handler(
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
         {
             if bytes.len().saturating_add(chunk.len()) > MAX_UPLOAD_BYTES {
-                return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "Upload exceeds 32MB"));
+                return Err(api_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Upload exceeds 32MB",
+                ));
             }
             if total_bytes.saturating_add(bytes.len() + chunk.len()) > MAX_TOTAL_UPLOAD_BYTES {
                 return Err(api_err(
@@ -225,7 +250,11 @@ async fn preview_upload_handler(
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
     }
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
         let p_c = p.clone();
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p_c))
@@ -312,10 +341,32 @@ async fn preview_shared_handler(
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
     }
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let size = tokio::task::spawn_blocking({
+        let p = p.clone();
+        move || std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+    })
+    .await
+    .unwrap_or(0);
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
-        let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // Review fix (P2): never block async workers on file reads; bound the
+        // buffered image size so a huge file cannot be read whole into memory.
+        const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+        let p_c = p.clone();
+        let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let md = std::fs::metadata(&p_c)?;
+            if md.len() > MAX_IMAGE_BYTES {
+                return Err(std::io::Error::other("image exceeds 32MB preview limit"));
+            }
+            std::fs::read(&p_c)
+        })
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         let mime = mime_guess::from_path(&p).first_or_octet_stream();
         return Ok((
             [
@@ -379,15 +430,29 @@ async fn download_shared_handler(
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
     }
-    let bytes = std::fs::read(&p).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Review fix (P2): stream the file from disk instead of reading it whole
+    // into memory on an async worker.
+    let file = tokio::fs::File::open(&p)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = axum::body::Body::from_stream(stream);
     let mime = mime_guess::from_path(&p).first_or_octet_stream();
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let clean_name = display_name_from_stored(&fname).replace('"', "_");
     // Only PDFs and safe raster images may ever be served inline (when ?inline=1);
     // everything else (including SVG and HTML) is strictly `attachment` + `nosniff`.
     let want_inline = matches!(q.inline.as_deref(), Some("1" | "true"));
     let allow_inline = want_inline
-        && matches!(ext.as_str(), "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp");
+        && matches!(
+            ext.as_str(),
+            "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp"
+        );
     let disposition = if allow_inline {
         format!("inline; filename=\"{clean_name}\"")
     } else {
@@ -398,8 +463,9 @@ async fn download_shared_handler(
             (header::CONTENT_TYPE, mime.as_ref().to_string()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
         ],
-        bytes,
+        body,
     )
         .into_response())
 }
@@ -413,9 +479,10 @@ fn confine_dir_filename(base: &Path, fname: &str) -> Result<PathBuf, ApiErr> {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid filename"));
     }
     let candidate = base.join(fname);
-    if let (Ok(base_canon), Ok(cand_canon)) =
-        (std::fs::canonicalize(base), std::fs::canonicalize(&candidate))
-    {
+    if let (Ok(base_canon), Ok(cand_canon)) = (
+        std::fs::canonicalize(base),
+        std::fs::canonicalize(&candidate),
+    ) {
         if !cand_canon.starts_with(&base_canon) {
             return Err(api_err(StatusCode::FORBIDDEN, "Refusing symlink escape"));
         }
@@ -442,7 +509,11 @@ async fn download_upload_handler(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mime = mime_guess::from_path(&p).first_or_octet_stream();
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if ext == "svg" {
         return Ok(svg_attachment_response(&fname, bytes));
     }
@@ -450,12 +521,18 @@ async fn download_upload_handler(
     // (HTML, XHTML, JS, XML, etc.) are forced to download as attachments with
     // sandbox CSP so uploaded files cannot execute scripts under 'self'.
     let clean_name = display_name_from_stored(&fname).replace('"', "_");
-    let allow_inline = matches!(ext.as_str(), "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp");
+    let allow_inline = matches!(
+        ext.as_str(),
+        "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp"
+    );
     if allow_inline {
         Ok((
             [
                 (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                (header::CONTENT_DISPOSITION, format!("inline; filename=\"{clean_name}\"")),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{clean_name}\""),
+                ),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             ],
             bytes,
@@ -465,7 +542,10 @@ async fn download_upload_handler(
         Ok((
             [
                 (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{clean_name}\"")),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{clean_name}\""),
+                ),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                 (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
             ],

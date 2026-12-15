@@ -1,95 +1,60 @@
+# Portable docker-compose file for agy-local-web (the safe, isolated default).
+# Works out of the box with llama.cpp, Ollama, LM Studio, vLLM, OpenRouter, OpenAI, or Gemini.
+# For the privileged homelab deployment (host PID namespace, nsenter host exec),
+# use `docker compose -f docker-compose.homelab.yml up -d` instead.
 services:
   agy-local-web:
     build:
       context: .
       dockerfile: Dockerfile
     image: ${AGY_IMAGE:-mattlew42/agy-local-web:latest}
-    pull_policy: always
     container_name: agy-local-web
     restart: unless-stopped
     init: true
-    mem_limit: 256m
-    mem_reservation: 32m
-    pid: host
-    privileged: true
-    env_file:
-      - .env
-    environment:
-      - IN_DOCKER=1
-      - HOST=0.0.0.0
-      - AGY_LOCAL_CONFIG=/home/matt/.config/agy-local/config.json
-      - AGY_WEB_DB_PATH=/data/agy_local.db
-      - AGY_WEB_UPLOAD_DIR=/data/uploads
-      - AGY_DEFAULT_WORKSPACE=/home/matt
-      - AGY_WORKSPACES=/home/matt,/opt/mcp-agents,/mediaserver,/home/matt/agy-local-web
-      - AGY_HOST_EXEC=auto
-      - AGY_HOST_USER=matt
-      - AGY_LOG_DIR=/var/log/mcp-agents
-      - AGY_SCRIPTS_DIR=/opt/mcp-agents
-      - AGY_DISK_PATHS=/,/mediaserver
-      - AGY_STATIC_DIR=/opt/agy-local-web/app/static
-      - AGY_ENABLE_OVERSEERR=1
-      - AGY_ENABLE_EMAILER=1
-      - AGY_ENABLE_WEB_SEARCH=1
-      - AGY_ENABLE_AGENT_NOTES=1
-      - MALLOC_ARENA_MAX=2
-      - MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1
-      - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
-      - TZ=America/New_York
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8090}:8090"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    ports:
-      - "127.0.0.1:8090:8090"
+    environment:
+      - HOST=0.0.0.0
+      # --- Auth (optional: if omitted, a random secret & initial password are generated on first boot and saved to initial_password.txt in ./data — read it with `docker exec agy-local-web cat /data/initial_password.txt`) ---
+      - AGY_WEB_USERNAME=${AGY_WEB_USERNAME:-admin}
+      - AGY_WEB_PASSWORD=${AGY_WEB_PASSWORD:-}
+      - AGY_WEB_SECRET=${AGY_WEB_SECRET:-}
+      - AGY_FORCE_SECURE_COOKIE=${AGY_FORCE_SECURE_COOKIE:-0}
+      - AGY_TRUSTED_PROXIES=${AGY_TRUSTED_PROXIES:-}
+      - AGY_HOST_EXEC=0
+
+      # --- Primary LLM Provider (all of these can also be configured live in Settings -> LLM Connection) ---
+      # Supported: llama_cpp | ollama | lm_studio | openai_compat | strata | gemini
+      - LLM_PROVIDER=${LLM_PROVIDER:-llama_cpp}
+      - LLM_BASE_URL=${LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-auto}
+      - LLM_COMPACTION_THRESHOLD=${LLM_COMPACTION_THRESHOLD:-96000}
+
+      # --- Optional Gemini Cloud Fallback ---
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+
+      # --- Workspace ---
+      - AGY_DEFAULT_WORKSPACE=/workspace
+      - AGY_WORKSPACES=/workspace
+      - MALLOC_ARENA_MAX=2
+      - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
+      - TZ=${TZ:-UTC}
     volumes:
       - ./data:/data
-      - /home/matt:/home/matt
-      - /opt/mcp-agents:/opt/mcp-agents
-      - /opt/mcp:/opt/mcp
-      - /mediaserver:/mediaserver
-      - /var/log/mcp-agents:/var/log/mcp-agents
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /var/run/fail2ban:/var/run/fail2ban
-    networks:
-      - mediaserver_default
+      - ${WORKSPACE_DIR:-./workspace}:/workspace
+      # Optional: uncomment to enable the Docker Quick-Panel inside the Tools drawer
+      # - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
-    labels:
-      - autoheal=true
-      - com.centurylinklabs.watchtower.enable=true
-      - com.centurylinklabs.watchtower.scope=agy
-
-  agy-watchtower:
-    image: nickfedor/watchtower:latest
-    container_name: agy-watchtower
-    restart: unless-stopped
-    mem_limit: 128m
-    environment:
-      - TZ=America/New_York
-      - WATCHTOWER_CLEANUP=true
-      - WATCHTOWER_INCLUDE_STOPPED=false
-      - WATCHTOWER_POLL_INTERVAL=300
-      - WATCHTOWER_LABEL_ENABLE=true
-      - WATCHTOWER_SCOPE=agy
-      - WATCHTOWER_ROLLING_RESTART=true
-      - WATCHTOWER_WARN_ON_HEAD_FAILURE=never
-      # v5.5.8 Watchtower fix: "Could not update container ... no image info
-      # available" fires when the image ID the container currently runs can no
-      # longer be resolved locally (local build whose tag was overwritten by a
-      # registry pull and then pruned by WATCHTOWER_CLEANUP). pull_policy: always
-      # on the app service keeps :latest tracking the registry so that dangling
-      # state cannot recur; WATCHTOWER_UPDATE_ON_START reconciles any updates
-      # missed while Watchtower was down (host reboot, image change).
-      - WATCHTOWER_UPDATE_ON_START=true
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    labels:
-      - autoheal=true
-      - com.centurylinklabs.watchtower.enable=false
-
-networks:
-  mediaserver_default:
-    external: true

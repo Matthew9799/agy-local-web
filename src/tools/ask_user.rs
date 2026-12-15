@@ -66,12 +66,7 @@ fn normalize_question_obj(obj: &serde_json::Map<String, Value>, idx: usize) -> O
         .or_else(|| obj.get("Choices"));
     let options: Vec<Value> = opts_val
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(normalize_option)
-                .take(12)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(normalize_option).take(12).collect())
         .unwrap_or_default();
 
     let multi_select = obj
@@ -185,15 +180,16 @@ pub fn format_ask_user_answer_result(questions: &[Value], submission: &Value) ->
         let qtext = q["question"].as_str().unwrap_or("");
 
         let entry = match raw_answers {
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .find(|a| a["id"].as_str() == Some(qid))
-                .or_else(|| {
-                    arr.get(idx).filter(|a| {
-                        let aid = a["id"].as_str().unwrap_or("");
-                        aid.is_empty() || aid == qid
+            Some(Value::Array(arr)) => {
+                arr.iter()
+                    .find(|a| a["id"].as_str() == Some(qid))
+                    .or_else(|| {
+                        arr.get(idx).filter(|a| {
+                            let aid = a["id"].as_str().unwrap_or("");
+                            aid.is_empty() || aid == qid
+                        })
                     })
-                }),
+            }
             Some(Value::Object(map)) => map.get(qid),
             _ => None,
         };

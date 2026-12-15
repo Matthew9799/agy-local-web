@@ -18,17 +18,32 @@ pub(super) fn routes() -> Router<AppState> {
             get(get_subagent_settings_handler).put(put_subagent_settings_handler),
         )
         .route("/api/subagents", get(list_subagents_handler))
-        .route("/api/conversations/:cid/subagents", post(create_subagent_handler))
-        .route("/api/conversations/:cid/subagents/batch", post(create_subagent_batch_handler))
+        .route(
+            "/api/conversations/:cid/subagents",
+            post(create_subagent_handler),
+        )
+        .route(
+            "/api/conversations/:cid/subagents/batch",
+            post(create_subagent_batch_handler),
+        )
         .route("/api/subagents/batches", get(list_batches_handler))
         .route("/api/subagents/batches/:batch_id", get(get_batch_handler))
-        .route("/api/subagents/batches/:batch_id/cancel", post(cancel_batch_handler))
-        .route("/api/subagents/batches/:batch_id/retry-failed", post(retry_batch_handler))
+        .route(
+            "/api/subagents/batches/:batch_id/cancel",
+            post(cancel_batch_handler),
+        )
+        .route(
+            "/api/subagents/batches/:batch_id/retry-failed",
+            post(retry_batch_handler),
+        )
         .route("/api/subagents/:rid", get(get_subagent_handler))
         .route("/api/subagents/:rid/steer", post(steer_subagent_handler))
         .route("/api/subagents/:rid/retry", post(retry_subagent_handler))
         .route("/api/subagents/:rid/cancel", post(cancel_subagent_handler))
-        .route("/api/subagents/:rid/synthesize", post(synthesize_subagent_handler))
+        .route(
+            "/api/subagents/:rid/synthesize",
+            post(synthesize_subagent_handler),
+        )
 }
 
 async fn get_subagent_settings_handler(
@@ -89,9 +104,9 @@ async fn list_subagents_handler(
     State(st): State<AppState>,
     Query(q): Query<SubagentListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    let runs = st
-        .db
-        .subagent_runs_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.batch_id);
+    let runs =
+        st.db
+            .subagent_runs_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.batch_id);
     Ok(Json(json!({"runs": runs})))
 }
 
@@ -159,7 +174,9 @@ async fn create_subagent_batch_handler(
         .launch_subagent_batch(&cid, &items, mp)
         .await
         .map_err(|e| api_err(StatusCode::CONFLICT, e))?;
-    Ok(Json(json!({"ok": true, "batch_id": out["batch_id"], "runs": out["runs"], "stats": out["stats"]})))
+    Ok(Json(
+        json!({"ok": true, "batch_id": out["batch_id"], "runs": out["runs"], "stats": out["stats"]}),
+    ))
 }
 
 async fn list_batches_handler(
@@ -167,7 +184,9 @@ async fn list_batches_handler(
     State(st): State<AppState>,
     Query(q): Query<SubagentListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"batches": st.db.subagent_batches_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500))})))
+    Ok(Json(
+        json!({"batches": st.db.subagent_batches_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500))}),
+    ))
 }
 
 async fn get_batch_handler(
@@ -224,7 +243,10 @@ async fn steer_subagent_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let text = body["text"].as_str().unwrap_or("").trim();
     if text.is_empty() {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Steering text is required"));
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Steering text is required",
+        ));
     }
     let res = st
         .manager
@@ -265,7 +287,10 @@ async fn synthesize_subagent_handler(
     };
     let parent_cid = run["parent_conversation_id"].as_str().unwrap_or("");
     if parent_cid.is_empty() || st.db.get_conversation(parent_cid).is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Parent conversation not found"));
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "Parent conversation not found",
+        ));
     }
     let body_text = run["result"]
         .as_str()
@@ -276,7 +301,10 @@ async fn synthesize_subagent_handler(
     if body_text.is_empty() {
         return Err(api_err(StatusCode::CONFLICT, "Subagent has no result yet"));
     }
-    let title = run["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&rid);
+    let title = run["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rid);
     let prompt = format!(
         "[Subagent result — {title}]\n\n{}",
         body_text.chars().take(12_000).collect::<String>()

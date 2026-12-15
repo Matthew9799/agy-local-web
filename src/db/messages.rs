@@ -52,7 +52,11 @@ impl Database {
             "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
             params![now, cid],
         )?;
-        let row = tx.query_row("SELECT * FROM messages WHERE id = ?1", params![mid], row_to_msg)?;
+        let row = tx.query_row(
+            "SELECT * FROM messages WHERE id = ?1",
+            params![mid],
+            row_to_msg,
+        )?;
         tx.commit()?;
         Ok(row)
     }
@@ -181,7 +185,10 @@ impl Database {
                 .ok()
                 .map(|r| r.flatten().collect())
                 .unwrap_or_default();
-            let oldest = msgs.first().and_then(|m| m["id"].as_str()).map(String::from);
+            let oldest = msgs
+                .first()
+                .and_then(|m| m["id"].as_str())
+                .map(String::from);
             return json!({"messages": msgs, "total_messages": total, "has_more": false, "oldest_id": oldest});
         }
         let lim_usize = limit.min(500);
@@ -220,7 +227,10 @@ impl Database {
         let has_more = rows.len() > lim_usize;
         let mut sliced: Vec<Value> = rows.into_iter().take(lim_usize).collect();
         sliced.reverse();
-        let oldest = sliced.first().and_then(|m| m["id"].as_str()).map(String::from);
+        let oldest = sliced
+            .first()
+            .and_then(|m| m["id"].as_str())
+            .map(String::from);
         json!({
             "messages": sliced,
             "total_messages": total,
@@ -232,11 +242,16 @@ impl Database {
     pub fn get_tool_output(&self, mid: &str, tool_id: &str) -> Option<Value> {
         let conn = self.conn();
         let raw: String = conn
-            .query_row("SELECT tools_json FROM messages WHERE id = ?1", params![mid], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT tools_json FROM messages WHERE id = ?1",
+                params![mid],
+                |r| r.get(0),
+            )
             .ok()?;
-        let arr = serde_json::from_str::<Value>(&raw).ok()?.as_array()?.clone();
+        let arr = serde_json::from_str::<Value>(&raw)
+            .ok()?
+            .as_array()?
+            .clone();
         arr.into_iter().find(|t| t["id"].as_str() == Some(tool_id))
     }
 

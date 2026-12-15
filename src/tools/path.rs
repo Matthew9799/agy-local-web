@@ -196,10 +196,15 @@ mod tests {
     fn non_existent_parent_traversal_cannot_escape_workspace() {
         let ws = std::env::temp_dir().join("agy_test_ws_path_iso");
         let _ = std::fs::create_dir_all(&ws);
-        let err = resolve_workspace_path("missing/../../../etc/passwd", ws.to_str().unwrap(), false, false, None)
-            .expect_err("expected outside-workspace traversal error");
+        let err = resolve_workspace_path(
+            "missing/../../../etc/passwd",
+            ws.to_str().unwrap(),
+            false,
+            false,
+            None,
+        )
+        .expect_err("expected outside-workspace traversal error");
         assert!(err.contains("outside the active workspace"), "got {err}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
-

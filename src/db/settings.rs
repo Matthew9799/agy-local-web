@@ -8,9 +8,11 @@ impl Database {
     pub fn get_setting(&self, key: &str) -> Option<Value> {
         let conn = self.conn();
         let raw: String = conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
             .ok()?;
         serde_json::from_str(&raw).ok().or(Some(Value::String(raw)))
     }

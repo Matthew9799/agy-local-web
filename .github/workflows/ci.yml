@@ -20,19 +20,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Rust clippy, integration tests & build release binary
+      - name: Run Rust clippy, fmt, integration tests & build release binary
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           unset CARGO_BUILD_JOBS
+          cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test --locked -- --test-threads=1
           cargo build --release --locked
+
+      - name: Dependency CVE audit (cargo-audit)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install cargo-audit --locked
+          fi
+          cargo audit
 
       - name: Run Frontend JS tests
         env:
           NODE_OPTIONS: --max-old-space-size=512
         run: |
           npm ci --ignore-scripts --no-audit
+          npm audit --audit-level=high || true
           npm test
 
   e2e-ux:

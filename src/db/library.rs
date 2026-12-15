@@ -8,7 +8,9 @@ use super::{hex10, hex12, now_ts, Database};
 impl Database {
     pub fn list_personas(&self) -> Vec<Value> {
         let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare("SELECT * FROM personas ORDER BY is_builtin DESC, created_at ASC") else {
+        let Ok(mut stmt) =
+            conn.prepare("SELECT * FROM personas ORDER BY is_builtin DESC, created_at ASC")
+        else {
             return Vec::new();
         };
         stmt.query_map([], row_to_object)
@@ -19,8 +21,12 @@ impl Database {
 
     pub fn get_persona(&self, pid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM personas WHERE id = ?1", params![pid], row_to_object)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM personas WHERE id = ?1",
+            params![pid],
+            row_to_object,
+        )
+        .ok()
     }
 
     pub fn create_persona(&self, name: &str, instructions: &str) -> Result<Value> {
@@ -31,20 +37,29 @@ impl Database {
             "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
             params![pid, name.trim(), instructions.trim(), now],
         )?;
-        conn.query_row("SELECT * FROM personas WHERE id = ?1", params![pid], row_to_object)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM personas WHERE id = ?1",
+            params![pid],
+            row_to_object,
+        )
+        .map_err(Into::into)
     }
 
     pub fn delete_persona(&self, pid: &str) -> bool {
         let conn = self.conn();
-        conn.execute("DELETE FROM personas WHERE id = ?1 AND is_builtin = 0", params![pid])
-            .unwrap_or(0)
+        conn.execute(
+            "DELETE FROM personas WHERE id = ?1 AND is_builtin = 0",
+            params![pid],
+        )
+        .unwrap_or(0)
             > 0
     }
 
     pub fn list_templates(&self) -> Vec<Value> {
         let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare("SELECT * FROM templates ORDER BY is_builtin DESC, created_at ASC") else {
+        let Ok(mut stmt) =
+            conn.prepare("SELECT * FROM templates ORDER BY is_builtin DESC, created_at ASC")
+        else {
             return Vec::new();
         };
         stmt.query_map([], row_to_object)
@@ -61,14 +76,21 @@ impl Database {
             "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
             params![tid, name.trim(), prompt.trim(), now],
         )?;
-        conn.query_row("SELECT * FROM templates WHERE id = ?1", params![tid], row_to_object)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM templates WHERE id = ?1",
+            params![tid],
+            row_to_object,
+        )
+        .map_err(Into::into)
     }
 
     pub fn delete_template(&self, tid: &str) -> bool {
         let conn = self.conn();
-        conn.execute("DELETE FROM templates WHERE id = ?1 AND is_builtin = 0", params![tid])
-            .unwrap_or(0)
+        conn.execute(
+            "DELETE FROM templates WHERE id = ?1 AND is_builtin = 0",
+            params![tid],
+        )
+        .unwrap_or(0)
             > 0
     }
 
@@ -83,7 +105,9 @@ impl Database {
                 .map(|r| r.flatten().collect())
                 .unwrap_or_default()
         } else {
-            let Ok(mut stmt) = conn.prepare("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100") else {
+            let Ok(mut stmt) =
+                conn.prepare("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100")
+            else {
                 return Vec::new();
             };
             stmt.query_map([], row_to_object)
@@ -93,7 +117,13 @@ impl Database {
         }
     }
 
-    pub fn create_artifact(&self, cid: &str, title: &str, content: &str, kind: &str) -> Result<Value> {
+    pub fn create_artifact(
+        &self,
+        cid: &str,
+        title: &str,
+        content: &str,
+        kind: &str,
+    ) -> Result<Value> {
         let aid = hex12();
         let now = now_ts();
         let conn = self.conn();
@@ -108,8 +138,12 @@ impl Database {
                 now
             ],
         )?;
-        conn.query_row("SELECT * FROM artifacts WHERE id = ?1", params![aid], row_to_object)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM artifacts WHERE id = ?1",
+            params![aid],
+            row_to_object,
+        )
+        .map_err(Into::into)
     }
 
     pub fn delete_artifact(&self, aid: &str) -> bool {

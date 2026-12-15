@@ -34,7 +34,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/ops/run-script", post(ops_run_script_handler))
         .route("/api/backup/export", get(backup_export_handler))
         .route("/api/ops/file-backups", get(file_backup_status_handler))
-        .route("/api/ops/file-backups/sweep", post(file_backup_sweep_handler))
+        .route(
+            "/api/ops/file-backups/sweep",
+            post(file_backup_sweep_handler),
+        )
 }
 
 async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
@@ -55,9 +58,17 @@ async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> 
     if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
         for ln in mi.lines() {
             if let Some(rest) = ln.strip_prefix("MemTotal:") {
-                mem_total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                mem_total_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
             } else if let Some(rest) = ln.strip_prefix("MemAvailable:") {
-                mem_avail_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                mem_avail_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
             }
         }
     }
@@ -116,11 +127,16 @@ async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> 
         .await
         {
             let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(jline) = txt.lines().find_map(|l| l.split_once("Jail list:").map(|(_, r)| r)) {
+            if let Some(jline) = txt
+                .lines()
+                .find_map(|l| l.split_once("Jail list:").map(|(_, r)| r))
+            {
                 for jn in jline.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     if let Ok(Ok(jout)) = tokio::time::timeout(
                         Duration::from_secs(10),
-                        Command::new("fail2ban-client").args(["status", jn]).output(),
+                        Command::new("fail2ban-client")
+                            .args(["status", jn])
+                            .output(),
                     )
                     .await
                     {
@@ -182,7 +198,10 @@ async fn fail2ban_unban_handler(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
     {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid fail2ban jail name"));
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid fail2ban jail name",
+        ));
     }
     let ip_raw = body["ip"].as_str().unwrap_or("").trim();
     let parsed_ip: IpAddr = ip_raw
@@ -226,7 +245,10 @@ async fn ops_run_script_handler(
         return Err(api_err(StatusCode::FORBIDDEN, "Script is not allowlisted"));
     }
     let Some(sdir) = get_scripts_dir() else {
-        return Err(api_err(StatusCode::NOT_FOUND, "Scripts directory not configured"));
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "Scripts directory not configured",
+        ));
     };
     let sdir_canon = std::fs::canonicalize(&sdir)
         .map_err(|_| api_err(StatusCode::NOT_FOUND, "Scripts directory not found"))?;
@@ -288,7 +310,8 @@ async fn backup_export_handler(
                 .open(&tmp)
                 .map_err(|e| e.to_string())?;
         }
-        db_c.backup_sqlite_to_file(&tmp).map_err(|e| e.to_string())?;
+        db_c.backup_sqlite_to_file(&tmp)
+            .map_err(|e| e.to_string())?;
         std::fs::read(&tmp).map_err(|e| e.to_string())
     })
     .await

@@ -19,7 +19,20 @@ fn open_db() -> (tempfile::TempDir, std::sync::Arc<Database>) {
 
 fn conv_id(db: &Database) -> String {
     let conv = db
-        .create_conversation("Plan framework", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "Plan framework",
+            "/tmp",
+            "auto",
+            "auto",
+            "m",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .expect("create conversation");
     conv["id"].as_str().unwrap().to_string()
 }
@@ -48,7 +61,10 @@ fn test_plan_steps_persist_round_trip() {
     let plan2 = vec![json!({"title": "Inspect Repositories", "status": "done"})];
     db.plan_steps_set(&cid, &plan2).unwrap();
     assert_eq!(db.plan_steps_get(&cid), plan2);
-    assert!(!db.plan_steps_has_open(&cid), "fully-completed plan has no open rows");
+    assert!(
+        !db.plan_steps_has_open(&cid),
+        "fully-completed plan has no open rows"
+    );
 
     // Delete removes the row
     assert!(db.plan_steps_delete(&cid));
@@ -87,7 +103,8 @@ fn test_plan_steps_survive_database_reopen() {
 fn test_plan_steps_cascade_with_conversation_delete() {
     let (_dir, db) = open_db();
     let cid = conv_id(&db);
-    db.plan_steps_set(&cid, &[json!({"title": "Only Step", "status": "pending"})]).unwrap();
+    db.plan_steps_set(&cid, &[json!({"title": "Only Step", "status": "pending"})])
+        .unwrap();
     assert!(!db.plan_steps_get(&cid).is_empty());
     assert!(db.delete_conversation(&cid));
     assert!(
@@ -117,7 +134,10 @@ fn test_full_card_set_replaces_the_whole_plan() {
         json!({"title": "New Verify", "status": "pending"}),
     ];
     let (rows, note) = reconcile_plan(&existing, &incoming);
-    assert_eq!(rows, incoming, "full-card payload replaces the plan verbatim");
+    assert_eq!(
+        rows, incoming,
+        "full-card payload replaces the plan verbatim"
+    );
     assert!(note.is_some(), "a full-card replacement is reported");
 }
 
@@ -138,7 +158,10 @@ fn test_bulk_close_out_is_now_allowed() {
     let (rows, note) = apply_step_operations(&existing, &ops);
     assert_eq!(rows[1]["status"], json!("done"), "row 2 closes");
     assert_eq!(rows[2]["status"], json!("done"), "row 3 closes");
-    assert!(note.is_none(), "a legitimate bulk close-out is not flagged: {note:?}");
+    assert!(
+        note.is_none(),
+        "a legitimate bulk close-out is not flagged: {note:?}"
+    );
 }
 
 #[test]
@@ -150,7 +173,11 @@ fn test_terminal_status_is_no_longer_monotonic() {
         {"op": "update", "index": 1, "status": "pending"},
     ]}));
     let (rows, _note) = apply_step_operations(&existing, &ops);
-    assert_eq!(rows[0]["status"], json!("pending"), "an explicit update may demote a done row");
+    assert_eq!(
+        rows[0]["status"],
+        json!("pending"),
+        "an explicit update may demote a done row"
+    );
 }
 
 #[test]
@@ -167,9 +194,17 @@ fn test_add_operation_appends_and_inserts() {
     let (rows, _note) = apply_step_operations(&existing, &ops);
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0]["title"], json!("Survey Changes"));
-    assert_eq!(rows[1]["title"], json!("Inserted Stage"), "insert at 1-based index 2");
+    assert_eq!(
+        rows[1]["title"],
+        json!("Inserted Stage"),
+        "insert at 1-based index 2"
+    );
     assert_eq!(rows[2]["title"], json!("Ship Release"));
-    assert_eq!(rows[3]["title"], json!("Append Stage"), "append lands at the end");
+    assert_eq!(
+        rows[3]["title"],
+        json!("Append Stage"),
+        "append lands at the end"
+    );
 }
 
 #[test]
@@ -185,7 +220,11 @@ fn test_delete_operation_removes_row() {
     let (rows, _note) = apply_step_operations(&existing, &ops);
     assert_eq!(rows.len(), 2, "delete removes exactly one row");
     assert_eq!(rows[0]["title"], json!("Survey Changes"));
-    assert_eq!(rows[1]["title"], json!("Run Test Suites"), "the middle row is gone");
+    assert_eq!(
+        rows[1]["title"],
+        json!("Run Test Suites"),
+        "the middle row is gone"
+    );
 }
 
 #[test]
@@ -198,7 +237,11 @@ fn test_update_can_rename_and_restatus_by_index() {
         {"op": "update", "index": 2, "title": "Apply And Verify", "status": "done"},
     ]}));
     let (rows, _note) = apply_step_operations(&existing, &ops);
-    assert_eq!(rows[1]["title"], json!("Apply And Verify"), "title is editable now");
+    assert_eq!(
+        rows[1]["title"],
+        json!("Apply And Verify"),
+        "title is editable now"
+    );
     assert_eq!(rows[1]["status"], json!("done"));
 }
 
@@ -226,10 +269,25 @@ fn test_at_most_one_row_stays_in_progress() {
         {"op": "add", "title": "Second Stage", "status": "in_progress"},
     ]}));
     let (rows, _note) = apply_step_operations(&existing, &ops);
-    let active: Vec<_> = rows.iter().filter(|s| s["status"] == json!("in_progress")).collect();
-    assert_eq!(active.len(), 1, "the UI invariant keeps exactly one active row");
-    assert_eq!(rows[1]["status"], json!("in_progress"), "the last declared row stays active");
-    assert_eq!(rows[0]["status"], json!("done"), "the earlier active row settles to done");
+    let active: Vec<_> = rows
+        .iter()
+        .filter(|s| s["status"] == json!("in_progress"))
+        .collect();
+    assert_eq!(
+        active.len(),
+        1,
+        "the UI invariant keeps exactly one active row"
+    );
+    assert_eq!(
+        rows[1]["status"],
+        json!("in_progress"),
+        "the last declared row stays active"
+    );
+    assert_eq!(
+        rows[0]["status"],
+        json!("done"),
+        "the earlier active row settles to done"
+    );
 }
 
 #[test]
@@ -246,7 +304,11 @@ fn test_status_aliases_are_normalized() {
     ];
     let (rows, _note) = apply_step_operations(&existing, &ops);
     assert_eq!(rows[0]["status"], json!("done"), "completed -> done");
-    assert_eq!(rows[1]["status"], json!("in_progress"), "running -> in_progress");
+    assert_eq!(
+        rows[1]["status"],
+        json!("in_progress"),
+        "running -> in_progress"
+    );
     assert_eq!(rows[2]["status"], json!("skipped"), "skip -> skipped");
 }
 
@@ -269,9 +331,11 @@ fn test_format_plan_status_reports_authoritative_state() {
     assert!(out.contains("4. Ship Release Notes [-] skipped"), "{out}");
     // v5.3.0: the card is editable, no longer "locked".
     assert!(out.contains("fully editable"), "{out}");
-    assert!(!out.contains("locked"), "the locked language must be gone: {out}");
+    assert!(
+        !out.contains("locked"),
+        "the locked language must be gone: {out}"
+    );
 }
-
 
 // ---------- v5.3.2: recovery settles frozen plan cards ----------
 
@@ -316,35 +380,84 @@ fn test_recovery_settles_frozen_plan_card_v5_3_2() {
 
     let report = db.recover_orphaned_state();
     assert!(
-        report["settled_plans"].as_array().map(|a| a.contains(&json!(cid))).unwrap_or(false),
+        report["settled_plans"]
+            .as_array()
+            .map(|a| a.contains(&json!(cid)))
+            .unwrap_or(false),
         "the interrupted conversation must be reported as settled: {report}"
     );
 
     // Persisted plan: open rows settled to failed, completed rows untouched.
     let rows = db.plan_steps_get(&cid);
-    assert_eq!(rows[0]["status"], json!("done"), "a done row is never touched");
-    assert_eq!(rows[1]["status"], json!("failed"), "a frozen in_progress row is settled");
-    assert_eq!(rows[2]["status"], json!("failed"), "a frozen pending row is settled");
-    assert!(!db.plan_steps_has_open(&cid), "no open rows remain after recovery");
+    assert_eq!(
+        rows[0]["status"],
+        json!("done"),
+        "a done row is never touched"
+    );
+    assert_eq!(
+        rows[1]["status"],
+        json!("failed"),
+        "a frozen in_progress row is settled"
+    );
+    assert_eq!(
+        rows[2]["status"],
+        json!("failed"),
+        "a frozen pending row is settled"
+    );
+    assert!(
+        !db.plan_steps_has_open(&cid),
+        "no open rows remain after recovery"
+    );
 
     // The interrupted message's steps segment is settled too, so the chat
     // history render of the frozen card is honest.
     let msgs = db.get_messages(&cid);
-    let frozen = msgs.iter().find(|m| m["id"].as_str() == Some(mid.as_str())).expect("message exists");
+    let frozen = msgs
+        .iter()
+        .find(|m| m["id"].as_str() == Some(mid.as_str()))
+        .expect("message exists");
     let segs = frozen["segments"].as_array().cloned().unwrap_or_default();
-    let steps_seg = segs.iter().find(|s| s["type"].as_str() == Some("steps")).expect("steps segment survives");
+    let steps_seg = segs
+        .iter()
+        .find(|s| s["type"].as_str() == Some("steps"))
+        .expect("steps segment survives");
     let frozen_rows = steps_seg["steps"].as_array().cloned().unwrap_or_default();
-    assert_eq!(frozen_rows[1]["status"], json!("failed"), "frozen card row 1 settled");
-    assert_eq!(frozen_rows[2]["status"], json!("failed"), "frozen card row 2 settled");
-    assert_eq!(frozen_rows[0]["status"], json!("done"), "completed row untouched");
+    assert_eq!(
+        frozen_rows[1]["status"],
+        json!("failed"),
+        "frozen card row 1 settled"
+    );
+    assert_eq!(
+        frozen_rows[2]["status"],
+        json!("failed"),
+        "frozen card row 2 settled"
+    );
+    assert_eq!(
+        frozen_rows[0]["status"],
+        json!("done"),
+        "completed row untouched"
+    );
 
     // The message itself is no longer 'streaming'.
-    assert_eq!(frozen["status"].as_str().unwrap_or(""), "error", "interrupted message marked errored");
+    assert_eq!(
+        frozen["status"].as_str().unwrap_or(""),
+        "error",
+        "interrupted message marked errored"
+    );
 
     // The resume note tells the next turn to verify and repair the card.
-    let note = db.agent_note_get(&cid).and_then(|v| v["note"].as_str().map(String::from)).unwrap_or_default();
-    assert!(note.contains("auto-settled"), "resume note must mention the auto-settled card: {note}");
-    assert!(note.contains("update_steps"), "resume note must direct the model to repair via update_steps");
+    let note = db
+        .agent_note_get(&cid)
+        .and_then(|v| v["note"].as_str().map(String::from))
+        .unwrap_or_default();
+    assert!(
+        note.contains("auto-settled"),
+        "resume note must mention the auto-settled card: {note}"
+    );
+    assert!(
+        note.contains("update_steps"),
+        "resume note must direct the model to repair via update_steps"
+    );
 }
 
 #[test]
@@ -362,8 +475,14 @@ fn test_recovery_leaves_fully_complete_plan_untouched_v5_3_2() {
     )
     .unwrap();
     let report = db.recover_orphaned_state();
-    let settled = report["settled_plans"].as_array().cloned().unwrap_or_default();
-    assert!(!settled.contains(&json!(cid)), "a complete plan is not 'settled': {report}");
+    let settled = report["settled_plans"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !settled.contains(&json!(cid)),
+        "a complete plan is not 'settled': {report}"
+    );
     let rows = db.plan_steps_get(&cid);
     assert_eq!(rows[0]["status"], json!("done"));
     assert_eq!(rows[1]["status"], json!("skipped"));
@@ -375,7 +494,12 @@ fn test_recovery_leaves_fully_complete_plan_untouched_v5_3_2() {
 fn test_step_op_kinds_are_distinct() {
     assert_ne!(StepOpKind::Add, StepOpKind::Update);
     assert_ne!(StepOpKind::Update, StepOpKind::Delete);
-    let op = StepOp { kind: StepOpKind::Add, index: Some(0), title: Some("X".into()), status: Some("pending".into()) };
+    let op = StepOp {
+        kind: StepOpKind::Add,
+        index: Some(0),
+        title: Some("X".into()),
+        status: Some("pending".into()),
+    };
     assert_eq!(op.kind, StepOpKind::Add);
 }
 // ---------- End-to-end: a declared plan persists through a real turn ----------
@@ -456,7 +580,20 @@ async fn test_plan_persists_through_turn_and_survives_restart() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -467,7 +604,11 @@ async fn test_plan_persists_through_turn_and_survives_restart() {
 
     // The turn declared -> read -> flipped the plan; every write persisted.
     let persisted = env.db.plan_steps_get(&cid);
-    assert_eq!(persisted.len(), 2, "plan must be persisted after the turn: {persisted:?}");
+    assert_eq!(
+        persisted.len(),
+        2,
+        "plan must be persisted after the turn: {persisted:?}"
+    );
     assert_eq!(persisted[0]["title"], json!("First Stage"));
     assert_eq!(persisted[1]["title"], json!("Second Stage"));
 
@@ -487,7 +628,11 @@ async fn test_plan_persists_through_turn_and_survives_restart() {
     // Restart simulation: reopen the SAME database file with a fresh handle.
     let db2 = Database::open(env.db.db_path()).unwrap();
     let rehydrated = db2.plan_steps_get(&cid);
-    assert_eq!(rehydrated.len(), 2, "plan must survive a database reopen: {rehydrated:?}");
+    assert_eq!(
+        rehydrated.len(),
+        2,
+        "plan must survive a database reopen: {rehydrated:?}"
+    );
     assert_eq!(rehydrated[0]["title"], json!("First Stage"));
     // The turn ended with row 2 still open, so finalize settles it to done;
     // either way the row set and titles must be intact.
@@ -531,7 +676,8 @@ async fn test_index_crud_operations_stick_through_real_turn_v5_3_0() {
                     }
                 }]
             }}]
-        }).to_string();
+        })
+        .to_string();
         format!("data: {c}\n\ndata: [DONE]\n\n")
     };
 
@@ -549,7 +695,8 @@ async fn test_index_crud_operations_stick_through_real_turn_v5_3_0() {
                     }
                 }]
             }}]
-        }).to_string();
+        })
+        .to_string();
         format!("data: {c}\n\ndata: [DONE]\n\n")
     };
 
@@ -601,7 +748,20 @@ async fn test_index_crud_operations_stick_through_real_turn_v5_3_0() {
 
     let conv = env
         .db
-        .create_conversation("New Chat", env.dir.path().to_str().unwrap(), "auto", "auto", "mock-model", "", false, true, false, false, &[], "medium")
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
         .unwrap();
     let cid = conv["id"].as_str().unwrap().to_string();
 
@@ -620,14 +780,27 @@ async fn test_index_crud_operations_stick_through_real_turn_v5_3_0() {
         json!({"title": "Add Web Banner And Hidden Restart", "status": "done"}),
         json!({"title": "Port Feature To Windows Repo", "status": "done"}),
     ];
-    assert_eq!(persisted, expected, "index CRUD + full-card flip must persist exactly");
-    assert_eq!(persisted.len(), 4, "add(+1) and delete(-1) net to the original row count");
+    assert_eq!(
+        persisted, expected,
+        "index CRUD + full-card flip must persist exactly"
+    );
+    assert_eq!(
+        persisted.len(),
+        4,
+        "add(+1) and delete(-1) net to the original row count"
+    );
     assert!(
         !env.db.plan_steps_has_open(&cid),
         "a fully-completed plan must report no open rows"
     );
-    let active: Vec<_> = persisted.iter().filter(|s| s["status"] == json!("in_progress")).collect();
-    assert!(active.is_empty(), "turn settles with every row closed: {persisted:?}");
+    let active: Vec<_> = persisted
+        .iter()
+        .filter(|s| s["status"] == json!("in_progress"))
+        .collect();
+    assert!(
+        active.is_empty(),
+        "turn settles with every row closed: {persisted:?}"
+    );
 }
 
 #[test]
@@ -641,8 +814,16 @@ fn test_backward_activation_keeps_requested_step_and_reverts_later_v5_4_1() {
         {"op": "update", "index": 1, "status": "in_progress"},
     ]}));
     let (rows, _) = apply_step_operations(&existing, &ops);
-    assert_eq!(rows[0]["status"], json!("in_progress"), "requested earlier step must stay active");
-    assert_eq!(rows[2]["status"], json!("pending"), "previously active later step reverts to pending");
+    assert_eq!(
+        rows[0]["status"],
+        json!("in_progress"),
+        "requested earlier step must stay active"
+    );
+    assert_eq!(
+        rows[2]["status"],
+        json!("pending"),
+        "previously active later step reverts to pending"
+    );
 }
 
 #[test]
@@ -656,9 +837,16 @@ fn test_title_match_fallback_and_one_based_error_indexes_v5_4_1() {
         {"op": "update", "index": 9, "status": "done"},
     ]}));
     let (rows, note) = apply_step_operations(&existing, &ops);
-    assert_eq!(rows[1]["status"], json!("done"), "title fallback should match case-insensitively");
+    assert_eq!(
+        rows[1]["status"],
+        json!("done"),
+        "title fallback should match case-insensitively"
+    );
     let note = note.expect("out-of-range note expected");
-    assert!(note.contains("index 9 out of range"), "must report 1-based index, got: {note}");
+    assert!(
+        note.contains("index 9 out of range"),
+        "must report 1-based index, got: {note}"
+    );
 }
 
 #[test]
@@ -670,7 +858,11 @@ fn test_auto_start_next_pending_step_reports_real_index_v5_4_1() {
     ];
     let (next, started) = auto_start_next_pending_step(&rows);
     assert_eq!(next[1]["status"], json!("in_progress"));
-    assert_eq!(started, Some((2, "Second".to_string())), "must report 1-based step 2, not hardcoded step 1");
+    assert_eq!(
+        started,
+        Some((2, "Second".to_string())),
+        "must report 1-based step 2, not hardcoded step 1"
+    );
 }
 
 #[test]
@@ -682,14 +874,18 @@ fn test_format_plan_sync_reminder_triggers_after_two_stale_turns_v5_5_2() {
     ];
     assert!(format_plan_sync_reminder(&open, 0).is_none());
     assert!(format_plan_sync_reminder(&open, 1).is_none());
-    let msg = format_plan_sync_reminder(&open, 2).expect("reminder expected at 2 stale turns (v5.5.2)");
+    let msg =
+        format_plan_sync_reminder(&open, 2).expect("reminder expected at 2 stale turns (v5.5.2)");
     assert!(msg.contains("STAY ON STEP 2/3"), "{msg}");
     assert!(msg.contains("Apply Fixes"), "{msg}");
     assert!(msg.contains("update_steps"), "{msg}");
     // v5.5.2: the reminder names the active step as a hard constraint and embeds the card.
     assert!(msg.contains("STAY ON STEP 2/3"), "{msg}");
     assert!(msg.contains("mandated execution order"), "{msg}");
-    assert!(msg.contains("Persisted plan for this conversation"), "{msg}");
+    assert!(
+        msg.contains("Persisted plan for this conversation"),
+        "{msg}"
+    );
 
     let closed = vec![
         json!({"title": "Inspect Code", "status": "done"}),

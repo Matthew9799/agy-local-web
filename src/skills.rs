@@ -179,8 +179,7 @@ fn resolve_skill_target(root: &Path, name: &str) -> Result<(String, PathBuf)> {
         }
     }
     let slug = slugify_skill(name)?;
-    let p = skill_file_for_slug(root, &slug)
-        .ok_or_else(|| anyhow::anyhow!("Skill not found"))?;
+    let p = skill_file_for_slug(root, &slug).ok_or_else(|| anyhow::anyhow!("Skill not found"))?;
     Ok((slug, p))
 }
 
@@ -274,7 +273,8 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
     let mut lines = vec![
         "<shared_skills>".to_string(),
         format!("Shared skills folder: {}", root.display()),
-        "The following user-defined shared skills apply across all projects and workspaces:".to_string(),
+        "The following user-defined shared skills apply across all projects and workspaces:"
+            .to_string(),
     ];
     let closing = "</shared_skills>";
     let budget = max_chars.saturating_sub(closing.len() + 2);

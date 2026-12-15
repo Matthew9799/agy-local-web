@@ -17,8 +17,21 @@ fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
 }
 
 fn conv_json(db: &Database) -> serde_json::Value {
-    db.create_conversation("Prompt contract", "/tmp", "auto", "auto", "m", "", false, true, false, false, &[], "medium")
-        .expect("create conversation")
+    db.create_conversation(
+        "Prompt contract",
+        "/tmp",
+        "auto",
+        "auto",
+        "m",
+        "",
+        false,
+        true,
+        false,
+        false,
+        &[],
+        "medium",
+    )
+    .expect("create conversation")
 }
 
 #[test]
@@ -75,19 +88,55 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         "main prompt must no longer ask the model to emit inline [[CHAT_TITLE]] tags"
     );
     // The block must be well-formed (opened AND closed).
-    assert!(prompt.contains("</chat_visibility>"), "chat_visibility block must be closed");
+    assert!(
+        prompt.contains("</chat_visibility>"),
+        "chat_visibility block must be closed"
+    );
     // Existing behavioural blocks must survive the insertion.
-    assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
-    assert!(prompt.contains("<parallel_execution>"), "main prompt must include <parallel_execution> guidance");
-    assert!(prompt.contains("WaitMsBeforeAsync"), "parallel_execution must guide non-blocking background commands");
-    assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
-    assert!(prompt.contains("ask_user"), "chat_visibility must reference ask_user for in-turn clarification");
-    assert!(prompt.contains("<file_sharing>"), "main prompt must include <file_sharing> guidance");
-    assert!(prompt.contains("share_file"), "main prompt must teach the agent about share_file");
-    assert!(prompt.contains("emailer"), "file_sharing must prefer share_file over emailer MCP");
-    assert!(prompt.contains("[[PLAN:"), "plan_guidance must forbid inline [[PLAN: ...]] prose tags");
-    assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
-    assert!(prompt.contains("</output_hygiene>"), "output_hygiene must be closed");
+    assert!(
+        prompt.contains("<epistemic_hygiene>"),
+        "epistemic_hygiene must remain"
+    );
+    assert!(
+        prompt.contains("<parallel_execution>"),
+        "main prompt must include <parallel_execution> guidance"
+    );
+    assert!(
+        prompt.contains("WaitMsBeforeAsync"),
+        "parallel_execution must guide non-blocking background commands"
+    );
+    assert!(
+        prompt.contains("<plan_guidance>"),
+        "plan_guidance must remain"
+    );
+    assert!(
+        prompt.contains("ask_user"),
+        "chat_visibility must reference ask_user for in-turn clarification"
+    );
+    assert!(
+        prompt.contains("<file_sharing>"),
+        "main prompt must include <file_sharing> guidance"
+    );
+    assert!(
+        prompt.contains("share_file"),
+        "main prompt must teach the agent about share_file"
+    );
+    assert!(
+        prompt.contains("emailer"),
+        "file_sharing must prefer share_file over emailer MCP"
+    );
+    assert!(
+        prompt.contains("[[PLAN:"),
+        "plan_guidance must forbid inline [[PLAN: ...]] prose tags"
+    );
+    assert!(
+        prompt.contains("<section_formatting>"),
+        "section_formatting must remain"
+    );
+    assert!(
+        prompt.contains("</output_hygiene>"),
+        "output_hygiene must be closed"
+    );
     // v5.5.1: all file CRUD must go through the dedicated file tools so the UI's
     // file-change tracking sees every edit.
     assert!(
@@ -102,7 +151,10 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         prompt.contains("invisible to it"),
         "file_crud_policy must explain shell edits are invisible to the UI"
     );
-    assert!(prompt.contains("</file_crud_policy>"), "file_crud_policy block must be closed");
+    assert!(
+        prompt.contains("</file_crud_policy>"),
+        "file_crud_policy block must be closed"
+    );
     // v5.5.3: runtime enforcement is surfaced in the prompt so the model knows
     // shell CRUD is rejected and must fall back to the dedicated tools.
     assert!(
@@ -122,7 +174,9 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         "plan_guidance must declare card row order as the mandated execution order"
     );
     assert!(
-        prompt.contains("never start work belonging to any `pending` step while an earlier step is not `done`"),
+        prompt.contains(
+            "never start work belonging to any `pending` step while an earlier step is not `done`"
+        ),
         "plan_guidance must carry the unconditional ordering invariant"
     );
     assert!(
@@ -155,7 +209,10 @@ fn test_chat_visibility_present_for_subagents_too() {
         prompt.contains("<chat_visibility>"),
         "subagent prompt must also carry the <chat_visibility> block"
     );
-    assert!(prompt.contains("Backend Auditor"), "subagent role must still be injected");
+    assert!(
+        prompt.contains("Backend Auditor"),
+        "subagent role must still be injected"
+    );
     assert!(
         prompt.contains("structured report"),
         "subagent prompt must instruct returning a concise structured report"
@@ -163,12 +220,24 @@ fn test_chat_visibility_present_for_subagents_too() {
 
     // Default when native subagents are enabled must be hybrid mode (orchestrator_only == false):
     // direct tools remain available and prompt enforces the applicability gate.
-    assert!(!prompt.contains("invoke_subagent"), "disabled subagents must not nudge invoke_subagent in parallel_execution");
-    assert!(!mgr.orchestrator_only_enabled(), "orchestrator_only must default to false");
+    assert!(
+        !prompt.contains("invoke_subagent"),
+        "disabled subagents must not nudge invoke_subagent in parallel_execution"
+    );
+    assert!(
+        !mgr.orchestrator_only_enabled(),
+        "orchestrator_only must default to false"
+    );
 
-    mgr.db.set_setting("subagents_enabled", &serde_json::json!(false)).unwrap();
-    mgr.db.set_setting("native_subagents_enabled", &serde_json::json!(true)).unwrap();
-    mgr.db.set_setting("subagents_max_parallel", &serde_json::json!(4)).unwrap();
+    mgr.db
+        .set_setting("subagents_enabled", &serde_json::json!(false))
+        .unwrap();
+    mgr.db
+        .set_setting("native_subagents_enabled", &serde_json::json!(true))
+        .unwrap();
+    mgr.db
+        .set_setting("subagents_max_parallel", &serde_json::json!(4))
+        .unwrap();
 
     let hybrid_prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
     assert!(hybrid_prompt.contains("<subagent_orchestration>"));
@@ -190,7 +259,11 @@ fn test_chat_visibility_present_for_subagents_too() {
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    assert!(hybrid_names.contains(&"read_file") && hybrid_names.contains(&"edit_file") && hybrid_names.contains(&"run_command"));
+    assert!(
+        hybrid_names.contains(&"read_file")
+            && hybrid_names.contains(&"edit_file")
+            && hybrid_names.contains(&"run_command")
+    );
     assert!(hybrid_names.contains(&"invoke_subagent"));
     let hybrid_invoke_desc = hybrid_tools
         .iter()
@@ -206,7 +279,9 @@ fn test_chat_visibility_present_for_subagents_too() {
 
     // When orchestrator-only mode is explicitly enabled, main prompt carries the
     // orchestrator-only directive and direct tools are stripped.
-    mgr.db.set_setting("subagents_orchestrator_only", &serde_json::json!(true)).unwrap();
+    mgr.db
+        .set_setting("subagents_orchestrator_only", &serde_json::json!(true))
+        .unwrap();
     let orch_prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
     assert!(
         orch_prompt.contains("<subagent_orchestration>"),
@@ -239,7 +314,9 @@ fn test_chat_visibility_present_for_subagents_too() {
         .iter()
         .find(|t| t["function"]["name"].as_str() == Some("invoke_subagent"))
         .expect("invoke_subagent schema must be present");
-    let invoke_desc = invoke_schema["function"]["description"].as_str().unwrap_or("");
+    let invoke_desc = invoke_schema["function"]["description"]
+        .as_str()
+        .unwrap_or("");
     assert!(
         invoke_desc.contains("SAME turn") && invoke_desc.contains("queues additional workers"),
         "invoke_subagent schema description must teach parallel fan-out + slot queueing: {invoke_desc}"
@@ -248,9 +325,24 @@ fn test_chat_visibility_present_for_subagents_too() {
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    assert!(names.contains(&"invoke_subagent"), "orchestrator-only must expose invoke_subagent: {names:?}");
-    assert!(names.contains(&"update_steps"), "orchestrator-only must keep update_steps: {names:?}");
-    assert!(names.contains(&"share_file"), "orchestrator-only must keep share_file: {names:?}");
-    assert!(!names.contains(&"read_file"), "orchestrator-only must strip read_file: {names:?}");
-    assert!(!names.contains(&"run_command"), "orchestrator-only must strip run_command: {names:?}");
+    assert!(
+        names.contains(&"invoke_subagent"),
+        "orchestrator-only must expose invoke_subagent: {names:?}"
+    );
+    assert!(
+        names.contains(&"update_steps"),
+        "orchestrator-only must keep update_steps: {names:?}"
+    );
+    assert!(
+        names.contains(&"share_file"),
+        "orchestrator-only must keep share_file: {names:?}"
+    );
+    assert!(
+        !names.contains(&"read_file"),
+        "orchestrator-only must strip read_file: {names:?}"
+    );
+    assert!(
+        !names.contains(&"run_command"),
+        "orchestrator-only must strip run_command: {names:?}"
+    );
 }

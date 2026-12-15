@@ -173,7 +173,30 @@ pub fn verify_password(db: &Database, username: &str, password: &str) -> bool {
         );
         return false;
     }
-    verify_pbkdf2_stored(&stored, password)
+    // Review fix (P1-2): a plaintext AGY_WEB_PASSWORD used to stay in the
+    // process environment as a standing compare secret. Promote it to a
+    // PBKDF2 hash in the DB on a successful match — the DB hash wins on all
+    // later logins (get_credentials prefers it).
+    let matched = verify_pbkdf2_stored(&stored, password);
+    if matched {
+        promote_plaintext_env_credential(db, &stored, password);
+    }
+    matched
+}
+
+fn promote_plaintext_env_credential(db: &Database, stored: &str, password: &str) {
+    let env_plain = std::env::var("AGY_WEB_PASSWORD")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if env_plain.is_empty() || stored != env_plain {
+        return;
+    }
+    let hashed = hash_password(password);
+    match db.set_setting("password_hash", &Value::String(hashed)) {
+        Ok(()) => tracing::info!("plaintext AGY_WEB_PASSWORD promoted to a PBKDF2 hash in the DB"),
+        Err(e) => tracing::warn!(error = %e, "failed to persist promoted password hash"),
+    }
 }
 
 pub fn set_new_password(db: &Database, new_password: &str) -> Result<()> {
@@ -186,6 +209,23 @@ pub fn set_new_password(db: &Database, new_password: &str) -> Result<()> {
 
 pub fn ensure_initial_credentials(db: &Database) {
     let _ = get_secret(db);
+    // v5.5.9 review fix (P1-2): a plaintext AGY_WEB_PASSWORD is promoted to a
+    // PBKDF2 hash in the DB at startup, so it never becomes the standing
+    // compare secret and no first-login dependency exists. AGY_WEB_PASSWORD_HASH
+    // is already a hash and is left alone (it stays authoritative via env).
+    let env_plain = std::env::var("AGY_WEB_PASSWORD")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !env_plain.is_empty() {
+        if !matches!(db.get_setting("password_hash"), Some(Value::String(s)) if !s.is_empty()) {
+            let _ = db.set_setting("password_hash", &Value::String(hash_password(&env_plain)));
+            tracing::info!(
+                "plaintext AGY_WEB_PASSWORD promoted to a PBKDF2 hash in the DB at startup"
+            );
+        }
+        return;
+    }
     let (user, stored) = get_credentials(db);
     if !stored.is_empty() {
         return;

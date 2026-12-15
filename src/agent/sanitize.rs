@@ -39,7 +39,9 @@ pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
     let mut content = std::mem::take(&mut g.content);
     loop {
         let low = content.to_ascii_lowercase();
-        let Some(open_rel) = low.find("<tool_call>") else { break };
+        let Some(open_rel) = low.find("<tool_call>") else {
+            break;
+        };
         let search_from = open_rel + "<tool_call>".len();
         let Some(close_after) = low[search_from..].find("</tool_call>") else {
             break;
@@ -180,8 +182,11 @@ impl StreamMetaParser {
                 return (parsed_meta, std::mem::take(&mut self.buf));
             };
 
-            let prefix_byte_len: usize =
-                trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
+            let prefix_byte_len: usize = trimmed
+                .chars()
+                .take(prefix.len())
+                .map(|c| c.len_utf8())
+                .sum();
             if prefix.ends_with("]]") {
                 let after = &trimmed[prefix_byte_len..];
                 self.buf = after.trim_start_matches(['\r', '\n']).to_string();
@@ -368,10 +373,16 @@ pub fn parse_chat_meta_tag(raw: &str) -> (String, String) {
     for part in raw.split('|') {
         let p = part.trim();
         let low = p.to_ascii_lowercase();
-        if let Some(rest) = low.strip_prefix("title=").or_else(|| low.strip_prefix("title:")) {
+        if let Some(rest) = low
+            .strip_prefix("title=")
+            .or_else(|| low.strip_prefix("title:"))
+        {
             let offset = p.len() - rest.len();
             title = clean_push_text(&extract_val(&p[offset..]), 56);
-        } else if let Some(rest) = low.strip_prefix("summary=").or_else(|| low.strip_prefix("summary:")) {
+        } else if let Some(rest) = low
+            .strip_prefix("summary=")
+            .or_else(|| low.strip_prefix("summary:"))
+        {
             let offset = p.len() - rest.len();
             summary = extract_val(&p[offset..]);
         }

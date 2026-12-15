@@ -351,8 +351,7 @@ pub fn partition_mcp_tools(
         if deferred_ok.iter().any(|d| d == &mt.exposed_name) {
             deferred.push(DeferredToolEntry {
                 exposed_name: mt.exposed_name.clone(),
-                description: mt
-                    .openai_schema["function"]["description"]
+                description: mt.openai_schema["function"]["description"]
                     .as_str()
                     .unwrap_or("")
                     .chars()
@@ -381,4 +380,3 @@ pub fn search_deferred_tools(catalog: &[DeferredToolEntry], query: &str) -> Vec<
         .map(|t| json!({"name": t.exposed_name, "description": t.description}))
         .collect()
 }
-

@@ -84,14 +84,20 @@ pub fn get_provider_upstream(cfg: &Value) -> Value {
     let (base_url, api_key, model) = if ptype == "strata" {
         let fallback_direct = format!(
             "http://{}:{}/v1",
-            cfg["desktop"]["host"].as_str().unwrap_or("host.docker.internal"),
+            cfg["desktop"]["host"]
+                .as_str()
+                .unwrap_or("host.docker.internal"),
             cfg["desktop"]["port"].as_u64().unwrap_or(1234)
         );
         let bu = normalize_v1_base_url(
             prov["base_url"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .or_else(|| cfg["proxy"]["direct_url"].as_str().filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    cfg["proxy"]["direct_url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or(&fallback_direct),
         );
         let ak = prov["api_key"]
@@ -187,7 +193,10 @@ async fn probe_openai_models(
             acc.http_status = resp.status().as_u16();
             if acc.http_status == 401 || acc.http_status == 403 {
                 acc.auth_error = true;
-                acc.last_err = Some(format!("Authentication rejected (HTTP {})", acc.http_status));
+                acc.last_err = Some(format!(
+                    "Authentication rejected (HTTP {})",
+                    acc.http_status
+                ));
             } else if resp.status().is_success() {
                 if let Ok(data) = resp.json::<Value>().await {
                     let arr = data["data"].as_array().or_else(|| data.as_array());
@@ -238,7 +247,15 @@ async fn probe_llama_cpp_props(
     timeout: Duration,
     acc: &mut ProbeAccum,
 ) {
-    if let Ok(pr) = send_probe_get(client, &format!("{}/props", root), api_key, extra_headers, timeout).await {
+    if let Ok(pr) = send_probe_get(
+        client,
+        &format!("{}/props", root),
+        api_key,
+        extra_headers,
+        timeout,
+    )
+    .await
+    {
         if pr.status() == reqwest::StatusCode::OK {
             if let Ok(pdata) = pr.json::<Value>().await {
                 if pdata.is_object() {
@@ -265,7 +282,15 @@ async fn probe_llama_cpp_props(
         }
     }
     if acc.models.is_empty() && acc.http_status != 200 {
-        if let Ok(hr) = send_probe_get(client, &format!("{}/health", root), api_key, extra_headers, timeout).await {
+        if let Ok(hr) = send_probe_get(
+            client,
+            &format!("{}/health", root),
+            api_key,
+            extra_headers,
+            timeout,
+        )
+        .await
+        {
             acc.http_status = hr.status().as_u16();
             if acc.http_status == 200 {
                 acc.last_err = None;
@@ -282,7 +307,15 @@ async fn probe_ollama_tags(
     timeout: Duration,
     acc: &mut ProbeAccum,
 ) {
-    if let Ok(tr) = send_probe_get(client, &format!("{}/api/tags", root), api_key, extra_headers, timeout).await {
+    if let Ok(tr) = send_probe_get(
+        client,
+        &format!("{}/api/tags", root),
+        api_key,
+        extra_headers,
+        timeout,
+    )
+    .await
+    {
         if tr.status().is_success() {
             acc.http_status = 200;
             acc.last_err = None;
@@ -333,7 +366,10 @@ pub async fn list_provider_models(
     });
     let root = norm_base.strip_suffix("/v1").unwrap_or(&norm_base);
     let presets = provider_presets();
-    let engine_label = presets[&ptype]["label"].as_str().unwrap_or(&ptype).to_string();
+    let engine_label = presets[&ptype]["label"]
+        .as_str()
+        .unwrap_or(&ptype)
+        .to_string();
     let mut acc = ProbeAccum {
         models: Vec::new(),
         context_native: None,
@@ -342,7 +378,15 @@ pub async fn list_provider_models(
         last_err: None,
     };
 
-    probe_openai_models(client, &norm_base, api_key, extra_headers, timeout, &mut acc).await;
+    probe_openai_models(
+        client,
+        &norm_base,
+        api_key,
+        extra_headers,
+        timeout,
+        &mut acc,
+    )
+    .await;
     if ptype == "llama_cpp" && !acc.auth_error {
         probe_llama_cpp_props(client, root, api_key, extra_headers, timeout, &mut acc).await;
     }
@@ -365,7 +409,10 @@ pub async fn list_provider_models(
 
 fn gemini_status(up: &Value, gemini_key: &str) -> Value {
     let has_key = !up["api_key"].as_str().unwrap_or("").is_empty() || !gemini_key.is_empty();
-    let mdl = up["model"].as_str().filter(|&s| s != "auto").unwrap_or("gemini-2.5-flash");
+    let mdl = up["model"]
+        .as_str()
+        .filter(|&s| s != "auto")
+        .unwrap_or("gemini-2.5-flash");
     json!({
         "provider_type": "gemini",
         "provider_label": "Google Gemini Cloud",
@@ -407,8 +454,12 @@ async fn openai_compat_status(client: &reqwest::Client, ptype: &str, up: &Value)
         detected = clean_model_display_name(&detected);
     }
     let caps = if ok && matches!(ptype, "llama_cpp" | "openai_compat" | "lm_studio") {
-        strata::probe_reasoning_capabilities(client, bu, if ak.is_empty() { None } else { Some(ak) })
-            .await
+        strata::probe_reasoning_capabilities(
+            client,
+            bu,
+            if ak.is_empty() { None } else { Some(ak) },
+        )
+        .await
     } else {
         strata::empty_reasoning_caps()
     };
@@ -467,13 +518,23 @@ async fn get_unified_status_impl(
     fp.update(b"|");
     fp.update(gemini_key.as_bytes());
     fp.update(b"|");
-    fp.update(serde_json::to_string(&up["extra_headers"]).unwrap_or_default().as_bytes());
+    fp.update(
+        serde_json::to_string(&up["extra_headers"])
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     fp.update(b"|");
     fp.update(cfg["strata"]["api_key"].as_str().unwrap_or("").as_bytes());
     fp.update(b"|");
     fp.update(cfg["desktop"]["host"].as_str().unwrap_or("").as_bytes());
     fp.update(b"|");
-    fp.update(cfg["desktop"]["port"].as_u64().unwrap_or(1234).to_string().as_bytes());
+    fp.update(
+        cfg["desktop"]["port"]
+            .as_u64()
+            .unwrap_or(1234)
+            .to_string()
+            .as_bytes(),
+    );
     fp.update(b"|");
     fp.update(cfg["proxy"]["mode"].as_str().unwrap_or("").as_bytes());
     let fp_hex = hex::encode(fp.finalize());

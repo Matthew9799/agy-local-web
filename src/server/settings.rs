@@ -46,20 +46,47 @@ const MUTABLE_SETTINGS_KEYS: &[&str] = &[
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/settings/connection", get(get_connection_handler).put(put_connection_handler))
-        .route("/api/settings/connection/test", post(test_connection_handler))
-        .route("/api/settings/profiles", get(list_profiles_handler).post(save_profile_handler))
-        .route("/api/settings/profiles/:pid/activate", post(activate_profile_handler))
-        .route("/api/settings/profiles/:pid", delete(delete_profile_handler))
+        .route(
+            "/api/settings/connection",
+            get(get_connection_handler).put(put_connection_handler),
+        )
+        .route(
+            "/api/settings/connection/test",
+            post(test_connection_handler),
+        )
+        .route(
+            "/api/settings/profiles",
+            get(list_profiles_handler).post(save_profile_handler),
+        )
+        .route(
+            "/api/settings/profiles/:pid/activate",
+            post(activate_profile_handler),
+        )
+        .route(
+            "/api/settings/profiles/:pid",
+            delete(delete_profile_handler),
+        )
         .route("/api/config", get(get_config_handler))
-        .route("/api/settings", get(get_settings_handler).patch(patch_settings_handler))
-        .route("/api/settings/auto-resume", get(get_auto_resume_handler).patch(patch_auto_resume_handler))
+        .route(
+            "/api/settings",
+            get(get_settings_handler).patch(patch_settings_handler),
+        )
+        .route(
+            "/api/settings/auto-resume",
+            get(get_auto_resume_handler).patch(patch_auto_resume_handler),
+        )
         .route("/api/push/vapid-public-key", get(push_vapid_key_handler))
         .route("/api/push/subscribe", post(push_subscribe_handler))
         .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
         .route("/api/push/test", post(push_test_handler))
-        .route("/api/mcp/servers", get(list_mcp_handler).post(add_mcp_handler))
-        .route("/api/mcp/servers/:sid", patch(patch_mcp_handler).delete(delete_mcp_handler))
+        .route(
+            "/api/mcp/servers",
+            get(list_mcp_handler).post(add_mcp_handler),
+        )
+        .route(
+            "/api/mcp/servers/:sid",
+            patch(patch_mcp_handler).delete(delete_mcp_handler),
+        )
         .route("/api/mcp/import-json", post(import_mcp_handler))
         .route("/api/mcp/scan-dirs", put(set_mcp_scan_dirs_handler))
         .route("/api/mcp/scan", post(scan_mcp_handler))
@@ -144,7 +171,11 @@ fn is_disallowed_ip(ip: IpAddr, block_private: bool) -> bool {
     }
 }
 
-fn validate_outbound_url(raw: &str, require_https: bool, block_private: bool) -> Result<(), ApiErr> {
+fn validate_outbound_url(
+    raw: &str,
+    require_https: bool,
+    block_private: bool,
+) -> Result<(), ApiErr> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "Invalid URL"))?;
     let scheme = parsed.scheme();
@@ -162,7 +193,11 @@ fn validate_outbound_url(raw: &str, require_https: bool, block_private: bool) ->
         return Err(api_err(StatusCode::BAD_REQUEST, "URL missing host"));
     };
     let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if block_private && (host_low == "localhost" || host_low.ends_with(".localhost") || host_low.ends_with(".local")) {
+    if block_private
+        && (host_low == "localhost"
+            || host_low.ends_with(".localhost")
+            || host_low.ends_with(".local"))
+    {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Refusing local/private endpoint URL",
@@ -193,7 +228,10 @@ fn restore_masked_headers(new_val: &mut Value, prev_headers: &Value, same_origin
     let prev_obj = prev_headers.as_object();
     let keys: Vec<String> = obj.keys().cloned().collect();
     for k in keys {
-        let is_masked = matches!(obj.get(&k).and_then(|v| v.as_str()), Some("***" | MASKED_SECRET));
+        let is_masked = matches!(
+            obj.get(&k).and_then(|v| v.as_str()),
+            Some("***" | MASKED_SECRET)
+        );
         if is_masked {
             if same_origin {
                 if let Some(orig) = prev_obj.and_then(|p| p.get(&k)) {
@@ -224,7 +262,9 @@ pub(crate) fn redact_connection_secrets(val: &mut Value) {
     }
     let nested_has = if let Some(conn) = obj.get_mut("connection") {
         redact_connection_secrets(conn);
-        conn.get("has_api_key").and_then(|v| v.as_bool()).unwrap_or(false)
+        conn.get("has_api_key")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     } else {
         false
     };
@@ -241,7 +281,9 @@ pub(crate) fn validate_mutable_settings_keys(
 ) -> Result<(), String> {
     for k in obj.keys() {
         if !MUTABLE_SETTINGS_KEYS.contains(&k.as_str()) {
-            return Err(format!("Setting '{k}' cannot be modified via /api/settings"));
+            return Err(format!(
+                "Setting '{k}' cannot be modified via /api/settings"
+            ));
         }
     }
     Ok(())
@@ -310,7 +352,10 @@ async fn put_connection_handler(
     };
 
     let prev = st.db.get_setting("llm_connection");
-    let clear_key = obj.remove("clear_api_key").and_then(|v| v.as_bool()).unwrap_or(false);
+    let clear_key = obj
+        .remove("clear_api_key")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let key_sent = obj.get("api_key").and_then(|v| v.as_str());
     let key_omitted_or_masked = !obj.contains_key("api_key")
         || key_sent == Some(MASKED_SECRET)
@@ -320,7 +365,11 @@ async fn put_connection_handler(
     } else if key_omitted_or_masked {
         if same_origin {
             if let Some(ref p) = prev {
-                if let Some(pk) = p.get("api_key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(pk) = p
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     obj.insert("api_key".to_string(), json!(pk));
                 } else {
                     obj.remove("api_key");
@@ -375,7 +424,11 @@ async fn test_connection_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let mut cfg = load_config(&st.db);
     let prev_up = get_provider_upstream(&cfg);
-    let prev_base = prev_up["base_url"].as_str().unwrap_or("").trim().to_string();
+    let prev_base = prev_up["base_url"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let mut same_origin = true;
     if let Some(obj) = body.as_object() {
         if let Some(new_base) = obj.get("base_url").and_then(|v| v.as_str()).map(str::trim) {
@@ -417,7 +470,11 @@ async fn test_connection_handler(
     let up = get_provider_upstream(&cfg);
     let extra_hdrs = json_extra_headers(&up["extra_headers"]);
     let raw_key = up["api_key"].as_str().unwrap_or("");
-    let eff_key = if raw_key == MASKED_SECRET { "" } else { raw_key };
+    let eff_key = if raw_key == MASKED_SECRET {
+        ""
+    } else {
+        raw_key
+    };
     let res = list_provider_models(
         &st.http,
         up["type"].as_str().unwrap_or(""),
@@ -465,18 +522,29 @@ async fn save_profile_handler(
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..10].to_string());
 
-    let existing_prof = profiles.iter().find(|p| p["id"].as_str() == Some(&pid)).cloned();
+    let existing_prof = profiles
+        .iter()
+        .find(|p| p["id"].as_str() == Some(&pid))
+        .cloned();
     let stored_conn = st.db.get_setting("llm_connection");
     let restore_key = |field_key: Option<&str>, nested: bool| -> Option<Value> {
         if field_key == Some(MASKED_SECRET) {
             if let Some(ref ep) = existing_prof {
-                let k = if nested { &ep["connection"]["api_key"] } else { &ep["api_key"] };
+                let k = if nested {
+                    &ep["connection"]["api_key"]
+                } else {
+                    &ep["api_key"]
+                };
                 if k.as_str().map(|s| !s.is_empty()).unwrap_or(false) {
                     return Some(k.clone());
                 }
             }
             if let Some(ref sc) = stored_conn {
-                if sc["api_key"].as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+                if sc["api_key"]
+                    .as_str()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+                {
                     return Some(sc["api_key"].clone());
                 }
             }
@@ -525,7 +593,9 @@ async fn save_profile_handler(
     let _ = st.db.set_setting("llm_profiles", &json!(profiles));
     let safe_profile = redact_profile(body);
     let safe_profiles: Vec<Value> = profiles.into_iter().map(redact_profile).collect();
-    Ok(Json(json!({"ok": true, "profile": safe_profile, "profiles": safe_profiles})))
+    Ok(Json(
+        json!({"ok": true, "profile": safe_profile, "profiles": safe_profiles}),
+    ))
 }
 
 async fn activate_profile_handler(
@@ -538,14 +608,22 @@ async fn activate_profile_handler(
         .get_setting("llm_profiles")
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
-    let Some(prof) = profiles.into_iter().find(|p| p["id"].as_str() == Some(&pid)) else {
+    let Some(prof) = profiles
+        .into_iter()
+        .find(|p| p["id"].as_str() == Some(&pid))
+    else {
         return Err(api_err(StatusCode::NOT_FOUND, "Profile not found"));
     };
-    let conn = prof.get("connection").cloned().unwrap_or_else(|| prof.clone());
+    let conn = prof
+        .get("connection")
+        .cloned()
+        .unwrap_or_else(|| prof.clone());
     let _ = st.db.set_setting("llm_connection", &conn);
     invalidate_config_cache();
     let cfg = load_config(&st.db);
-    Ok(Json(json!({"ok": true, "connection": build_connection_view(&cfg)})))
+    Ok(Json(
+        json!({"ok": true, "connection": build_connection_view(&cfg)}),
+    ))
 }
 
 async fn delete_profile_handler(
@@ -600,9 +678,14 @@ async fn get_config_handler(
         .get_setting("llm_connection")
         .and_then(|v| v.as_object().map(|o| !o.is_empty()))
         .unwrap_or(false);
-    let has_env_conn = ["LLM_BASE_URL", "AGY_LOCAL_CONFIG", "STRATA_HOST", "GEMINI_API_KEY"]
-        .iter()
-        .any(|k| !std::env::var(k).unwrap_or_default().is_empty());
+    let has_env_conn = [
+        "LLM_BASE_URL",
+        "AGY_LOCAL_CONFIG",
+        "STRATA_HOST",
+        "GEMINI_API_KEY",
+    ]
+    .iter()
+    .any(|k| !std::env::var(k).unwrap_or_default().is_empty());
     let presets = provider_presets();
     let strata_url = strata_base_url(&cfg);
     let proxy_info = resolve_proxy_url(&cfg, None).await.ok();
@@ -700,7 +783,10 @@ async fn push_subscribe_handler(
     let ep = body["endpoint"].as_str().unwrap_or("").trim();
     let insecure_ok = env_truthy("AGY_ALLOW_INSECURE_PUSH");
     validate_outbound_url(ep, !insecure_ok, !insecure_ok)?;
-    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let host = origin_host_from_headers(&headers);
     let subs = add_subscription(&st.db, &body, ua, &host)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -740,7 +826,10 @@ async fn list_mcp_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    let servers: Vec<Value> = list_servers(&st.db)
+        .into_iter()
+        .map(redact_mcp_server)
+        .collect();
     Ok(Json(json!({
         "servers": servers,
         "scan_dirs": get_scan_dirs(&st.db),
@@ -753,12 +842,17 @@ async fn add_mcp_handler(
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     if let Some(sid) = body["id"].as_str().map(str::to_string) {
-        let prev = list_servers(&st.db).into_iter().find(|s| s["id"].as_str() == Some(&sid));
+        let prev = list_servers(&st.db)
+            .into_iter()
+            .find(|s| s["id"].as_str() == Some(&sid));
         restore_masked_mcp_env(&mut body, prev.as_ref());
     }
     let srv = redact_mcp_server(upsert_server(&st.db, &body));
     invalidate_mcp_discovery_cache();
-    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    let servers: Vec<Value> = list_servers(&st.db)
+        .into_iter()
+        .map(redact_mcp_server)
+        .collect();
     Ok(Json(json!({"ok": true, "server": srv, "servers": servers})))
 }
 
@@ -790,7 +884,9 @@ async fn patch_mcp_handler(
         .unwrap_or_else(|| servers[pos].clone());
     invalidate_mcp_discovery_cache();
     let safe_servers: Vec<Value> = saved.into_iter().map(redact_mcp_server).collect();
-    Ok(Json(json!({"ok": true, "server": redact_mcp_server(updated), "servers": safe_servers})))
+    Ok(Json(
+        json!({"ok": true, "server": redact_mcp_server(updated), "servers": safe_servers}),
+    ))
 }
 
 async fn delete_mcp_handler(
@@ -802,7 +898,10 @@ async fn delete_mcp_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
     }
     invalidate_mcp_discovery_cache();
-    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    let servers: Vec<Value> = list_servers(&st.db)
+        .into_iter()
+        .map(redact_mcp_server)
+        .collect();
     Ok(Json(json!({"ok": true, "servers": servers})))
 }
 
@@ -824,7 +923,10 @@ async fn import_mcp_handler(
     }
     invalidate_mcp_discovery_cache();
     let safe_imported: Vec<Value> = imported.into_iter().map(redact_mcp_server).collect();
-    let servers: Vec<Value> = list_servers(&st.db).into_iter().map(redact_mcp_server).collect();
+    let servers: Vec<Value> = list_servers(&st.db)
+        .into_iter()
+        .map(redact_mcp_server)
+        .collect();
     Ok(Json(json!({
         "ok": true,
         "imported": safe_imported,
@@ -841,7 +943,11 @@ async fn set_mcp_scan_dirs_handler(
     let dirs: Vec<String> = body["dirs"]
         .as_array()
         .or_else(|| body["scan_dirs"].as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let updated = set_scan_dirs(&st.db, &dirs);
     Ok(Json(json!({"ok": true, "scan_dirs": updated})))
@@ -898,4 +1004,3 @@ mod tests {
         assert!(empty_conn.get("api_key").is_none());
     }
 }
-

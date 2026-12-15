@@ -48,14 +48,22 @@ impl Database {
                 now
             ],
         )?;
-        conn.query_row("SELECT * FROM conversations WHERE id = ?1", params![cid], row_to_conv)
-            .map_err(Into::into)
+        conn.query_row(
+            "SELECT * FROM conversations WHERE id = ?1",
+            params![cid],
+            row_to_conv,
+        )
+        .map_err(Into::into)
     }
 
     pub fn get_conversation(&self, cid: &str) -> Option<Value> {
         let conn = self.conn();
-        conn.query_row("SELECT * FROM conversations WHERE id = ?1", params![cid], row_to_conv)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM conversations WHERE id = ?1",
+            params![cid],
+            row_to_conv,
+        )
+        .ok()
     }
 
     pub fn list_conversations(&self, query: &str) -> Vec<Value> {
@@ -151,8 +159,12 @@ impl Database {
             "id = ?",
             [rusqlite::types::Value::Text(cid.to_string())],
         );
-        conn.query_row("SELECT * FROM conversations WHERE id = ?1", params![cid], row_to_conv)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM conversations WHERE id = ?1",
+            params![cid],
+            row_to_conv,
+        )
+        .ok()
     }
 
     pub fn delete_conversation(&self, cid: &str) -> bool {
@@ -186,7 +198,10 @@ impl Database {
                 "DELETE FROM agent_resume_notes WHERE conversation_id = ?1",
                 params![target],
             );
-            let _ = tx.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![target]);
+            let _ = tx.execute(
+                "DELETE FROM plan_steps WHERE conversation_id = ?1",
+                params![target],
+            );
             let _ = tx.execute(
                 "DELETE FROM settings WHERE key IN (?1, ?2)",
                 params![
@@ -211,11 +226,17 @@ impl Database {
     pub fn fork_conversation(&self, cid: &str, up_to_message_id: Option<&str>) -> Option<Value> {
         let mut conn = self.conn();
         let orig = conn
-            .query_row("SELECT * FROM conversations WHERE id = ?1", params![cid], row_to_conv)
+            .query_row(
+                "SELECT * FROM conversations WHERE id = ?1",
+                params![cid],
+                row_to_conv,
+            )
             .ok()?;
         let msgs: Vec<Value> = {
             let mut stmt = conn
-                .prepare("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC")
+                .prepare(
+                    "SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
+                )
                 .ok()?;
             let rows: Vec<Value> = stmt
                 .query_map(params![cid], row_to_msg)
@@ -239,7 +260,11 @@ impl Database {
         let now = now_ts();
         let mcps: Vec<String> = orig["mcp_servers"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let mcp_json = serde_json::to_string(&mcps).unwrap_or_else(|_| "[]".to_string());
         let clean_rl = sanitize_reasoning_level(orig["reasoning_level"].as_str());
@@ -295,8 +320,12 @@ impl Database {
             .ok()?;
         }
         tx.commit().ok()?;
-        conn.query_row("SELECT * FROM conversations WHERE id = ?1", params![new_cid], row_to_conv)
-            .ok()
+        conn.query_row(
+            "SELECT * FROM conversations WHERE id = ?1",
+            params![new_cid],
+            row_to_conv,
+        )
+        .ok()
     }
 
     pub fn build_conversation_context_snippet(&self, cid: &str, max_chars: usize) -> Option<Value> {

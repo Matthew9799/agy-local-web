@@ -51,9 +51,20 @@ fn default_static_dir() -> PathBuf {
 }
 
 fn main() {
+    // Review fix (P3): make the tokio pool tunable instead of hardcoded, so a
+    // constrained box (or a load test) can retune without a rebuild.
+    let parse_threads = |key: &str, default: usize| -> usize {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or(default)
+    };
+    let workers = parse_threads("AGY_TOKIO_WORKER_THREADS", 4);
+    let blocking = parse_threads("AGY_TOKIO_BLOCKING_THREADS", 8);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .max_blocking_threads(8)
+        .worker_threads(workers)
+        .max_blocking_threads(blocking)
         .enable_all()
         .build()
         .expect("failed to build Tokio runtime")
@@ -293,7 +304,9 @@ async fn async_main() {
                     };
                     if due {
                         if let Some(next_dt) = parsed.after(&now_utc).next() {
-                            if let Some(upd) = json!({"next_run_at": next_dt.timestamp() as f64}).as_object() {
+                            if let Some(upd) =
+                                json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
+                            {
                                 let _ = st_c.db.update_schedule_fields(sid, upd);
                             }
                         }
@@ -304,7 +317,9 @@ async fn async_main() {
                         });
                     } else if stored_next.is_none() {
                         if let Some(next_dt) = parsed.after(&now_utc).next() {
-                            if let Some(upd) = json!({"next_run_at": next_dt.timestamp() as f64}).as_object() {
+                            if let Some(upd) =
+                                json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
+                            {
                                 let _ = st_c.db.update_schedule_fields(sid, upd);
                             }
                         }
@@ -335,7 +350,11 @@ async fn async_main() {
         .parse()
         .expect("invalid listen address");
 
-    tracing::info!("Antigravity Local Web Console v{} (Rust) listening on {}", env!("CARGO_PKG_VERSION"), addr);
+    tracing::info!(
+        "Antigravity Local Web Console v{} (Rust) listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        addr
+    );
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind TCP listener");

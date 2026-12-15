@@ -131,9 +131,18 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
             cursor = fence_end;
             continue;
         }
-        let after_open = blk_start + if is_tc_wrapped { "<tool_call>".len() } else { 0 };
-        let fallback_advance =
-            blk_start + if is_tc_wrapped { "<tool_call>".len() } else { "<function=".len() };
+        let after_open = blk_start
+            + if is_tc_wrapped {
+                "<tool_call>".len()
+            } else {
+                0
+            };
+        let fallback_advance = blk_start
+            + if is_tc_wrapped {
+                "<tool_call>".len()
+            } else {
+                "<function=".len()
+            };
         let tail = &text[after_open..];
         let tail_trim = tail.trim_start();
         let trim_offset = tail.len() - tail_trim.len();
@@ -145,8 +154,10 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
                 let after_json = after_open + trim_offset + de.byte_offset();
                 if let Some(tc_m) = tc_close_rx.find(&text[after_json..]) {
                     let blk_end = after_json + tc_m.end();
-                    if let Some(name) =
-                        val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    if let Some(name) = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
                     {
                         let args_val = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
                         let args_str = match args_val {
@@ -174,7 +185,11 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
             cursor = fallback_advance;
             continue;
         };
-        let fn_name = fn_cap.get(1).map(|m| m.as_str().trim()).unwrap_or("").to_string();
+        let fn_name = fn_cap
+            .get(1)
+            .map(|m| m.as_str().trim())
+            .unwrap_or("")
+            .to_string();
         if fn_name.is_empty() {
             cursor = fallback_advance;
             continue;
@@ -327,10 +342,20 @@ pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
         return None;
     }
     if let Some(m) = detect_fn_re().captures_iter(&outside).last() {
-        return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
+        return Some(
+            m.get(1)
+                .map(|g| g.as_str().trim())
+                .unwrap_or("tool")
+                .to_string(),
+        );
     }
     if let Some(m) = detect_json_re().captures_iter(&outside).last() {
-        return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
+        return Some(
+            m.get(1)
+                .map(|g| g.as_str().trim())
+                .unwrap_or("tool")
+                .to_string(),
+        );
     }
     Some("tool".to_string())
 }
@@ -348,4 +373,3 @@ mod tests {
         assert_eq!(calls[0]["function"]["name"], "edit_file");
     }
 }
-

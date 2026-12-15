@@ -33,10 +33,16 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/terminal/ws", get(terminal_ws_handler))
         .route("/api/terminal/run", post(terminal_run_handler))
         .route("/api/docker/containers", get(docker_containers_handler))
-        .route("/api/docker/containers/:name/restart", post(docker_restart_handler))
+        .route(
+            "/api/docker/containers/:name/restart",
+            post(docker_restart_handler),
+        )
         .route("/api/files", get(list_files_handler))
         .route("/api/files/read", get(read_file_handler))
-        .route("/api/files/write", put(write_file_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route(
+            "/api/files/write",
+            put(write_file_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/git/diff", get(git_diff_handler))
         .route("/api/logs/sources", get(logs_sources_handler))
         .route("/api/logs/stream", get(logs_stream_handler))
@@ -51,7 +57,10 @@ struct TermWsQuery {
 fn check_ws_origin(headers: &HeaderMap) -> Result<(), ApiErr> {
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if !sfs.trim().eq_ignore_ascii_case("same-origin") {
-            return Err(api_err(StatusCode::FORBIDDEN, "Cross-site WebSocket rejected"));
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Cross-site WebSocket rejected",
+            ));
         }
     }
     let Some(origin) = headers
@@ -117,7 +126,16 @@ async fn terminal_run_handler(
     let pool = st.manager.shell_pool.clone();
     let args = json!({"CommandLine": cmd, "Cwd": cwd, "WaitMsBeforeAsync": 30_000});
     let (out, _) = tokio::task::spawn_blocking(move || {
-        crate::tools::execute_sync_fs_tool("run_command", &args, &cwd, true, false, &pool, None, None)
+        crate::tools::execute_sync_fs_tool(
+            "run_command",
+            &args,
+            &cwd,
+            true,
+            false,
+            &pool,
+            None,
+            None,
+        )
     })
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -148,7 +166,9 @@ pub(crate) fn valid_container_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && !name.starts_with('.')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 async fn docker_restart_handler(
@@ -215,9 +235,15 @@ fn confine_files_path(db: &Database, raw: &str, for_write: bool) -> Result<PathB
         .map_err(|_| api_err(StatusCode::FORBIDDEN, "Refusing unresolvable path"))?;
     if !allowed.iter().any(|root| resolved.starts_with(root)) {
         let detail = if for_write {
-            format!("Refusing to write outside the configured workspaces: {}", resolved.display())
+            format!(
+                "Refusing to write outside the configured workspaces: {}",
+                resolved.display()
+            )
         } else {
-            format!("Refusing to read outside the configured workspaces: {}", resolved.display())
+            format!(
+                "Refusing to read outside the configured workspaces: {}",
+                resolved.display()
+            )
         };
         return Err(api_err(StatusCode::FORBIDDEN, detail));
     }
@@ -272,9 +298,12 @@ async fn list_files_handler(
     entries.sort_by(|a, b| {
         let ad = a["is_dir"].as_bool().unwrap_or(false);
         let bd = b["is_dir"].as_bool().unwrap_or(false);
-        bd.cmp(&ad).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        bd.cmp(&ad)
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
-    Ok(Json(json!({"path": dir.display().to_string(), "entries": entries})))
+    Ok(Json(
+        json!({"path": dir.display().to_string(), "entries": entries}),
+    ))
 }
 
 async fn read_file_handler(
@@ -284,32 +313,40 @@ async fn read_file_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let p = files_confine(&st.db, q.path.trim(), false)?;
     let p_c = p.clone();
-    let (binary, content) = tokio::task::spawn_blocking(move || -> Result<(bool, String), ApiErr> {
-        let f = std::fs::File::open(&p_c).map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
-        let meta = f
-            .metadata()
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if !meta.is_file() {
-            return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
-        }
-        const MAX_READ: usize = 2_000_000;
-        if meta.len() > MAX_READ as u64 {
-            return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>2MB)"));
-        }
-        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-        f.take((MAX_READ + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if bytes.len() > MAX_READ {
-            return Err(api_err(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>2MB)"));
-        }
-        if bytes.contains(&0) {
-            return Ok((true, String::new()));
-        }
-        Ok((false, String::from_utf8_lossy(&bytes).into_owned()))
-    })
-    .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let (binary, content) =
+        tokio::task::spawn_blocking(move || -> Result<(bool, String), ApiErr> {
+            let f = std::fs::File::open(&p_c)
+                .map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
+            let meta = f
+                .metadata()
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if !meta.is_file() {
+                return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
+            }
+            const MAX_READ: usize = 2_000_000;
+            if meta.len() > MAX_READ as u64 {
+                return Err(api_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "File too large (>2MB)",
+                ));
+            }
+            let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+            f.take((MAX_READ + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if bytes.len() > MAX_READ {
+                return Err(api_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "File too large (>2MB)",
+                ));
+            }
+            if bytes.contains(&0) {
+                return Ok((true, String::new()));
+            }
+            Ok((false, String::from_utf8_lossy(&bytes).into_owned()))
+        })
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(json!({
         "path": p.display().to_string(),
         "binary": binary,
@@ -328,11 +365,39 @@ async fn write_file_handler(
     }
     let content = body["content"].as_str().unwrap_or("");
     let p = files_confine(&st.db, path_str, true)?;
+    // Review fix (P2): record a pre-write backup before overwriting/deleting
+    // existing content, matching the agent file-edit safety pipeline.
+    let pre_text = std::fs::read_to_string(&p).ok().filter(|_| p.is_file());
+    let db_c = st.db.clone();
+    let p_c = p.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(old) = pre_text {
+            // One synthetic "turn" per editor save, so repeated saves of the
+            // same file keep the first pre-save copy (undoable baseline).
+            let _ = crate::backups::record_backup(
+                &db_c,
+                "ui-editor",
+                "edit",
+                "overwrite",
+                &p_c,
+                Some(&old),
+                None,
+            );
+        }
+    })
+    .await;
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&p, content).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({"ok": true, "path": p.display().to_string(), "size": content.len()})))
+    let p_w = p.clone();
+    let content_w = content.to_string();
+    tokio::task::spawn_blocking(move || std::fs::write(&p_w, &content_w))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(
+        json!({"ok": true, "path": p.display().to_string(), "size": content.len()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -356,9 +421,7 @@ async fn git_diff_handler(
     let ws = if req_ws.is_empty() {
         get_default_workspace()
     } else {
-        files_confine(&st.db, req_ws, false)?
-            .display()
-            .to_string()
+        files_confine(&st.db, req_ws, false)?.display().to_string()
     };
     let status_out = tokio::time::timeout(
         Duration::from_secs(30),
@@ -405,7 +468,11 @@ async fn logs_sources_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr>
             }
         }
     }
-    if let Ok(out) = Command::new("docker").args(["ps", "--format", "{{.Names}}"]).output().await {
+    if let Ok(out) = Command::new("docker")
+        .args(["ps", "--format", "{{.Names}}"])
+        .output()
+        .await
+    {
         if out.status.success() {
             for ln in String::from_utf8_lossy(&out.stdout).lines() {
                 let n = ln.trim();
@@ -418,7 +485,9 @@ async fn logs_sources_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr>
             }
         }
     }
-    Ok(Json(json!({"sources": sources.into_values().collect::<Vec<_>>()})))
+    Ok(Json(
+        json!({"sources": sources.into_values().collect::<Vec<_>>()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -442,7 +511,10 @@ fn confine_log_path(raw: &str) -> Result<PathBuf, ApiErr> {
     let resolved = std::fs::canonicalize(dir_canon.join(name))
         .map_err(|_| api_err(StatusCode::NOT_FOUND, "Log file not found"))?;
     if !resolved.starts_with(&dir_canon) || !resolved.is_file() {
-        return Err(api_err(StatusCode::FORBIDDEN, "Refusing to tail outside the log directory"));
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Refusing to tail outside the log directory",
+        ));
     }
     Ok(resolved)
 }
@@ -476,7 +548,8 @@ async fn logs_stream_handler(
         } else {
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid log source"));
         };
-    let mut child = spawned.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut child =
+        spawned.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(128);
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -546,4 +619,3 @@ mod tests {
         assert!(!valid_container_name("bad/name"));
     }
 }
-

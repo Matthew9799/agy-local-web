@@ -145,7 +145,11 @@ fn collect_numbered_zip_entries(
 ) -> Vec<String> {
     let limit = zip.len().min(MAX_ZIP_ENTRIES);
     let mut entries: Vec<String> = (0..limit)
-        .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(String::from)))
+        .filter_map(|i| {
+            zip.by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(String::from))
+        })
         .filter(|n| n.starts_with(prefix) && n.ends_with(suffix))
         .collect();
     entries.sort_by_key(|name| {

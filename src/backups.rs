@@ -211,9 +211,9 @@ pub fn record_backup(
     let _lg = lock_unpoison(ledger_lock());
     let mut ledger = load_ledger(db);
     let set_dir_str = set_dir.display().to_string();
-    let existing = ledger.iter().position(|e| {
-        e["cid"].as_str() == Some(cid) && e["turn_id"].as_str() == Some(turn_id)
-    });
+    let existing = ledger
+        .iter()
+        .position(|e| e["cid"].as_str() == Some(cid) && e["turn_id"].as_str() == Some(turn_id));
     if let Some(idx) = existing {
         ledger[idx]["set_dir"] = json!(set_dir_str);
         if let Some(p) = parent_cid.filter(|s| !s.is_empty()) {
@@ -363,10 +363,7 @@ pub fn sweep_backups(db: &Database) -> usize {
         if set_dirs.len() <= MAX_SETS_PER_CONV {
             continue;
         }
-        set_dirs.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        set_dirs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for (_, dir) in set_dirs.iter().take(set_dirs.len() - MAX_SETS_PER_CONV) {
             if std::fs::remove_dir_all(dir).is_ok() {
                 removed += 1;
@@ -493,10 +490,16 @@ mod tests {
         let _guard = lock_unpoison(&ENV_LOCK);
         let _db_path = EnvVarGuard::remove("AGY_WEB_DB_PATH");
         let _data_dir = EnvVarGuard::set("AGY_DATA_DIR", "/tmp/agy-test-data");
-        assert_eq!(backups_root(), PathBuf::from("/tmp/agy-test-data/file_backups"));
+        assert_eq!(
+            backups_root(),
+            PathBuf::from("/tmp/agy-test-data/file_backups")
+        );
         drop(_data_dir);
         let _db_path2 = EnvVarGuard::set("AGY_WEB_DB_PATH", "/tmp/agy-test-data/agy_local.db");
-        assert_eq!(backups_root(), PathBuf::from("/tmp/agy-test-data/file_backups"));
+        assert_eq!(
+            backups_root(),
+            PathBuf::from("/tmp/agy-test-data/file_backups")
+        );
     }
 
     #[test]
@@ -551,10 +554,9 @@ mod tests {
             Some("edited once\n"),
             None,
         );
-        let orig_bytes = std::fs::read_to_string(
-            set_dir.join(format!("{}.orig", path_component(&target))),
-        )
-        .unwrap();
+        let orig_bytes =
+            std::fs::read_to_string(set_dir.join(format!("{}.orig", path_component(&target))))
+                .unwrap();
         assert_eq!(orig_bytes, "original content\n");
 
         let files: Vec<String> = set_dir

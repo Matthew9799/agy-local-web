@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::backups;
 use crate::config::{get_default_workspace, load_config_cached};
 use crate::mcp::{call_mcp_tool, discover_enabled_mcp_tools, McpToolSpec};
-use crate::providers::{clean_model_display_name, get_internal_proxy_base_url, get_provider_upstream};
+use crate::providers::{
+    clean_model_display_name, get_internal_proxy_base_url, get_provider_upstream,
+};
 use crate::push::send_push;
 use crate::strata::ensure_loaded;
 use crate::tools::{
@@ -24,8 +26,8 @@ use crate::tools::{
     execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op,
     finalize_steps, format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
     is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
-    parse_step_operations, read_text_snapshot, truncate_chars, PreShellFileState,
-    search_deferred_tools, DeferredToolEntry, partition_mcp_tools, DIFF_SNAPSHOT_MAX_BYTES,
+    parse_step_operations, partition_mcp_tools, read_text_snapshot, search_deferred_tools,
+    truncate_chars, DeferredToolEntry, PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -37,7 +39,9 @@ use super::sanitize::{
     clean_push_text, contains_leaked_meta_tag, strip_chat_meta_tags,
     strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
 };
-use super::transcript::{build_resume_history_capped, estimate_messages_tokens, prepare_continuation_messages};
+use super::transcript::{
+    build_resume_history_capped, estimate_messages_tokens, prepare_continuation_messages,
+};
 use super::AgentManager;
 
 struct TurnRunCtx<'a> {
@@ -105,7 +109,10 @@ fn is_parallel_read_fs_tool(low: &str) -> bool {
     )
 }
 
-fn parse_subagent_call_args(args_val: &Value, default_ws: &str) -> (String, String, String, String, bool) {
+fn parse_subagent_call_args(
+    args_val: &Value,
+    default_ws: &str,
+) -> (String, String, String, String, bool) {
     let sub_prompt = args_val["Prompt"]
         .as_str()
         .or_else(|| args_val["prompt"].as_str())
@@ -177,7 +184,10 @@ impl AgentManager {
     }
 
     pub fn get_turn_gen(&self, cid: &str) -> u64 {
-        lock_unpoison(&self.turn_gens).get(cid).copied().unwrap_or(0)
+        lock_unpoison(&self.turn_gens)
+            .get(cid)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn get_live_turn(&self, cid: &str) -> Option<Arc<Mutex<LiveTurn>>> {
@@ -379,7 +389,9 @@ impl AgentManager {
                 lock_unpoison(&self.turn_done_since).remove(&cid);
                 continue;
             }
-            let first_done = *lock_unpoison(&self.turn_done_since).entry(cid.clone()).or_insert(now);
+            let first_done = *lock_unpoison(&self.turn_done_since)
+                .entry(cid.clone())
+                .or_insert(now);
             if now - first_done >= TURN_RETENTION_SECS {
                 let mut turns = lock_unpoison(&self.turns);
                 let still_done = turns
@@ -413,7 +425,9 @@ impl AgentManager {
             let active: HashSet<String> = lock_unpoison(&self.turns).keys().cloned().collect();
             let mut locks = lock_unpoison(&self.conv_locks);
             if locks.len() > MAX_CONV_LOCKS {
-                locks.retain(|k, v| active.contains(k) || Arc::strong_count(v) > 1 || v.try_lock().is_err());
+                locks.retain(|k, v| {
+                    active.contains(k) || Arc::strong_count(v) > 1 || v.try_lock().is_err()
+                });
             }
             let mut gens = lock_unpoison(&self.turn_gens);
             if gens.len() > MAX_TURN_GENS {
@@ -491,7 +505,9 @@ impl AgentManager {
         }
         if self.helper_llm_inflight.load(Ordering::SeqCst) == 0 {
             let mut load_cfg = cfg.clone();
-            if !selected_model.is_empty() && load_cfg.get("strata").and_then(|v| v.as_object()).is_some() {
+            if !selected_model.is_empty()
+                && load_cfg.get("strata").and_then(|v| v.as_object()).is_some()
+            {
                 load_cfg["strata"]["model"] = json!(selected_model);
             }
             {
@@ -502,7 +518,10 @@ impl AgentManager {
             }
             if let Err(e) = ensure_loaded(&self.http, &load_cfg).await {
                 let mut g = lock_unpoison(turn);
-                g.emit("status", json!({"stage": "warn", "detail": format!("Strata notice: {e}")}));
+                g.emit(
+                    "status",
+                    json!({"stage": "warn", "detail": format!("Strata notice: {e}")}),
+                );
             } else {
                 *upstream = get_provider_upstream(&load_cfg);
             }
@@ -654,7 +673,11 @@ impl AgentManager {
                     truncate_chars(cmd, 80),
                     id,
                     st,
-                    if out.is_empty() { "(no output yet)".to_string() } else { out }
+                    if out.is_empty() {
+                        "(no output yet)".to_string()
+                    } else {
+                        out
+                    }
                 ));
             } else {
                 finished_ids.push(id.clone());
@@ -809,11 +832,16 @@ impl AgentManager {
         args_val: &Value,
         out: &str,
         pre_shell: Option<PreShellFileState>,
-        bg: (&mut HashMap<String, String>, &mut HashMap<String, PreShellFileState>),
+        bg: (
+            &mut HashMap<String, String>,
+            &mut HashMap<String, PreShellFileState>,
+        ),
     ) {
         let (active_bg_cmds, bg_shell_states) = bg;
         if fn_name.eq_ignore_ascii_case("run_command") {
-            if let Some(id_rest) = out.strip_prefix("Command still running in background (CommandId: ") {
+            if let Some(id_rest) =
+                out.strip_prefix("Command still running in background (CommandId: ")
+            {
                 if let Some(end_paren) = id_rest.find(')') {
                     let bg_id = id_rest[..end_paren].trim().to_string();
                     let cmd_str = args_val["CommandLine"]
@@ -1001,8 +1029,14 @@ impl AgentManager {
                 .map(|(idx, t)| format!(" Auto-started step {idx} as in_progress: {t}."))
                 .unwrap_or_default();
             let header = match note {
-                Some(n) => format!("Steps updated and persisted ({} steps in plan). {n}{auto_note}", merged.len()),
-                None => format!("Steps updated and persisted ({} steps in plan).{auto_note}", merged.len()),
+                Some(n) => format!(
+                    "Steps updated and persisted ({} steps in plan). {n}{auto_note}",
+                    merged.len()
+                ),
+                None => format!(
+                    "Steps updated and persisted ({} steps in plan).{auto_note}",
+                    merged.len()
+                ),
             };
             return if merged.is_empty() {
                 header
@@ -1045,7 +1079,9 @@ impl AgentManager {
                             g.tools[track.tool_entry_idx]["subagent_run_id"] = json!(rid);
                         }
                     }
-                    let res = self.wait_for_subagent_run(ctx.turn, &rid, track.tool_err).await;
+                    let res = self
+                        .wait_for_subagent_run(ctx.turn, &rid, track.tool_err)
+                        .await;
                     let dur = (now_ts() - started).max(0.0);
                     let toks = self
                         .db
@@ -1089,7 +1125,13 @@ impl AgentManager {
             }
             let rendered: Vec<String> = matches
                 .iter()
-                .map(|m| format!("- {}: {}", m["name"].as_str().unwrap_or(""), m["description"].as_str().unwrap_or("")))
+                .map(|m| {
+                    format!(
+                        "- {}: {}",
+                        m["name"].as_str().unwrap_or(""),
+                        m["description"].as_str().unwrap_or("")
+                    )
+                })
                 .collect();
             return format!("Deferred MCP tool matches:\n{}", rendered.join("\n"));
         }
@@ -1170,7 +1212,10 @@ impl AgentManager {
                 match cur["status"].as_str().unwrap_or("") {
                     "done" => return cur["result"].as_str().unwrap_or("").to_string(),
                     "error" | "cancelled" => {
-                        *tool_err = cur["error"].as_str().unwrap_or("Subagent failed").to_string();
+                        *tool_err = cur["error"]
+                            .as_str()
+                            .unwrap_or("Subagent failed")
+                            .to_string();
                         return tool_err.clone();
                     }
                     _ => {}
@@ -1296,7 +1341,8 @@ impl AgentManager {
         // same step, skipping past plan bookkeeping (`update_steps`/`get_steps`) and stopping
         // immediately before any mutating or approval-required call so read-after-write
         // ordering and approval prompts are strictly preserved.
-        type ParallelToolJoin = JoinHandle<(String, String, Option<String>, Option<PreShellFileState>)>;
+        type ParallelToolJoin =
+            JoinHandle<(String, String, Option<String>, Option<PreShellFileState>)>;
         let mut prelaunched_parallel: HashMap<usize, (usize, ParallelToolJoin)> = HashMap::new();
         if step.tool_calls.len() > 1 && !ctx.orchestrator_only {
             for (idx, tc) in step.tool_calls.iter().enumerate() {
@@ -1304,7 +1350,10 @@ impl AgentManager {
                     continue;
                 }
                 let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
-                let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
+                let fn_name = tc["function"]["name"]
+                    .as_str()
+                    .unwrap_or("tool")
+                    .to_string();
                 let low = fn_name.to_ascii_lowercase();
                 if is_plan_bookkeeping_tool(&low) {
                     continue;
@@ -1345,7 +1394,11 @@ impl AgentManager {
                     let args_c = args_val.clone();
                     let handle = tokio::spawn(async move {
                         let out = call_mcp_tool(&http_c, &mcp_spec, args_c).await;
-                        let err = if is_tool_error_output(&out) { out.clone() } else { String::new() };
+                        let err = if is_tool_error_output(&out) {
+                            out.clone()
+                        } else {
+                            String::new()
+                        };
                         (out, err, None, None)
                     });
                     prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
@@ -1388,7 +1441,11 @@ impl AgentManager {
                         })
                         .await
                         .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None, None));
-                        let err = if is_tool_error_output(&out) { out.clone() } else { String::new() };
+                        let err = if is_tool_error_output(&out) {
+                            out.clone()
+                        } else {
+                            String::new()
+                        };
                         (out, err, used_tid, pre_shell)
                     });
                     prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
@@ -1399,7 +1456,10 @@ impl AgentManager {
         let mut step_called_update_steps = false;
         for (tc_pos, tc) in step.tool_calls.iter().enumerate() {
             let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
-            let fn_name = tc["function"]["name"].as_str().unwrap_or("tool").to_string();
+            let fn_name = tc["function"]["name"]
+                .as_str()
+                .unwrap_or("tool")
+                .to_string();
             let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
             let parsed_args = if args_str.trim().is_empty() {
                 Ok(json!({}))
@@ -1489,7 +1549,9 @@ impl AgentManager {
             let mut tool_err = String::new();
             let mut sub_meta: Option<(String, u64, f64)> = None;
             let tool_result = if let Some((rid, _, started)) = prelaunched {
-                let res = self.wait_for_subagent_run(ctx.turn, &rid, &mut tool_err).await;
+                let res = self
+                    .wait_for_subagent_run(ctx.turn, &rid, &mut tool_err)
+                    .await;
                 let dur = (now_ts() - started).max(0.0);
                 let toks = self
                     .db
@@ -1499,9 +1561,14 @@ impl AgentManager {
                 sub_meta = Some((rid, toks, dur));
                 res
             } else if let Some((_, handle)) = prelaunched_par {
-                let (out, err, used_tid, pre_shell) = handle
-                    .await
-                    .unwrap_or_else(|e| (format!("Error: tool panicked: {e}"), format!("Tool panicked: {e}"), None, None));
+                let (out, err, used_tid, pre_shell) = handle.await.unwrap_or_else(|e| {
+                    (
+                        format!("Error: tool panicked: {e}"),
+                        format!("Tool panicked: {e}"),
+                        None,
+                        None,
+                    )
+                });
                 if let Some(tid) = used_tid {
                     lock_unpoison(&self.term_lru).insert(ctx.cid.to_string(), tid);
                 }
@@ -1538,7 +1605,8 @@ impl AgentManager {
             };
 
             if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
-                self.refresh_turn_file_changes(ctx.turn, &ctx.workspace).await;
+                self.refresh_turn_file_changes(ctx.turn, &ctx.workspace)
+                    .await;
             }
 
             {
@@ -1657,11 +1725,14 @@ impl AgentManager {
         let review_file_edits = !read_only && review_edits;
         {
             let mut g = lock_unpoison(turn);
-            g.emit("approval_mode", json!({
-                "mode": approval_mode,
-                "allow_all_tools": allow_all,
-                "review_file_edits": review_edits,
-            }));
+            g.emit(
+                "approval_mode",
+                json!({
+                    "mode": approval_mode,
+                    "allow_all_tools": allow_all,
+                    "review_file_edits": review_edits,
+                }),
+            );
         }
 
         let selected_model = model_override
@@ -1692,8 +1763,14 @@ impl AgentManager {
         let mut is_first_user_msg = false;
 
         if conn_type == "strata" {
-            self.ensure_strata_model_loaded(turn, &cfg, &mut upstream, selected_model, &display_model)
-                .await;
+            self.ensure_strata_model_loaded(
+                turn,
+                &cfg,
+                &mut upstream,
+                selected_model,
+                &display_model,
+            )
+            .await;
         }
 
         if force_compact {
@@ -1796,13 +1873,18 @@ impl AgentManager {
             .filter(|t| *t >= 4_000)
             .unwrap_or(96_000) as usize;
 
-        let mut system_prompt = self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
+        let mut system_prompt =
+            self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
         system_prompt.push_str("\n\n");
         system_prompt.push_str(COMPACTION_PROTOCOL);
 
         let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         let mcp_tools = discover_enabled_mcp_tools(&self.http, &self.db, &selected_mcp_ids).await;
         let mcp_map: HashMap<String, McpToolSpec> = mcp_tools
@@ -1823,14 +1905,9 @@ impl AgentManager {
             .filter(|t| *t >= 4)
             .unwrap_or(10) as usize;
         let deferred_catalog: Vec<DeferredToolEntry> = if mcp_tools.len() > deferred_threshold
-            && cfg["agent"]["mcp_defer_enabled"]
-                .as_bool()
-                .unwrap_or(true)
+            && cfg["agent"]["mcp_defer_enabled"].as_bool().unwrap_or(true)
         {
-            let all_names: Vec<String> = mcp_tools
-                .iter()
-                .map(|t| t.exposed_name.clone())
-                .collect();
+            let all_names: Vec<String> = mcp_tools.iter().map(|t| t.exposed_name.clone()).collect();
             let (_eager, deferred) = partition_mcp_tools(&mcp_tools, &all_names);
             deferred
         } else {
@@ -1897,8 +1974,12 @@ impl AgentManager {
             subagent_run_id,
         };
 
-        let mut messages =
-            self.build_initial_turn_messages(&run_ctx, &system_prompt, &user_msg_id, compaction_limit);
+        let mut messages = self.build_initial_turn_messages(
+            &run_ctx,
+            &system_prompt,
+            &user_msg_id,
+            compaction_limit,
+        );
 
         let is_gemini = upstream["type"].as_str() == Some("gemini");
         let base_url = upstream["base_url"]
@@ -1964,7 +2045,8 @@ impl AgentManager {
                 && auto_compactions < 6
             {
                 auto_compactions += 1;
-                self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
+                self.compact_turn_messages(cid, turn, &upstream, &mut messages)
+                    .await;
                 last_prompt_tokens = 0;
                 // v5.5.2: plan-recall backstop — keep the authoritative card pinned
                 // in the compacted transcript so the model stays on the active step.
@@ -1987,13 +2069,25 @@ impl AgentManager {
                     g.loop_notice_pending = false;
                     g.loop_detector.reset();
                 }
-                tracing::info!(cid = cid, step = step_iter, "injecting LOOP-RECOVERY notice after detected thinking loop");
+                tracing::info!(
+                    cid = cid,
+                    step = step_iter,
+                    "injecting LOOP-RECOVERY notice after detected thinking loop"
+                );
                 messages.push(json!({"role": "user", "content": super::LOOP_RESTART_NOTICE}));
             }
 
             let step_out = if is_gemini {
-                self.stream_gemini_step(cid, &model_id, &api_key, &messages, &tool_schemas, turn, &mut meta_ctx)
-                    .await
+                self.stream_gemini_step(
+                    cid,
+                    &model_id,
+                    &api_key,
+                    &messages,
+                    &tool_schemas,
+                    turn,
+                    &mut meta_ctx,
+                )
+                .await
             } else {
                 self.stream_openai_step(
                     cid,
@@ -2020,7 +2114,8 @@ impl AgentManager {
                         || low_e.contains("maximum");
                     if is_ctx_err && ctx_recoveries < 4 {
                         ctx_recoveries += 1;
-                        self.compact_turn_messages(cid, turn, &upstream, &mut messages).await;
+                        self.compact_turn_messages(cid, turn, &upstream, &mut messages)
+                            .await;
                         last_prompt_tokens = 0;
                         continue;
                     }
@@ -2057,7 +2152,10 @@ impl AgentManager {
             }
             if step.prompt_tokens > 0 || step.completion_tokens > 0 {
                 let mut cu = serde_json::Map::new();
-                cu.insert("context_used".to_string(), json!(step.prompt_tokens + step.completion_tokens));
+                cu.insert(
+                    "context_used".to_string(),
+                    json!(step.prompt_tokens + step.completion_tokens),
+                );
                 let _ = self.db.update_conversation_fields(cid, &cu);
                 let mut g = lock_unpoison(turn);
                 g.total_tokens = (total_prompt_tokens + total_completion_tokens).max(0) as u64;
@@ -2114,7 +2212,9 @@ impl AgentManager {
                         continue;
                     }
                 }
-                if matches!(step.finish_reason.as_str(), "length" | "truncated") && length_retries < 2 {
+                if matches!(step.finish_reason.as_str(), "length" | "truncated")
+                    && length_retries < 2
+                {
                     length_retries += 1;
                     messages.push(json!({"role": "assistant", "content": step.text}));
                     messages.push(json!({
@@ -2152,7 +2252,10 @@ impl AgentManager {
                 }
                 if !active_bg_cmds.is_empty() && bg_wait_retries < 16 {
                     bg_wait_retries += 1;
-                    match self.wait_active_bg_commands(turn, &mut active_bg_cmds).await {
+                    match self
+                        .wait_active_bg_commands(turn, &mut active_bg_cmds)
+                        .await
+                    {
                         None => {
                             final_status = "cancelled".to_string();
                             completed_naturally = true;
@@ -2255,7 +2358,8 @@ impl AgentManager {
             )
             .await;
         }
-        self.refresh_turn_file_changes(turn, &run_ctx.workspace).await;
+        self.refresh_turn_file_changes(turn, &run_ctx.workspace)
+            .await;
 
         let (final_content, final_thinking, final_tools, final_steps) = {
             let mut g = lock_unpoison(turn);
@@ -2271,7 +2375,9 @@ impl AgentManager {
             if !g.content.is_empty() && contains_leaked_meta_tag(&g.content) {
                 let cleaned = strip_chat_meta_tags(&g.content);
                 if cleaned != g.content {
-                    tracing::info!("stripped leaked CHAT_TITLE/CHAT_META/PLAN tag from final content");
+                    tracing::info!(
+                        "stripped leaked CHAT_TITLE/CHAT_META/PLAN tag from final content"
+                    );
                     g.content = cleaned;
                     let synced = g.content.clone();
                     g.emit("content_sync", json!({"content": synced}));
@@ -2324,7 +2430,9 @@ impl AgentManager {
             if !trimmed_reply.is_empty() {
                 let last_is_same = messages
                     .last()
-                    .filter(|m| m["role"].as_str() == Some("assistant") && m.get("tool_calls").is_none())
+                    .filter(|m| {
+                        m["role"].as_str() == Some("assistant") && m.get("tool_calls").is_none()
+                    })
                     .and_then(|m| m["content"].as_str())
                     .map(|c| c.trim() == trimmed_reply)
                     .unwrap_or(false);
@@ -2353,7 +2461,8 @@ impl AgentManager {
             if context_hygiene::reflection_enabled(self) && !final_content.trim().is_empty() {
                 // Curate from the turn's actual tool trajectory, not the final
                 // reply text: lessons should be about what was DONE.
-                let trajectory = context_hygiene::build_turn_trajectory_digest(&messages, &final_content);
+                let trajectory =
+                    context_hygiene::build_turn_trajectory_digest(&messages, &final_content);
                 let reflection_upstream = upstream.clone();
                 let this = self.clone();
                 let cid_r = cid.to_string();
@@ -2371,7 +2480,9 @@ impl AgentManager {
             }
         }
 
-        if subagent_run_id.is_empty() && final_status == "done" && !final_content.is_empty()
+        if subagent_run_id.is_empty()
+            && final_status == "done"
+            && !final_content.is_empty()
             && !interrupted_for_queue
             && !self.has_queued_prompt(cid)
         {
@@ -2393,7 +2504,11 @@ impl AgentManager {
                 );
             }
             g.done = true;
-            let stop_reason = if g.interrupted_for_queue { "steered" } else { "end_turn" };
+            let stop_reason = if g.interrupted_for_queue {
+                "steered"
+            } else {
+                "end_turn"
+            };
             match final_status.as_str() {
                 "error" => g.emit(
                     "error",
@@ -2590,7 +2705,9 @@ impl AgentManager {
             _ = tokio::time::sleep(Duration::from_secs(600)) => WaitOutcome::TimedOut,
             r = rx => WaitOutcome::Resolved(r.unwrap_or(None)),
         };
-        let was_still_pending = lock_unpoison(&self.pending_questions).remove(&qid).is_some();
+        let was_still_pending = lock_unpoison(&self.pending_questions)
+            .remove(&qid)
+            .is_some();
 
         match outcome {
             WaitOutcome::Cancelled => {

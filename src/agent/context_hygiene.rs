@@ -106,11 +106,7 @@ fn tool_name_for(db: &AgentManager, cid: &str, m: &Value) -> String {
 /// - sanitization invariant: a trailing run of tool results whose assistant
 ///   `tool_calls` are dangling is left byte-identical — `save_live_transcript`
 ///   sanitizes those away anyway, and touching them would be wasted writes.
-pub fn clear_stale_tool_results(
-    mgr: &AgentManager,
-    cid: &str,
-    messages: &[Value],
-) -> Vec<Value> {
+pub fn clear_stale_tool_results(mgr: &AgentManager, cid: &str, messages: &[Value]) -> Vec<Value> {
     clear_stale_tool_results_named(messages, |m| tool_name_for(mgr, cid, m))
 }
 
@@ -205,9 +201,9 @@ pub fn build_reflection_prompt(turn_trajectory: &str) -> String {
 /// unparseable output stores nothing rather than guessing.
 pub fn parse_reflection_reply(reply: &str) -> Option<String> {
     let trimmed = reply.trim();
-    let line = trimmed.lines().find(|l| {
-        l.trim().to_ascii_uppercase().starts_with("SAVE:")
-    })?;
+    let line = trimmed
+        .lines()
+        .find(|l| l.trim().to_ascii_uppercase().starts_with("SAVE:"))?;
     let lesson = line.trim()["SAVE:".len()..].trim().to_string();
     if lesson.is_empty() || lesson.len() > 400 {
         return None;
@@ -291,7 +287,10 @@ pub fn build_turn_trajectory_digest(messages: &[Value], final_reply: &str) -> St
                 let name = tool_name_in(messages, m);
                 let err = m["error"].as_str().unwrap_or("").trim();
                 if !err.is_empty() {
-                    lines.push(format!("[result] {name} ERROR {}", truncate_chars(err, 200)));
+                    lines.push(format!(
+                        "[result] {name} ERROR {}",
+                        truncate_chars(err, 200)
+                    ));
                 } else {
                     let head = truncate_chars(m["content"].as_str().unwrap_or("").trim(), 160);
                     lines.push(format!("[result] {name} -> {head}"));
@@ -301,7 +300,10 @@ pub fn build_turn_trajectory_digest(messages: &[Value], final_reply: &str) -> St
         }
     }
     if lines.is_empty() {
-        return format!("(no tool activity) final reply: {}", truncate_chars(final_reply, 1_500));
+        return format!(
+            "(no tool activity) final reply: {}",
+            truncate_chars(final_reply, 1_500)
+        );
     }
     lines.join("\n")
 }

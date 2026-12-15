@@ -205,7 +205,10 @@ impl LiveTurn {
             if let Some((last_ev, last_val)) = self.history.last_mut() {
                 if last_ev == event {
                     if let (Some(prev_d), Some(new_d)) = (
-                        last_val.get("delta").and_then(|v| v.as_str()).map(str::to_string),
+                        last_val
+                            .get("delta")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                         data.get("delta").and_then(|v| v.as_str()),
                     ) {
                         if let Some(o) = last_val.as_object_mut() {
@@ -239,8 +242,16 @@ impl LiveTurn {
             segments.push(json!({"type": "steps", "steps": self.steps}));
         }
         if !self.file_changes.is_empty() {
-            let ta: i64 = self.file_changes.iter().filter_map(|f| f["added"].as_i64()).sum();
-            let tr: i64 = self.file_changes.iter().filter_map(|f| f["removed"].as_i64()).sum();
+            let ta: i64 = self
+                .file_changes
+                .iter()
+                .filter_map(|f| f["added"].as_i64())
+                .sum();
+            let tr: i64 = self
+                .file_changes
+                .iter()
+                .filter_map(|f| f["removed"].as_i64())
+                .sum();
             segments.push(json!({
                 "type": "file_changes",
                 "files": self.file_changes,

@@ -64,9 +64,9 @@ impl Database {
     }
 
     pub fn plan_steps_has_open(&self, cid: &str) -> bool {
-        self.plan_steps_get(cid).iter().any(|s| {
-            !crate::tools::is_complete_step_status(s["status"].as_str().unwrap_or(""))
-        })
+        self.plan_steps_get(cid)
+            .iter()
+            .any(|s| !crate::tools::is_complete_step_status(s["status"].as_str().unwrap_or("")))
     }
 
     pub fn plan_steps_set(&self, cid: &str, steps: &[Value]) -> Result<()> {
@@ -82,8 +82,11 @@ impl Database {
 
     pub fn plan_steps_delete(&self, cid: &str) -> bool {
         let conn = self.conn();
-        conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![cid])
-            .unwrap_or(0)
+        conn.execute(
+            "DELETE FROM plan_steps WHERE conversation_id = ?1",
+            params![cid],
+        )
+        .unwrap_or(0)
             > 0
     }
 }

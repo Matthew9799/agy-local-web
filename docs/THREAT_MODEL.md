@@ -14,7 +14,7 @@ provider, or execution mode is added.
 
 ## Asset Inventory
 
-- Session cookies (HMAC-SHA256 signed, `HttpOnly`, `SameSite=Lax`, optional `Secure`), TOTP secrets, passkey credentials, and provider API keys (SQLite at rest; secrets in the notes MCP are Fernet-encrypted).
+- Session cookies (HMAC-SHA256 signed, `HttpOnly`, `SameSite=Lax`, optional `Secure`), TOTP secrets, passkey credentials, and provider API keys (SQLite at rest; secrets in the notes MCP are Fernet-encrypted). **Residual risk (accepted):** the app's own `totp_secret` and `llm_connection.api_key` are stored plaintext in the SQLite settings table — at-rest encryption for these is a planned follow-up, not yet implemented. Protect the `/data` volume accordingly.
 - Workspace files (protected by pre-write backups and the approval gate).
 - The host itself in Homelab mode (see above).
 - Conversation history and live transcripts (contain whatever the LLM saw, including fetched web content).
@@ -41,12 +41,13 @@ agent into harmful tool calls. Vectors, in rough order of severity:
 - `invoke_subagent` is classified read-only in `policy.rs` (a read-only subagent auto-approves). A read-only worker still executes shell/read tools inside its workspace; it cannot edit files, prompt the user, or share files. Revisit if subagent tool surface grows.
 - Approval prompts time out to **deny** after 300s (questions: 600s, skipped with guidance). Deny-by-default is intentional.
 - In Homelab mode the approval gate is the only line of defense; a user inattentive to prompts is the weak link.
+- CSP `connect-src` allows the bare `ws:`/`wss:` schemes so the terminal WebSocket keeps working across browsers (CSP3 `'self'` is not reliably matched against same-host `ws://` URLs). The practical attack path — injecting script that opens such a socket — is already blocked by `script-src 'self'`; re-tighten if the terminal ever moves off `location.host`.
 
 ## Network & Web Surface
 
-- Single-user built-in auth: first-run generated password, PBKDF2 hashes, per-IP rate limiting, constant-time token comparison, WebAuthn origin pinning, TOTP.
+- Single-user built-in auth: first-run generated password, PBKDF2 hashes (a plaintext `AGY_WEB_PASSWORD` env credential is promoted to a PBKDF2 hash in the DB on first successful login — v5.5.9), per-IP rate limiting, constant-time token comparison, WebAuthn origin pinning, TOTP.
 - CSRF: mutating methods are gated by `Sec-Fetch-Site` + `Origin` checks (`src/server/middleware.rs`); `X-Forwarded-For` is honored only from `AGY_TRUSTED_PROXIES`.
-- CSP `script-src 'self'`; no inline scripts; SVG attachment sanitization; upload size caps; `DefaultBodyLimit` 4 MiB; bounded caches; `panic=unwind` so a panicking task cannot take the server down.
+- CSP `script-src 'self'`; no inline scripts; SVG attachment sanitization; upload size caps; `DefaultBodyLimit` 4 MiB; bounded caches; `panic=unwind` so a panicking task cannot take the server down. Version/build metadata is only exposed via the authenticated `/api/build`; the unauthenticated `/api/health` liveness probe carries no version info (v5.5.9).
 - Session token format is bespoke (base64url JSON + HMAC). This is a deliberate zero-dependency choice; if it ever needs audit bandwidth, migrate to a maintained session crate rather than extending the format.
 
 ## Explicit Non-Goals

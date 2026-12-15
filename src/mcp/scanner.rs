@@ -89,7 +89,9 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
                 if let Ok(f) = std::fs::File::open(fp) {
                     if f.metadata().map(|m| m.len()).unwrap_or(0) <= 1_048_576 {
                         let mut buf = Vec::new();
-                        if f.take(1_048_576 + 1).read_to_end(&mut buf).is_ok() && buf.len() <= 1_048_576 {
+                        if f.take(1_048_576 + 1).read_to_end(&mut buf).is_ok()
+                            && buf.len() <= 1_048_576
+                        {
                             let raw = String::from_utf8_lossy(&buf);
                             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                                 discovered.extend(import_mcp_json_config(

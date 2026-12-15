@@ -7,7 +7,9 @@ use std::process::Command;
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
 
-use super::path::{canonicalize_partial_strict, expand_tilde, extract_raw_path, resolve_workspace_path};
+use super::path::{
+    canonicalize_partial_strict, expand_tilde, extract_raw_path, resolve_workspace_path,
+};
 
 pub const DIFF_SNAPSHOT_MAX_BYTES: usize = 2_097_152;
 
@@ -214,8 +216,15 @@ pub fn build_file_diff_entry(
         .strip_prefix(&ws_canon)
         .map(|r| r.display().to_string())
         .unwrap_or_else(|_| path.display().to_string());
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-    let dir = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let dir = path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -456,12 +465,20 @@ fn git_show_head(repo_root: &Path, rel_path: &str) -> Option<String> {
 
 fn resolve_cmd_token(raw: &str, base: &Path) -> PathBuf {
     let exp = expand_tilde(raw.trim());
-    let joined = if exp.is_absolute() { exp } else { base.join(exp) };
+    let joined = if exp.is_absolute() {
+        exp
+    } else {
+        base.join(exp)
+    };
     canonicalize_partial_strict(&joined).unwrap_or(joined)
 }
 
 /// Capture git repo dirty state and command-referenced file snapshots prior to executing `run_command`.
-pub fn capture_pre_shell_state(cmd: &str, workspace: &str, raw_cwd: Option<&str>) -> PreShellFileState {
+pub fn capture_pre_shell_state(
+    cmd: &str,
+    workspace: &str,
+    raw_cwd: Option<&str>,
+) -> PreShellFileState {
     let base_ws = expand_tilde(workspace.trim());
     let eff_cwd = raw_cwd
         .map(str::trim)
@@ -499,7 +516,12 @@ pub fn capture_pre_shell_state(cmd: &str, workspace: &str, raw_cwd: Option<&str>
             || t.contains('.')
             || matches!(
                 t,
-                "Dockerfile" | "Makefile" | "Cargo.toml" | "Cargo.lock" | "package.json" | ".gitignore"
+                "Dockerfile"
+                    | "Makefile"
+                    | "Cargo.toml"
+                    | "Cargo.lock"
+                    | "package.json"
+                    | ".gitignore"
             );
         if !looks_like_path {
             continue;
@@ -512,7 +534,10 @@ pub fn capture_pre_shell_state(cmd: &str, workspace: &str, raw_cwd: Option<&str>
                 }
             } else {
                 if let Some(parent) = resolved.parent() {
-                    if parent.is_dir() && candidate_dirs.len() < 8 && !candidate_dirs.contains(&parent.to_path_buf()) {
+                    if parent.is_dir()
+                        && candidate_dirs.len() < 8
+                        && !candidate_dirs.contains(&parent.to_path_buf())
+                    {
                         candidate_dirs.push(parent.to_path_buf());
                     }
                 }
@@ -535,7 +560,10 @@ pub fn capture_pre_shell_state(cmd: &str, workspace: &str, raw_cwd: Option<&str>
                 for (_xy, rel) in git_porcelain_paths(&root).into_iter().take(200) {
                     let abs = canonicalize_partial_strict(&root.join(&rel))
                         .unwrap_or_else(|_| root.join(&rel));
-                    pre_dirty.insert(abs.clone(), read_text_snapshot(&abs, DIFF_SNAPSHOT_MAX_BYTES));
+                    pre_dirty.insert(
+                        abs.clone(),
+                        read_text_snapshot(&abs, DIFF_SNAPSHOT_MAX_BYTES),
+                    );
                 }
                 repos.push(PreShellRepoState { root, pre_dirty });
             }

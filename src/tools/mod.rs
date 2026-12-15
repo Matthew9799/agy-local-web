@@ -26,7 +26,9 @@ pub use plan_steps::{
     normalize_steps, parse_step_operations, reconcile_plan, StepOp, StepOpKind,
 };
 pub use policy::{file_modify_op, is_file_modify_tool, is_read_only_tool, needs_approval};
-pub use schemas::{builtin_tool_schemas, partition_mcp_tools, search_deferred_tools, DeferredToolEntry};
+pub use schemas::{
+    builtin_tool_schemas, partition_mcp_tools, search_deferred_tools, DeferredToolEntry,
+};
 pub use share_file::{execute_share_file, sanitize_shared_filename, MAX_SHARED_FILES_PER_TURN};
 pub use shell::{sh_quote, wrap_host_command, BgCmdState, PersistentTerm, ShellPool};
 

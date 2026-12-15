@@ -69,7 +69,11 @@ fn normalize_single_step(i: usize, raw: &Value) -> Result<Value, String> {
     deps.sort_unstable();
     deps.dedup();
 
-    let title_raw = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let title_raw = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     let title: String = if title_raw.is_empty() {
         format!("Step {}", i + 1)
     } else {
@@ -175,8 +179,7 @@ fn check_dag_acyclic(out: &[Value]) -> Result<(), String> {
         }
         if state[idx] == 1 {
             let pos = stack.iter().position(|&x| x == idx).unwrap_or(0);
-            let mut cycle: Vec<String> =
-                stack[pos..].iter().map(|x| (x + 1).to_string()).collect();
+            let mut cycle: Vec<String> = stack[pos..].iter().map(|x| (x + 1).to_string()).collect();
             cycle.push((idx + 1).to_string());
             return Err(format!(
                 "Workflow has a dependency cycle: {}",
@@ -323,7 +326,10 @@ mod tests {
     #[test]
     fn interpolate_preserves_literal_dollar_sequences() {
         let mut res = HashMap::new();
-        res.insert("s1".to_string(), ("cost is $0 and $1 $PATH".to_string(), 1.0));
+        res.insert(
+            "s1".to_string(),
+            ("cost is $0 and $1 $PATH".to_string(), 1.0),
+        );
         assert_eq!(
             interpolate("Output: {{prev}} / {{prev_result}}", &res),
             "Output: cost is $0 and $1 $PATH / cost is $0 and $1 $PATH"

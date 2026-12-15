@@ -103,7 +103,11 @@ pub fn normalize_server(raw: &Value) -> Value {
     let args: Vec<String> = match &raw["args"] {
         Value::Array(arr) => arr
             .iter()
-            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+            .map(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| v.to_string())
+            })
             .collect(),
         Value::String(s) => s.split_whitespace().map(String::from).collect(),
         _ => Vec::new(),
@@ -126,9 +130,28 @@ pub fn normalize_server(raw: &Value) -> Value {
 
 pub fn seed_defaults() -> Vec<Value> {
     let mut items = Vec::new();
+    // Review fix (P2): no machine-specific fallback paths — builtin MCP scripts
+    // are only discovered via an explicit *_MCP_PATH env var, optionally under
+    // AGY_SCRIPTS_DIR. A missing env var simply means the server is not seeded.
+    let scripts_dir = crate::config::get_scripts_dir();
+    let env_path = |key: &str, filename: &str| -> Option<String> {
+        let direct = std::env::var(key)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        direct.or_else(|| {
+            let dir = scripts_dir.as_ref()?;
+            let p = dir.join(filename);
+            if p.is_file() {
+                Some(p.display().to_string())
+            } else {
+                None
+            }
+        })
+    };
     let audit_path =
-        std::env::var("AGY_AUDIT_MCP_PATH").unwrap_or_else(|_| "/home/matt/audit_mcp.py".to_string());
-    if Path::new(&audit_path).exists() {
+        env_path("AGY_AUDIT_MCP_PATH", "audit_mcp.py").filter(|p| Path::new(p).exists());
+    if let Some(audit_path) = audit_path {
         items.push(normalize_server(&json!({
             "id": "audit",
             "name": "Server Audit MCP",
@@ -141,9 +164,9 @@ pub fn seed_defaults() -> Vec<Value> {
             "source_path": audit_path,
         })));
     }
-    let emailer_path = std::env::var("AGY_EMAILER_MCP_PATH")
-        .unwrap_or_else(|_| "/home/matt/emailer_mcp.py".to_string());
-    if Path::new(&emailer_path).exists() {
+    let emailer_path =
+        env_path("AGY_EMAILER_MCP_PATH", "emailer_mcp.py").filter(|p| Path::new(p).exists());
+    if let Some(emailer_path) = emailer_path {
         items.push(normalize_server(&json!({
             "id": "emailer",
             "name": "Gmail Emailer",
@@ -156,9 +179,9 @@ pub fn seed_defaults() -> Vec<Value> {
             "source_path": emailer_path,
         })));
     }
-    let search_path = std::env::var("AGY_WEB_SEARCH_MCP_PATH")
-        .unwrap_or_else(|_| "/home/matt/web_search_mcp.py".to_string());
-    if Path::new(&search_path).exists() {
+    let search_path =
+        env_path("AGY_WEB_SEARCH_MCP_PATH", "web_search_mcp.py").filter(|p| Path::new(p).exists());
+    if let Some(search_path) = search_path {
         let searx_url = std::env::var("AGY_SEARXNG_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -182,9 +205,9 @@ pub fn seed_defaults() -> Vec<Value> {
             "source_path": search_path,
         })));
     }
-    let notes_path = std::env::var("AGY_AGENT_NOTES_MCP_PATH")
-        .unwrap_or_else(|_| "/home/matt/agent_notes_mcp.py".to_string());
-    if Path::new(&notes_path).exists() {
+    let notes_path = env_path("AGY_AGENT_NOTES_MCP_PATH", "agent_notes_mcp.py")
+        .filter(|p| Path::new(p).exists());
+    if let Some(notes_path) = notes_path {
         items.push(normalize_server(&json!({
             "id": "agent_notes",
             "name": "Agent Notes & Secrets",

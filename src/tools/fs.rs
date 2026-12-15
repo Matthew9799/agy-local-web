@@ -24,7 +24,10 @@ fn walk_workspace_filtered(root: &Path) -> impl Iterator<Item = walkdir::DirEntr
                 return true;
             }
             let n = e.file_name().to_string_lossy();
-            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | "__pycache__")
+            !matches!(
+                n.as_ref(),
+                ".git" | "node_modules" | "target" | "__pycache__"
+            )
         })
         .flatten()
         .take(MAX_WALK_ENTRIES)
@@ -107,7 +110,10 @@ fn read_file_tool(
     e_line = e_line.min(s_line.saturating_add(799));
 
     let mut bytes = Vec::new();
-    if f.take(MAX_READ_FILE_BYTES + 1).read_to_end(&mut bytes).is_err() {
+    if f.take(MAX_READ_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return format!("Error reading {}", rp.display());
     }
     if bytes.len() as u64 > MAX_READ_FILE_BYTES {
@@ -183,7 +189,9 @@ fn list_directory_tool(
     }
     let mut out = format!("{}\n{}", rp.display(), lines.join("\n"));
     if total_entries > 400 {
-        out.push_str(&format!("\n...[truncated: showing first 400 of {total_entries} entries]"));
+        out.push_str(&format!(
+            "\n...[truncated: showing first 400 of {total_entries} entries]"
+        ));
     }
     out
 }
@@ -324,7 +332,10 @@ fn edit_file_tool(
         Err(msg) => return msg.to_string(),
     };
     if text == old {
-        return format!("No changes: file already matches the requested edit state: {}", rp.display());
+        return format!(
+            "No changes: file already matches the requested edit state: {}",
+            rp.display()
+        );
     }
     if let Err(e) = std::fs::write(&rp, &text) {
         return format!("Error writing {}: {e}", rp.display());
@@ -360,7 +371,10 @@ fn create_file_tool(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     if rp.is_dir() {
-        return format!("Error: {} is a directory — `create_file` writes files only.", rp.display());
+        return format!(
+            "Error: {} is a directory — `create_file` writes files only.",
+            rp.display()
+        );
     }
     if let Some(parent) = rp.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -379,7 +393,10 @@ fn create_file_tool(
         {
             Ok(mut f) => f.write_all(content.as_bytes()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return format!("Error: {} already exists and Overwrite is false.", rp.display());
+                return format!(
+                    "Error: {} already exists and Overwrite is false.",
+                    rp.display()
+                );
             }
             Err(e) => Err(e),
         }
@@ -491,28 +508,49 @@ pub fn execute_sync_fs_tool(
         "update_steps" => ("Steps updated.".to_string(), None),
         "edit_file" | "replace_file_content" | "patch_file" => {
             if read_only {
-                ("Error: read-only mode prevents editing files.".to_string(), None)
+                (
+                    "Error: read-only mode prevents editing files.".to_string(),
+                    None,
+                )
             } else {
-                (edit_file_tool(args, workspace, allow_outside_reads, db_dir), None)
+                (
+                    edit_file_tool(args, workspace, allow_outside_reads, db_dir),
+                    None,
+                )
             }
         }
         "write_to_file" | "create_file" => {
             if read_only {
-                ("Error: read-only mode prevents writing files.".to_string(), None)
+                (
+                    "Error: read-only mode prevents writing files.".to_string(),
+                    None,
+                )
             } else {
-                (create_file_tool(args, workspace, allow_outside_reads, db_dir), None)
+                (
+                    create_file_tool(args, workspace, allow_outside_reads, db_dir),
+                    None,
+                )
             }
         }
         "delete_file" | "remove_file" => {
             if read_only {
-                ("Error: read-only mode prevents deleting files.".to_string(), None)
+                (
+                    "Error: read-only mode prevents deleting files.".to_string(),
+                    None,
+                )
             } else {
-                (delete_file_tool(args, workspace, allow_outside_reads, db_dir), None)
+                (
+                    delete_file_tool(args, workspace, allow_outside_reads, db_dir),
+                    None,
+                )
             }
         }
         "run_command" => {
             if read_only {
-                ("Error: read-only mode disables run_command.".to_string(), None)
+                (
+                    "Error: read-only mode disables run_command.".to_string(),
+                    None,
+                )
             } else {
                 shell_pool.run_command(args, workspace, default_persistent_tid)
             }
@@ -520,7 +558,10 @@ pub fn execute_sync_fs_tool(
         "command_status" => (shell_pool.command_status(args), None),
         "send_command_input" => {
             if read_only {
-                ("Error: read-only mode disables send_command_input.".to_string(), None)
+                (
+                    "Error: read-only mode disables send_command_input.".to_string(),
+                    None,
+                )
             } else {
                 (shell_pool.send_command_input(args), None)
             }

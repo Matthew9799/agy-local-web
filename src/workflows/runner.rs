@@ -62,12 +62,7 @@ fn finish_workflow(
     }
 }
 
-async fn run_levels(
-    mgr: &Arc<AgentManager>,
-    db: &Arc<Database>,
-    wf_id: &str,
-    notify_parent: bool,
-) {
+async fn run_levels(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, notify_parent: bool) {
     let steps = db.workflow_steps_list(wf_id);
     let parent_cid = db
         .workflow_get(wf_id)
@@ -509,9 +504,19 @@ async fn exec_step(
             continue;
         }
         if m["status"].as_str() == Some("error") {
-            last_err = m["content"].as_str().unwrap_or("").chars().take(4000).collect();
+            last_err = m["content"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(4000)
+                .collect();
         } else if last_text.is_empty() {
-            last_text = m["content"].as_str().unwrap_or("").chars().take(20_000).collect();
+            last_text = m["content"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(20_000)
+                .collect();
         }
         if !last_text.is_empty() || !last_err.is_empty() {
             break;

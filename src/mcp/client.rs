@@ -112,7 +112,11 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     }
     let args: Vec<String> = server["args"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let mut cmd = Command::new(cmd_str);
     cmd.env_clear();
@@ -164,7 +168,10 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     let init_res = tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(Some(ln)) = lines.next_line().await {
             if ln.len() > MAX_MCP_MSG_BYTES {
-                anyhow::bail!("MCP initialize response exceeded {} bytes", MAX_MCP_MSG_BYTES);
+                anyhow::bail!(
+                    "MCP initialize response exceeded {} bytes",
+                    MAX_MCP_MSG_BYTES
+                );
             }
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(1) {
@@ -321,7 +328,9 @@ async fn query_http_mcp(
                     if v["id"].as_i64() == Some(2) {
                         return Ok(v);
                     }
-                    if (v.get("result").is_some() || v.get("error").is_some()) && parsed_fallback.is_none() {
+                    if (v.get("result").is_some() || v.get("error").is_some())
+                        && parsed_fallback.is_none()
+                    {
                         parsed_fallback = Some(v);
                     }
                 }
@@ -336,7 +345,8 @@ async fn query_http_mcp(
             if v["id"].as_i64() == Some(2) {
                 return Ok(v);
             }
-            if (v.get("result").is_some() || v.get("error").is_some()) && parsed_fallback.is_none() {
+            if (v.get("result").is_some() || v.get("error").is_some()) && parsed_fallback.is_none()
+            {
                 parsed_fallback = Some(v);
             }
         }
@@ -398,7 +408,10 @@ pub async fn discover_enabled_mcp_tools(
         .into_iter()
         .filter(|s| {
             s["enabled"].as_bool().unwrap_or(false)
-                || s["id"].as_str().map(|id| extra_set.contains(id)).unwrap_or(false)
+                || s["id"]
+                    .as_str()
+                    .map(|id| extra_set.contains(id))
+                    .unwrap_or(false)
         })
         .collect();
     if servers.is_empty() {

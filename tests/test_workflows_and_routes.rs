@@ -36,7 +36,10 @@ fn test_workflow_spec_validation_levels_and_interpolation() {
     let mut res = HashMap::new();
     res.insert("s1".to_string(), ("first".to_string(), 10.0));
     res.insert("s2".to_string(), ("second".to_string(), 20.0));
-    assert_eq!(interpolate("Use {{prev}} / {{prev_result}}", &res), "Use second / second");
+    assert_eq!(
+        interpolate("Use {{prev}} / {{prev_result}}", &res),
+        "Use second / second"
+    );
 }
 
 #[tokio::test]
@@ -50,15 +53,24 @@ async fn test_full_http_router_and_workflows_and_performance() {
                 "choices": [{"index": 0, "delta": {"content": "Workflow output"}}],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 3}
             });
-            (200, "text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            (
+                200,
+                "text/event-stream",
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
         } else if path.ends_with("/chat/completions") {
             (
                 200,
                 "application/json",
-                json!({"choices": [{"message": {"content": "TITLE: Done\nSUMMARY: All done"}}]}).to_string(),
+                json!({"choices": [{"message": {"content": "TITLE: Done\nSUMMARY: All done"}}]})
+                    .to_string(),
             )
         } else {
-            (200, "application/json", json!({"data": [{"id": "mock-model"}]}).to_string())
+            (
+                200,
+                "application/json",
+                json!({"data": [{"id": "mock-model"}]}).to_string(),
+            )
         }
     })
     .await;
@@ -75,9 +87,14 @@ async fn test_full_http_router_and_workflows_and_performance() {
     let (st, health, _) = env.request(Method::GET, "/api/health", None, false).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(health["service"], json!("agy-local-web"));
-    let (st, build, _) = env.request(Method::GET, "/api/build", None, false).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(build["version"], json!(env!("CARGO_PKG_VERSION")));
+    // v5.5.9: /api/health stays minimal + unauthenticated (healthcheck); version
+    // details moved behind auth on /api/build.
+    assert!(
+        health.get("version").is_none(),
+        "health must not disclose version"
+    );
+    let (st, _, _) = env.request(Method::GET, "/api/build", None, false).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "/api/build requires auth");
 
     let (st, _, html) = env.request(Method::GET, "/", None, false).await;
     assert_eq!(st, StatusCode::OK);
@@ -86,14 +103,29 @@ async fn test_full_http_router_and_workflows_and_performance() {
     // Authenticate
     env.login().await;
 
+    // v5.5.9: authenticated /api/build still reports version + build_id.
+    let (st, build, _) = env.request(Method::GET, "/api/build", None, true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(build["version"], json!(env!("CARGO_PKG_VERSION")));
+
     // Internal LLM retry proxy security + forwarding
     let (st, _, _) = env
-        .request(Method::GET, "/internal/llm/wrong-token/v1/models", None, false)
+        .request(
+            Method::GET,
+            "/internal/llm/wrong-token/v1/models",
+            None,
+            false,
+        )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     let tok = internal_proxy_token();
     let (st, models_val, _) = env
-        .request(Method::GET, &format!("/internal/llm/{tok}/v1/models"), None, false)
+        .request(
+            Method::GET,
+            &format!("/internal/llm/{tok}/v1/models"),
+            None,
+            false,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(models_val["data"][0]["id"], json!("mock-model"));
@@ -101,20 +133,32 @@ async fn test_full_http_router_and_workflows_and_performance() {
     // Config, status, files, ops, git
     let (st, _, _) = env.request(Method::GET, "/api/config", None, true).await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _, _) = env.request(Method::GET, "/api/ops/summary", None, true).await;
+    let (st, _, _) = env
+        .request(Method::GET, "/api/ops/summary", None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
     let (st, _, _) = env.request(Method::GET, "/api/files", None, true).await;
     assert_eq!(st, StatusCode::OK);
 
     // Conversations CRUD + Export + Workflow Templates + Workflow Launch
     let (st, c_res, _) = env
-        .request(Method::POST, "/api/conversations", Some(json!({"title": "API Flow"})), true)
+        .request(
+            Method::POST,
+            "/api/conversations",
+            Some(json!({"title": "API Flow"})),
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let cid = c_res["conversation"]["id"].as_str().unwrap().to_string();
 
     let (st, md_text_res, md_raw) = env
-        .request(Method::GET, &format!("/api/conversations/{cid}/export?format=md"), None, true)
+        .request(
+            Method::GET,
+            &format!("/api/conversations/{cid}/export?format=md"),
+            None,
+            true,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let _ = md_text_res;
@@ -179,7 +223,9 @@ async fn test_full_http_router_and_workflows_and_performance() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, _, bak_bytes) = env.request_raw(Method::GET, "/api/backup/export", None, true).await;
+    let (st, _, bak_bytes) = env
+        .request_raw(Method::GET, "/api/backup/export", None, true)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert!(bak_bytes.starts_with(b"SQLite format 3"));
 

@@ -23,17 +23,34 @@ use super::common::{api_err, sse_response, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/conversations", get(list_convs_handler).post(create_conv_handler))
+        .route(
+            "/api/conversations",
+            get(list_convs_handler).post(create_conv_handler),
+        )
         .route(
             "/api/conversations/:cid",
-            get(get_conv_handler).patch(patch_conv_handler).delete(delete_conv_handler),
+            get(get_conv_handler)
+                .patch(patch_conv_handler)
+                .delete(delete_conv_handler),
         )
-        .route("/api/messages/:mid/tool/:tool_id", get(get_tool_output_handler))
-        .route("/api/conversations/:cid/summary", post(refresh_summary_handler))
+        .route(
+            "/api/messages/:mid/tool/:tool_id",
+            get(get_tool_output_handler),
+        )
+        .route(
+            "/api/conversations/:cid/summary",
+            post(refresh_summary_handler),
+        )
         .route("/api/conversations/:cid/export", get(export_conv_handler))
         .route("/api/conversations/:cid/fork", post(fork_conv_handler))
-        .route("/api/conversations/:cid/regenerate", post(regen_conv_handler))
-        .route("/api/conversations/:cid/context-snippet", get(conv_context_snippet_handler))
+        .route(
+            "/api/conversations/:cid/regenerate",
+            post(regen_conv_handler),
+        )
+        .route(
+            "/api/conversations/:cid/context-snippet",
+            get(conv_context_snippet_handler),
+        )
         .route("/api/conversations/:cid/chat", post(chat_handler))
         .route("/api/conversations/:cid/stream", get(stream_conv_handler))
         .route("/api/conversations/:cid/context", get(conv_context_handler))
@@ -45,10 +62,22 @@ pub(super) fn routes() -> Router<AppState> {
                 .put(put_resume_note_handler)
                 .delete(delete_resume_note_handler),
         )
-        .route("/api/conversations/:cid/approvals", get(list_approvals_handler))
-        .route("/api/approvals/:approval_id", post(resolve_approval_handler))
-        .route("/api/conversations/:cid/questions", get(list_questions_handler))
-        .route("/api/questions/:question_id", post(resolve_question_handler))
+        .route(
+            "/api/conversations/:cid/approvals",
+            get(list_approvals_handler),
+        )
+        .route(
+            "/api/approvals/:approval_id",
+            post(resolve_approval_handler),
+        )
+        .route(
+            "/api/conversations/:cid/questions",
+            get(list_questions_handler),
+        )
+        .route(
+            "/api/questions/:question_id",
+            post(resolve_question_handler),
+        )
 }
 
 #[derive(Deserialize)]
@@ -98,7 +127,11 @@ async fn create_conv_handler(
     let review_file_edits = b["review_file_edits"].as_bool().unwrap_or(false);
     let mcp_servers: Vec<String> = b["mcp_servers"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let reasoning_level = b["reasoning_level"].as_str().unwrap_or("medium");
 
@@ -139,7 +172,9 @@ async fn get_conv_handler(
     let Some(conv) = st.db.get_conversation(&cid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
-    let mut page = st.db.get_messages_page(&cid, q.limit.unwrap_or(100), q.before_id.as_deref());
+    let mut page = st
+        .db
+        .get_messages_page(&cid, q.limit.unwrap_or(100), q.before_id.as_deref());
     let is_latest_page = q.before_id.as_deref().unwrap_or("").is_empty();
     if is_latest_page {
         if let Some((amid, live_c, live_t, live_tools, live_segs)) =
@@ -265,7 +300,11 @@ async fn export_conv_handler(
     for m in msgs {
         let role = m["role"].as_str().unwrap_or("assistant");
         let content = m["content"].as_str().unwrap_or("");
-        md.push_str(&format!("## {}\n\n{}\n\n", role.to_ascii_uppercase(), content));
+        md.push_str(&format!(
+            "## {}\n\n{}\n\n",
+            role.to_ascii_uppercase(),
+            content
+        ));
     }
     Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response())
 }
@@ -292,17 +331,25 @@ async fn regen_conv_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let conv_lock = st.manager.conv_lock(&cid);
     let Ok(_guard) = conv_lock.try_lock() else {
-        return Err(api_err(StatusCode::CONFLICT, "Conversation is currently running"));
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "Conversation is currently running",
+        ));
     };
     if st.manager.is_running(&cid) {
-        return Err(api_err(StatusCode::CONFLICT, "Conversation is currently running"));
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "Conversation is currently running",
+        ));
     }
     let Some(prompt) = st.db.delete_last_turn(&cid) else {
         return Err(api_err(StatusCode::BAD_REQUEST, "Nothing to regenerate"));
     };
     st.manager.invalidate_live_transcript(&cid);
     let (queued, _) = st.manager.start_or_queue(&cid, &prompt);
-    Ok(Json(json!({"ok": true, "queued": queued, "prompt": prompt})))
+    Ok(Json(
+        json!({"ok": true, "queued": queued, "prompt": prompt}),
+    ))
 }
 
 async fn conv_context_snippet_handler(
@@ -322,7 +369,10 @@ struct StreamQuery {
     gen: Option<u64>,
 }
 
-fn build_turn_sse_response(turn_opt: Option<Arc<Mutex<LiveTurn>>>, req_gen: Option<u64>) -> Response {
+fn build_turn_sse_response(
+    turn_opt: Option<Arc<Mutex<LiveTurn>>>,
+    req_gen: Option<u64>,
+) -> Response {
     let Some(turn) = turn_opt else {
         let s = stream::once(async {
             Ok::<_, Infallible>(
@@ -465,7 +515,9 @@ async fn chat_handler(
             if let Some(snip) = st.db.build_conversation_context_snippet(rc, 6000) {
                 if let Some(s) = snip["snippet"].as_str().filter(|x| !x.is_empty()) {
                     let title = snip["title"].as_str().unwrap_or("Chat");
-                    blocks.push(format!("[REFERENCED CONVERSATION: {title}]\n{s}\n[/REFERENCED CONVERSATION]"));
+                    blocks.push(format!(
+                        "[REFERENCED CONVERSATION: {title}]\n{s}\n[/REFERENCED CONVERSATION]"
+                    ));
                 }
             }
         }
@@ -493,7 +545,10 @@ async fn chat_handler(
         }))
         .into_response());
     }
-    Ok(build_turn_sse_response(st.manager.get_live_turn(&cid), None))
+    Ok(build_turn_sse_response(
+        st.manager.get_live_turn(&cid),
+        None,
+    ))
 }
 
 async fn stream_conv_handler(
@@ -505,7 +560,10 @@ async fn stream_conv_handler(
     if st.db.get_conversation(&cid).is_none() {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     }
-    Ok(build_turn_sse_response(st.manager.get_live_turn(&cid), q.gen))
+    Ok(build_turn_sse_response(
+        st.manager.get_live_turn(&cid),
+        q.gen,
+    ))
 }
 
 async fn conv_context_handler(
@@ -561,7 +619,9 @@ async fn delete_resume_note_handler(
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"ok": true, "deleted": st.db.agent_note_delete(&cid)})))
+    Ok(Json(
+        json!({"ok": true, "deleted": st.db.agent_note_delete(&cid)}),
+    ))
 }
 
 async fn list_approvals_handler(

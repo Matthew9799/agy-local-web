@@ -8,8 +8,8 @@
 use serde_json::{json, Value};
 
 use agy_local_web::agent::context_hygiene::{
-    build_reflection_prompt, build_turn_trajectory_digest, parse_reflection_reply,
-    clear_stale_tool_results_named, CLEAR_MIN_CHARS, CLEAR_KEEP_RECENT,
+    build_reflection_prompt, build_turn_trajectory_digest, clear_stale_tool_results_named,
+    parse_reflection_reply, CLEAR_KEEP_RECENT, CLEAR_MIN_CHARS,
 };
 use agy_local_web::tools::{partition_mcp_tools, search_deferred_tools, DeferredToolEntry};
 
@@ -73,7 +73,11 @@ fn should_not_clear_small_tool_results() {
     let mut msgs = vec![sys()];
     for i in 0..(CLEAR_KEEP_RECENT + 4) {
         // Mix: 3 big + rest small, all older than the keep-window boundary.
-        let content = if i < 3 { big_text("big") } else { "tiny".to_string() };
+        let content = if i < 3 {
+            big_text("big")
+        } else {
+            "tiny".to_string()
+        };
         msgs.push(tool_msg(&format!("t{i}"), &content));
     }
     let cleared = clear_without_db(&msgs);
@@ -124,7 +128,10 @@ fn should_digest_tool_trajectory_not_final_reply() {
                 "function": {"name": "read_file", "arguments": "{\"path\":\"src/agent/runner.rs\"}"}
             }]
         }),
-        tool_msg("tc1", "fn main() { println!(\"hi\") } some long source body..."),
+        tool_msg(
+            "tc1",
+            "fn main() { println!(\"hi\") } some long source body...",
+        ),
         json!({
             "role": "assistant",
             "content": null,
@@ -167,7 +174,10 @@ fn should_leave_trailing_dangling_tool_results_untouched() {
     // the ones protected as trailing) may change; simplest invariant: nothing
     // at or beyond the keep-window boundary changes.
     for i in (msgs.len() - CLEAR_KEEP_RECENT)..msgs.len() {
-        assert_eq!(cleared[i], msgs[i], "trailing tool results must stay byte-identical");
+        assert_eq!(
+            cleared[i], msgs[i],
+            "trailing tool results must stay byte-identical"
+        );
     }
 }
 
@@ -263,5 +273,7 @@ fn should_search_deferred_catalog_case_insensitively() {
 // ---------------------------------------------------------------------------
 
 fn clear_without_db(msgs: &[Value]) -> Vec<Value> {
-    clear_stale_tool_results_named(msgs, |m| m["tool_name"].as_str().unwrap_or("tool").to_string())
+    clear_stale_tool_results_named(msgs, |m| {
+        m["tool_name"].as_str().unwrap_or("tool").to_string()
+    })
 }
