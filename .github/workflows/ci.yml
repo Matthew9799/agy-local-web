@@ -71,14 +71,18 @@ jobs:
           unset CARGO_BUILD_JOBS
           cargo nextest run --locked
 
-      # Build once; the E2E suite below runs against THIS binary. Warm runs
-      # (no source changes since last build) finish in seconds via cargo's
-      # fingerprinting.
-      - name: Build Rust release binary
+      # Build once; the E2E suite below runs against THIS binary. Uses the
+      # [profile.ci] profile (Cargo.toml): same opt-level="s" + thin-LTO +
+      # strip as the shipped release, but codegen-units=16 + incremental so
+      # the 24-core runner compiles crates concurrently and reuses unchanged
+      # artifacts across runs. The Docker image still builds from
+      # [profile.release] — this profile is CI-only and does not change what
+      # ships.
+      - name: Build Rust release binary (ci profile)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           unset CARGO_BUILD_JOBS
-          cargo build --release --locked
+          cargo build --profile ci --locked
 
       - name: Run Frontend JS tests
         env:

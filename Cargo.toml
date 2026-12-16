@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-web"
-version = "5.6.4"
+version = "5.6.5"
 edition = "2021"
 description = "Memory-efficient Rust backend for Antigravity Local Web Console (llama.cpp, Ollama, LM Studio, OpenAI-compatible, Strata, Gemini)."
 license = "LicenseRef-Proprietary"
@@ -78,3 +78,19 @@ strip = true
 # unwind and the process keeps serving. Slightly larger binary, far more
 # robust for a stateful agent orchestrator.
 panic = "unwind"
+
+# CI-only profile (v5.6.6): same runtime-relevant settings as
+# [profile.release] (opt-level="s", thin LTO, strip, panic=unwind) but
+# codegen-units=16 so the 24-core CI runner compiles crates concurrently
+# instead of one giant per-crate unit, plus incremental compilation so warm
+# rebuilds on the persistent self-hosted runner reuse unchanged artifacts.
+# The shipped Docker image keeps using [profile.release] untouched — this
+# profile exists ONLY for the CI test binary the E2E suite runs against.
+[profile.ci]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "unwind"
+incremental = true

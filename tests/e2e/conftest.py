@@ -219,7 +219,13 @@ def e2e_env(tmp_path_factory):
     MockAgent.reset()
 
     repo_root = Path(__file__).resolve().parents[2]
-    rust_bin = repo_root / "target" / "release" / "agy-local-web"
+    # v5.6.6: CI builds the test binary under [profile.ci] (target/ci/) —
+    # same opt-level/strip as release but parallel codegen + incremental for
+    # speed. Local dev builds still land in target/release/. Prefer ci when
+    # present, fall back to release.
+    rust_bin = repo_root / "target" / "ci" / "agy-local-web"
+    if not rust_bin.is_file():
+        rust_bin = repo_root / "target" / "release" / "agy-local-web"
     assert rust_bin.is_file(), f"Missing Rust release binary at {rust_bin}"
 
     proc = subprocess.Popen(
