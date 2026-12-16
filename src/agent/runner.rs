@@ -21,14 +21,14 @@ use crate::push::send_push;
 use crate::strata::ensure_loaded;
 use crate::tools::{
     activate_deferred_tools, apply_step_operations, auto_start_next_pending_step,
-    build_file_diff_entry, builtin_tool_schemas, capture_pre_shell_state, collect_post_shell_changes,
-    compute_approval_diff_with_policy, detect_leaked_tool_call, execute_share_file,
-    execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op,
-    finalize_steps, format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
-    is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
-    parse_step_operations, partition_mcp_tools, read_text_snapshot, search_deferred_tools,
-    truncate_chars, DeferredToolEntry, PreShellFileState, MCP_SEARCH_TOOL_NAME,
-    DIFF_SNAPSHOT_MAX_BYTES,
+    build_file_diff_entry, builtin_tool_schemas, capture_pre_shell_state,
+    collect_post_shell_changes, compute_approval_diff_with_policy, detect_leaked_tool_call,
+    execute_share_file, execute_sync_fs_tool, extract_file_path_from_args,
+    extract_leaked_tool_calls, file_modify_op, finalize_steps, format_ask_user_answer_result,
+    format_plan_status, format_plan_sync_reminder, is_complete_step_status, is_file_modify_tool,
+    needs_approval, parse_ask_user_args, parse_step_operations, partition_mcp_tools,
+    read_text_snapshot, search_deferred_tools, truncate_chars, DeferredToolEntry,
+    PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES, MCP_SEARCH_TOOL_NAME,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -1285,7 +1285,8 @@ impl AgentManager {
                     }
                     if !newly.is_empty() {
                         let names = newly.clone();
-                        let loaded = activate_deferred_tools(&mut ds.0, &mut newly, &ctx.mcp_all, &names);
+                        let loaded =
+                            activate_deferred_tools(&mut ds.0, &mut newly, &ctx.mcp_all, &names);
                         if !loaded.is_empty() {
                             ds.2.extend(loaded);
                             tracing::info!(
@@ -1975,8 +1976,11 @@ impl AgentManager {
         } else {
             Vec::new()
         };
-        let deferred_state: Arc<Mutex<DeferredTurnState>> =
-            Arc::new(Mutex::new((std::mem::take(&mut deferred_catalog), Vec::new(), Vec::new())));
+        let deferred_state: Arc<Mutex<DeferredTurnState>> = Arc::new(Mutex::new((
+            std::mem::take(&mut deferred_catalog),
+            Vec::new(),
+            Vec::new(),
+        )));
         let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
             // Build schemas with the eager MCP tools only, then append the
             // `mcp_search` gateway tool whose result carries the deferred catalog.

@@ -321,8 +321,10 @@ fn should_activate_deferred_tool_schema_on_demand() {
         mcp_spec("web_search", "Web search over the live web"),
         mcp_spec("note_store", "Store a durable note"),
     ];
-    let (_eager, mut catalog) =
-        partition_mcp_tools(&tools, &["web_search".to_string(), "note_store".to_string()]);
+    let (_eager, mut catalog) = partition_mcp_tools(
+        &tools,
+        &["web_search".to_string(), "note_store".to_string()],
+    );
     assert_eq!(catalog.len(), 2);
 
     let mut activated_names: Vec<String> = Vec::new();
@@ -372,8 +374,7 @@ fn should_not_duplicate_schemas_across_repeated_activation_requests() {
     // The runner may pass the same requested name twice within one step
     // (e.g. parallel tool calls); activation must return the schema once.
     let tools = vec![mcp_spec("web_search", "Web search over the live web")];
-    let (_eager, mut catalog) =
-        partition_mcp_tools(&tools, &["web_search".to_string()]);
+    let (_eager, mut catalog) = partition_mcp_tools(&tools, &["web_search".to_string()]);
     let mut activated: Vec<String> = Vec::new();
     let s1 = activate_deferred_tools(
         &mut catalog,
