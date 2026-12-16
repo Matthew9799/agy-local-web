@@ -1306,7 +1306,17 @@ impl AgentManager {
             && !interrupted_for_queue
             && !self.has_queued_prompt(cid)
         {
-            self.send_turn_push(cid, &final_content, &upstream, &messages, &tool_schemas)
+            // The bookkeeping request MUST advertise the exact tool set of the
+            // last streamed step (base + on-demand-activated deferred schemas).
+            // Tools render ahead of the messages in the prompt, so any
+            // difference invalidates the whole KV prefix (0 tokens reused).
+            let push_tool_schemas = {
+                let ds = lock_unpoison(&run_ctx.deferred_state);
+                let mut tools = tool_schemas.clone();
+                tools.extend(ds.2.iter().cloned());
+                tools
+            };
+            self.send_turn_push(cid, &final_content, &upstream, &messages, &push_tool_schemas)
                 .await;
         }
 
