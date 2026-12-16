@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly agentic web console for **llama.cpp (`llama-server`)**, **Ollama**, **LM Studio**, **vLLM / OpenAI / OpenRouter / any OpenAI-compatible endpoint**, **Strata**, and **Google Gemini** — with a native Rust backend and a zero-build vanilla JS/CSS PWA frontend.
 
-> Current release: **v5.6.2** (agent runner modularization: `runner.rs` split into `runner_common` / `runner_recovery` / `runner_context` / `runner_bg` / `runner_approvals` with 23 new unit tests, flaky trusted-proxy env-var test serialized) — screenshots below captured live from the shipped app with Playwright against a sandboxed instance (`scripts/capture_readme_screenshots_e2e.py`; 1440×900 @2x desktop, 390×844 mobile).
+> Current release: **v5.6.4** (CI speedup: cargo-nextest process-per-test in parallel, CI jobs run concurrently on the self-hosted runner, warm-runner dependency skips; Rust suite 78s → 9s wall) — prior: v5.6.2 (agent runner modularization: `runner.rs` split into `runner_common` / `runner_recovery` / `runner_context` / `runner_bg` / `runner_approvals` with 23 new unit tests, flaky trusted-proxy env-var test serialized) — screenshots below captured live from the shipped app with Playwright against a sandboxed instance (`scripts/capture_readme_screenshots_e2e.py`; 1440×900 @2x desktop, 390×844 mobile).
 
 ## Screenshots
 
