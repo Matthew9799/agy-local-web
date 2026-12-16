@@ -151,7 +151,7 @@ def test_ui_assets_cache_version_bumped_to_84():
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    assert 'const CACHE = "agy-local-v85"' in sw_js
+    assert 'const CACHE = "agy-local-v86"' in sw_js
     assert not (STATIC_DIR / "styles.css").exists()
 
     for css_name in CSS_MODULES:

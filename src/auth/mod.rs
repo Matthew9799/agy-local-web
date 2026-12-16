@@ -266,6 +266,14 @@ pub fn reset_rate_limits_and_caches() {
 mod tests {
     use super::*;
 
+    /// Rust 2024 / recent nightly removed `std::env::set_var`/`remove_var`
+    /// (process-global mutation is unsound with concurrent tests), and the
+    /// `AGY_TRUSTED_PROXIES`-driven tests below mutate the same process env:
+    /// they MUST run serialized with each other. A process-wide test mutex is
+    /// the standard guard (the lib under test reads env at call time via
+    /// `trusted_proxy_list()`'s cache).
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn ip_net_contains_matches_bare_and_cidr_entries() {
         let list = parse_ip_list("10.0.0.5, 192.168.1.0/24, fe80::/10, junk, 1.2.3.4/33");
@@ -290,6 +298,7 @@ mod tests {
     fn untrusted_peer_ignores_xff_entirely() {
         // Review fix v5.5.9 P2-1: a loopback (or any unlisted) peer must never
         // get its rate-limiter identity from a client-supplied X-Forwarded-For.
+        let _guard = lock_unpoison(&ENV_TEST_LOCK);
         std::env::remove_var("AGY_TRUSTED_PROXIES");
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
@@ -299,6 +308,7 @@ mod tests {
 
     #[test]
     fn explicit_trusted_proxy_uses_rightmost_untrusted_hop() {
+        let _guard = lock_unpoison(&ENV_TEST_LOCK);
         std::env::set_var("AGY_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/24");
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());

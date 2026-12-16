@@ -1,4 +1,4 @@
-const CACHE = "agy-local-v85";
+const CACHE = "agy-local-v86";
 const SHELL = [
   "/",
   "/static/css/tokens.css?v=85",
