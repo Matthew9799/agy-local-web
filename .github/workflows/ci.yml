@@ -1,6 +1,7 @@
 name: AGY Local Web CI
 
 on:
+  workflow_dispatch:
   push:
     # Skip CI for docs/meta-only commits (README, license, agent instructions,
     # notes) so they don't burn runner minutes.
