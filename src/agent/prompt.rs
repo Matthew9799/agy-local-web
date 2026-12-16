@@ -255,6 +255,27 @@ impl AgentManager {
                 .to_string(),
         );
 
+        // Optional end-of-task memory write (cross-session). Prompt-only and
+        // static so the KV prefix stays stable. Design follows common agent-memory
+        // practice: write at task end (not mid-task), store distilled
+        // heuristics rather than transcripts, dedupe before writing, use
+        // absolute dates, keep it small, and never store secrets.
+        if subagent_role.is_empty() {
+            sections.push(
+                "<session_learnings>\n\
+                 OPTIONAL final step — only when a durable-notes tool is available (e.g. `note_store`/`note_search` from the agent_notes MCP; find it with `mcp_search` if it is not listed). If no such tool exists, skip this silently and never emulate it with files or shell.\n\
+                 - When: once, as the LAST action before your final reply, after the task is complete and verified. Never mid-task, and never when the user is only chatting or the work was routine.\n\
+                 - Save only knowledge that will change what a FUTURE agent does: environment gotchas, non-obvious conventions, root causes of hard bugs and their fixes, user preferences/corrections, decisions and their reasons, and unfinished follow-ups. Do NOT save task narration, raw logs, code that is already in the repo, anything easily re-derived, or anything temporary.\n\
+                 - Distill into rules, not diaries: write the heuristic (\"X fails because Y; do Z\"), not the story of how you found it.\n\
+                 - Check first: run `note_search` for the topic and update/avoid duplicating existing notes; if a stored note is now wrong, `note_delete` it and store the corrected one.\n\
+                 - Format: 1–3 atomic notes (one idea each), short specific title, a `topic` (project or tool name), and tags. Use absolute dates (e.g. 2026-12-16), never \"today\"/\"yesterday\". Include the project/path scope so the note is not misapplied elsewhere.\n\
+                 - NEVER put secrets, API keys, tokens, passwords, or private user data in a note (use `secret_store` for credentials, and only if the user asked).\n\
+                 - If nothing meets this bar, store nothing — skipping is the correct, common outcome. Do not mention this step to the user unless you stored something, then add one short line naming the note titles.\n\
+                 </session_learnings>"
+                    .to_string(),
+            );
+        }
+
         sections.join("\n\n")
     }
 }

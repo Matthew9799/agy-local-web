@@ -346,3 +346,26 @@ fn test_chat_visibility_present_for_subagents_too() {
         "orchestrator-only must strip run_command: {names:?}"
     );
 }
+
+#[test]
+fn test_session_learnings_block_is_optional_deduped_and_main_agent_only() {
+    let (_dir, mgr) = open_mgr();
+    let conv = conv_json(&mgr.db);
+    let cid = conv["id"].as_str().unwrap();
+    let main = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+    assert!(main.contains("<session_learnings>"));
+    for needle in [
+        "OPTIONAL final step",
+        "note_search",
+        "absolute dates",
+        "NEVER put secrets",
+        "skipping is the correct, common outcome",
+    ] {
+        assert!(main.contains(needle), "session_learnings missing: {needle}");
+    }
+    let sub = mgr.build_system_prompt(cid, &conv, "/tmp", false, "Researcher");
+    assert!(
+        !sub.contains("<session_learnings>"),
+        "subagents must not write durable notes"
+    );
+}
