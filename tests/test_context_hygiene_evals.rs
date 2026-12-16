@@ -12,7 +12,8 @@ use agy_local_web::agent::context_hygiene::{
     parse_reflection_reply, CLEAR_KEEP_RECENT, CLEAR_MIN_CHARS,
 };
 use agy_local_web::tools::{
-    activate_deferred_tools, partition_mcp_tools, search_deferred_tools, DeferredToolEntry,
+    activate_deferred_tools, is_unknown_tool_result, parse_unknown_tool_name, partition_mcp_tools,
+    search_deferred_tools, DeferredToolEntry, UNKNOWN_TOOL_ERROR_PREFIX,
 };
 
 fn tool_msg(id: &str, content: &str) -> Value {
@@ -367,6 +368,95 @@ fn should_activate_deferred_tool_schema_on_demand() {
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0]["function"]["name"], "note_store");
     assert!(cat2.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// v5.6.1: deferred dead-end repair (unknown-tool detection)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn should_detect_unknown_tool_results_and_recover_the_name() {
+    // The exact runtime shape produced by `execute_sync_fs_tool`'s fall-through
+    // (`format!("Unknown tool '{name}'")`).
+    let out = format!("{UNKNOWN_TOOL_ERROR_PREFIX}web_search'");
+    assert!(is_unknown_tool_result(&out));
+    assert_eq!(parse_unknown_tool_name(&out).as_deref(), Some("web_search"));
+
+    // Names with spaces / mixed case survive the round trip.
+    let spaced = format!("{UNKNOWN_TOOL_ERROR_PREFIX}my mcp tool x'");
+    assert_eq!(
+        parse_unknown_tool_name(&spaced).as_deref(),
+        Some("my mcp tool x")
+    );
+
+    // Negative controls: ordinary results must NOT be mistaken for a dispatch
+    // failure, or the repair path would fire on healthy turns.
+    assert!(!is_unknown_tool_result("Done."));
+    assert!(!is_unknown_tool_result(
+        "Error: no deferred MCP tools matched that query."
+    ));
+    assert!(
+        !is_unknown_tool_result(
+            "Docs mention Unknown tool 'web_search' in passing but this is a normal result."
+        ),
+        "only an exact-prefix unknown-tool result counts"
+    );
+    // Unterminated shape is not the runtime's output; fail closed.
+    assert!(!is_unknown_tool_result(&format!(
+        "{UNKNOWN_TOOL_ERROR_PREFIX}web_search"
+    )));
+    // Empty name yields no recoverable tool name.
+    assert!(parse_unknown_tool_name(&format!("{UNKNOWN_TOOL_ERROR_PREFIX}'")).is_none());
+}
+
+#[test]
+fn deferred_dead_end_repair_activates_schema_and_clears_catalog() {
+    // Mock of the exact production sequence that produced the reported failure:
+    // 1. turn defers `web_search` (catalog holds it, no schema advertised)
+    // 2. `mcp_search` discovers it by name
+    // 3. the call arrives anyway -> runtime falls through to `Unknown tool 'x'`
+    // 4. the repair path must activate the schema so the NEXT request carries it
+    let tools = vec![
+        mcp_spec("web_search", "Web search over the live web"),
+        mcp_spec("note_store", "Store a durable note"),
+    ];
+    let (_eager, mut catalog) = partition_mcp_tools(
+        &tools,
+        &["web_search".to_string(), "note_store".to_string()],
+    );
+    assert_eq!(catalog.len(), 2);
+
+    // Step 2: discovery works (this is what the model saw in the failing turn).
+    let hits = search_deferred_tools(&catalog, "web search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["name"], "web_search");
+
+    // Step 3: the unadvertised call lands on the unknown-tool branch.
+    let raw = format!("{UNKNOWN_TOOL_ERROR_PREFIX}web_search'");
+    assert!(is_unknown_tool_result(&raw));
+    let unknown_name = parse_unknown_tool_name(&raw).expect("name is recoverable");
+    assert_eq!(unknown_name, "web_search");
+
+    // Step 4: repair — schema is returned for the next request and the catalog
+    // entry is consumed so `mcp_search` stops re-listing an already-live tool.
+    let mut activated: Vec<String> = Vec::new();
+    let want = vec![unknown_name.clone()];
+    let loaded = activate_deferred_tools(&mut catalog, &mut activated, &tools, &want);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0]["function"]["name"], "web_search");
+    assert!(loaded[0]["function"]["parameters"]["type"] == "object");
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].exposed_name, "note_store");
+    assert_eq!(activated, vec!["web_search".to_string()]);
+
+    // A second identical call in the same turn is a no-op (no duplicate schema).
+    let again = activate_deferred_tools(
+        &mut catalog,
+        &mut activated,
+        &tools,
+        &["web_search".to_string()],
+    );
+    assert!(again.is_empty());
 }
 
 #[test]
