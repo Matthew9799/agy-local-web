@@ -406,6 +406,44 @@ pub fn activate_deferred_tools(
     }
     schemas
 }
+/// v5.6.1: the exact runtime error text a call to an UNKNOWN tool name produces.
+/// Kept here (single source of truth) so the deferred-call repair path in the
+/// agent runner and its tests can never drift from `execute_sync_fs_tool`.
+pub const UNKNOWN_TOOL_ERROR_PREFIX: &str = "Unknown tool '";
+
+/// v5.6.1: classify a tool result as "the runtime did not know this tool name".
+///
+/// This is the observable symptom of the lazy-loading dead-end: the model
+/// discovered a deferred MCP tool via `mcp_search` and called it by its exposed
+/// name, but that name was never advertised in the request's tool set, so some
+/// upstream stacks (and the leaked-call recovery path) drop or mis-name the
+/// call and the runtime falls through to the unknown-tool branch.
+///
+/// Only this EXACT shape counts: an arbitrary result that merely mentions the
+/// phrase must not be mistaken for a dispatch failure.
+pub fn is_unknown_tool_result(out: &str) -> bool {
+    let Some(rest) = out.strip_prefix(UNKNOWN_TOOL_ERROR_PREFIX) else {
+        return false;
+    };
+    rest.trim_end().ends_with('\'')
+}
+
+/// v5.6.1: extract the tool name from an unknown-tool result
+/// (`"Unknown tool 'web_search'"` -> `Some("web_search")`).
+pub fn parse_unknown_tool_name(out: &str) -> Option<String> {
+    if !is_unknown_tool_result(out) {
+        return None;
+    }
+    let inner = out[UNKNOWN_TOOL_ERROR_PREFIX.len()..].trim_end();
+    let inner = inner.strip_suffix('\'').unwrap_or(inner);
+    let name = inner.trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 /// v5.5.9: rank deferred-tool catalog entries for an `mcp_search` query.
 /// Matching is case-insensitive over name + description with two tiers:
 /// 1. full-query substring (phrase) matches rank first,
