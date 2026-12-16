@@ -365,6 +365,47 @@ pub fn partition_mcp_tools(
     (eager, deferred)
 }
 
+/// v5.6.0: canonical name of the lazy-loading gateway tool advertised when
+/// MCP schemas are deferred. Callers (runner, prompt builder) should use this
+/// constant instead of a bare "mcp_search" literal so the two can never drift.
+pub const MCP_SEARCH_TOOL_NAME: &str = "mcp_search";
+
+/// v5.6.0: activate deferred MCP tools on demand. When the model calls a tool
+/// by a name that is currently only in the deferred catalog (discovered via
+/// `mcp_search`), its FULL JSON schema is resolved from `all_tools` and the
+/// entry is removed from `catalog` so the next request advertises the real
+/// schema — closing the v5.5.8 dead-end where discovery returned name+
+/// description but the schema was never loaded into the tool set, leaving
+/// strict-schema clients (and the model itself, which had never seen the
+/// parameters) unable to call the tool. `loaded` makes activation idempotent
+/// across repeated calls within a turn.
+pub fn activate_deferred_tools(
+    catalog: &mut Vec<DeferredToolEntry>,
+    loaded: &mut Vec<String>,
+    all_tools: &[crate::mcp::McpToolSpec],
+    names: &[String],
+) -> Vec<Value> {
+    let mut schemas = Vec::new();
+    for name in names {
+        if loaded.iter().any(|l| l == name) {
+            continue;
+        }
+        loaded.push(name.clone());
+        if let Some(pos) = catalog
+            .iter()
+            .position(|d| d.exposed_name.eq_ignore_ascii_case(name))
+        {
+            catalog.remove(pos);
+        }
+        if let Some(spec) = all_tools
+            .iter()
+            .find(|t| t.exposed_name.eq_ignore_ascii_case(name))
+        {
+            schemas.push(spec.openai_schema.clone());
+        }
+    }
+    schemas
+}
 /// v5.5.9: rank deferred-tool catalog entries for an `mcp_search` query.
 /// Matching is case-insensitive over name + description with two tiers:
 /// 1. full-query substring (phrase) matches rank first,
