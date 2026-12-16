@@ -365,18 +365,47 @@ pub fn partition_mcp_tools(
     (eager, deferred)
 }
 
-/// v5.5.8: render the deferred-tool catalog for the `mcp_search` result.
-/// Simple case-insensitive substring match over name + description; BM25-grade
-/// retrieval is unnecessary at this catalog scale (tens of tools, not thousands).
+/// v5.5.9: rank deferred-tool catalog entries for an `mcp_search` query.
+/// Matching is case-insensitive over name + description with two tiers:
+/// 1. full-query substring (phrase) matches rank first,
+/// 2. then entries where ANY whitespace-separated query token matches.
+/// The old whole-query substring rule made multi-word queries (e.g.
+/// "web search internet") miss entries unless the exact phrase appeared,
+/// which is why tool discovery silently failed. Empty query = full catalog.
+fn deferred_match_rank(entry: &DeferredToolEntry, q: &str) -> Option<usize> {
+    let name = entry.exposed_name.to_ascii_lowercase();
+    let desc = entry.description.to_ascii_lowercase();
+    if name.contains(q) || desc.contains(q) {
+        return Some(0);
+    }
+    let mut best: Option<usize> = None;
+    for token in q.split_whitespace() {
+        if token.len() < 2 {
+            continue; // skip 1-char tokens: too noisy to rank on
+        }
+        if name.contains(token) || desc.contains(token) {
+            let rank = if name.contains(token) { 1 } else { 2 };
+            best = Some(best.map_or(rank, |b: usize| b.min(rank)));
+        }
+    }
+    best
+}
+
+/// v5.5.9: render the deferred-tool catalog for the `mcp_search` result
+/// (phrase matches first, then token matches; stable within each tier).
 pub fn search_deferred_tools(catalog: &[DeferredToolEntry], query: &str) -> Vec<Value> {
     let q = query.trim().to_ascii_lowercase();
-    catalog
-        .iter()
-        .filter(|t| {
-            q.is_empty()
-                || t.exposed_name.to_ascii_lowercase().contains(&q)
-                || t.description.to_ascii_lowercase().contains(&q)
-        })
-        .map(|t| json!({"name": t.exposed_name, "description": t.description}))
+    let mut ranked: Vec<(usize, &DeferredToolEntry)> = Vec::new();
+    for t in catalog {
+        if q.is_empty() {
+            ranked.push((0, t));
+        } else if let Some(rank) = deferred_match_rank(t, &q) {
+            ranked.push((rank, t));
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked
+        .into_iter()
+        .map(|(_, t)| json!({"name": t.exposed_name, "description": t.description}))
         .collect()
 }

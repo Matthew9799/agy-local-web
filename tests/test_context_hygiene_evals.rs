@@ -266,6 +266,34 @@ fn should_search_deferred_catalog_case_insensitively() {
     assert!(search_deferred_tools(&catalog, "nonexistent").is_empty());
 }
 
+#[test]
+fn should_match_deferred_tools_by_any_query_token() {
+    // Regression: the v5.5.8 whole-query substring rule made multi-word
+    // queries like "web search internet" miss web_search entirely.
+    let catalog = vec![
+        DeferredToolEntry {
+            exposed_name: "web_search".into(),
+            description: "Web search / internet search over the live web".into(),
+        },
+        DeferredToolEntry {
+            exposed_name: "send_email".into(),
+            description: "Send / email an email through Gmail".into(),
+        },
+    ];
+    // Old behavior: this exact query returned nothing.
+    let hits = search_deferred_tools(&catalog, "web search internet");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["name"], "web_search");
+    // Phrase match ranks before token-only matches.
+    let hits = search_deferred_tools(&catalog, "search internet");
+    assert_eq!(hits[0]["name"], "web_search");
+    // Unmatched tokens still yield no results.
+    assert!(search_deferred_tools(&catalog, "internet fax scanning").len() == 1);
+    // A lone 1-char query is a whole-query phrase match ("e" matches "web_search"),
+    // so only multi-word queries with 1-char tokens are noise-filtered.
+    assert!(search_deferred_tools(&catalog, "e z q fax").is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Test-only shim: clearing without a live DB — now the SAME library code path
 // (clear_stale_tool_results_named) with a fallback name resolver, so the shim
