@@ -357,8 +357,11 @@ fn test_session_learnings_block_is_optional_deduped_and_main_agent_only() {
     for needle in [
         "OPTIONAL final step",
         "Recall first",
+        "Read before you act",
         "note_update",
         "note_search",
+        "Merge similar notes on sight",
+        "Improve on every touch",
         "absolute dates",
         "NEVER put secrets",
         "skipping is the correct, common outcome",
