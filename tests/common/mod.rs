@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, Response, StatusCode};
@@ -23,6 +23,24 @@ use agy_local_web::server::build_router;
 use agy_local_web::AppState;
 
 pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// One-time process-wide sanitization of host environment variables that can
+/// bleed into the test process and cause false failures (see TestEnv::new).
+/// Running it in the FIRST test binary only removes ~35 `env::remove_var`
+/// syscalls from every subsequent `TestEnv::new`, which cargo test runs
+/// concurrently across test binaries. Safe because the mutation is identical
+/// and idempotent in every binary, and the harness treats those vars as
+/// unset before any test reads them.
+static SANITIZE_HOST_ENV: Once = Once::new();
+
+/// Process-wide lock for tests that mutate the environment OUTSIDE TestEnv
+/// (e.g. `AGY_SHARED_SKILLS_DIR` in test_chat_visibility_prompt). Held for
+/// the duration of such a test so a concurrent `TestEnv::new` can't
+/// re-point the same key underneath it. Tests taking this lock MUST NOT take
+/// `ENV_LOCK` (which serializes whole tests against TestEnv construction) —
+/// ordering is: caller takes ENV_TEST_LOCK, and inside it TestEnv::new takes
+/// ENV_LOCK; the reverse order never occurs, so no deadlock cycle exists.
+pub static ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct TestEnv {
     pub dir: TempDir,
@@ -43,52 +61,54 @@ impl TestEnv {
         // rewrites the mock server's 127.0.0.1 URL to host.docker.internal; the
         // real desktop config overrides test expectations). Clear them before
         // anything reads the environment.
-        for k in [
-            "AGY_WEB_PASSWORD_HASH",
-            "AGY_WEB_USERNAME",
-            "AGY_WEB_PASSWORD",
-            "IN_DOCKER",
-            "AGY_LOCAL_CONFIG",
-            "LMS_PROXY_URL",
-            "LMS2_PROXY_URL",
-            "STRATA_HOST",
-            "STRATA_PORT",
-            "STRATA_MAC",
-            "STRATA_API_KEY",
-            "STRATA_MODEL",
-            "UPSTREAM_API_KEY",
-            "LLM_PROVIDER",
-            "LLM_BASE_URL",
-            "LLM_API_KEY",
-            "LLM_MODEL",
-            "LLM_COMPACTION_THRESHOLD",
-            "LLM_EXTRA_HEADERS",
-            "AGY_LOCAL_PROXY_MODE",
-            "AGY_WORKSPACES",
-            "AGY_HOST_EXEC",
-            "AGY_HOST_USER",
-            "AGY_LOG_DIR",
-            "AGY_SCRIPTS_DIR",
-            "AGY_DISK_PATHS",
-            "AGY_FILES_UNRESTRICTED",
-            "AGY_FORCE_SECURE_COOKIE",
-            // Test hermeticity (v5.4.9): the host shell exports these to enable the
-            // builtin MCP servers for the production instance; they leak into the
-            // test process and make `seed_defaults()` register real host MCPs
-            // (agent_notes/web_search/emailer/audit), inflating tool schemas and
-            // breaking deterministic mock-LLM tests.
-            "AGY_ENABLE_EMAILER",
-            "AGY_ENABLE_WEB_SEARCH",
-            "AGY_ENABLE_AGENT_NOTES",
-            "AGY_ENABLE_OVERSEERR",
-            "AGY_AUDIT_MCP_PATH",
-            "AGY_EMAILER_MCP_PATH",
-            "AGY_WEB_SEARCH_MCP_PATH",
-            "AGY_AGENT_NOTES_MCP_PATH",
-            "AGY_SEARXNG_URL",
-        ] {
-            std::env::remove_var(k);
-        }
+        SANITIZE_HOST_ENV.call_once(|| {
+            for k in [
+                "AGY_WEB_PASSWORD_HASH",
+                "AGY_WEB_USERNAME",
+                "AGY_WEB_PASSWORD",
+                "IN_DOCKER",
+                "AGY_LOCAL_CONFIG",
+                "LMS_PROXY_URL",
+                "LMS2_PROXY_URL",
+                "STRATA_HOST",
+                "STRATA_PORT",
+                "STRATA_MAC",
+                "STRATA_API_KEY",
+                "STRATA_MODEL",
+                "UPSTREAM_API_KEY",
+                "LLM_PROVIDER",
+                "LLM_BASE_URL",
+                "LLM_API_KEY",
+                "LLM_MODEL",
+                "LLM_COMPACTION_THRESHOLD",
+                "LLM_EXTRA_HEADERS",
+                "AGY_LOCAL_PROXY_MODE",
+                "AGY_WORKSPACES",
+                "AGY_HOST_EXEC",
+                "AGY_HOST_USER",
+                "AGY_LOG_DIR",
+                "AGY_SCRIPTS_DIR",
+                "AGY_DISK_PATHS",
+                "AGY_FILES_UNRESTRICTED",
+                "AGY_FORCE_SECURE_COOKIE",
+                // Test hermeticity (v5.4.9): the host shell exports these to enable the
+                // builtin MCP servers for the production instance; they leak into the
+                // test process and make `seed_defaults()` register real host MCPs
+                // (agent_notes/web_search/emailer/audit), inflating tool schemas and
+                // breaking deterministic mock-LLM tests.
+                "AGY_ENABLE_EMAILER",
+                "AGY_ENABLE_WEB_SEARCH",
+                "AGY_ENABLE_AGENT_NOTES",
+                "AGY_ENABLE_OVERSEERR",
+                "AGY_AUDIT_MCP_PATH",
+                "AGY_EMAILER_MCP_PATH",
+                "AGY_WEB_SEARCH_MCP_PATH",
+                "AGY_AGENT_NOTES_MCP_PATH",
+                "AGY_SEARXNG_URL",
+            ] {
+                std::env::remove_var(k);
+            }
+        });
 
         let dir = TempDir::new().expect("tempdir");
         let db_path = dir.path().join("test.db");

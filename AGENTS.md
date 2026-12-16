@@ -6,9 +6,9 @@ Canonical agent instructions for `agy-local-web` (Antigravity Local Web Console:
 
 Ensure Cargo is on `PATH` (`export PATH="$HOME/.cargo/bin:$PATH"`).
 
-- **Rust integration & unit tests (single-threaded required):**
-  `cargo test --locked -- --test-threads=1`
-  *(Process-wide env vars are mutated under `ENV_LOCK` in `tests/common/mod.rs`; parallel runs can flake.)*
+- **Rust integration & unit tests (nextest, parallel):**
+  `cargo nextest run --locked` *(process-per-test scheduling across all cores; env-mutating tests serialize on `ENV_LOCK`/`ENV_TEST_LOCK` in `tests/common/mod.rs`. Legacy fallback: `cargo test --locked -- --test-threads=1`.)*
+  *(CI installs cargo-nextest on demand; same 149 tests, ~7x faster wall time.)*
 - **Release binary build (required before E2E tests):**
   `cargo build --release --locked`
 - **Frontend JS unit tests (`node --test` + `jsdom`):**

@@ -5,15 +5,25 @@
 mod common;
 
 use agy_local_web::agent::AgentManager;
+
+// NOTE: this suite intentionally does NOT construct `common::TestEnv`, so it
+// is exempt from the whole-suite `ENV_LOCK` serialization that lets cargo
+// test run test binaries concurrently in CI. The tests below only mutate
+// `AGY_SHARED_SKILLS_DIR` (per-tempdir) and take the narrow `ENV_TEST_LOCK`
+// instead — see tests/common/mod.rs for the lock-ordering contract.
 use agy_local_web::db::Database;
 use std::sync::Arc;
 
 fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
     let dir = tempfile::TempDir::new().expect("tempdir");
+    // Serialize against TestEnv::new in other concurrently-running test
+    // binaries, which re-points the same key process-wide (see
+    // tests/common/mod.rs for the lock-ordering contract).
+    let _guard = common::ENV_TEST_LOCK.blocking_lock();
     std::env::set_var("AGY_SHARED_SKILLS_DIR", dir.path().join("shared_skills"));
     let db = Arc::new(Database::open(&dir.path().join("prompt.db")).expect("open db"));
-    let mgr = AgentManager::new(db.clone());
-    (dir, Arc::new(mgr))
+    let mgr = Arc::new(AgentManager::new(db.clone()));
+    (dir, mgr)
 }
 
 fn conv_json(db: &Database) -> serde_json::Value {
