@@ -20,14 +20,15 @@ use crate::providers::{
 use crate::push::send_push;
 use crate::strata::ensure_loaded;
 use crate::tools::{
-    apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
-    builtin_tool_schemas, capture_pre_shell_state, collect_post_shell_changes,
+    activate_deferred_tools, apply_step_operations, auto_start_next_pending_step,
+    build_file_diff_entry, builtin_tool_schemas, capture_pre_shell_state, collect_post_shell_changes,
     compute_approval_diff_with_policy, detect_leaked_tool_call, execute_share_file,
     execute_sync_fs_tool, extract_file_path_from_args, extract_leaked_tool_calls, file_modify_op,
     finalize_steps, format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
     is_complete_step_status, is_file_modify_tool, needs_approval, parse_ask_user_args,
     parse_step_operations, partition_mcp_tools, read_text_snapshot, search_deferred_tools,
-    truncate_chars, DeferredToolEntry, PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
+    truncate_chars, DeferredToolEntry, PreShellFileState, MCP_SEARCH_TOOL_NAME,
+    DIFF_SNAPSHOT_MAX_BYTES,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -44,6 +45,12 @@ use super::transcript::{
 };
 use super::AgentManager;
 
+/// v5.6.0: per-turn mutable deferred-tool state shared across the turn loop:
+/// - `0`: remaining deferred catalog entries (activated tools are removed)
+/// - `1`: activated tool names (idempotence across repeated activations)
+/// - `2`: full JSON schemas loaded on demand, appended to each request
+type DeferredTurnState = (Vec<DeferredToolEntry>, Vec<String>, Vec<Value>);
+
 struct TurnRunCtx<'a> {
     cid: &'a str,
     turn: &'a Arc<Mutex<LiveTurn>>,
@@ -55,7 +62,16 @@ struct TurnRunCtx<'a> {
     allow_subagents: bool,
     orchestrator_only: bool,
     mcp_map: HashMap<String, McpToolSpec>,
-    deferred_catalog: Vec<DeferredToolEntry>,
+    /// v5.6.0: mutable deferred-tool state shared across the whole turn.
+    /// Mutex guard so `&mut` catalog updates are visible to every later step's
+    /// request build (the tool set is re-derived per step from these fields):
+    /// - `0`: remaining deferred catalog entries (activated tools are removed)
+    /// - `1`: activated tool names (idempotence across repeated activations)
+    /// - `2`: full JSON schemas loaded on demand, appended to each request
+    deferred_state: Arc<Mutex<super::runner::DeferredTurnState>>,
+    /// Full MCP tool specs for this turn — the source of schemas for
+    /// on-demand activation of deferred tools.
+    mcp_all: Vec<McpToolSpec>,
     prompt: &'a str,
     assistant_msg_id: String,
     subagent_run_id: &'a str,
@@ -1115,11 +1131,15 @@ impl AgentManager {
         }
 
         // v5.5.8 lazy tool loading: `mcp_search` returns matching deferred-tool
-        // catalog entries; calling a deferred MCP tool by name still resolves via
-        // ctx.mcp_map above (execution is never blocked, only schema advertising).
-        if fn_name.eq_ignore_ascii_case("mcp_search") {
+        // catalog entries. v5.6.0: execution of a deferred tool by name still
+        // resolves via ctx.mcp_map above; schema advertising is handled by the
+        // on-demand activation pass in `process_step_tool_calls`.
+        if fn_name.eq_ignore_ascii_case(MCP_SEARCH_TOOL_NAME) {
             let query = args_val["query"].as_str().unwrap_or("");
-            let matches = search_deferred_tools(&ctx.deferred_catalog, query);
+            let matches = {
+                let ds = lock_unpoison(&ctx.deferred_state);
+                search_deferred_tools(&ds.0, query)
+            };
             if matches.is_empty() {
                 return "Error: no deferred MCP tools matched that query.".to_string();
             }
@@ -1239,6 +1259,45 @@ impl AgentManager {
             "content": if step.text.is_empty() { Value::Null } else { json!(step.text) },
             "tool_calls": step.tool_calls,
         }));
+
+        // v5.6.0 on-demand schema activation: when this step called deferred
+        // MCP tools by name (discovered via `mcp_search`), load their full
+        // schemas now so the NEXT request advertises them. Before this, the
+        // call executed but the schema was never advertised — a dead-end for
+        // strict-schema clients and for the model itself on follow-up calls.
+        {
+            let mut requested: Vec<String> = Vec::new();
+            for tc in step.tool_calls.iter() {
+                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                if ctx.mcp_map.contains_key(&name) && !requested.contains(&name) {
+                    requested.push(name);
+                }
+            }
+            if !requested.is_empty() {
+                let mut ds = lock_unpoison(&ctx.deferred_state);
+                if !ds.0.is_empty() {
+                    let mut newly: Vec<String> = Vec::new();
+                    for name in &requested {
+                        if !ds.1.iter().any(|l| l == name) {
+                            ds.1.push(name.clone());
+                            newly.push(name.clone());
+                        }
+                    }
+                    if !newly.is_empty() {
+                        let names = newly.clone();
+                        let loaded = activate_deferred_tools(&mut ds.0, &mut newly, &ctx.mcp_all, &names);
+                        if !loaded.is_empty() {
+                            ds.2.extend(loaded);
+                            tracing::info!(
+                                cid = ctx.cid,
+                                tools = ?newly,
+                                "activated deferred MCP tool schema(s) after mcp_search discovery"
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // Pre-launch parallel-safe `invoke_subagent` calls when auto-approved (yolo mode or ReadOnly: true),
         // skipping past non-mutating plan bookkeeping and read-only calls, and stopping before any
@@ -1898,13 +1957,16 @@ impl AgentManager {
         // v5.5.8 lazy tool loading ("Tools Tax" mitigation): when more than
         // TOOLS_TAX_THRESHOLD MCP tools are attached, advertise only a compact
         // catalog via the `mcp_search` tool and load full schemas on demand.
-        // Decision is made once per turn BEFORE any request is built and travels
-        // with this turn's tool set, so the KV prefix stays stable within a turn.
+        // The catalog is decided once per turn BEFORE any request is built;
+        // v5.6.0 adds on-demand schema activation (see `activate_deferred_tools`)
+        // so a tool matched by `mcp_search` can actually be CALLED afterwards —
+        // its full schema is appended to the request's tool set from the next
+        // step onward instead of silently dead-ending at discovery.
         let deferred_threshold = cfg["agent"]["mcp_defer_threshold"]
             .as_i64()
             .filter(|t| *t >= 4)
             .unwrap_or(10) as usize;
-        let deferred_catalog: Vec<DeferredToolEntry> = if mcp_tools.len() > deferred_threshold
+        let mut deferred_catalog: Vec<DeferredToolEntry> = if mcp_tools.len() > deferred_threshold
             && cfg["agent"]["mcp_defer_enabled"].as_bool().unwrap_or(true)
         {
             let all_names: Vec<String> = mcp_tools.iter().map(|t| t.exposed_name.clone()).collect();
@@ -1913,13 +1975,16 @@ impl AgentManager {
         } else {
             Vec::new()
         };
-        let tool_schemas = if !deferred_catalog.is_empty() {
+        let deferred_state: Arc<Mutex<DeferredTurnState>> =
+            Arc::new(Mutex::new((std::mem::take(&mut deferred_catalog), Vec::new(), Vec::new())));
+        let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
             // Build schemas with the eager MCP tools only, then append the
             // `mcp_search` gateway tool whose result carries the deferred catalog.
             let eager_mcp: Vec<crate::mcp::McpToolSpec> = mcp_tools
                 .iter()
                 .filter(|t| {
-                    !deferred_catalog
+                    !lock_unpoison(&deferred_state)
+                        .0
                         .iter()
                         .any(|d| d.exposed_name == t.exposed_name)
                 })
@@ -1935,7 +2000,7 @@ impl AgentManager {
             tools.push(json!({
                 "type": "function",
                 "function": {
-                    "name": "mcp_search",
+                    "name": MCP_SEARCH_TOOL_NAME,
                     "description": "Search the catalog of lazily-loaded MCP tools by keyword. Returns matching tool names and descriptions; afterwards call a returned tool by its exposed name to execute it (its schema loads on demand). Use this whenever an MCP capability may exist (email, web search, notes, secrets, domain integrations) instead of guessing.",
                     "parameters": {
                         "type": "object",
@@ -1968,7 +2033,8 @@ impl AgentManager {
             allow_subagents,
             orchestrator_only,
             mcp_map,
-            deferred_catalog,
+            deferred_state: deferred_state.clone(),
+            mcp_all: mcp_tools.clone(),
             prompt,
             assistant_msg_id: assistant_msg_id.clone(),
             subagent_run_id,
@@ -2076,6 +2142,20 @@ impl AgentManager {
                 );
                 messages.push(json!({"role": "user", "content": super::LOOP_RESTART_NOTICE}));
             }
+
+            // v5.6.0: re-derive the advertised tool set each step so schemas
+            // activated on demand (after an `mcp_search` + call) are included
+            // from the next request onward. No-op when nothing was activated.
+            let tool_schemas = {
+                let ds = lock_unpoison(&run_ctx.deferred_state);
+                if ds.2.is_empty() {
+                    tool_schemas.clone()
+                } else {
+                    let mut tools = tool_schemas.clone();
+                    tools.extend(ds.2.iter().cloned());
+                    tools
+                }
+            };
 
             let step_out = if is_gemini {
                 self.stream_gemini_step(

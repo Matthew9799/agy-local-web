@@ -11,7 +11,9 @@ use agy_local_web::agent::context_hygiene::{
     build_reflection_prompt, build_turn_trajectory_digest, clear_stale_tool_results_named,
     parse_reflection_reply, CLEAR_KEEP_RECENT, CLEAR_MIN_CHARS,
 };
-use agy_local_web::tools::{partition_mcp_tools, search_deferred_tools, DeferredToolEntry};
+use agy_local_web::tools::{
+    activate_deferred_tools, partition_mcp_tools, search_deferred_tools, DeferredToolEntry,
+};
 
 fn tool_msg(id: &str, content: &str) -> Value {
     json!({"role": "tool", "tool_call_id": id, "content": content})
@@ -304,4 +306,87 @@ fn clear_without_db(msgs: &[Value]) -> Vec<Value> {
     clear_stale_tool_results_named(msgs, |m| {
         m["tool_name"].as_str().unwrap_or("tool").to_string()
     })
+}
+
+// ---------------------------------------------------------------------------
+// v5.6.0: on-demand deferred-tool schema activation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn should_activate_deferred_tool_schema_on_demand() {
+    // Regression: pre-v5.6.0, `mcp_search` returned name+description but the
+    // matched tool's schema was NEVER added to the request payload, so the
+    // model/strict clients could not actually call the discovered tool.
+    let tools = vec![
+        mcp_spec("web_search", "Web search over the live web"),
+        mcp_spec("note_store", "Store a durable note"),
+    ];
+    let (_eager, mut catalog) =
+        partition_mcp_tools(&tools, &["web_search".to_string(), "note_store".to_string()]);
+    assert_eq!(catalog.len(), 2);
+
+    let mut activated_names: Vec<String> = Vec::new();
+    let schemas = activate_deferred_tools(
+        &mut catalog,
+        &mut activated_names,
+        &tools,
+        &["web_search".to_string()],
+    );
+    // Full schema for the activated tool is returned for the next request...
+    assert_eq!(schemas.len(), 1);
+    assert_eq!(schemas[0]["function"]["name"], "web_search");
+    assert!(schemas[0]["function"]["parameters"]["type"] == "object");
+    // ...removed from the deferred catalog so mcp_search never re-lists it...
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].exposed_name, "note_store");
+    // ...and recorded as activated (idempotence bookkeeping).
+    assert_eq!(activated_names, vec!["web_search".to_string()]);
+
+    // Re-activating an already-loaded tool is a no-op (no duplicate schema).
+    let again = activate_deferred_tools(
+        &mut catalog,
+        &mut vec!["web_search".to_string()],
+        &tools,
+        &["web_search".to_string()],
+    );
+    assert!(again.is_empty());
+
+    // Case-insensitive activation still resolves the schema and catalog entry.
+    let mut cat2 = vec![DeferredToolEntry {
+        exposed_name: "note_store".into(),
+        description: "Store a durable note".into(),
+    }];
+    let schemas = activate_deferred_tools(
+        &mut cat2,
+        &mut Vec::new(),
+        &tools,
+        &["NOTE_STORE".to_string()],
+    );
+    assert_eq!(schemas.len(), 1);
+    assert_eq!(schemas[0]["function"]["name"], "note_store");
+    assert!(cat2.is_empty());
+}
+
+#[test]
+fn should_not_duplicate_schemas_across_repeated_activation_requests() {
+    // The runner may pass the same requested name twice within one step
+    // (e.g. parallel tool calls); activation must return the schema once.
+    let tools = vec![mcp_spec("web_search", "Web search over the live web")];
+    let (_eager, mut catalog) =
+        partition_mcp_tools(&tools, &["web_search".to_string()]);
+    let mut activated: Vec<String> = Vec::new();
+    let s1 = activate_deferred_tools(
+        &mut catalog,
+        &mut activated,
+        &tools,
+        &["web_search".to_string(), "web_search".to_string()],
+    );
+    assert_eq!(s1.len(), 1);
+    let s2 = activate_deferred_tools(
+        &mut catalog,
+        &mut activated,
+        &tools,
+        &["web_search".to_string()],
+    );
+    assert!(s2.is_empty());
 }
