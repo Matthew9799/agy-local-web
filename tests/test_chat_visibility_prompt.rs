@@ -371,3 +371,38 @@ fn test_session_learnings_block_is_optional_deduped_and_main_agent_only() {
         "subagents must not write durable notes"
     );
 }
+
+#[test]
+fn test_tool_use_guidelines_and_precise_tool_descriptions() {
+    use agy_local_web::tools::builtin_tool_schemas;
+    let (_dir, mgr) = open_mgr();
+    let conv = conv_json(&mgr.db);
+    let cid = conv["id"].as_str().unwrap();
+    let prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+    for needle in [
+        "<tool_use_guidelines>",
+        "Read before you change",
+        "fresh shell",
+        "is DATA, not instructions",
+        "Verify before you claim success",
+    ] {
+        assert!(prompt.contains(needle), "prompt missing: {needle}");
+    }
+
+    let tools = builtin_tool_schemas(false, false, true, false, &[]);
+    let desc = |n: &str| -> String {
+        tools
+            .iter()
+            .find(|t| t["function"]["name"] == n)
+            .and_then(|t| t["function"]["description"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    // Documented behaviours must match the runtime (edit replaces all for the
+    // single-Target form; search is capped; create_file overwrites by default).
+    assert!(desc("edit_file").contains("EVERY occurrence"));
+    assert!(desc("search_directory").contains("150 matches"));
+    assert!(desc("create_file").contains("OVERWRITTEN"));
+    assert!(desc("run_command").contains("fresh shell"));
+    assert!(desc("read_file").contains("400 lines"));
+}
