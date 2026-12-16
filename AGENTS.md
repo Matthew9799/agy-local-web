@@ -27,7 +27,7 @@ Load the nearest scoped `AGENTS.md` when editing inside a subsystem:
 - `app/static/` — Vanilla JS (`js/*.js`, `app.js`, `sw.js`), modular CSS (`css/*.css`), and `index.html`. See [app/static/AGENTS.md](app/static/AGENTS.md).
 - `tests/` — Rust integration suites (`tests/*.rs`), Node JSDOM tests (`tests/frontend/`), Python UI & Playwright E2E (`tests/e2e/`). See [tests/AGENTS.md](tests/AGENTS.md).
 - `scripts/` — Operational scripts (`capture_readme_screenshots.py`).
-- `.github/workflows/ci.yml` — Self-hosted CI (`rust-and-frontend` -> `e2e-ux`).
+- `.github/workflows/ci.yml` — Self-hosted CI (single `ci` job: fmt/clippy, nextest, release build shared by E2E, frontend, Playwright).
 
 ## Repeatable Process Skills
 

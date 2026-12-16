@@ -24,7 +24,14 @@ permissions:
   checks: write
 
 jobs:
-  rust-and-frontend:
+  # Single job on purpose (v5.6.4): the release binary is built ONCE and the
+  # E2E suite reuses the same artifact from the same checkout. Splitting the
+  # jobs previously built the binary twice (both jobs need it), paid a second
+  # checkout, and the self-hosted runner queued the second job anyway —
+  # parallel jobs only won ~1.5min while doubling compile work. On this
+  # 24-core runner the sequential warm pipeline is faster AND cheaper.
+  ci:
+    name: rust, frontend & e2e
     runs-on: self-hosted
     timeout-minutes: 25
     steps:
@@ -64,6 +71,9 @@ jobs:
           unset CARGO_BUILD_JOBS
           cargo nextest run --locked
 
+      # Build once; the E2E suite below runs against THIS binary. Warm runs
+      # (no source changes since last build) finish in seconds via cargo's
+      # fingerprinting.
       - name: Build Rust release binary
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -83,24 +93,6 @@ jobs:
           # critical advisories instead of swallowing the result with `|| true`.
           npm audit --audit-level=high
           npm test
-
-  e2e-ux:
-    runs-on: self-hosted
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # The e2e suite needs the release binary but NOT fmt/clippy/nextest/npm.
-      # Both jobs start at t=0 on the 24-core runner instead of e2e waiting
-      # ~3min for the first job to finish; total cargo work is unchanged
-      # (dependency artifacts already warm from any prior run) and each job
-      # still fails loudly on its own, so the required-checks semantics hold.
-      - name: Build Rust release binary
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          unset CARGO_BUILD_JOBS
-          cargo build --release --locked
 
       # Playwright's chromium install is a no-op when the browser revision is
       # already present, so this is ~1s warm / one-time cold.
