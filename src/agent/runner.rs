@@ -2005,7 +2005,7 @@ impl AgentManager {
                 "type": "function",
                 "function": {
                     "name": MCP_SEARCH_TOOL_NAME,
-                    "description": "Search the catalog of lazily-loaded MCP tools by keyword. Returns matching tool names and descriptions; afterwards call a returned tool by its exposed name to execute it (its schema loads on demand). Use this whenever an MCP capability may exist (email, web search, notes, secrets, domain integrations) instead of guessing.",
+                    "description": "Search the catalog of lazily-loaded MCP tools by keyword. Returns matching tool names and descriptions. MANDATORY CONTRACT: if you need an MCP capability (web, email, notes, domain integrations), search here FIRST before any other approach. If the tool exists in the results, call it BY ITS EXPOSED NAME — do not emulate it with run_command. If it does not exist after searching, revert to command-line tools.",
                     "parameters": {
                         "type": "object",
                         "properties": {
