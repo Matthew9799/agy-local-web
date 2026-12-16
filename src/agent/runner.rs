@@ -1316,8 +1316,14 @@ impl AgentManager {
                 tools.extend(ds.2.iter().cloned());
                 tools
             };
-            self.send_turn_push(cid, &final_content, &upstream, &messages, &push_tool_schemas)
-                .await;
+            self.send_turn_push(
+                cid,
+                &final_content,
+                &upstream,
+                &messages,
+                &push_tool_schemas,
+            )
+            .await;
         }
 
         let next_queued = {
