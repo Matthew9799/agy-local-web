@@ -202,7 +202,11 @@ pub fn build_reflection_prompt(turn_trajectory: &str) -> String {
         "You are the memory curator for a coding agent. Review the digest of the just-finished turn below.\n\
          Reply with EXACTLY one line starting with SAVE: followed by a single durable lesson, \
          convention, or gotcha worth remembering across future sessions (max 240 chars). \
-         Reply with SKIP: if nothing durable happened (routine work, no new knowledge).\n\n\
+         Write it as a reusable RULE (\"X fails because Y; do Z\"), scoped to the project/tool, \
+         with absolute dates only (never \"today\"/\"yesterday\"). Never include secrets, keys, \
+         tokens, passwords, or private user data. \
+         Reply with SKIP: if nothing durable happened (routine work, no new knowledge, \
+         or the fact is easily re-derived from the code).\n\n\
          TURN DIGEST:\n{}",
         truncate_chars(turn_trajectory, 4_000)
     )
@@ -217,10 +221,44 @@ pub fn parse_reflection_reply(reply: &str) -> Option<String> {
         .lines()
         .find(|l| l.trim().to_ascii_uppercase().starts_with("SAVE:"))?;
     let lesson = line.trim()["SAVE:".len()..].trim().to_string();
-    if lesson.is_empty() || lesson.len() > 400 {
+    if lesson.is_empty() || lesson.len() > 400 || looks_like_secret(&lesson) {
         return None;
     }
     Some(lesson)
+}
+
+/// Heuristic secret guard for memory writes: credentials must never be persisted
+/// into prompt-injected lessons. Fail-closed on anything credential-shaped.
+pub fn looks_like_secret(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if low.contains("-----begin") && low.contains("private key") {
+        return true;
+    }
+    for marker in [
+        "api_key", "api-key", "apikey", "password", "passwd", "secret", "token", "bearer ",
+    ] {
+        if let Some(pos) = low.find(marker) {
+            let rest = &text[pos + marker.len()..];
+            let rest = rest.trim_start_matches([' ', '"', '\'']);
+            if (rest.starts_with('=') || rest.starts_with(':'))
+                && rest[1..]
+                    .trim_start_matches([' ', '"', '\''])
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "-_./+".contains(*c))
+                    .count()
+                    >= 12
+            {
+                return true;
+            }
+        }
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|w| {
+            (w.starts_with("sk-") && w.len() >= 20)
+                || (w.starts_with("ghp_") && w.len() >= 24)
+                || (w.starts_with("AKIA") && w.len() == 20)
+                || (w.len() >= 40 && w.chars().all(|c| c.is_ascii_hexdigit()))
+        })
 }
 
 const REFLECTION_NOTES_LIMIT: usize = 24;

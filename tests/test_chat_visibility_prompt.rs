@@ -356,6 +356,8 @@ fn test_session_learnings_block_is_optional_deduped_and_main_agent_only() {
     assert!(main.contains("<session_learnings>"));
     for needle in [
         "OPTIONAL final step",
+        "Recall first",
+        "note_update",
         "note_search",
         "absolute dates",
         "NEVER put secrets",

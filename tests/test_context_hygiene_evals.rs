@@ -481,3 +481,15 @@ fn should_not_duplicate_schemas_across_repeated_activation_requests() {
     );
     assert!(s2.is_empty());
 }
+
+#[test]
+fn reflection_rejects_secret_shaped_lessons() {
+    assert!(
+        parse_reflection_reply("SAVE: Use rustfmt before pushing to avoid CI fmt failures")
+            .is_some()
+    );
+    assert!(parse_reflection_reply("SAVE: deploy with api_key=abcd1234efgh5678ijkl").is_none());
+    assert!(parse_reflection_reply("SAVE: key sk-abcdefghijklmnopqrstuvwxyz1234 works").is_none());
+    assert!(parse_reflection_reply("SAVE: password: hunter2hunter2hunter2").is_none());
+    assert!(parse_reflection_reply("SAVE: the token refresh endpoint is slow").is_some());
+}
