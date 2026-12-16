@@ -369,6 +369,7 @@ pub fn partition_mcp_tools(
 /// Matching is case-insensitive over name + description with two tiers:
 /// 1. full-query substring (phrase) matches rank first,
 /// 2. then entries where ANY whitespace-separated query token matches.
+///
 /// The old whole-query substring rule made multi-word queries (e.g.
 /// "web search internet") miss entries unless the exact phrase appeared,
 /// which is why tool discovery silently failed. Empty query = full catalog.
