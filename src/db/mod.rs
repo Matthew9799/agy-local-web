@@ -27,6 +27,8 @@ use crate::util::lock_unpoison;
 
 pub use crate::util::now_ts;
 
+pub use agent_state::{build_mandatory_notes_block, AgentNoteRow, MANDATORY_NOTE_TAG};
+
 pub fn hex12() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
