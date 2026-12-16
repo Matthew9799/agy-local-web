@@ -112,6 +112,9 @@ struct ToolStepTrack<'a> {
 /// unadvertised function and the name leaked through text recovery. Returning
 /// the catalog state makes the failure self-describing instead of the bare
 /// `Unknown tool 'x'`, and tells the model exactly how to recover.
+/// Max deferred tools whose schemas `mcp_search` activates per call.
+const MCP_SEARCH_ACTIVATE_LIMIT: usize = 5;
+
 fn deferred_dead_end_result(fn_name: &str, args_val: &Value, ctx: &TurnRunCtx<'_>) -> String {
     let (catalog, activated, _) = &*lock_unpoison(&ctx.deferred_state);
     let requested = args_val
@@ -128,7 +131,7 @@ fn deferred_dead_end_result(fn_name: &str, args_val: &Value, ctx: &TurnRunCtx<'_
     let catalog: Vec<String> = catalog.iter().map(|d| d.exposed_name.clone()).collect();
     let activated: Vec<String> = activated.clone();
     let mut out = format!(
-        "Error: `{fn_name}` is not a callable tool — the runtime has no schema for it \"\
+        "Error: `{fn_name}` is not a callable tool — the runtime has no schema for it \
          (lazy MCP tools are only callable once their schema has been advertised)."
     );
     if let Some(q) = &requested {
@@ -159,7 +162,7 @@ fn deferred_dead_end_result(fn_name: &str, args_val: &Value, ctx: &TurnRunCtx<'_
         }
     ));
     out.push_str(
-        "\nRecovery: call the tool by its EXACT exposed name from the catalog, or \"\
+        "\nRecovery: call the tool by its EXACT exposed name from the catalog, or \
          call `mcp_search` first to list the deferred catalog. Do not emulate an MCP \"\
          tool with run_command.",
     );
@@ -1200,12 +1203,40 @@ impl AgentManager {
         // on-demand activation pass in `process_step_tool_calls`.
         if fn_name.eq_ignore_ascii_case(MCP_SEARCH_TOOL_NAME) {
             let query = args_val["query"].as_str().unwrap_or("");
-            let matches = {
-                let ds = lock_unpoison(&ctx.deferred_state);
-                search_deferred_tools(&ds.0, query)
+            // Search AND activate: a match is only useful if the model can
+            // call it on the very next request, so load the schemas of the top
+            // matches now (they are advertised from the next step onward).
+            let (matches, activated_now, already_active) = {
+                let mut guard = lock_unpoison(&ctx.deferred_state);
+                let ds = &mut *guard;
+                let matches = search_deferred_tools(&ds.0, query);
+                let names: Vec<String> = matches
+                    .iter()
+                    .take(MCP_SEARCH_ACTIVATE_LIMIT)
+                    .filter_map(|m| m["name"].as_str().map(str::to_string))
+                    .collect();
+                let loaded = activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &names);
+                ds.2.extend(loaded);
+                let q = query.trim().to_ascii_lowercase();
+                let already: Vec<String> =
+                    ds.1.iter()
+                        .filter(|n| {
+                            !q.is_empty()
+                                && q.split_whitespace()
+                                    .any(|tok| n.to_ascii_lowercase().contains(tok))
+                        })
+                        .cloned()
+                        .collect();
+                (matches, names, already)
             };
             if matches.is_empty() {
-                return "Error: no deferred MCP tools matched that query.".to_string();
+                if !already_active.is_empty() {
+                    return format!(
+                        "These matching MCP tools are ALREADY loaded and callable now by name: {}. Call them directly.",
+                        already_active.join(", ")
+                    );
+                }
+                return "Error: no deferred MCP tools matched that query. If no MCP tool fits, use built-in tools or run_command instead.".to_string();
             }
             let rendered: Vec<String> = matches
                 .iter()
@@ -1217,7 +1248,11 @@ impl AgentManager {
                     )
                 })
                 .collect();
-            return format!("Deferred MCP tool matches:\n{}", rendered.join("\n"));
+            return format!(
+                "Deferred MCP tool matches:\n{}\n\nLoaded and now callable by exact name (full schema is attached to your tool list on the NEXT step): {}. Call the one you need in your next step — do not call mcp_search again for it.",
+                rendered.join("\n"),
+                activated_now.join(", ")
+            );
         }
 
         let def_tid = lock_unpoison(&self.term_lru).get(ctx.cid).cloned();
@@ -1338,27 +1373,18 @@ impl AgentManager {
                 }
             }
             if !requested.is_empty() {
-                let mut ds = lock_unpoison(&ctx.deferred_state);
+                let mut guard = lock_unpoison(&ctx.deferred_state);
+                let ds = &mut *guard;
                 if !ds.0.is_empty() {
-                    let mut newly: Vec<String> = Vec::new();
-                    for name in &requested {
-                        if !ds.1.iter().any(|l| l == name) {
-                            ds.1.push(name.clone());
-                            newly.push(name.clone());
-                        }
-                    }
-                    if !newly.is_empty() {
-                        let names = newly.clone();
-                        let loaded =
-                            activate_deferred_tools(&mut ds.0, &mut newly, &ctx.mcp_all, &names);
-                        if !loaded.is_empty() {
-                            ds.2.extend(loaded);
-                            tracing::info!(
-                                cid = ctx.cid,
-                                tools = ?newly,
-                                "activated deferred MCP tool schema(s) after mcp_search discovery"
-                            );
-                        }
+                    let loaded =
+                        activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &requested);
+                    if !loaded.is_empty() {
+                        ds.2.extend(loaded);
+                        tracing::info!(
+                            cid = ctx.cid,
+                            tools = ?requested,
+                            "activated deferred MCP tool schema(s) on call"
+                        );
                     }
                 }
             }
@@ -1748,11 +1774,11 @@ impl AgentManager {
                     );
                     let repaired = deferred_dead_end_result(&unknown_name, &args_val, ctx);
                     {
-                        let mut ds = lock_unpoison(&ctx.deferred_state);
-                        let mut newly = vec![unknown_name.clone()];
-                        let want = newly.clone();
+                        let mut guard = lock_unpoison(&ctx.deferred_state);
+                        let ds = &mut *guard;
+                        let want = vec![unknown_name.clone()];
                         let loaded =
-                            activate_deferred_tools(&mut ds.0, &mut newly, &ctx.mcp_all, &want);
+                            activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &want);
                         ds.2.extend(loaded);
                     }
                     tool_result = repaired;

@@ -248,7 +248,7 @@ impl AgentManager {
             "<mcp_tool_policy>\n\
              Lazily-loaded MCP tools follow a HARD CONTRACT — no exceptions, no guessing from memory:\n\
              - Before attempting any task an MCP tool might cover (web search, email, notes, domain integrations), call `mcp_search` FIRST to check the deferred catalog. Never claim a tool exists or is unavailable based on assumption.\n\
-             - If `mcp_search` returns the tool, you MUST use it: call the tool by its exact exposed name in your next step. Its full schema activates automatically and is advertised on the following request — emit the call by name even before the schema is visible; do NOT fall back to `run_command`/curl emulation when the tool exists.\n\
+             - `mcp_search` both finds AND loads: every tool it lists is activated immediately and its full schema is attached to your tool list on the NEXT step. After it returns a match, call that tool by its exact name in your next step — do NOT search again for the same tool, and do NOT fall back to `run_command`/curl emulation when the tool exists.\n\
              - If the tool does NOT exist in the catalog (search returned no match, or the catalog is empty/unavailable), revert to command-line calls (`run_command`, curl, CLIs) or other built-in tools — never stall waiting for a tool that will not load.\n\
              - Never fabricate results for an MCP capability: report exactly which path you took (MCP tool vs shell fallback) when it matters.\n\
              </mcp_tool_policy>"
