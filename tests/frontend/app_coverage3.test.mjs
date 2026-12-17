@@ -744,3 +744,215 @@ test("loop_detected SSE event shows the anti-loop banner and turn end clears it"
     ctx.cleanup();
   }
 });
+// ---------------------------------------------------------------------------
+// v5.7.0: loop-banner auto-dismiss, compaction-summary toast on refresh,
+// and round (non-oval) pulse-dot spinner in the left-hand banners.
+// ---------------------------------------------------------------------------
+
+const COMPACT_CONV = {
+  conversation: { id: "c1", title: "Chat", workspace: "/workspace", backend: "strata", proxy_mode: "direct", model: "auto", persona_id: "default", lightweight: true, allow_all_tools: true, allow_outside_reads: true, review_file_edits: true, pinned: false, mcp_servers: [] },
+  messages: [],
+  total_messages: 0,
+  has_more: false,
+  running: false,
+  queue: [],
+  artifacts: [],
+  pending_approvals: [],
+};
+
+// A compaction event pair (active -> inactive) carrying token counts so the
+// "Context compacted: X → ~Y tok" label path runs.
+const sseCompaction = (oldTokens, newTokens) =>
+  sseBody([
+    ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+    ["compaction", { active: true, detail: "Compacting…", eta_secs: 5, mode: "auto" }],
+    ["compaction", { active: false, old_tokens: oldTokens, new_tokens: newTokens, mode: "auto" }],
+    ["done", {}],
+  ]);
+
+const submitPrompt = (ctx, text) => {
+  ctx.document.getElementById("prompt-input").value = text;
+  ctx.document.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+};
+
+test("loop banner auto-hides after the configured window without a turn settle", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    const banner = doc.getElementById("loop-banner");
+    assert.ok(banner, "loop-banner element must exist");
+    assert.ok(banner.classList.contains("hidden"), "loop banner starts hidden");
+
+    // showLoopBanner must be exposed so tests (and callers) can trigger it directly.
+    const Agy = ctx.window.Agy;
+    assert.equal(typeof Agy.showLoopBanner, "function", "showLoopBanner must be exported");
+    assert.equal(typeof Agy.hideLoopBanner, "function", "hideLoopBanner must be exported");
+
+    // Shorten the auto-hide window so the test runs fast and deterministically
+    // instead of waiting on the real 8s timer.
+    Agy.state.loopBannerAutoHideMs = 30;
+
+    Agy.showLoopBanner("auto-dismiss probe");
+    assert.ok(!banner.classList.contains("hidden"), "banner visible immediately after showLoopBanner");
+    assert.ok(
+      doc.getElementById("loop-banner-text").textContent.includes("auto-dismiss probe"),
+      "banner text set from detail argument"
+    );
+
+    // Let the shortened timer fire.
+    await new Promise((r) => setTimeout(r, 80));
+    await ctx.flush(4);
+
+    assert.ok(
+      banner.classList.contains("hidden"),
+      "loop banner must auto-hide once the window elapses without a settle"
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("loop banner auto-hide timer is cancelled by hideLoopBanner and a fresh show", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    await ctx.flush(12);
+    const doc = ctx.document;
+    const banner = doc.getElementById("loop-banner");
+    const Agy = ctx.window.Agy;
+    Agy.state.loopBannerAutoHideMs = 40;
+
+    // 1) hideLoopBanner cancels a pending auto-hide: show, hide, wait past the
+    //    window — the banner must stay hidden (no resurrect from a stale timer).
+    Agy.showLoopBanner("first");
+    assert.ok(!banner.classList.contains("hidden"));
+    Agy.hideLoopBanner();
+    assert.ok(banner.classList.contains("hidden"), "hideLoopBanner hides immediately");
+    await new Promise((r) => setTimeout(r, 90));
+    await ctx.flush(4);
+    assert.ok(banner.classList.contains("hidden"), "cancelled auto-hide must not re-show the banner");
+
+    // 2) Re-showing restarts the countdown and clears any prior timer. After the
+    //    window elapses the banner auto-hides again, proving the (re-armed) timer
+    //    is the one that fires — not a stale one from an earlier show.
+    Agy.showLoopBanner("second");
+    assert.ok(!banner.classList.contains("hidden"));
+    Agy.showLoopBanner("third");
+    assert.ok(!banner.classList.contains("hidden"), "re-show keeps the banner visible");
+    assert.ok(
+      doc.getElementById("loop-banner-text").textContent.includes("third"),
+      "latest showLoopBanner detail wins"
+    );
+    await new Promise((r) => setTimeout(r, 90));
+    await ctx.flush(4);
+    assert.ok(banner.classList.contains("hidden"), "re-shown banner auto-hides on its own timer");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("compaction summary is persisted and re-shown as a toast on page refresh", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: { "GET /api/conversations/c1": () => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => COMPACT_CONV, text: async () => JSON.stringify(COMPACT_CONV) }) },
+  });
+  try {
+    await ctx.flush(16);
+    const doc = ctx.document;
+    const toast = doc.getElementById("toast");
+
+    // Drive a turn whose SSE stream ends with a compaction summary.
+    ctx.setRoute("POST /api/conversations/c1/chat", () => ({
+      ok: true, status: 200, headers: { get: () => "text/event-stream" }, body: sseCompaction(120000, 40000),
+    }));
+    submitPrompt(ctx, "trigger compaction");
+    await ctx.flush(30);
+
+    // The summary must be persisted for the active conversation.
+    const raw = ctx.window.sessionStorage.getItem("agy_compaction_summary");
+    assert.ok(raw, "compaction summary must be written to sessionStorage");
+    const saved = JSON.parse(raw);
+    assert.equal(saved.cid, "c1", "summary scoped to the active conversation");
+    assert.match(saved.label, /Context compacted: 120\.0k → ~40\.0k tok/, "label carries the token delta");
+    assert.ok(typeof saved.ts === "number" && saved.ts > 0, "summary carries a timestamp");
+
+    // Simulate a page refresh: re-select the same conversation. The persisted
+    // summary must resurface as a toast without a new compaction event.
+    toast.classList.add("hidden");
+    await ctx.window.Agy.selectConversation("c1");
+    await ctx.flush(10);
+    assert.ok(!toast.classList.contains("hidden"), "compaction toast re-shown on conversation (re)load");
+    assert.match(toast.textContent, /Context compacted: 120\.0k → ~40\.0k tok/, "re-shown toast matches the persisted label");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("stale and mismatched compaction summaries are cleared instead of re-shown", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: { "GET /api/conversations/c1": () => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => COMPACT_CONV, text: async () => JSON.stringify(COMPACT_CONV) }) },
+  });
+  try {
+    await ctx.flush(16);
+    const doc = ctx.document;
+    const toast = doc.getElementById("toast");
+    const Agy = ctx.window.Agy;
+
+    // Case 1: summary for a DIFFERENT conversation must not leak into this one.
+    ctx.window.sessionStorage.setItem("agy_compaction_summary", JSON.stringify({ cid: "other", label: "Context compacted: 9.9k → ~1.0k tok", ts: Date.now() }));
+    toast.classList.add("hidden");
+    await Agy.selectConversation("c1");
+    await ctx.flush(10);
+    assert.ok(toast.classList.contains("hidden"), "another conversation's summary must not show here");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_compaction_summary"), null, "mismatched summary is cleared");
+
+    // Case 2: an EXPIRED summary (>5 min old) for this conversation is dropped.
+    ctx.window.sessionStorage.setItem("agy_compaction_summary", JSON.stringify({ cid: "c1", label: "Context compacted: 50.0k → ~20.0k tok", ts: Date.now() - 6 * 60 * 1000 }));
+    toast.classList.add("hidden");
+    await Agy.selectConversation("c1");
+    await ctx.flush(10);
+    assert.ok(toast.classList.contains("hidden"), "expired summary must not re-show");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_compaction_summary"), null, "expired summary is cleared");
+
+    // Case 3: corrupt JSON must not throw and must be cleared.
+    ctx.window.sessionStorage.setItem("agy_compaction_summary", "{not valid json");
+    toast.classList.add("hidden");
+    await Agy.selectConversation("c1");
+    await ctx.flush(10);
+    assert.ok(toast.classList.contains("hidden"), "corrupt summary shows no toast");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("left-hand banner pulse-dots stay round (equal width/height, no shrink)", async () => {
+  // The oval-spinner bug was a flex child being compressed on one axis. The fix
+  // pins equal dimensions and flex-shrink: 0 so border-radius: 50% renders a circle.
+  const cssPath = new URL("../../app/static/css/chat.css", import.meta.url);
+  const css = await import("node:fs").then(({ readFileSync }) => readFileSync(cssPath, "utf-8"));
+
+  const grabRule = (selector) => {
+    const re = new RegExp(`\\${selector.split(".").join("\\.")}\\s*\\{([^}]*)\\}`.replace("\\.", "\\."), "m");
+    const m = css.match(new RegExp(`(^|\\n)\\s*${selector.replace(/\./g, "\\.")}\\s*\\{([^}]*)\\}`, "m"));
+    return m ? m[2] : null;
+  };
+
+  const base = grabRule(".pulse-dot");
+  assert.ok(base, ".pulse-dot base rule must exist");
+  assert.match(base, /width:\s*8px/, "base pulse-dot keeps 8px width");
+  assert.match(base, /height:\s*8px/, "base pulse-dot keeps 8px height");
+  assert.match(base, /border-radius:\s*50%/, "pulse-dot is circular");
+  assert.match(base, /flex-shrink:\s*0/, "pulse-dot must not shrink (prevents oval)");
+
+  const subtle = grabRule(".pulse-dot.subtle");
+  assert.ok(subtle, ".pulse-dot.subtle rule must exist");
+  assert.match(subtle, /width:\s*7px/, "subtle pulse-dot keeps 7px width");
+  assert.match(subtle, /height:\s*7px/, "subtle pulse-dot keeps 7px height");
+  assert.match(subtle, /flex-shrink:\s*0/, "subtle pulse-dot must not shrink (prevents oval)");
+
+  // The loop banner's red dot inherits .pulse-dot, so it is covered by the same rule.
+  assert.match(css, /\.pulse-dot\.red\s*\{/, "red pulse-dot variant exists for the loop banner");
+});
