@@ -1394,6 +1394,83 @@ fn test_run_command_blocks_shell_file_crud_v5_5_3() {
     assert!(ok2.contains("done"), "{ok2}");
 }
 
+// v5.6.7: the file-CRUD guard must not fire on container-runtime object removal or on
+// `>` characters that live inside quoted strings / heredoc bodies (they are not shell
+// redirection). Both were real false positives that blocked legitimate commands.
+#[test]
+fn test_file_crud_guard_exempts_containers_and_quoted_redirection_v5_6_7() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let ws = env.dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_str().unwrap();
+    let pool = ShellPool::new();
+
+    // Must NOT be blocked: Docker/Podman object removal targets containers/images,
+    // never workspace files, so it cannot defeat UI diff tracking.
+    let allowed = [
+        "docker rm -f mycontainer",
+        "docker rm serena-a serena-b serena-c",
+        "docker rmi myimage:latest",
+        "docker image rm some/image:tag",
+        "podman rm -f acontainer",
+        "sudo docker rm acontainer",
+        // fd-prefixed redirects to /dev/null are explicitly allowed.
+        "docker rm acontainer 1>/dev/null 2>&1",
+        "docker rmi amage >/dev/null 2>&1 && echo removed",
+        // `>` inside a quoted string is not redirection.
+        "echo 'use a > b here'",
+        "echo \"print(1 > 0)\"",
+        // A heredoc body containing `>` is not redirection.
+        "cat <<'EOF'\nx = 1 > 0\nEOF",
+    ];
+    for cmd in allowed {
+        let (out, _) = execute_sync_fs_tool(
+            "run_command",
+            &json!({"CommandLine": cmd}),
+            ws_str,
+            false,
+            false,
+            &pool,
+            None,
+            Some(env.db.db_dir()),
+        );
+        assert!(
+            !out.contains("may NOT perform file CRUD"),
+            "false positive: {cmd} -> {out}"
+        );
+    }
+
+    // Must STILL be blocked: genuine file CRUD regression cases.
+    let blocked = [
+        "rm file.txt",
+        "rm -f notes.md",
+        "mv a.txt b.txt",
+        "cp a.txt b.txt",
+        "echo hi > file.txt",
+        "sed -i s/a/b/ file.txt",
+        "cat x >> notes.md",
+        // A redirect to a real path still fires even next to an allowed command.
+        "docker rm acontainer > out.txt",
+    ];
+    for cmd in blocked {
+        let (out, _) = execute_sync_fs_tool(
+            "run_command",
+            &json!({"CommandLine": cmd}),
+            ws_str,
+            false,
+            false,
+            &pool,
+            None,
+            Some(env.db.db_dir()),
+        );
+        assert!(
+            out.contains("may NOT perform file CRUD"),
+            "should be blocked: {cmd} -> {out}"
+        );
+    }
+}
+
 // v5.5.3: delete_file handles directories (Recursive), create_file rejects dirs,
 // edit_file reports no-op edits.
 #[test]
