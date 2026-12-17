@@ -17,7 +17,7 @@ pub use diff::{
     compute_approval_diff, compute_approval_diff_with_policy, read_text_snapshot,
     PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
 };
-pub use fs::execute_sync_fs_tool;
+pub use fs::{execute_sync_fs_tool, execute_sync_fs_tool_with_turn_scope};
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};
 pub use path::{canonicalize_partial_strict, extract_file_path_from_args, resolve_workspace_path};
 pub use plan_steps::{
@@ -28,7 +28,9 @@ pub use plan_steps::{
 pub use policy::{file_modify_op, is_file_modify_tool, is_read_only_tool, needs_approval};
 pub use schemas::builtin_tool_schemas;
 pub use share_file::{execute_share_file, sanitize_shared_filename, MAX_SHARED_FILES_PER_TURN};
-pub use shell::{sh_quote, wrap_host_command, BgCmdState, PersistentTerm, ShellPool};
+pub use shell::{
+    sh_quote, wrap_host_command, BgCmdState, PersistentTerm, ShellPool, TurnShellScope,
+};
 
 /// Truncate `s` to at most `max_chars` Unicode scalar values without splitting UTF-8 sequences.
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {

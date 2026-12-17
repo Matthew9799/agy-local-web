@@ -997,7 +997,13 @@ pub fn prepare_continuation_messages(
             "warm continuation: system prompt drifted; keeping stored prompt to preserve KV prefix"
         );
     }
-    out.push(json!({"role": "user", "content": new_prompt}));
+    // v5.8.1: a queued steer prompt is already present as the transcript's
+    // trailing user message. Re-appending it would duplicate the user turn and
+    // invalidate the KV prefix. Callers pass `""` in that case to keep the
+    // prefix intact.
+    if !new_prompt.trim().is_empty() {
+        out.push(json!({"role": "user", "content": new_prompt}));
+    }
     Some(out)
 }
 

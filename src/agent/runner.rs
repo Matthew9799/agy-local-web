@@ -24,7 +24,7 @@ use crate::strata::ensure_loaded;
 use crate::tools::{
     builtin_tool_schemas, detect_leaked_tool_call, extract_leaked_tool_calls, finalize_steps,
     format_plan_status, is_complete_step_status, is_file_modify_tool, needs_approval,
-    truncate_chars, PreShellFileState,
+    truncate_chars, PreShellFileState, TurnShellScope,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -44,7 +44,9 @@ use super::sanitize::{
     clean_push_text, contains_leaked_meta_tag, strip_chat_meta_tags,
     strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
 };
-use super::transcript::{estimate_messages_tokens, prepare_continuation_messages};
+use super::transcript::{
+    estimate_messages_tokens, prepare_continuation_messages, sanitize_live_transcript,
+};
 use super::AgentManager;
 
 const MAX_CONV_LOCKS: usize = 512;
@@ -251,8 +253,10 @@ impl AgentManager {
         if let Some(t) = lock_unpoison(&self.turns).get(cid).cloned() {
             let mut g = lock_unpoison(&t);
             if !g.done {
+                let turn_id = g.turn_id.clone();
                 g.cancelled = true;
                 g.cancel_notify.notify_waiters();
+                self.shell_pool.terminate_turn_bg(&turn_id);
                 canceled_any = true;
             }
         }
@@ -391,10 +395,9 @@ impl AgentManager {
             };
             self.touch_activity();
 
-            if let Some((next_prompt, next_compact, next_turn)) = queued_next {
-                let _ = (next_prompt, next_compact);
-                current_turn = next_turn;
+            if let Some((_next_prompt, _next_compact, next_turn)) = queued_next {
                 let _ = gen;
+                current_turn = next_turn;
                 continue;
             }
             break;
@@ -741,13 +744,43 @@ impl AgentManager {
             subagent_run_id,
         };
 
-        let mut messages = self.build_initial_turn_messages(
-            &run_ctx,
-            &system_prompt,
-            &user_msg_id,
-            compaction_limit,
-        );
-
+        // v5.8.1: steer-after-stop prefill fix. When a queued prompt is promoted
+        // into a new LiveTurn, the previous (steered) turn has already persisted a
+        // canonical transcript that ends with that queued user prompt. Reusing the
+        // warm transcript preserves the KV prefix; appending the prompt again would
+        // create a duplicate user message and invalidate the prefix.
+        let queued_prompt_is_trailing_user = self
+            .load_live_transcript(cid)
+            .map(|prior| {
+                let sanitized = sanitize_live_transcript(&prior);
+                sanitized
+                    .last()
+                    .map(|m| {
+                        m["role"].as_str() == Some("user")
+                            && m["content"].as_str().unwrap_or("").trim() == prompt.trim()
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let mut messages = if queued_prompt_is_trailing_user {
+            self.load_live_transcript(cid)
+                .and_then(|prior| prepare_continuation_messages(&prior, &system_prompt, ""))
+                .unwrap_or_else(|| {
+                    self.build_initial_turn_messages(
+                        &run_ctx,
+                        &system_prompt,
+                        &user_msg_id,
+                        compaction_limit,
+                    )
+                })
+        } else {
+            self.build_initial_turn_messages(
+                &run_ctx,
+                &system_prompt,
+                &user_msg_id,
+                compaction_limit,
+            )
+        };
         let is_gemini = upstream["type"].as_str() == Some("gemini");
         let base_url = upstream["base_url"]
             .as_str()
@@ -1521,8 +1554,15 @@ impl AgentManager {
                     let allow_outside = ctx.allow_outside_reads;
                     let read_only = ctx.read_only;
                     let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+                    let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
+                    let turn_scope = if is_run_cmd {
+                        Some(TurnShellScope::new(&pool, &turn_id))
+                    } else {
+                        None
+                    };
                     let handle = tokio::spawn(async move {
                         let (out, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
+                            let mut turn_scope = turn_scope;
                             let pre_shell = if is_run_cmd && !read_only {
                                 let cmd_str = args_clone["CommandLine"]
                                     .as_str()
@@ -1538,16 +1578,19 @@ impl AgentManager {
                             } else {
                                 None
                             };
-                            let (out, used_tid) = crate::tools::execute_sync_fs_tool(
-                                &fn_clone,
-                                &args_clone,
-                                &ws_clone,
-                                allow_outside,
-                                read_only,
-                                &pool,
-                                def_tid.as_deref(),
-                                Some(&db_dir_clone),
-                            );
+                            let (out, used_tid) =
+                                crate::tools::execute_sync_fs_tool_with_turn_scope(
+                                    &fn_clone,
+                                    &args_clone,
+                                    &ws_clone,
+                                    allow_outside,
+                                    read_only,
+                                    &pool,
+                                    def_tid.as_deref(),
+                                    Some(&db_dir_clone),
+                                    turn_scope.as_mut(),
+                                );
+                            drop(turn_scope);
                             (out, used_tid, pre_shell)
                         })
                         .await
