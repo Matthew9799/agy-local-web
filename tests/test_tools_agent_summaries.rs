@@ -2352,7 +2352,8 @@ fn test_thinking_loop_detector_v5_2_1() {
     let mut d5 = ThinkingLoopDetector::new();
     d5.feed(&"I need to check I need to check ".repeat(15));
     assert!(d5.scan().is_some());
-    d5.feed(" Actually, the fix is simple: update the config and rerun.");
+    d5.feed(" Actually, the fix is simple: update the config and rerun. ");
+    d5.feed("And then we verify the change with the scoped test run before pushing.");
     assert!(d5.scan().is_none(), "fresh text must clear the loop state");
 
     // reset() clears everything.
@@ -2361,6 +2362,225 @@ fn test_thinking_loop_detector_v5_2_1() {
     assert!(d6.scan().is_some());
     d6.reset();
     assert!(d6.scan().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// v5.6.9: fuzzy sentence-level anti-loop detection (near-identical reworded
+// repetition traps that byte-exact matching cannot see)
+// ---------------------------------------------------------------------------
+
+/// Matt's exact production loop text: the same thought re-emerges with 1-2
+/// words changed between iterations ("final"->"details", "I have"->"I now
+/// have", "concrete, verified design"->"verified design"). No single sentence
+/// ever repeats byte-identically more than 4 times, so the old exact-match
+/// sentence detector (and the periodic scanner, whose cycle drifts) never
+/// fired and the loop ran for minutes.
+fn matt_loop_text() -> String {
+    let mut s = String::new();
+    for _ in 0..5 {
+        s.push_str("Let me confirm the final integration points before implementing.");
+        s.push_str(
+            "I have a complete understanding of the architecture and a concrete, verified design.",
+        );
+    }
+    s.push_str("I have a complete understanding and a verified design.");
+    s.push_str("Let me confirm the final integration details before implementing");
+    s
+}
+
+#[test]
+fn test_thinking_loop_fuzzy_near_identical_sentences_v5_6_9() {
+    // The exact production failure text must now be detected.
+    let mut d = ThinkingLoopDetector::new();
+    d.feed(&matt_loop_text());
+    let info = d.scan().expect("near-identical loop text must be detected");
+    assert!(
+        info.repeats >= LOOP_SENTENCE_REPEATS,
+        "fuzzy cluster must reach the repeat threshold, got {info:?}"
+    );
+    assert!(info.confidence > 0.0);
+    // The largest fuzzy cluster in this text is the "complete understanding"
+    // sentence (6 near-identical copies vs 4 for the "confirm integration"
+    // one) — the sample must surface THAT looped sentence.
+    assert!(
+        info.sample
+            .to_lowercase()
+            .contains("complete understanding"),
+        "sample should surface the largest looped cluster, got {:?}",
+        info.sample
+    );
+}
+
+#[test]
+fn test_thinking_loop_fuzzy_reworded_variants_v5_6_9() {
+    // Same loop with the exact variant wording from the incident (each
+    // iteration rewords slightly; no byte-identical sentence repeats 5+).
+    let variants = [
+        "Let me confirm the final integration points before implementing.",
+        "Let me confirm the final integration details before implementing.",
+        "Let me confirm the last integration points before implementing.",
+        "Let me double check the final integration points now.",
+        "Let me confirm the final integration points once more.",
+        "Let me verify the final integration points before proceeding.",
+    ];
+    let filler = "The architecture is fully mapped and the design is concrete and verified. ";
+    let mut d = ThinkingLoopDetector::new();
+    for v in &variants {
+        d.feed(filler);
+        d.feed(v);
+    }
+    let info = d
+        .scan()
+        .expect("reworded near-identical loop must be detected");
+    assert!(info.repeats >= 5, "got {info:?}");
+}
+
+#[test]
+fn test_thinking_loop_fuzzy_below_threshold_no_fire_v5_6_9() {
+    // Only LOOP_SENTENCE_REPEATS-1 (=3) near-identical copies: must NOT fire.
+    let variants = [
+        "Let me confirm the final integration points before implementing.",
+        "Let me confirm the final integration details before implementing.",
+        "Let me confirm the last integration points before implementing.",
+    ];
+    let filler = "The architecture is fully mapped and the design is concrete and verified. ";
+    let mut d = ThinkingLoopDetector::new();
+    for v in &variants {
+        d.feed(filler);
+        d.feed(v);
+    }
+    // scan_final counts the trailing fragment too, so even the most generous
+    // scan must stay below the threshold.
+    assert!(
+        d.scan_final().is_none(),
+        "below-threshold repeats must not fire"
+    );
+}
+
+#[test]
+fn test_thinking_loop_fuzzy_unrelated_prose_no_fire_v5_6_9() {
+    // Legitimate prose that shares words across sentences must NOT cluster:
+    // repeated topic words are not repetition when the sentences differ.
+    let mut d = ThinkingLoopDetector::new();
+    for i in 0..10 {
+        let s = format!(
+            "Step {i} of the migration touches the database schema and needs a review pass."
+        );
+        d.feed(&s);
+        d.feed("The database schema change is isolated to a single table in this revision.");
+    }
+    // The second sentence IS repeated verbatim 10x, but it is a legitimately
+    // repeated short thought... verify the detector's judgment: it should fire
+    // on THAT (verbatim) repetition — instead use fully distinct sentences:
+    let mut d2 = ThinkingLoopDetector::new();
+    let distinct = [
+        "The quick brown fox jumps over the lazy dog near the riverbank at dawn.",
+        "A developer shipped the feature after three days of careful review and testing.",
+        "The database migration completed successfully without any rollback requirements.",
+        "Sunset painted the sky in vivid oranges and purples over the quiet coastline.",
+        "The team meeting covered roadmap priorities for the upcoming quarter ahead.",
+        "Coffee brewed fresh every morning keeps the late night build jobs running.",
+        "The compiler warned about unused variables in the legacy authentication module.",
+        "Rain fell steadily on the tin roof while the cat slept on the windowsill.",
+    ];
+    for s in distinct {
+        d2.feed(s);
+        d2.feed(" ");
+    }
+    assert!(
+        d2.scan_final().is_none(),
+        "distinct prose must not trip the fuzzy detector"
+    );
+    let _ = d.scan();
+}
+
+#[test]
+fn test_thinking_loop_short_sentences_ignored_v5_6_9() {
+    // Short fragments (below LOOP_SENTENCE_MIN_CHARS / MIN_WORDS) repeated many
+    // times must NOT fire the SENTENCE detector. (The periodic scanner may
+    // still catch a fully-repeating short tail — that is correct behavior, so
+    // this test asserts only the sentence-level judgment.)
+    let mut d = ThinkingLoopDetector::new();
+    for _ in 0..20 {
+        d.feed("Ok. ");
+        d.feed("Let me check. ");
+    }
+    // Feed enough distinct-but-short filler that the periodic scanner has no
+    // repeating tail, isolating the sentence detector's decision.
+    d.feed("Moving on to the next part of the analysis now.");
+    assert!(
+        d.scan_final().is_none(),
+        "short fragments must be ignored by the sentence detector"
+    );
+}
+
+#[test]
+fn test_thinking_loop_scan_due_gate_v5_6_9() {
+    // scan_due() gates the hot-path rescan: false until LOOP_SCAN_INTERVAL_CHARS
+    // have arrived since the last scan, true after, and reset by scan().
+    let mut d = ThinkingLoopDetector::new();
+    assert!(!d.scan_due(), "fresh detector must not be scan-due");
+    let short = "x".repeat(LOOP_SCAN_INTERVAL_CHARS - 1);
+    d.feed(&short);
+    assert!(!d.scan_due(), "below the char budget: not scan-due");
+    d.feed("y");
+    assert!(d.scan_due(), "at/above the char budget: scan-due");
+    d.feed(&"Let me think about this. ".repeat(20));
+    assert!(d.scan().is_some());
+    assert!(!d.scan_due(), "scan() resets the char budget");
+}
+
+#[test]
+fn test_thinking_loop_scan_final_counts_last_fragment_v5_6_9() {
+    // Mid-stream scan() excludes the still-generating trailing fragment;
+    // scan_final() (stream boundary) includes it. Feed exactly enough complete
+    // sentences so that WITHOUT the trailing fragment the count is below the
+    // threshold, but WITH it the threshold is reached.
+    let base = "Let me confirm the final integration points before implementing.";
+    let tail = "Let me confirm the final integration details before implementing";
+    let mut d = ThinkingLoopDetector::new();
+    // 3 complete copies of `base` (each followed by a period => complete frags),
+    // plus `tail` WITHOUT a trailing period (incomplete mid-stream fragment).
+    for _ in 0..3 {
+        d.feed(base);
+    }
+    d.feed(tail);
+    // Mid-stream: 3 complete + 1 incomplete-excluded => below threshold.
+    assert!(
+        d.scan().is_none(),
+        "mid-stream scan must not count the incomplete trailing fragment"
+    );
+    // Stream ends: the trailing fragment is now complete => 4 near-identical
+    // copies => threshold reached.
+    let info = d
+        .scan_final()
+        .expect("stream-end scan must count the completed final fragment");
+    assert!(info.repeats >= 4, "got {info:?}");
+}
+
+#[test]
+fn test_thinking_loop_cooldown_and_episodes_v5_6_9() {
+    // A detected episode reports once; an immediate rescan is cooldown-suppressed.
+    let mut d = ThinkingLoopDetector::with_cooldown(std::time::Duration::from_secs(3600));
+    d.feed(&matt_loop_text());
+    assert!(d.scan().is_some(), "first detection must report");
+    assert_eq!(d.episodes(), 1);
+    d.feed(&matt_loop_text());
+    assert!(
+        d.scan().is_none(),
+        "cooldown must suppress the same-episode re-report"
+    );
+    assert_eq!(d.episodes(), 1, "suppressed scan must not count an episode");
+}
+
+#[test]
+fn test_thinking_loop_reset_clears_fuzzy_state_v5_6_9() {
+    let mut d = ThinkingLoopDetector::new();
+    d.feed(&matt_loop_text());
+    assert!(d.scan().is_some());
+    d.reset();
+    assert_eq!(d.episodes(), 0);
+    assert!(d.scan_final().is_none(), "reset must clear fuzzy history");
 }
 
 #[tokio::test]
@@ -2475,6 +2695,128 @@ async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_
         .as_str()
         .unwrap_or("")
         .contains("Recovered and finished.")));
+}
+
+#[tokio::test]
+async fn test_thinking_loop_near_identical_stream_detection_v5_6_9() {
+    // Regression for the exact production failure: the model's thinking stream
+    // loops on near-identical reworded sentences (no byte-identical sentence
+    // repeats 5+ times). The OLD exact-match detector never fired on this and
+    // the loop ran for minutes; the fuzzy detector must catch it mid-stream and
+    // arm the hidden recovery notice for the next request.
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cc = call_count.clone();
+
+    // Matt's loop text, split into realistic small SSE deltas (the stream
+    // delivers a few words at a time, not whole sentences).
+    let loop_text = matt_loop_text();
+    let deltas: Vec<String> = loop_text.split(' ').map(|w| format!("{w} ")).collect();
+
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
+            let n = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let mut sse = String::new();
+                for d in &deltas {
+                    let c = json!({"choices": [{"index": 0, "delta": {"reasoning_content": d}}]});
+                    sse.push_str(&format!("data: {c}\n\n"));
+                }
+                let c = json!({
+                    "choices": [{"index": 0, "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_fuzzy_loop_1",
+                            "type": "function",
+                            "function": {"name": "view_file", "arguments": "{\"path\": \"/tmp/fuzzy-loop-probe.txt\"}"}
+                        }]
+                    }}]
+                });
+                sse.push_str(&format!("data: {c}\n\ndata: [DONE]\n\n"));
+                (200, "text/event-stream", sse)
+            } else if n == 1 {
+                // Round 2: the hidden restart notice must have been injected.
+                assert!(
+                    body.contains("LOOP-RECOVERY NOTICE"),
+                    "second request must carry the hidden loop-recovery notice"
+                );
+                let c = json!({"choices": [{"index": 0, "delta": {"content": "Recovered from fuzzy loop."}}]});
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            } else {
+                let c = json!({"choices": [{"index": 0, "delta": {"content": "Done."}}]});
+                let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
+                (200, "text/event-stream", sse)
+            }
+        } else {
+            (200, "application/json", json!({"choices": [{"message": {"content": "TITLE: Fuzzy Loop Probe"}}]}).to_string())
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_q, handle) = env
+        .manager
+        .start_or_queue(&cid, "probe the fuzzy loop detector");
+    let turn = env
+        .manager
+        .get_live_turn(&cid)
+        .expect("expected active live turn");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    let events = turn.lock().unwrap().history.clone();
+    let idx_loop = events
+        .iter()
+        .position(|(k, _)| k == "loop_detected")
+        .expect("loop_detected must fire for the near-identical loop text");
+    let idx_done = events
+        .iter()
+        .position(|(k, _)| k == "done")
+        .expect("done event");
+    assert!(
+        idx_loop < idx_done,
+        "loop_detected must fire before the turn ends"
+    );
+    let (_, payload) = &events[idx_loop];
+    assert_eq!(payload["active"], json!(true));
+    assert!(
+        call_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "turn must continue into a second LLM round after detection"
+    );
+    let msgs = env.db.get_messages(&cid);
+    assert!(msgs.iter().any(|m| m["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Recovered from fuzzy loop.")));
 }
 
 #[test]

@@ -193,30 +193,44 @@ impl AgentManager {
         g.thinking.push_str(rc);
         g.emit("thought", json!({"delta": rc}));
         g.loop_detector.feed(rc);
-        if !*reported {
+        // Gate the (O(window) periodic + O(k^2) fuzzy-sentence) scan on a
+        // character budget: rescanning on every tiny SSE delta dominated the
+        // hot path on long turns.
+        if !*reported && g.loop_detector.scan_due() {
             if let Some(info) = g.loop_detector.scan() {
+                Self::report_loop_detected(&mut g, cid, &info);
                 *reported = true;
-                g.loop_notice_pending = true;
-                tracing::warn!(
-                    cid = cid,
-                    cycle = info.cycle,
-                    repeats = info.repeats,
-                    confidence = info.confidence,
-                    "thinking loop detected — emitting loop_detected + arming restart notice"
-                );
-                g.emit(
-                    "loop_detected",
-                    json!({
-                        "active": true,
-                        "cycle": info.cycle,
-                        "repeats": info.repeats,
-                        "confidence": info.confidence,
-                        "sample": info.sample,
-                        "detail": "Thinking output is repeating itself — recovery notice queued for the next step.",
-                    }),
-                );
             }
         }
+    }
+
+    /// Mark a detected loop: arm the hidden restart notice for the next step
+    /// and emit the `loop_detected` SSE event (shared by the incremental and
+    /// stream-end scans).
+    fn report_loop_detected(
+        g: &mut std::sync::MutexGuard<'_, LiveTurn>,
+        cid: &str,
+        info: &super::loop_detector::LoopScanInfo,
+    ) {
+        g.loop_notice_pending = true;
+        tracing::warn!(
+            cid = cid,
+            cycle = info.cycle,
+            repeats = info.repeats,
+            confidence = info.confidence,
+            "thinking loop detected — emitting loop_detected + arming restart notice"
+        );
+        g.emit(
+            "loop_detected",
+            json!({
+                "active": true,
+                "cycle": info.cycle,
+                "repeats": info.repeats,
+                "confidence": info.confidence,
+                "sample": info.sample,
+                "detail": "Thinking output is repeating itself — recovery notice queued for the next step.",
+            }),
+        );
     }
 
     fn apply_stream_text_chunk(
@@ -473,6 +487,18 @@ impl AgentManager {
 
         Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
 
+        // Stream boundary: one last scan including the final (now-complete)
+        // fragment, so a loop that only reaches its repeat count on the last
+        // sentence is still caught before the step ends.
+        {
+            let mut g = lock_unpoison(turn);
+            if !loop_reported {
+                if let Some(info) = g.loop_detector.scan_final() {
+                    Self::report_loop_detected(&mut g, cid, &info);
+                }
+            }
+        }
+
         let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
         indices.sort_unstable();
         let tool_calls = indices
@@ -660,6 +686,17 @@ impl AgentManager {
         }
 
         Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+
+        // Stream boundary: one last scan including the final (now-complete)
+        // fragment so a loop completing its last sentence is still caught.
+        {
+            let mut g = lock_unpoison(turn);
+            if !loop_reported {
+                if let Some(info) = g.loop_detector.scan_final() {
+                    Self::report_loop_detected(&mut g, cid, &info);
+                }
+            }
+        }
 
         Ok(StepOutcome {
             text,
