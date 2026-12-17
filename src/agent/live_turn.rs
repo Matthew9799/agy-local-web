@@ -152,6 +152,10 @@ pub struct LiveTurn {
     pub running_tools: usize,
     pub status_phase: Option<Value>,
     pub cancel_notify: Arc<Notify>,
+    /// v5.8.1: per-turn registry of non-persistent background commands started
+    /// by `run_command`. Cancelling or steering a turn terminates these without
+    /// waiting for the shell's own synchronous wait to finish.
+    pub bg_commands: Arc<Mutex<Vec<String>>>,
     /// v5.2.1: anti-loop detection for streaming thinking output.
     pub loop_detector: ThinkingLoopDetector,
     /// v5.2.1: a loop was detected this turn — the next LLM request gets the
@@ -191,6 +195,7 @@ impl LiveTurn {
             running_tools: 0,
             status_phase: None,
             cancel_notify: Arc::new(Notify::new()),
+            bg_commands: Arc::new(Mutex::new(Vec::new())),
             loop_detector: ThinkingLoopDetector::new(),
             loop_notice_pending: false,
         }

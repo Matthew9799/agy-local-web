@@ -487,6 +487,56 @@ pub fn execute_sync_fs_tool(
     default_persistent_tid: Option<&str>,
     db_dir: Option<&Path>,
 ) -> (String, Option<String>) {
+    execute_sync_fs_tool_inner(
+        name,
+        args,
+        workspace,
+        allow_outside_reads,
+        read_only,
+        shell_pool,
+        default_persistent_tid,
+        db_dir,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_fs_tool_with_turn_scope(
+    name: &str,
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    read_only: bool,
+    shell_pool: &ShellPool,
+    default_persistent_tid: Option<&str>,
+    db_dir: Option<&Path>,
+    turn_scope: Option<&mut crate::tools::TurnShellScope>,
+) -> (String, Option<String>) {
+    execute_sync_fs_tool_inner(
+        name,
+        args,
+        workspace,
+        allow_outside_reads,
+        read_only,
+        shell_pool,
+        default_persistent_tid,
+        db_dir,
+        turn_scope,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_sync_fs_tool_inner(
+    name: &str,
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    read_only: bool,
+    shell_pool: &ShellPool,
+    default_persistent_tid: Option<&str>,
+    db_dir: Option<&Path>,
+    turn_scope: Option<&mut crate::tools::TurnShellScope>,
+) -> (String, Option<String>) {
     let norm = name.to_ascii_lowercase();
     match norm.as_str() {
         "view_file" | "read_file" => (
@@ -552,7 +602,12 @@ pub fn execute_sync_fs_tool(
                     None,
                 )
             } else {
-                shell_pool.run_command(args, workspace, default_persistent_tid)
+                shell_pool.run_command_with_turn_scope(
+                    args,
+                    workspace,
+                    default_persistent_tid,
+                    turn_scope,
+                )
             }
         }
         "command_status" => (shell_pool.command_status(args), None),

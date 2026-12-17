@@ -375,7 +375,14 @@ impl AgentManager {
         let allow_outside = ctx.allow_outside_reads;
         let read_only = ctx.read_only;
         let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+        let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
+        let turn_scope = if is_run_cmd {
+            Some(crate::tools::TurnShellScope::new(&pool, &turn_id))
+        } else {
+            None
+        };
         let (out, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
+            let mut turn_scope = turn_scope;
             let pre_shell = if is_run_cmd && !read_only {
                 let cmd_str = args_clone["CommandLine"]
                     .as_str()
@@ -391,7 +398,7 @@ impl AgentManager {
             } else {
                 None
             };
-            let (out, used_tid) = crate::tools::execute_sync_fs_tool(
+            let (out, used_tid) = crate::tools::execute_sync_fs_tool_with_turn_scope(
                 &fn_clone,
                 &args_clone,
                 &ws_clone,
@@ -400,7 +407,9 @@ impl AgentManager {
                 &pool,
                 def_tid.as_deref(),
                 Some(&db_dir_clone),
+                turn_scope.as_mut(),
             );
+            drop(turn_scope);
             (out, used_tid, pre_shell)
         })
         .await
