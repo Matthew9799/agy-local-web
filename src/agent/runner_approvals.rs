@@ -199,8 +199,8 @@ impl AgentManager {
     }
 
     /// Execute one tool call: interactive prompts (ask_user/share_file), plan
-    /// bookkeeping, subagent delegation, MCP dispatch (including the lazy
-    /// `mcp_search` catalog), then the built-in filesystem/shell tools.
+    /// bookkeeping, subagent delegation, MCP dispatch, then the built-in
+    /// filesystem/shell tools.
     pub(super) async fn execute_tool_call_item(
         self: &Arc<Self>,
         ctx: &TurnRunCtx<'_>,
@@ -355,75 +355,15 @@ impl AgentManager {
             return err;
         }
 
+        // Every enabled MCP tool's full schema is advertised on every request
+        // (v5.8.0: lazy/deferred loading removed), so a dispatchable MCP call
+        // always resolves here by its exposed name.
         if let Some(mcp_spec) = ctx.mcp_map.get(fn_name) {
             let out = crate::mcp::call_mcp_tool(&self.http, mcp_spec, args_val.clone()).await;
             if is_tool_error_output(&out) {
                 *track.tool_err = out.clone();
             }
             return out;
-        }
-
-        // v5.5.8 lazy tool loading: `mcp_search` returns matching deferred-tool
-        // catalog entries. v5.6.0: execution of a deferred tool by name still
-        // resolves via ctx.mcp_map above; schema advertising is handled by the
-        // on-demand activation pass in `process_step_tool_calls`.
-        if fn_name.eq_ignore_ascii_case(crate::tools::MCP_SEARCH_TOOL_NAME) {
-            let query = args_val["query"].as_str().unwrap_or("");
-            // Search AND activate: a match is only useful if the model can
-            // call it on the very next request, so load the schemas of the top
-            // matches now (they are advertised from the next step onward).
-            let (matches, activated_now, already_active) = {
-                let mut guard = lock_unpoison(&ctx.deferred_state);
-                let ds = &mut *guard;
-                let matches = crate::tools::search_deferred_tools(&ds.0, query);
-                let names: Vec<String> = matches
-                    .iter()
-                    .take(super::runner_common::MCP_SEARCH_ACTIVATE_LIMIT)
-                    .filter_map(|m| m["name"].as_str().map(str::to_string))
-                    .collect();
-                let loaded = crate::tools::activate_deferred_tools(
-                    &mut ds.0,
-                    &mut ds.1,
-                    &ctx.mcp_all,
-                    &names,
-                );
-                ds.2.extend(loaded);
-                let q = query.trim().to_ascii_lowercase();
-                let already: Vec<String> =
-                    ds.1.iter()
-                        .filter(|n| {
-                            !q.is_empty()
-                                && q.split_whitespace()
-                                    .any(|tok| n.to_ascii_lowercase().contains(tok))
-                        })
-                        .cloned()
-                        .collect();
-                (matches, names, already)
-            };
-            if matches.is_empty() {
-                if !already_active.is_empty() {
-                    return format!(
-                        "These matching MCP tools are ALREADY loaded and callable now by name: {}. Call them directly.",
-                        already_active.join(", ")
-                    );
-                }
-                return "Error: no deferred MCP tools matched that query. If no MCP tool fits, use built-in tools or run_command instead.".to_string();
-            }
-            let rendered: Vec<String> = matches
-                .iter()
-                .map(|m| {
-                    format!(
-                        "- {}: {}",
-                        m["name"].as_str().unwrap_or(""),
-                        m["description"].as_str().unwrap_or("")
-                    )
-                })
-                .collect();
-            return format!(
-                "Deferred MCP tool matches:\n{}\n\nLoaded and now callable by exact name (full schema is attached to your tool list on the NEXT step): {}. Call the one you need in your next step — do not call mcp_search again for it.",
-                rendered.join("\n"),
-                activated_now.join(", ")
-            );
         }
 
         let def_tid = lock_unpoison(&self.term_lru).get(ctx.cid).cloned();

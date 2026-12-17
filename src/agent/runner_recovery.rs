@@ -8,78 +8,6 @@
 //! functions. All thresholds and message texts are byte-identical to the
 //! pre-split behavior.
 
-use serde_json::Value;
-
-/// v5.6.1: result text returned to the model when a call targeted a deferred
-/// MCP tool that was never advertised, so the runtime could not dispatch it.
-///
-/// The dead-end is NOT silent in the runtime anymore (v5.6.0 activates schemas
-/// on demand), but a call can still arrive for a name the runtime has never
-/// seen: the model invented/renamed it, or an upstream stack dropped the
-/// unadvertised function and the name leaked through text recovery. Returning
-/// the catalog state makes the failure self-describing instead of the bare
-/// `Unknown tool 'x'`, and tells the model exactly how to recover.
-///
-/// Pure rendering half: takes the deferred catalog / activated names and the
-/// call arguments directly so it is unit-testable without a `TurnRunCtx`.
-pub(super) fn deferred_dead_end_result(
-    fn_name: &str,
-    args_val: &Value,
-    catalog: &[crate::tools::DeferredToolEntry],
-    activated: &[String],
-) -> String {
-    let requested = args_val
-        .get("query")
-        .or_else(|| args_val.get("Query"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let hits = match &requested {
-        Some(q) => crate::tools::search_deferred_tools(catalog, q),
-        None => crate::tools::search_deferred_tools(catalog, ""),
-    };
-    let catalog_names: Vec<String> = catalog.iter().map(|d| d.exposed_name.clone()).collect();
-    let activated = activated.to_vec();
-    let mut out = format!(
-        "Error: `{fn_name}` is not a callable tool — the runtime has no schema for it \
-         (lazy MCP tools are only callable once their schema has been advertised)."
-    );
-    if let Some(q) = &requested {
-        out.push_str(&format!(
-            "\nCatalog search for `{q}` returned {} match(es): {}",
-            hits.len(),
-            if hits.is_empty() {
-                "none".to_string()
-            } else {
-                hits.iter()
-                    .map(|h| h["name"].as_str().unwrap_or("").to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ));
-    }
-    out.push_str(&format!(
-        "\nDeferred catalog: {} | Already activated this turn: {}",
-        if catalog_names.is_empty() {
-            "(empty — nothing is deferred)".to_string()
-        } else {
-            catalog_names.join(", ")
-        },
-        if activated.is_empty() {
-            "(none)".to_string()
-        } else {
-            activated.join(", ")
-        }
-    ));
-    out.push_str(
-        "\nRecovery: call the tool by its EXACT exposed name from the catalog, or \
-         call `mcp_search` first to list the deferred catalog. Do not emulate an MCP \"\
-         tool with run_command.",
-    );
-    out
-}
-
 /// A stream error looks like an upstream context-window overflow that a
 /// compaction retry might fix (keyword match, intentionally loose).
 pub(super) fn is_context_overflow_error(err: &str) -> bool {
@@ -200,15 +128,6 @@ impl TurnLoopState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::DeferredToolEntry;
-    use serde_json::json;
-
-    fn entry(name: &str, desc: &str) -> DeferredToolEntry {
-        DeferredToolEntry {
-            exposed_name: name.to_string(),
-            description: desc.to_string(),
-        }
-    }
 
     #[test]
     fn context_overflow_detection_matches_upstream_wording() {
@@ -283,37 +202,5 @@ mod tests {
             comp += 1;
         }
         assert_eq!(comp, 6);
-    }
-
-    #[test]
-    fn dead_end_result_lists_catalog_and_activated_names() {
-        let catalog = vec![
-            entry("web_search", "Search the web"),
-            entry("mailer_send", "Send mail"),
-        ];
-        let activated = vec!["mailer_send".to_string()];
-        let out = deferred_dead_end_result("send_mail", &json!({}), &catalog, &activated);
-        assert!(out.contains("`send_mail` is not a callable tool"));
-        assert!(out.contains("web_search, mailer_send"));
-        assert!(out.contains("Already activated this turn: mailer_send"));
-        assert!(out.contains("mcp_search"));
-        assert!(out.contains("Do not emulate"));
-    }
-
-    #[test]
-    fn dead_end_result_with_query_shows_catalog_hits() {
-        let catalog = vec![entry("web_search", "Search the web")];
-        let out =
-            deferred_dead_end_result("search_web", &json!({"query": "web search"}), &catalog, &[]);
-        assert!(out.contains("Catalog search for `web search` returned"));
-        assert!(out.contains("web_search"));
-        assert!(out.contains("Already activated this turn: (none)"));
-    }
-
-    #[test]
-    fn dead_end_result_empty_catalog_is_self_describing() {
-        let out = deferred_dead_end_result("ghost_tool", &json!({}), &[], &[]);
-        assert!(out.contains("(empty — nothing is deferred)"));
-        assert!(out.contains("`ghost_tool`"));
     }
 }

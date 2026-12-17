@@ -13,15 +13,6 @@ use crate::tools::PreShellFileState;
 
 use super::live_turn::LiveTurn;
 
-/// v5.6.0: per-turn mutable deferred-tool state shared across the turn loop:
-/// - `0`: remaining deferred catalog entries (activated tools are removed)
-/// - `1`: activated tool names (idempotence across repeated activations)
-/// - `2`: full JSON schemas loaded on demand, appended to each request
-pub(super) type DeferredTurnState = (Vec<DeferredToolEntryAlias>, Vec<String>, Vec<Value>);
-
-/// Re-exported so this module's signature does not depend on caller import order.
-pub(super) use crate::tools::DeferredToolEntry as DeferredToolEntryAlias;
-
 /// Per-step bookkeeping threaded through tool execution so side channels
 /// (background-command maps, plan-step counters, subagent metadata) stay
 /// visible to the caller after a tool call completes.
@@ -49,23 +40,11 @@ pub(super) struct TurnRunCtx<'a> {
     pub allow_subagents: bool,
     pub orchestrator_only: bool,
     pub mcp_map: HashMap<String, McpToolSpec>,
-    /// v5.6.0: mutable deferred-tool state shared across the whole turn.
-    /// Mutex guard so `&mut` catalog updates are visible to every later step's
-    /// request build (the tool set is re-derived per step from these fields):
-    /// - `0`: remaining deferred catalog entries (activated tools are removed)
-    /// - `1`: activated tool names (idempotence across repeated activations)
-    /// - `2`: full JSON schemas loaded on demand, appended to each request
-    pub deferred_state: Arc<Mutex<DeferredTurnState>>,
-    /// Full MCP tool specs for this turn — the source of schemas for
-    /// on-demand activation of deferred tools.
-    pub mcp_all: Vec<McpToolSpec>,
     pub prompt: &'a str,
     pub assistant_msg_id: String,
     pub subagent_run_id: &'a str,
 }
 
-/// Max deferred tools whose schemas `mcp_search` activates per call.
-pub(super) const MCP_SEARCH_ACTIVATE_LIMIT: usize = 5;
 pub(super) const MAX_TERM_LRU: usize = 256;
 
 /// Classify a tool result string as an error (used to fail the tool entry and
