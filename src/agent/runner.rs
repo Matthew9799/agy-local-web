@@ -777,16 +777,29 @@ impl AgentManager {
             deferred_seeded,
             deferred_schemas,
         )));
-        let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
+        // v5.7.1: deferral stays "active" for the turn whenever anything is
+        // still deferred OR anything was re-seeded. Gating on the catalog alone
+        // breaks the all-seeded case: an empty remaining catalog would fall
+        // into the eager branch, dropping `mcp_search` AND advertising the
+        // seeded schemas twice (eager + appended `ds.2` on each step) — the
+        // exact tools-array churn the KV-prefix stability work prevents.
+        let deferral_active = {
+            let ds = lock_unpoison(&deferred_state);
+            !ds.0.is_empty() || !ds.1.is_empty()
+        };
+        let tool_schemas = if deferral_active {
             // Build schemas with the eager MCP tools only, then append the
             // `mcp_search` gateway tool whose result carries the deferred catalog.
+            // v5.7.1: the eager set ALSO excludes the re-seeded names — they are
+            // appended (in activation order) from the deferred state on every
+            // step, so including them here would duplicate them in the tools
+            // array and break the byte-identity the KV prefix needs.
             let eager_mcp: Vec<crate::mcp::McpToolSpec> = mcp_tools
                 .iter()
                 .filter(|t| {
-                    !lock_unpoison(&deferred_state)
-                        .0
-                        .iter()
-                        .any(|d| d.exposed_name == t.exposed_name)
+                    let ds = lock_unpoison(&deferred_state);
+                    !ds.0.iter().any(|d| d.exposed_name == t.exposed_name)
+                        && !ds.1.iter().any(|n| n == &t.exposed_name)
                 })
                 .cloned()
                 .collect();
