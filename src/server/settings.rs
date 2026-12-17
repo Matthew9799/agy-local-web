@@ -983,6 +983,13 @@ mod tests {
         let mut bad_tx = serde_json::Map::new();
         bad_tx.insert("live_transcript:c1".into(), json!([]));
         assert!(validate_mutable_settings_keys(&bad_tx).is_err());
+
+        // v5.6.8: the persisted deferred-tool activation key is internal
+        // bookkeeping (like live_transcript) and must not be writable via the
+        // settings API.
+        let mut bad_dt = serde_json::Map::new();
+        bad_dt.insert("deferred_tools:c1".into(), json!(["web_search"]));
+        assert!(validate_mutable_settings_keys(&bad_dt).is_err());
     }
 
     #[test]

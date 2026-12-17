@@ -5,6 +5,7 @@
 reports/
 data/
 target/
+target-agent/
 __pycache__/
 *.py[cod]
 .pytest_cache/

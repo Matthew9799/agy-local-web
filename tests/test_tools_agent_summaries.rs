@@ -3236,3 +3236,124 @@ async fn test_second_turn_does_not_regenerate_existing_summary() {
         "non-first turns must not regenerate an existing good summary"
     );
 }
+
+// ---------- v5.6.8: persisted deferred-tool activations (KV-prefix stability) ----------
+//
+// Root cause (FINDINGS.md 5.1): the engine renders the `tools` array AHEAD of
+// the messages and matches the rendered prompt as a common prefix. Mid-turn,
+// `mcp_search` activation appends full schemas to the advertised tools set;
+// before v5.6.8 that activation was dropped at the turn boundary, so the next
+// turn re-advertised the base (smaller) tools set — a tools-array change that
+// invalidated the whole KV prefix and forced a full re-prefill. The fix
+// persists the activated set per conversation and re-seeds it at turn start.
+
+#[test]
+fn test_deferred_tools_state_round_trip_and_restart_v5_6_8() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let conv = env
+        .db
+        .create_conversation(
+            "Deferred KV",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+
+    // No persisted state by default.
+    assert!(env.manager.get_deferred_tools_state(cid).is_empty());
+
+    // Activation order is preserved verbatim (the tools array renders in array
+    // order, so byte-identity with the previous turn requires the same order).
+    let names = vec![
+        "web_search".to_string(),
+        "note_store".to_string(),
+        "emailer_send".to_string(),
+    ];
+    env.manager.set_deferred_tools_state(cid, &names);
+    assert_eq!(env.manager.get_deferred_tools_state(cid), names);
+
+    // Survives a container restart: a fresh AgentManager on the same DB reads
+    // the persisted set (the engine's KV prefix is also still warm, so the
+    // next turn must re-advertise exactly this tools array).
+    let restarted = AgentManager::new(env.db.clone());
+    assert_eq!(
+        restarted.get_deferred_tools_state(cid),
+        names,
+        "deferred activations must survive container restart via SQLite"
+    );
+
+    // Overwrite keeps one canonical value (last write wins).
+    env.manager
+        .set_deferred_tools_state(cid, &["note_store".to_string()]);
+    assert_eq!(
+        env.manager.get_deferred_tools_state(cid),
+        vec!["note_store".to_string()]
+    );
+
+    // Corrupt payload degrades to empty, never panics.
+    env.db
+        .set_setting(
+            &format!("deferred_tools:{cid}"),
+            &json!({"not": "an array"}),
+        )
+        .unwrap();
+    assert!(env.manager.get_deferred_tools_state(cid).is_empty());
+}
+
+#[test]
+fn test_invalidate_and_delete_clear_deferred_tools_v5_6_8() {
+    let _guard = common::ENV_LOCK.blocking_lock();
+    let env = common::TestEnv::new();
+    let conv = env
+        .db
+        .create_conversation(
+            "Deferred Cleanup",
+            "/tmp",
+            "auto",
+            "auto",
+            "",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap();
+    env.manager
+        .set_deferred_tools_state(cid, &["web_search".to_string()]);
+    assert!(!env.manager.get_deferred_tools_state(cid).is_empty());
+
+    // Reset / regenerate / compact invalidate the transcript AND the deferred
+    // activation set together (a reset conversation must re-seed from scratch).
+    env.manager.invalidate_live_transcript(cid);
+    assert!(env.manager.get_deferred_tools_state(cid).is_empty());
+    assert!(env
+        .db
+        .get_setting(&format!("deferred_tools:{cid}"))
+        .is_none());
+
+    // Conversation delete also removes the key (no orphaned rows).
+    env.manager
+        .set_deferred_tools_state(cid, &["web_search".to_string()]);
+    assert!(env.db.delete_conversation(cid));
+    assert!(
+        env.db
+            .get_setting(&format!("deferred_tools:{cid}"))
+            .is_none(),
+        "delete_conversation must clear deferred_tools:{cid}"
+    );
+}

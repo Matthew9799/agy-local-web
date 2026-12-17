@@ -719,6 +719,14 @@ impl AgentManager {
         // so a tool matched by `mcp_search` can actually be CALLED afterwards —
         // its full schema is appended to the request's tool set from the next
         // step onward instead of silently dead-ending at discovery.
+        //
+        // v5.6.8: deferred activations are persisted per conversation (settings
+        // key `deferred_tools:{cid}`, activation order preserved) and re-seeded
+        // at turn start, so the next turn re-advertises the SAME tools array the
+        // engine already cached. Tools render AHEAD of messages in the prompt,
+        // so a tools array that shrinks back to the base set at the turn
+        // boundary would force a full re-prefill (0 KV tokens reused) — the
+        // root cause of the occasional post-turn re-evaluation (FINDINGS.md 5.1).
         let deferred_threshold = cfg["agent"]["mcp_defer_threshold"]
             .as_i64()
             .filter(|t| *t >= 4)
@@ -733,10 +741,41 @@ impl AgentManager {
         } else {
             Vec::new()
         };
+        // v5.6.8: re-seed persisted activations (top-level turns only — subagent
+        // turns start fresh and have no warm KV prefix to protect). Seeding only
+        // happens while lazy deferral is active; names that are no longer
+        // discoverable are dropped silently, and the next persist writes back
+        // only what this turn can still resolve (converges on the live set).
+        let mut deferred_seeded: Vec<String> = Vec::new();
+        let mut deferred_schemas: Vec<Value> = Vec::new();
+        if subagent_run_id.is_empty() && !deferred_catalog.is_empty() {
+            for name in self.get_deferred_tools_state(cid) {
+                if name.is_empty() || name == MCP_SEARCH_TOOL_NAME {
+                    continue;
+                }
+                if let Some(pos) = deferred_catalog
+                    .iter()
+                    .position(|d| d.exposed_name.eq_ignore_ascii_case(&name))
+                {
+                    deferred_catalog.remove(pos);
+                }
+                if let Some(spec) = mcp_tools.iter().find(|t| t.exposed_name == name) {
+                    deferred_schemas.push(spec.openai_schema.clone());
+                    deferred_seeded.push(name);
+                }
+            }
+            if !deferred_seeded.is_empty() {
+                tracing::info!(
+                    cid = cid,
+                    n = deferred_seeded.len(),
+                    "re-seeded persisted deferred MCP activations (KV-prefix stability)"
+                );
+            }
+        }
         let deferred_state: Arc<Mutex<DeferredTurnState>> = Arc::new(Mutex::new((
             std::mem::take(&mut deferred_catalog),
-            Vec::new(),
-            Vec::new(),
+            deferred_seeded,
+            deferred_schemas,
         )));
         let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
             // Build schemas with the eager MCP tools only, then append the
@@ -1278,6 +1317,18 @@ impl AgentManager {
         // as a separate short request, so it cannot touch the conversation KV prefix.
         if final_transcript_saved {
             self.save_live_transcript_hygiene(cid, &messages);
+            // v5.6.8: persist the FINAL advertised deferred-tool activation set
+            // (seeded + newly activated this turn, in activation order) so the
+            // next turn re-seeds the SAME tools array the engine just cached.
+            // Without this the tools array would shrink back to the base set at
+            // the boundary, invalidating the whole KV prefix (FINDINGS.md 5.1).
+            let final_deferred_names: Vec<String> = {
+                let ds = lock_unpoison(&run_ctx.deferred_state);
+                ds.1.clone()
+            };
+            if !final_deferred_names.is_empty() {
+                self.set_deferred_tools_state(cid, &final_deferred_names);
+            }
             if context_hygiene::reflection_enabled(self) && !final_content.trim().is_empty() {
                 // Curate from the turn's actual tool trajectory, not the final
                 // reply text: lessons should be about what was DONE.
