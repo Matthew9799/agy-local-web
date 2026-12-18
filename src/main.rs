@@ -307,11 +307,8 @@ async fn async_main() {
                 if st_c.manager.active_turns_count() > 0 {
                     continue;
                 }
-                agy_local_web::llama_slots::sweep_idle_conversation_slots(
-                    &st_c.db,
-                    &st_c.http,
-                )
-                .await;
+                agy_local_web::llama_slots::sweep_idle_conversation_slots(&st_c.db, &st_c.http)
+                    .await;
             }
         }));
     }

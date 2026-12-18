@@ -172,9 +172,7 @@ async fn slot_action(
     filename: &str,
 ) -> Option<Value> {
     let url = format!("{root}/slots/{slot_id}?action={action}");
-    let mut req = client
-        .post(&url)
-        .timeout(Duration::from_secs(60));
+    let mut req = client.post(&url).timeout(Duration::from_secs(60));
     if !filename.is_empty() {
         req = req.json(&json!({"filename": filename}));
     }
@@ -192,9 +190,8 @@ async fn slot_action(
 /// of this deployment. The first real turn still prefix-matches against it
 /// and only evaluates the per-conversation tail + the user message.
 fn static_system_prefix(db: &Database) -> String {
-    let mut sections = vec![
-        "You are Antigravity, an autonomous coding and operations agent.".to_string(),
-    ];
+    let mut sections =
+        vec!["You are Antigravity, an autonomous coding and operations agent.".to_string()];
     if let Some(pid) = db
         .get_setting("default_persona_id")
         .and_then(|v| v.as_str().map(str::to_string))
@@ -253,7 +250,10 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         "cache_prompt": true,
         "stream": false,
     });
-    if let Some(m) = up["model"].as_str().filter(|s| !s.is_empty() && *s != "auto") {
+    if let Some(m) = up["model"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "auto")
+    {
         body["model"] = json!(m);
     }
     let mut req = client.post(format!("{base}/chat/completions")).json(&body);
@@ -315,10 +315,7 @@ pub async fn ensure_golden_prefill(db: &Database, client: &reqwest::Client) {
     }
 }
 
-async fn ensure_golden_prefill_inner(
-    db: &Database,
-    client: &reqwest::Client,
-) -> Option<Value> {
+async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) -> Option<Value> {
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
         return None;
@@ -337,7 +334,11 @@ async fn ensure_golden_prefill_inner(
     if !golden_path.is_file() {
         // First run (or the file was deleted): bake it now.
         let baked = bake_golden_slot(db, client).await;
-        return if baked["ok"].as_bool().unwrap_or(false) { Some(baked) } else { None };
+        return if baked["ok"].as_bool().unwrap_or(false) {
+            Some(baked)
+        } else {
+            None
+        };
     }
     // File exists: restore into slot 0 so this boot's first request hits a
     // warm KV prefix instead of re-prefilling the static prompt.
@@ -459,10 +460,7 @@ pub async fn sweep_idle_conversation_slots(db: &Database, client: &reqwest::Clie
     }
 }
 
-async fn sweep_idle_conversation_slots_inner(
-    db: &Database,
-    client: &reqwest::Client,
-) -> usize {
+async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Client) -> usize {
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) {
         return 0;
@@ -545,7 +543,9 @@ async fn sweep_idle_conversation_slots_inner(
         else {
             continue;
         };
-        let bytes = serde_json::to_string(&transcript).map(|s| s.len()).unwrap_or(0);
+        let bytes = serde_json::to_string(&transcript)
+            .map(|s| s.len())
+            .unwrap_or(0);
         if bytes < MIN_SNAPSHOT_BYTES {
             continue;
         }
@@ -592,7 +592,11 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
     let conv_files = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with(CONV_SLOT_PREFIX))
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(CONV_SLOT_PREFIX)
+                })
                 .count()
         })
         .unwrap_or(0);
@@ -609,4 +613,3 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
         "probe_error": probe_error,
     })
 }
-

@@ -87,9 +87,13 @@ fn test_settings_defaults_are_on() {
 fn test_slot_caching_gate_respects_toggle_off() {
     let (_dir, mgr) = open_mgr();
     let cfg = agy_local_web::config::default_config();
-    let _ = mgr.db.set_setting(llama_slots::SETTING_KEY, &serde_json::json!(false));
+    let _ = mgr
+        .db
+        .set_setting(llama_slots::SETTING_KEY, &serde_json::json!(false));
     assert!(!llama_slots::slot_caching_enabled(&mgr.db, &cfg));
-    let _ = mgr.db.set_setting(llama_slots::SETTING_KEY, &serde_json::json!(true));
+    let _ = mgr
+        .db
+        .set_setting(llama_slots::SETTING_KEY, &serde_json::json!(true));
     assert!(llama_slots::slot_caching_enabled(&mgr.db, &cfg));
 }
 
@@ -108,7 +112,9 @@ fn test_bake_skips_gracefully_without_server() {
     // ensure_golden_prefill must also be a silent no-op (no panic, no wedge).
     rt.block_on(llama_slots::ensure_golden_prefill(&mgr.db, &mgr.http));
     // Idle sweep likewise.
-    rt.block_on(llama_slots::sweep_idle_conversation_slots(&mgr.db, &mgr.http));
+    rt.block_on(llama_slots::sweep_idle_conversation_slots(
+        &mgr.db, &mgr.http,
+    ));
     // Status payload must always render with sane defaults.
     let status = rt.block_on(llama_slots::slot_cache_status(&mgr.db, &mgr.http));
     assert_eq!(
@@ -135,9 +141,10 @@ fn test_clear_conversation_slots_removes_files_and_keys() {
     let cid = "conv-del-1";
     let fname = format!("{}{cid}.bin", llama_slots::CONV_SLOT_PREFIX);
     std::fs::write(dir.join(&fname), b"fake-kv").expect("write snapshot");
-    let _ = mgr
-        .db
-        .set_setting(&format!("llama_conv_slot:{cid}"), &serde_json::json!({"filename": fname}));
+    let _ = mgr.db.set_setting(
+        &format!("llama_conv_slot:{cid}"),
+        &serde_json::json!({"filename": fname}),
+    );
     let rt = tokio::runtime::Runtime::new().expect("rt");
     rt.block_on(llama_slots::clear_conversation_slots(&mgr.db, cid));
     assert!(
@@ -147,7 +154,9 @@ fn test_clear_conversation_slots_removes_files_and_keys() {
         dir.join(&fname).exists()
     );
     assert!(
-        mgr.db.get_setting(&format!("llama_conv_slot:{cid}")).is_none(),
+        mgr.db
+            .get_setting(&format!("llama_conv_slot:{cid}"))
+            .is_none(),
         "slot bookkeeping key must be deleted"
     );
 }
@@ -159,9 +168,14 @@ fn test_static_system_prefix_is_stable_and_static() {
     // the golden slot would never prefix-match a real conversation prompt.
     let conv = conv_json(&mgr.db);
     let cid = conv["id"].as_str().unwrap();
-    let _ = mgr.db.agent_note_set(cid, "per-conversation resume content");
+    let _ = mgr
+        .db
+        .agent_note_set(cid, "per-conversation resume content");
     let prompt = mgr.build_system_prompt(cid, &conv, "/tmp/work", false, "");
-    assert!(prompt.contains("resume_note"), "conversation prompt carries resume note");
+    assert!(
+        prompt.contains("resume_note"),
+        "conversation prompt carries resume note"
+    );
     // The pure static prefix (what gets baked) excludes it:
     let prefix = "You are Antigravity, an autonomous coding and operations agent.";
     assert!(prompt.starts_with(prefix));
