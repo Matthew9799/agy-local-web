@@ -288,6 +288,34 @@ async fn async_main() {
         }));
     }
 
+    // Background 4: llama.cpp idle slot-snapshot sweep (every 120s, v5.9.0).
+    // Persists hot conversation KV state to --slot-save-path files so chats
+    // survive engine eviction/restart; no-op unless the llama.cpp endpoint is
+    // active and running with --slot-save-path.
+    {
+        let st_c = state.clone();
+        let mut s_rx = shutdown_rx.clone();
+        bg_handles.push(tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(120));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv.tick().await;
+            loop {
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = s_rx.changed() => break,
+                }
+                if st_c.manager.active_turns_count() > 0 {
+                    continue;
+                }
+                agy_local_web::llama_slots::sweep_idle_conversation_slots(
+                    &st_c.db,
+                    &st_c.http,
+                )
+                .await;
+            }
+        }));
+    }
+
     let app = build_router(state);
     let port: u16 = std::env::var("PORT")
         .ok()

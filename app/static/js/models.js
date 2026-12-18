@@ -285,6 +285,19 @@
     if (cfgData.idle_unload_minutes != null && $("idle-unload-select")) {
       $("idle-unload-select").value = String(cfgData.idle_unload_minutes);
     }
+    // v5.9.0: reflect llama.cpp slot-caching + mandatory-notes toggles from
+    // /api/config (llama_slots fragment + settings keys) into the sidebar.
+    const ls = cfgData.llama_slots;
+    if (ls && $("toggle-llama-slots")) {
+      $("toggle-llama-slots").checked = Boolean(ls.enabled);
+      const t = $("toggle-llama-slots");
+      t.title = ls.enabled
+        ? `Slot caching ON — golden prefill ${ls.golden_file_present ? "baked" : "pending"}, ${ls.conv_snapshots || 0} conversation snapshot(s), server slots: ${ls.server_slots ?? "?"}${ls.server_slot_save_path ? "" : " (server lacks --slot-save-path)"}`
+        : "Slot caching OFF — engine re-prefills prefixes; enable to bake the system prompt and snapshot conversations for instant startup";
+    }
+    if (cfgData.mandatory_notes_enabled != null && $("toggle-mandatory-notes")) {
+      $("toggle-mandatory-notes").checked = Boolean(cfgData.mandatory_notes_enabled);
+    }
     state.geminiConfigured = Boolean(cfgData.gemini_configured);
     populateWorkspaces();
     populatePersonas();

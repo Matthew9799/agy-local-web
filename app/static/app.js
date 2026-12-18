@@ -321,6 +321,30 @@
       showToast(mins ? `Auto-unload set to ${mins} min` : "Auto-unload disabled");
     });
 
+    // v5.9.0: llama.cpp slot-caching + mandatory-notes toggles.
+    const llamaSlotsToggle = $("toggle-llama-slots");
+    if (llamaSlotsToggle) {
+      llamaSlotsToggle.addEventListener("change", async () => {
+        const on = llamaSlotsToggle.checked;
+        try {
+          await api("/api/settings", { method: "PATCH", body: JSON.stringify({ llama_slot_caching: on }) });
+          showToast(on ? "Slot caching enabled (golden prefill + conversation snapshots)" : "Slot caching disabled — engine will re-prefill prefixes");
+        } catch (e) { showToast(e.message, 4500); }
+      });
+    }
+    const mandatoryNotesToggle = $("toggle-mandatory-notes");
+    if (mandatoryNotesToggle) {
+      mandatoryNotesToggle.addEventListener("change", async () => {
+        const on = mandatoryNotesToggle.checked;
+        try {
+          await api("/api/settings", { method: "PATCH", body: JSON.stringify({ mandatory_notes_enabled: on }) });
+          showToast(on
+            ? "Mandatory notes injection ON — standing rules load into every prompt (larger cached prefix)"
+            : "Mandatory notes injection OFF — smaller static prefix for low-spec devices; re-enable to restore rule injection");
+        } catch (e) { showToast(e.message, 4500); }
+      });
+    }
+
     $("conv-search").addEventListener("input", () => {
       clearTimeout(state.searchTimer);
       state.searchTimer = setTimeout(() => loadConversations($("conv-search").value), 220);

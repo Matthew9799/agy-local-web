@@ -18,6 +18,7 @@ use crate::mcp::{
     delete_server, get_scan_dirs, import_mcp_json_config, invalidate_mcp_discovery_cache,
     list_servers, save_servers, scan_directories, set_scan_dirs, upsert_server,
 };
+use crate::llama_slots;
 use crate::providers::{get_provider_upstream, list_provider_models};
 use crate::push::{add_subscription, get_public_key, remove_subscription, send_push};
 use crate::strata::{resolve_proxy_url, strata_base_url};
@@ -32,6 +33,10 @@ const MUTABLE_SETTINGS_KEYS: &[&str] = &[
     "idle_unload_minutes",
     "gemini_api_key",
     "auto_resume_enabled",
+    "llama_slot_caching",
+    "llama_golden_prefill",
+    "llama_cram_mib",
+    "mandatory_notes_enabled",
     "subagents_enabled",
     "native_subagents_enabled",
     "subagents_orchestrator_only",
@@ -67,6 +72,8 @@ pub(super) fn routes() -> Router<AppState> {
             delete(delete_profile_handler),
         )
         .route("/api/config", get(get_config_handler))
+        .route("/api/llama-slots/status", get(llama_slots_status_handler))
+        .route("/api/llama-slots/bake", post(llama_slots_bake_handler))
         .route(
             "/api/settings",
             get(get_settings_handler).patch(patch_settings_handler),
@@ -287,6 +294,15 @@ pub(crate) fn validate_mutable_settings_keys(
         }
     }
     Ok(())
+}
+
+/// Public wrapper so integration tests can assert the PATCH allowlist
+/// accepts the v5.9.0 slot-caching / mandatory-notes keys without standing
+/// up a full server.
+pub fn validate_mutable_settings_keys_for_test(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    validate_mutable_settings_keys(obj)
 }
 
 fn build_connection_view(cfg: &Value) -> Value {
@@ -694,6 +710,7 @@ async fn get_config_handler(
         .get_setting("idle_unload_minutes")
         .and_then(|v| v.as_i64())
         .unwrap_or(30);
+    let llama_slots = llama_slots::slot_cache_status(&st.db, &st.http).await;
     Ok(Json(json!({
         "config": cfg,
         "connection": conn_view,
@@ -707,6 +724,8 @@ async fn get_config_handler(
         "personas": st.db.list_personas(),
         "templates": st.db.list_templates(),
         "idle_unload_minutes": idle_unload,
+        "llama_slots": llama_slots,
+        "mandatory_notes_enabled": st.db.get_setting("mandatory_notes_enabled").and_then(|v| v.as_bool()).unwrap_or(true),
         "gemini_configured": !get_gemini_api_key(&st.db).is_empty(),
         "strata_url": strata_url,
         "proxy": proxy_info,
@@ -717,14 +736,50 @@ async fn get_settings_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    let caching = st
+        .db
+        .get_setting(llama_slots::SETTING_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let golden = st
+        .db
+        .get_setting(llama_slots::SETTING_KEY_GOLDEN)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let cram_mib = st
+        .db
+        .get_setting(llama_slots::SETTING_KEY_CRAM_MIB)
+        .and_then(|v| v.as_i64())
+        .unwrap_or(4096);
+    let mandatory_notes = st.manager.mandatory_notes_enabled();
     Ok(Json(json!({
         "idle_unload_minutes": st.db.get_setting("idle_unload_minutes").unwrap_or(json!(30)),
         "auto_resume_enabled": st.db.get_setting("auto_resume_enabled").unwrap_or(json!(true)),
+        "llama_slot_caching": caching,
+        "llama_golden_prefill": golden,
+        "llama_cram_mib": cram_mib,
+        "mandatory_notes_enabled": mandatory_notes,
         "gemini_api_key_set": !get_gemini_api_key(&st.db).is_empty(),
         "subagents_enabled": st.manager.subagents_enabled(),
         "native_subagents_enabled": st.manager.native_subagents_enabled(),
         "subagents_max_parallel": st.manager.subagents_max_parallel(),
     })))
+}
+
+async fn llama_slots_status_handler(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let status = llama_slots::slot_cache_status(&st.db, &st.http).await;
+    Ok(Json(status))
+}
+
+async fn llama_slots_bake_handler(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let res = llama_slots::bake_golden_slot(&st.db, &st.http).await;
+    Ok(Json(res))
 }
 
 async fn patch_settings_handler(

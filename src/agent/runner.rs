@@ -688,6 +688,14 @@ impl AgentManager {
             .filter(|t| *t >= 4_000)
             .unwrap_or(96_000) as usize;
 
+        // v5.9.0: golden-prefill gate — before the first request of a boot,
+        // make sure the static system prefix is warm in slot 0 (restore the
+        // baked file or bake it on first run) so the very first turn starts
+        // with a near-100% prefix cache hit instead of a full prefill.
+        if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
+            crate::llama_slots::ensure_golden_prefill(&self.db, &self.http).await;
+        }
+
         let mut system_prompt =
             self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
         system_prompt.push_str("\n\n");

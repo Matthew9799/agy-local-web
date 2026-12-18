@@ -7,6 +7,7 @@ pub mod cache;
 pub mod config;
 pub mod db;
 pub mod extract;
+pub mod llama_slots;
 pub mod mcp;
 pub mod providers;
 pub mod pty;

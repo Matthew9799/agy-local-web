@@ -269,6 +269,13 @@ async fn delete_conv_handler(
     if !st.db.delete_conversation(&cid) {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     }
+    // v5.9.0: drop any persisted llama-server slot snapshot for this
+    // conversation so stale KV state never lingers on disk.
+    let db_c = st.db.clone();
+    let cid_c = cid.clone();
+    tokio::spawn(async move {
+        crate::llama_slots::clear_conversation_slots(&db_c, &cid_c).await;
+    });
     let _removed = backups::purge_conversation(&st.db, &cid);
     Ok(Json(json!({"ok": true})))
 }

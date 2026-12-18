@@ -24,6 +24,7 @@ use tower_http::compression::CompressionLayer;
 use crate::AppState;
 
 pub use schedules::{execute_schedule_trigger, schedule_inflight};
+pub use settings::validate_mutable_settings_keys_for_test;
 
 pub fn build_router(state: AppState) -> Router {
     let compress_pred = NotForContentType::new("text/event-stream")
