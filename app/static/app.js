@@ -1076,8 +1076,13 @@
     // banner + progress bar show while it runs) and keep the sidebar panel +
     // poller in sync so a stale prefix hash (MCP list / persona / notes edit)
     // surfaces as "Stale — re-bake" instead of silently re-prefilling.
+    //
+    // v5.10.4: only kick the boot-time pre-flight when the external llama-server
+    // is actually reachable. With silent:true the banner is suppressed (the
+    // streaming.js fix), but the ensure endpoint would still poll /slots for 90s
+    // against a dead server. Gate on the status probe's server_slots field.
     Agy.refreshGoldenPrefillPanel?.();
-    if (cfgData?.connection?.type === "llama_cpp" && cfgData?.llama_slots?.enabled && cfgData.llama_slots.golden_blocking) {
+    if (cfgData?.connection?.type === "llama_cpp" && cfgData?.llama_slots?.enabled && cfgData.llama_slots.golden_blocking && cfgData.llama_slots.server_slots != null) {
       Agy.runGoldenPrefillEnsure?.({ silent: true });
     }
     setInterval(() => {
