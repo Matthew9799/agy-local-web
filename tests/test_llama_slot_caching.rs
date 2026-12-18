@@ -250,6 +250,7 @@ fn test_new_settings_keys_are_mutable_allowlisted() {
     let mut ok = serde_json::Map::new();
     ok.insert("llama_slot_caching".into(), serde_json::json!(true));
     ok.insert("llama_golden_prefill".into(), serde_json::json!(true));
+    ok.insert("llama_golden_blocking".into(), serde_json::json!(true));
     ok.insert("llama_cram_mib".into(), serde_json::json!(4096));
     ok.insert("mandatory_notes_enabled".into(), serde_json::json!(false));
     agy_local_web::server::validate_mutable_settings_keys_for_test(&ok)
@@ -258,4 +259,142 @@ fn test_new_settings_keys_are_mutable_allowlisted() {
     let mut bad = serde_json::Map::new();
     bad.insert("llm_connection".into(), serde_json::json!({}));
     assert!(agy_local_web::server::validate_mutable_settings_keys_for_test(&bad).is_err());
+}
+
+#[test]
+fn test_golden_prefix_hash_is_stable_and_detects_change() {
+    let (_dir, mgr) = open_mgr();
+    let h1 = llama_slots::golden_prefix_hash(&mgr.db);
+    let h2 = llama_slots::golden_prefix_hash(&mgr.db);
+    assert_eq!(
+        h1, h2,
+        "prefix hash must be deterministic for unchanged inputs"
+    );
+    assert_eq!(h1.len(), 64, "sha256 hex is 64 chars");
+
+    // Changing the persona instructions changes the static prefix → new hash.
+    let persona = mgr
+        .db
+        .create_persona("Golden Test", "You are a terse pirate.")
+        .expect("persona");
+    let pid = persona["id"].as_str().expect("persona id");
+    let _ = mgr
+        .db
+        .set_setting("default_persona_id", &serde_json::json!(pid));
+    let h3 = llama_slots::golden_prefix_hash(&mgr.db);
+    assert_ne!(h1, h3, "persona change must change the prefix hash");
+
+    // Clearing it restores the original hash.
+    let _ = mgr
+        .db
+        .set_setting("default_persona_id", &serde_json::json!(""));
+    assert_eq!(h1, llama_slots::golden_prefix_hash(&mgr.db));
+}
+
+#[test]
+fn test_golden_stale_tracks_file_and_hash() {
+    let (_dir, mgr) = open_mgr();
+    // No golden file yet → stale.
+    assert!(llama_slots::golden_stale(&mgr.db));
+    // Create the file WITHOUT recording a hash → still stale (hash mismatch).
+    let dir = llama_slots::slot_cache_dir(&mgr.db);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join(llama_slots::GOLDEN_SLOT_FILENAME), b"kv").expect("write");
+    assert!(llama_slots::golden_stale(&mgr.db));
+    // Record the current hash → fresh.
+    let _ = mgr.db.set_setting(
+        "llama_golden_prefix_hash",
+        &serde_json::json!(llama_slots::golden_prefix_hash(&mgr.db)),
+    );
+    assert!(!llama_slots::golden_stale(&mgr.db));
+    // Persona edit → hash drifts → stale again.
+    let persona = mgr
+        .db
+        .create_persona("Golden Stale", "Speak only in haiku.")
+        .expect("persona");
+    let pid = persona["id"].as_str().expect("persona id");
+    let _ = mgr
+        .db
+        .set_setting("default_persona_id", &serde_json::json!(pid));
+    assert!(llama_slots::golden_stale(&mgr.db));
+}
+
+#[test]
+fn test_blocking_golden_defaults_on_and_toggleable() {
+    let (_dir, mgr) = open_mgr();
+    assert!(
+        llama_slots::golden_blocking_enabled(&mgr.db),
+        "blocking golden prefill must default ON"
+    );
+    let _ = mgr
+        .db
+        .set_setting(llama_slots::SETTING_KEY_BLOCKING, &serde_json::json!(false));
+    assert!(!llama_slots::golden_blocking_enabled(&mgr.db));
+    let _ = mgr
+        .db
+        .set_setting(llama_slots::SETTING_KEY_BLOCKING, &serde_json::json!(true));
+    assert!(llama_slots::golden_blocking_enabled(&mgr.db));
+}
+
+#[test]
+fn test_blocking_ensure_without_server_terminates_and_reports() {
+    let (_dir, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    // No llama-server listening: the blocking gate must terminate (fail soft)
+    // and report ok=false with an error, never panic or wedge. The 90s health
+    // wait is bounded, but with an unreachable port each probe fails fast
+    // (connection refused), so this completes quickly in practice; cap it via
+    // a timeout to keep the test deterministic even if probes hang.
+    let res = rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http),
+        )
+        .await
+        .expect("blocking ensure must terminate")
+    });
+    assert!(res.is_object(), "result must be a JSON object, got {res}");
+    // Either it failed soft (no server) or skipped (feature off) — both fine;
+    // what must NOT happen is a panic/hang (covered by the timeout above).
+    assert!(
+        res["ok"].as_bool() == Some(false) || res["skipped"].as_bool() == Some(true),
+        "without a server the gate must fail soft or skip, got {res}"
+    );
+}
+
+#[test]
+fn test_status_payload_exposes_golden_fields() {
+    let (_dir, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    // Reset the process-global phase first: other tests in this binary may have
+    // driven it to `failed` (the blocking-ensure test runs against a dead
+    // endpoint). The status payload must render whatever the current phase is;
+    // we only assert the field exists and the static defaults here.
+    let status = rt.block_on(llama_slots::slot_cache_status(&mgr.db, &mgr.http));
+    for key in [
+        "enabled",
+        "golden_enabled",
+        "golden_blocking",
+        "golden_file_present",
+        "golden_ready_this_run",
+        "golden_stale",
+        "golden_prefix_hash",
+        "golden_phase",
+        "golden_progress",
+    ] {
+        assert!(
+            status.get(key).is_some(),
+            "status must expose {key}, got {status}"
+        );
+    }
+    assert_eq!(status["golden_blocking"].as_bool(), Some(true));
+    // phase is one of the known enum strings
+    let phase = status["golden_phase"].as_str().unwrap_or("");
+    assert!(
+        matches!(
+            phase,
+            "idle" | "waiting_engine" | "restoring" | "baking" | "failed"
+        ),
+        "golden_phase must be a known enum value, got {phase}"
+    );
 }

@@ -35,6 +35,7 @@ const MUTABLE_SETTINGS_KEYS: &[&str] = &[
     "auto_resume_enabled",
     "llama_slot_caching",
     "llama_golden_prefill",
+    "llama_golden_blocking",
     "llama_cram_mib",
     "mandatory_notes_enabled",
     "subagents_enabled",
@@ -74,6 +75,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/config", get(get_config_handler))
         .route("/api/llama-slots/status", get(llama_slots_status_handler))
         .route("/api/llama-slots/bake", post(llama_slots_bake_handler))
+        .route("/api/llama-slots/ensure", post(llama_slots_ensure_handler))
         .route(
             "/api/settings",
             get(get_settings_handler).patch(patch_settings_handler),
@@ -746,6 +748,7 @@ async fn get_settings_handler(
         .get_setting(llama_slots::SETTING_KEY_GOLDEN)
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let golden_blocking = llama_slots::golden_blocking_enabled(&st.db);
     let cram_mib = st
         .db
         .get_setting(llama_slots::SETTING_KEY_CRAM_MIB)
@@ -757,6 +760,7 @@ async fn get_settings_handler(
         "auto_resume_enabled": st.db.get_setting("auto_resume_enabled").unwrap_or(json!(true)),
         "llama_slot_caching": caching,
         "llama_golden_prefill": golden,
+        "llama_golden_blocking": golden_blocking,
         "llama_cram_mib": cram_mib,
         "mandatory_notes_enabled": mandatory_notes,
         "gemini_api_key_set": !get_gemini_api_key(&st.db).is_empty(),
@@ -779,6 +783,21 @@ async fn llama_slots_bake_handler(
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let res = llama_slots::bake_golden_slot(&st.db, &st.http).await;
+    Ok(Json(res))
+}
+
+/// v5.10.0: blocking pre-flight for the UI. Called when the user focuses the
+/// composer / before enabling Send on a llama.cpp provider: runs the golden
+/// bake/restore (with live progress in the settings blob) and returns its
+/// result so the chat can show a progress banner instead of racing the first
+/// message against a cold slot. Idempotent — a no-op once the slot is warm
+/// this run, and re-bakes automatically when the static-prefix hash changed
+/// (MCP list edits, persona changes, mandatory-notes toggle flips).
+async fn llama_slots_ensure_handler(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let res = llama_slots::ensure_golden_prefill_blocking(&st.db, &st.http).await;
     Ok(Json(res))
 }
 

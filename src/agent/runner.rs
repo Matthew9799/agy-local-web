@@ -692,8 +692,46 @@ impl AgentManager {
         // make sure the static system prefix is warm in slot 0 (restore the
         // baked file or bake it on first run) so the very first turn starts
         // with a near-100% prefix cache hit instead of a full prefill.
+        //
+        // v5.10.0: when `llama_golden_blocking` is ON (default) the gate is
+        // BLOCKING: the turn waits for the bake/restore to finish (emitting
+        // `golden_prefill` progress events the UI renders as a banner with a
+        // progress bar) instead of racing the first request against a cold
+        // slot. The UI additionally pre-flights this via
+        // /api/llama-slots/ensure before enabling Send, so in practice the
+        // bake usually completes before the user's message is even sent; this
+        // path is the server-side guarantee (and covers re-bakes after a
+        // stale prefix hash, e.g. MCP list or persona changes).
         if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
-            crate::llama_slots::ensure_golden_prefill(&self.db, &self.http).await;
+            if crate::llama_slots::golden_blocking_enabled(&self.db) {
+                let mut waited = std::pin::pin!(
+                    crate::llama_slots::ensure_golden_prefill_blocking(&self.db, &self.http)
+                );
+                loop {
+                    tokio::select! {
+                        res = &mut waited => {
+                            let ok = res["ok"].as_bool().unwrap_or(false);
+                            if !ok && res["in_flight"].as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                            turn.lock().unwrap().emit(
+                                "golden_prefill",
+                                json!({"done": true, "ok": ok, "result": res}),
+                            );
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(400)) => {
+                            let prog = crate::llama_slots::golden_progress(&self.db);
+                            turn.lock().unwrap().emit(
+                                "golden_prefill",
+                                json!({"done": false, "progress": prog}),
+                            );
+                        }
+                    }
+                }
+            } else {
+                crate::llama_slots::ensure_golden_prefill(&self.db, &self.http).await;
+            }
         }
 
         let mut system_prompt =

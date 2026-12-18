@@ -273,6 +273,19 @@
   async function sendPrompt(rawPrompt) {
     let prompt = rawPrompt.trim();
     if (!prompt && !state.attachments.length && !state.contextConversations.length) return;
+
+    // v5.10.0: golden-prefill gate. When the active provider is llama.cpp and
+    // the blocking pre-flight is ON, hold the first message until the golden
+    // slot is baked/restored (banner + progress bar) so the turn never races a
+    // cold KV slot. Non-llama providers and a disabled toggle skip this.
+    const ls = state.llamaSlots || {};
+    const isLlama = (state.connection?.type || "") === "llama_cpp";
+    if (isLlama && ls.enabled && ls.golden_blocking && !ls.golden_ready_this_run && !state.goldenPrefillBusy) {
+      const res = await Agy.runGoldenPrefillEnsure?.({ label: "Preparing cached system prompt…" });
+      // Even on failure we proceed: the backend degrades to a normal prefill.
+      void res;
+    }
+
     let forceCompact = false;
     if (prompt) {
       const slashRes = await handleSlashCommand(prompt);
