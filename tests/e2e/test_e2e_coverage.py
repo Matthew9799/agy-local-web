@@ -123,13 +123,14 @@ def test_exclusion_list_is_minimal_and_current():
 def test_sidebar_and_composer_controls_covered(page):
     """Exercises the sidebar selects/toggles + composer form controls that the
     coverage matrix requires: workspace/backend/persona/proxy selects, the
-    lightweight/allow-all/outside-reads/review-edits toggles, group-by toggle,
-    idle-unload select, and the composer form itself."""
+    lightweight/allow-all/outside-reads/review-edits/mandatory-notes/llama-slots
+    toggles, group-by toggle, idle-unload select, and the composer form itself."""
     page.evaluate("document.getElementById('sidebar').classList.add('open')")
     page.wait_for_timeout(100)
     for sel in ("#workspace-select", "#backend-select", "#persona-select", "#proxy-select",
                 "#idle-unload-select", "#toggle-lightweight", "#toggle-allow-all",
-                "#toggle-outside-reads", "#toggle-review-edits", "#toggle-group-ws"):
+                "#toggle-outside-reads", "#toggle-review-edits", "#toggle-group-ws",
+                "#toggle-mandatory-notes", "#toggle-llama-slots"):
         el = page.query_selector(sel)
         assert el is not None, sel
     # change two selects and confirm no crash + state sync fires (force: sidebar
@@ -138,6 +139,12 @@ def test_sidebar_and_composer_controls_covered(page):
     page.select_option("#idle-unload-select", "15", force=True)
     page.evaluate("document.getElementById('toggle-group-ws').click()")
     page.evaluate("document.getElementById('toggle-group-ws').click()")  # restore
+    # v5.9.0: slot-caching + mandatory-notes toggles fire settings PATCH + toast;
+    # toggle twice to restore original state (no crash, PATCH accepted).
+    for tid in ("toggle-mandatory-notes", "toggle-llama-slots"):
+        page.evaluate(f"document.getElementById('{tid}').click()")
+        page.wait_for_timeout(100)
+        page.evaluate(f"document.getElementById('{tid}').click()")  # restore
     page.wait_for_timeout(150)
     # composer form + palette input + profile switcher
     assert page.query_selector("#composer") is not None
