@@ -49,6 +49,10 @@ EXCLUDED = {
     "file-upload-input": "hidden input driven by #btn-attach test",
     "mcp-import-json": "hidden until import-JSON mode toggled; panel toggles tested",
     "mcp-scan-dir-input": "visible inside MCP add panel; panel toggle tested",
+    # v5.10.0: golden-prefill panel is provider-specific (llama.cpp only) and the
+    # re-bake needs a live llama-server with --slot-save-path; the panel's
+    # visibility + state machine is covered by the Rust slot-caching suite.
+    "btn-golden-regen": "llama.cpp-only panel; re-bake needs live --slot-save-path server; Rust test_llama_slot_caching",
 }
 
 
