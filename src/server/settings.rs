@@ -362,10 +362,7 @@ async fn put_connection_handler(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
     if raw_type.is_none() {
-        obj.insert(
-            "type".to_string(),
-            json!("llama_cpp"),
-        );
+        obj.insert("type".to_string(), json!("llama_cpp"));
     }
     let new_base = obj
         .get("base_url")

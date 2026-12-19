@@ -318,14 +318,10 @@ async fn probe_slot_support(
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> SlotProbe {
-    let resp = match authed_req(
-        client.get(format!("{root}/slots")),
-        api_key,
-        extra_headers,
-    )
-    .timeout(Duration::from_secs(2))
-    .send()
-    .await
+    let resp = match authed_req(client.get(format!("{root}/slots")), api_key, extra_headers)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
     {
         Ok(r) => r,
         Err(_) => return SlotProbe::Unreachable,
@@ -432,14 +428,10 @@ async fn find_warmed_slot(
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> u32 {
-    let Ok(resp) = authed_req(
-        client.get(format!("{root}/slots")),
-        api_key,
-        extra_headers,
-    )
-    .timeout(Duration::from_secs(3))
-    .send()
-    .await
+    let Ok(resp) = authed_req(client.get(format!("{root}/slots")), api_key, extra_headers)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
     else {
         return 0;
     };
@@ -476,8 +468,8 @@ async fn slot_action(
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<Value> {
     let url = format!("{root}/slots/{slot_id}?action={action}");
-    let mut req = authed_req(client.post(&url), api_key, extra_headers)
-        .timeout(Duration::from_secs(60));
+    let mut req =
+        authed_req(client.post(&url), api_key, extra_headers).timeout(Duration::from_secs(60));
     if !filename.is_empty() {
         req = req.json(&json!({"filename": filename}));
     }
@@ -569,7 +561,8 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         return json!({"ok": false, "skipped": true});
     }
     let (api_key, extra_headers) = upstream_auth(&up);
-    let Some((_, has_save_path)) = probe_slot_support_opt(client, &root, &api_key, &extra_headers).await
+    let Some((_, has_save_path)) =
+        probe_slot_support_opt(client, &root, &api_key, &extra_headers).await
     else {
         return json!({"ok": false, "skipped": true, "reason": "server /slots endpoint unavailable"});
     };
@@ -686,7 +679,8 @@ async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) ->
         return None;
     }
     let (api_key, extra_headers) = upstream_auth(&up);
-    let (_, has_save_path) = probe_slot_support_opt(client, &root, &api_key, &extra_headers).await?;
+    let (_, has_save_path) =
+        probe_slot_support_opt(client, &root, &api_key, &extra_headers).await?;
     if !has_save_path {
         return None;
     }
