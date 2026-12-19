@@ -289,7 +289,12 @@ impl AgentManager {
             g.emit("text", json!({"delta": visible}));
             // v5.10.12: visible content gets its own loop detection — the
             // thinking detector only ever sees `reasoning_content` deltas.
-            Self::feed_content_loop_detector(cid, turn, &visible, &mut meta_ctx.content_loop_reported);
+            Self::feed_content_loop_detector(
+                cid,
+                turn,
+                &visible,
+                &mut meta_ctx.content_loop_reported,
+            );
         }
     }
 
@@ -524,7 +529,13 @@ impl AgentManager {
             finish_reason = "truncated".to_string();
         }
 
-        Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
+        Self::flush_meta_tail(
+            cid,
+            turn,
+            &mut meta_parser,
+            &mut text,
+            &mut meta_ctx.content_loop_reported,
+        );
 
         // Stream boundary: one last scan including the final (now-complete)
         // fragment, so a loop that only reaches its repeat count on the last
@@ -729,7 +740,13 @@ impl AgentManager {
             }
         }
 
-        Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
+        Self::flush_meta_tail(
+            cid,
+            turn,
+            &mut meta_parser,
+            &mut text,
+            &mut meta_ctx.content_loop_reported,
+        );
 
         // Stream boundary: one last scan including the final (now-complete)
         // fragment so a loop completing its last sentence is still caught.

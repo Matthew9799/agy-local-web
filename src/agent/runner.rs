@@ -895,6 +895,7 @@ impl AgentManager {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
             meta_from_llm: false,
+            content_loop_reported: false,
         };
 
         let mut step_iter: u32 = 0;
@@ -941,6 +942,7 @@ impl AgentManager {
                     let mut g = lock_unpoison(turn);
                     g.loop_notice_pending = false;
                     g.loop_detector.reset();
+                    g.content_loop_detector.reset();
                 }
                 tracing::info!(
                     cid = cid,
