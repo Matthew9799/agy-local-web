@@ -104,7 +104,10 @@
     if (dlUrl) _activeUploadViewerUrl = dlUrl;
 
     if (isPdf && viewUrl) {
-      body.innerHTML = `<iframe class="uv-pdf-frame" src="${escapeHtml(viewUrl)}" title="${escapeHtml(name)}"></iframe>`;
+      // Audit F4: sandbox the PDF preview so an uploaded PDF cannot script
+      // inside the app origin. allow-same-origin is kept so the PDF viewer
+      // (and its blob/file fetch) still works; scripts are blocked.
+      body.innerHTML = `<iframe class="uv-pdf-frame" sandbox="allow-same-origin" src="${escapeHtml(viewUrl)}" title="${escapeHtml(name)}"></iframe>`;
     } else if (isImage && viewUrl) {
       body.innerHTML = `<img class="uv-img" src="${escapeHtml(viewUrl)}" alt="${escapeHtml(name)}" />`;
     } else {
@@ -140,8 +143,12 @@
       card.dataset.sharedId = f.id || f.stored_name || "";
 
       const thumbUrl = f.preview_url || f.url || "";
-      const visualHtml = (f.is_image && thumbUrl)
-        ? `<img class="shared-file-thumb" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(f.name)}" />`
+      // Audit F5: gate thumbnails through the same-origin check used by
+      // renderAttachments / openUploadViewer instead of trusting any
+      // server-supplied URL verbatim.
+      const safeThumb = Agy.isSafeAssetUrl ? (Agy.isSafeAssetUrl(thumbUrl) ? thumbUrl : "") : "";
+      const visualHtml = (f.is_image && safeThumb)
+        ? `<img class="shared-file-thumb" src="${escapeHtml(safeThumb)}" alt="${escapeHtml(f.name)}" />`
         : `<span class="upload-badge ${info.cls} shared-file-badge">${escapeHtml(info.label)}</span>`;
 
       const sizeStr = formatSharedFileSize(f.size);

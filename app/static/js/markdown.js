@@ -251,7 +251,14 @@
     if (!src) return null;
     const parsed = strictJsonParse(src) || extractFirstJsonObject(src);
     if (!parsed || typeof parsed !== "object") return null;
-    if (parsed.type && parsed.data) return { config: parsed, title: parsed.title || "" };
+    if (parsed.type && parsed.data) {
+      // Audit F8: allowlist full Chart.js config types the same way the
+      // compact shape does (kindToType below) so a hostile model-supplied
+      // type cannot reach `new Chart()` verbatim.
+      const allowedTypes = new Set(["bar", "line", "pie", "doughnut", "radar", "polarArea", "scatter"]);
+      if (!allowedTypes.has(String(parsed.type))) return null;
+      return { config: parsed, title: parsed.title || "" };
+    }
     const kind = String(parsed.kind || parsed.chart || "").toLowerCase();
     const labels = Array.isArray(parsed.labels) ? parsed.labels.map((l) => String(l)) : [];
     const seriesRaw = Array.isArray(parsed.series) ? parsed.series : Array.isArray(parsed.datasets) ? parsed.datasets : [];

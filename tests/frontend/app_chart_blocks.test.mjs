@@ -188,3 +188,25 @@ test("chart blocks inside streaming partial output do not throw", async () => {
     await flushAndCleanup(ctx);
   }
 });
+
+// Audit F8: full Chart.js configs must use an allowlisted type, same as the
+// compact shape — a hostile model-supplied type must not reach new Chart().
+test("parseChartData rejects non-allowlisted full-config chart types", async () => {
+  const ctx = mountApp({ authed: true });
+  try {
+    const { parseChartData } = ctx.window.Agy;
+    const bad = parseChartData(JSON.stringify({
+      type: "bubble",
+      data: { labels: ["x"], datasets: [{ label: "d", data: [{ x: 1, y: 2 }] }] },
+    }));
+    assert.equal(bad, null, "non-allowlisted type must be rejected");
+    const good = parseChartData(JSON.stringify({
+      type: "bar",
+      data: { labels: ["x"], datasets: [{ label: "d", data: [1] }] },
+    }));
+    assert.ok(good, "allowlisted full-config type must still parse");
+    assert.equal(good.config.type, "bar");
+  } finally {
+    await flushAndCleanup(ctx);
+  }
+});

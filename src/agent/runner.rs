@@ -239,6 +239,22 @@ impl AgentManager {
         turns_guard.insert(cid.to_string(), turn.clone());
         drop(turns_guard);
 
+        // Audit F1: a Stop click that raced turn creation left no live turn
+        // to flag, so cancel_turn recorded a tombstone instead. Consume it
+        // (only within its short TTL) and self-cancel the fresh turn so the
+        // user's Stop is honored rather than silently ignored.
+        {
+            let mut tombstones = lock_unpoison(&self.cancel_tombstones);
+            if let Some(&ts) = tombstones.get(cid) {
+                tombstones.remove(cid);
+                if now_ts() - ts <= 10.0 {
+                    let mut g = lock_unpoison(&turn);
+                    g.cancelled = true;
+                    g.cancel_notify.notify_waiters();
+                }
+            }
+        }
+
         let this = self.clone();
         let cid_s = cid.to_string();
         let handle = tokio::spawn(async move {
@@ -259,6 +275,13 @@ impl AgentManager {
                 self.shell_pool.terminate_turn_bg(&turn_id);
                 canceled_any = true;
             }
+        }
+        if !canceled_any {
+            // Audit F1: no unfinished turn to flag yet — the Stop click raced
+            // turn creation. Record a short-lived tombstone so start_or_queue
+            // self-cancels the turn when it is inserted, instead of the
+            // cancel being silently dropped.
+            lock_unpoison(&self.cancel_tombstones).insert(cid.to_string(), now_ts());
         }
         let ids: Vec<String> = lock_unpoison(&self.approvals)
             .iter()
@@ -516,6 +539,17 @@ impl AgentManager {
         } else {
             None
         };
+
+        // Audit F1: a Stop that raced turn creation pre-cancels the fresh
+        // turn. Short-circuit before any model load / LLM call so the turn
+        // settles as cancelled instead of spending tokens on a stopped turn.
+        if lock_unpoison(turn).cancelled {
+            let mut g = lock_unpoison(turn);
+            g.emit("cancelled", json!({"status": "cancelled"}));
+            g.done = true;
+            g.emit("turn_end", json!({"status": "cancelled"}));
+            return None;
+        }
 
         let Some(conv) = self.db.get_conversation(cid) else {
             let mut g = lock_unpoison(turn);

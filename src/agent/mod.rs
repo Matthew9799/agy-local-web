@@ -87,6 +87,14 @@ pub struct AgentManager {
     /// used by sweep_finished_turns() to evict finished LiveTurns after a
     /// retention window.
     pub(super) turn_done_since: Mutex<HashMap<String, f64>>,
+    /// v5.10.10 (audit F1): pending-cancel tombstones for Stop clicks that
+    /// landed before the `LiveTurn` was inserted (Stop is clickable as soon
+    /// as `setStreamingUi(true)` runs, which precedes the `/chat` fetch).
+    /// `cancel_turn` records a short-lived tombstone only when no unfinished
+    /// turn exists; `start_or_queue` consumes it and self-cancels the new
+    /// turn. TTL bounds the window so a stray cancel cannot poison a later
+    /// message sent after the user already moved on.
+    pub(super) cancel_tombstones: Mutex<HashMap<String, f64>>,
     pub(super) last_activity_ts: Mutex<f64>,
     pub(super) active_turns: Mutex<usize>,
     /// v5.1.3: counts in-flight one-shot / bookkeeping LLM helpers so Strata
@@ -128,6 +136,7 @@ impl AgentManager {
             term_lru: Mutex::new(HashMap::new()),
             summary_inflight: Mutex::new(HashSet::new()),
             turn_done_since: Mutex::new(HashMap::new()),
+            cancel_tombstones: Mutex::new(HashMap::new()),
             last_activity_ts: Mutex::new(now_ts()),
             active_turns: Mutex::new(0),
             helper_llm_inflight: AtomicUsize::new(0),

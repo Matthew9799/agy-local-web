@@ -112,6 +112,28 @@
   } = Agy;
 
   function wireEvents() {
+    // ---- Audit F7: focus trap for aria-modal overlays ----
+    // Tab cycles inside the topmost visible `.modal-overlay` instead of
+    // leaking focus to the page behind it; Esc already closes the same set
+    // via the global keydown handler below.
+    const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Tab') return;
+      const open = [...document.querySelectorAll('.modal-overlay')]
+        .filter((el) => !el.classList.contains('hidden'));
+      if (!open.length) return;
+      const top = open[open.length - 1];
+      const focusables = [...top.querySelectorAll(FOCUSABLE_SEL)]
+        .filter((el) => el.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && (document.activeElement === first || !top.contains(document.activeElement))) {
+        ev.preventDefault(); last.focus();
+      } else if (!ev.shiftKey && (document.activeElement === last || !top.contains(document.activeElement))) {
+        ev.preventDefault(); first.focus();
+      }
+    });
     // ---- Sidebar resize: drag the edge handle to set width, persisted per browser ----
     const SIDEBAR_W_KEY = "agy_sidebar_w";
     const SIDEBAR_W_MIN = 220;
@@ -984,7 +1006,10 @@
           syncPendingApprovals(state.activeConvId);
           const reader = getActiveStreamReader();
           const lastMs = getLastSseByteMs();
-          if (reader && lastMs && Date.now() - lastMs > 6000) {
+          // Audit F9: the server pings every 12s (conversations.rs), so a 6s
+          // threshold cancels healthy idle streams on tab return. Use 20s
+          // (above the ping interval and the 16s stale watchdog).
+          if (reader && lastMs && Date.now() - lastMs > 20000) {
             try { reader.cancel(); } catch {}
           }
         } else {

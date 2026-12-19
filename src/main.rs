@@ -84,7 +84,12 @@ async fn async_main() {
 
     let _ws = get_default_workspace();
     let manager = Arc::new(AgentManager::new(db.clone()));
+    // Audit F6: this client serves status/probe calls, never LLM streams
+    // (those use AgentManager::http, which has no total timeout). Keep the
+    // 60s total cap here but also bound connect time so a dead backend
+    // fails fast instead of stacking probe requests.
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());

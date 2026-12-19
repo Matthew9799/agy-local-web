@@ -348,7 +348,11 @@
         tl.appendChild(note);
       }
       if (lastRow && asstMsg) {
-        Agy.finalizeAssistantRow?.(lastRow, asstMsg, state.messages.length - 1);
+        // Audit F10: use the message's own index in state.messages (not the
+        // last row / assistant-row position) so the footer Regenerate gate
+        // matches the message that was actually finalized.
+        const msgIdx = state.messages.lastIndexOf(asstMsg);
+        Agy.finalizeAssistantRow?.(lastRow, asstMsg, msgIdx >= 0 ? msgIdx : state.messages.length - 1);
       }
     }
   }
