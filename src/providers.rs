@@ -393,6 +393,11 @@ pub async fn list_provider_models(
     if (ptype == "ollama" || (ptype != "llama_cpp" && acc.models.is_empty())) && !acc.auth_error {
         probe_ollama_tags(client, root, api_key, extra_headers, timeout, &mut acc).await;
     }
+    // A 401/403 means the key was rejected; a 200 from a secondary probe
+    // (e.g. public /health) must not mask it. Auth failure is terminal.
+    if acc.auth_error {
+        acc.http_status = 401;
+    }
 
     let ok = acc.http_status == 200 && !acc.auth_error;
     json!({

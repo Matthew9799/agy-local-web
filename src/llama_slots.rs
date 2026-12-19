@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::config::load_config_cached;
 use crate::db::Database;
 use crate::providers::get_provider_upstream;
+use crate::util::json_string_map;
 
 /// Setting key toggling the whole feature (Settings UI checkbox).
 pub const SETTING_KEY: &str = "llama_slot_caching";
@@ -269,6 +270,36 @@ enum SlotProbe {
     Unreachable,
 }
 
+/// Auth for llama-server calls: `--api-key` requires `Authorization: Bearer`
+/// (or `x-api-key`) on every non-public endpoint — `/v1/models`, `/props`,
+/// `/slots`, slot actions. `/health` is the only public one. Sending no auth
+/// on an authed server yields 401, which the old code misread as "unreachable"
+/// and then polled for 90s. Every slot call here must therefore carry the
+/// upstream API key (and any extra headers) exactly like the chat path does.
+fn authed_req(
+    req: reqwest::RequestBuilder,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    let mut req = req;
+    if !api_key.trim().is_empty() && api_key.trim() != "none" {
+        req = req.bearer_auth(api_key.trim());
+    }
+    for (k, v) in extra_headers {
+        if !k.trim().is_empty() {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    req
+}
+
+fn upstream_auth(up: &Value) -> (String, std::collections::BTreeMap<String, String>) {
+    (
+        up["api_key"].as_str().unwrap_or("").to_string(),
+        json_string_map(&up["extra_headers"]),
+    )
+}
+
 /// Probe the server's slot-management surface (tri-state; see [`SlotProbe`]).
 ///
 /// Capability detection (v5.10.1): the `/slots` JSON does NOT reliably expose a
@@ -281,12 +312,20 @@ enum SlotProbe {
 /// --slot-save-path"`), while a supported server returns 200 (or a 4xx for a
 /// bad filename, which still proves the action exists). So we probe with a
 /// throwaway save and treat 501 as "unsupported".
-async fn probe_slot_support(client: &reqwest::Client, root: &str) -> SlotProbe {
-    let resp = match client
-        .get(format!("{root}/slots"))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
+async fn probe_slot_support(
+    client: &reqwest::Client,
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> SlotProbe {
+    let resp = match authed_req(
+        client.get(format!("{root}/slots")),
+        api_key,
+        extra_headers,
+    )
+    .timeout(Duration::from_secs(2))
+    .send()
+    .await
     {
         Ok(r) => r,
         Err(_) => return SlotProbe::Unreachable,
@@ -296,6 +335,12 @@ async fn probe_slot_support(client: &reqwest::Client, root: &str) -> SlotProbe {
         // 404/405 = the server is up but has no /slots route (mock endpoints,
         // slot-less builds): fail fast instead of polling for 90s.
         if status.as_u16() == 404 || status.as_u16() == 405 {
+            return SlotProbe::NoRoute;
+        }
+        // 401/403 with no usable key is also terminal for this probe: retrying
+        // with the same credentials will never succeed. Callers degrade to
+        // "unavailable" instead of spinning the 90s blocking wait.
+        if status.as_u16() == 401 || status.as_u16() == 403 {
             return SlotProbe::NoRoute;
         }
         return SlotProbe::Unreachable;
@@ -319,15 +364,22 @@ async fn probe_slot_support(client: &reqwest::Client, root: &str) -> SlotProbe {
     let has_save_path = if field_says {
         true
     } else {
-        probe_slot_save_action(client, root).await.unwrap_or(false)
+        probe_slot_save_action(client, root, api_key, extra_headers)
+            .await
+            .unwrap_or(false)
     };
     SlotProbe::Ready(n_slots, has_save_path)
 }
 
 /// Convenience wrapper used by the non-blocking paths: `Some((n_slots, save))`
 /// when `/slots` answers with slots, else None.
-async fn probe_slot_support_opt(client: &reqwest::Client, root: &str) -> Option<(usize, bool)> {
-    match probe_slot_support(client, root).await {
+async fn probe_slot_support_opt(
+    client: &reqwest::Client,
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<(usize, bool)> {
+    match probe_slot_support(client, root, api_key, extra_headers).await {
         SlotProbe::Ready(n, s) => Some((n, s)),
         _ => None,
     }
@@ -341,10 +393,14 @@ async fn probe_slot_support_opt(client: &reqwest::Client, root: &str) -> Option<
 /// "invalid slot save file" for the missing file), `Some(false)` on the
 /// documented 501 "not supported" error, and `None` when the server is
 /// unreachable so the caller can degrade silently.
-async fn probe_slot_save_action(client: &reqwest::Client, root: &str) -> Option<bool> {
+async fn probe_slot_save_action(
+    client: &reqwest::Client,
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<bool> {
     let url = format!("{root}/slots/0?action=restore");
-    let resp = client
-        .post(&url)
+    let resp = authed_req(client.post(&url), api_key, extra_headers)
         .timeout(Duration::from_secs(5))
         .json(&json!({"filename": "__agy_capprobe_missing.bin"}))
         .send()
@@ -370,12 +426,20 @@ async fn probe_slot_save_action(client: &reqwest::Client, root: &str) -> Option<
 /// saved) that restores to nothing. So after warming, query `/slots` and pick
 /// the slot with the most `n_prompt_tokens`; fall back to slot 0 when the
 /// field is absent (single-slot or older builds) so behavior is unchanged.
-async fn find_warmed_slot(client: &reqwest::Client, root: &str) -> u32 {
-    let Ok(resp) = client
-        .get(format!("{root}/slots"))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
+async fn find_warmed_slot(
+    client: &reqwest::Client,
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> u32 {
+    let Ok(resp) = authed_req(
+        client.get(format!("{root}/slots")),
+        api_key,
+        extra_headers,
+    )
+    .timeout(Duration::from_secs(3))
+    .send()
+    .await
     else {
         return 0;
     };
@@ -408,9 +472,12 @@ async fn slot_action(
     slot_id: u32,
     action: &str,
     filename: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<Value> {
     let url = format!("{root}/slots/{slot_id}?action={action}");
-    let mut req = client.post(&url).timeout(Duration::from_secs(60));
+    let mut req = authed_req(client.post(&url), api_key, extra_headers)
+        .timeout(Duration::from_secs(60));
     if !filename.is_empty() {
         req = req.json(&json!({"filename": filename}));
     }
@@ -501,7 +568,9 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     if root.is_empty() {
         return json!({"ok": false, "skipped": true});
     }
-    let Some((_, has_save_path)) = probe_slot_support_opt(client, &root).await else {
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let Some((_, has_save_path)) = probe_slot_support_opt(client, &root, &api_key, &extra_headers).await
+    else {
         return json!({"ok": false, "skipped": true, "reason": "server /slots endpoint unavailable"});
     };
     if !has_save_path {
@@ -545,8 +614,18 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     // The warm-up completion landed on WHATEVER slot the server assigned (not
     // necessarily slot 0 with -np > 1). Save that slot, not a hardcoded 0 —
     // saving an empty slot writes a 0-token file that restores to nothing.
-    let warm_slot = find_warmed_slot(client, &root).await;
-    match slot_action(client, &root, warm_slot, "save", GOLDEN_SLOT_FILENAME).await {
+    let warm_slot = find_warmed_slot(client, &root, &api_key, &extra_headers).await;
+    match slot_action(
+        client,
+        &root,
+        warm_slot,
+        "save",
+        GOLDEN_SLOT_FILENAME,
+        &api_key,
+        &extra_headers,
+    )
+    .await
+    {
         Some(v) if v["n_saved"].as_u64().unwrap_or(0) > 0 => {
             GOLDEN_READY_THIS_RUN.store(true, Ordering::SeqCst);
             let hash = golden_prefix_hash(db);
@@ -606,7 +685,8 @@ async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) ->
     if root.is_empty() {
         return None;
     }
-    let (_, has_save_path) = probe_slot_support_opt(client, &root).await?;
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let (_, has_save_path) = probe_slot_support_opt(client, &root, &api_key, &extra_headers).await?;
     if !has_save_path {
         return None;
     }
@@ -622,7 +702,16 @@ async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) ->
     }
     // File exists and is fresh: restore into slot 0 so this boot's first
     // request hits a warm KV prefix instead of re-prefilling the static prompt.
-    let restored = slot_action(client, &root, 0, "restore", GOLDEN_SLOT_FILENAME).await?;
+    let restored = slot_action(
+        client,
+        &root,
+        0,
+        "restore",
+        GOLDEN_SLOT_FILENAME,
+        &api_key,
+        &extra_headers,
+    )
+    .await?;
     let n = restored["n_restored"].as_u64().unwrap_or(0);
     if n > 0 {
         GOLDEN_READY_THIS_RUN.store(true, Ordering::SeqCst);
@@ -671,12 +760,19 @@ pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Cli
             "progress": golden_progress(db),
         });
     }
-    let result = run_blocking_golden(db, client, &root).await;
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let result = run_blocking_golden(db, client, &root, &api_key, &extra_headers).await;
     GOLDEN_RESTORE_BUSY.store(false, Ordering::SeqCst);
     result
 }
 
-async fn run_blocking_golden(db: &Database, client: &reqwest::Client, root: &str) -> Value {
+async fn run_blocking_golden(
+    db: &Database,
+    client: &reqwest::Client,
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Value {
     // Phase 1: wait for the engine to answer /slots (it may still be loading
     // the model when the app boots). Polling /slots directly is the readiness
     // signal this whole feature depends on.
@@ -692,7 +788,7 @@ async fn run_blocking_golden(db: &Database, client: &reqwest::Client, root: &str
     let mut slots: Option<(usize, bool)> = None;
     let mut waited_ms = 0u64;
     while tokio::time::Instant::now() < deadline {
-        match probe_slot_support(client, root).await {
+        match probe_slot_support(client, root, api_key, extra_headers).await {
             SlotProbe::Ready(n, save) => {
                 slots = Some((n, save));
                 break;
@@ -753,7 +849,17 @@ async fn run_blocking_golden(db: &Database, client: &reqwest::Client, root: &str
             "Restoring golden system-prompt slot…",
             "",
         );
-        match slot_action(client, root, 0, "restore", GOLDEN_SLOT_FILENAME).await {
+        match slot_action(
+            client,
+            root,
+            0,
+            "restore",
+            GOLDEN_SLOT_FILENAME,
+            api_key,
+            extra_headers,
+        )
+        .await
+        {
             Some(v) if v["n_restored"].as_u64().unwrap_or(0) > 0 => {
                 GOLDEN_READY_THIS_RUN.store(true, Ordering::SeqCst);
                 set_phase(GoldenPhase::Idle);
@@ -823,7 +929,10 @@ pub async fn save_conversation_slot(
     if root.is_empty() {
         return json!({"ok": false, "skipped": true});
     }
-    let Some((n_slots, has_save_path)) = probe_slot_support_opt(client, &root).await else {
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let Some((n_slots, has_save_path)) =
+        probe_slot_support_opt(client, &root, &api_key, &extra_headers).await
+    else {
         return json!({"ok": false, "skipped": true});
     };
     if !has_save_path {
@@ -831,7 +940,17 @@ pub async fn save_conversation_slot(
     }
     let slot_id = slot_id.min(n_slots.saturating_sub(1) as u32);
     let filename = conv_slot_filename(cid);
-    match slot_action(client, &root, slot_id, "save", &filename).await {
+    match slot_action(
+        client,
+        &root,
+        slot_id,
+        "save",
+        &filename,
+        &api_key,
+        &extra_headers,
+    )
+    .await
+    {
         Some(v) if v["n_saved"].as_u64().unwrap_or(0) > 0 => {
             let _ = db.set_setting(
                 &format!("llama_conv_slot:{cid}"),
@@ -922,11 +1041,15 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
     if root.is_empty() {
         return 0;
     }
-    let Ok(resp) = client
-        .get(format!("{root}/slots"))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let Ok(resp) = authed_req(
+        client.get(format!("{root}/slots")),
+        &api_key,
+        &extra_headers,
+    )
+    .timeout(Duration::from_secs(2))
+    .send()
+    .await
     else {
         return 0;
     };
@@ -939,9 +1062,12 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
     let Some(items) = arr.as_array() else {
         return 0;
     };
-    let has_save_path = items
-        .iter()
-        .any(|s| !s["slot_save_path"].as_str().unwrap_or("").trim().is_empty());
+    // The /slots JSON does not reliably expose slot_save_path (see
+    // probe_slot_support); use the authoritative save-action probe instead of
+    // silently skipping every sweep on builds that omit the field.
+    let has_save_path = probe_slot_save_action(client, &root, &api_key, &extra_headers)
+        .await
+        .unwrap_or(false);
     if !has_save_path {
         return 0;
     }
@@ -1001,7 +1127,17 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
             continue;
         }
         let filename = conv_slot_filename(cid);
-        if let Some(v) = slot_action(client, &root, snap_slot, "save", &filename).await {
+        if let Some(v) = slot_action(
+            client,
+            &root,
+            snap_slot,
+            "save",
+            &filename,
+            &api_key,
+            &extra_headers,
+        )
+        .await
+        {
             if v["n_saved"].as_u64().unwrap_or(0) > 0 {
                 let _ = db.set_setting(
                     &format!("llama_conv_slot:{cid}"),
@@ -1031,7 +1167,8 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
     let mut server_save_path = false;
     let mut probe_error: Option<String> = None;
     if enabled && !root.is_empty() {
-        match probe_slot_support_opt(client, &root).await {
+        let (api_key, extra_headers) = upstream_auth(&up);
+        match probe_slot_support_opt(client, &root, &api_key, &extra_headers).await {
             Some((n, sp)) => {
                 server_slots = Some(n);
                 server_save_path = sp;

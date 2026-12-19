@@ -351,6 +351,22 @@ async fn put_connection_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let mut obj = body.as_object().cloned().unwrap_or_default();
+    // A save must always self-identify its provider type. The UI always sends
+    // `type` from #conn-type, but a missing/blank type used to fall through
+    // to the env/legacy layer's strata assertion on the next load — the
+    // reported "keeps reverting to Strata" bug. Normalise here (and in
+    // apply_db_layer) so the stored payload can never be typeless.
+    let raw_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    if raw_type.is_none() {
+        obj.insert(
+            "type".to_string(),
+            json!("llama_cpp"),
+        );
+    }
     let new_base = obj
         .get("base_url")
         .and_then(|v| v.as_str())
@@ -407,7 +423,12 @@ async fn put_connection_handler(
         restore_masked_headers(eh, prev_eh, same_origin);
     }
     let val = Value::Object(obj);
-    let _ = st.db.set_setting("llm_connection", &val);
+    if let Err(e) = st.db.set_setting("llm_connection", &val) {
+        return Err(api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to persist connection: {e}"),
+        ));
+    }
     if val["type"].as_str() == Some("gemini") {
         if let Some(k) = val["api_key"].as_str() {
             if !k.is_empty() {
@@ -648,18 +669,35 @@ async fn activate_profile_handler(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
         if !has_type {
+            // Top-level profile fields (name/id) carry no type; the type lives
+            // either nested under connection.type, or on the profile itself
+            // when saved flat (body.type). Check both before defaulting.
             let nested_type = co
                 .get("connection")
                 .and_then(|c| c.get("type"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
-                .map(str::to_string);
-            if let Some(t) = nested_type {
-                co.insert("type".to_string(), json!(t.trim()));
-            }
+                .map(str::to_string)
+                .or_else(|| {
+                    prof.get("type")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                });
+            co.insert(
+                "type".to_string(),
+                json!(nested_type
+                    .map(|t| t.trim().to_lowercase())
+                    .unwrap_or_else(|| "llama_cpp".to_string())),
+            );
         }
     }
-    let _ = st.db.set_setting("llm_connection", &conn);
+    if let Err(e) = st.db.set_setting("llm_connection", &conn) {
+        return Err(api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to activate profile: {e}"),
+        ));
+    }
     invalidate_config_cache();
     let cfg = load_config(&st.db);
     Ok(Json(

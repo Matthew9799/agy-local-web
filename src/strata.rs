@@ -278,7 +278,9 @@ pub async fn probe_reasoning_capabilities(
     if root.is_empty() {
         return empty_reasoning_caps();
     }
-    let ckey = format!("reasoning_caps|{}", root);
+    // Key by (root, api_key) so a wrong key never serves a cached success
+    // from a previous good key, and vice versa.
+    let ckey = format!("reasoning_caps|{}|{}", root, api_key.unwrap_or(""));
     if let Some(hit) = cache_get(&ckey) {
         return hit;
     }
@@ -323,6 +325,8 @@ pub async fn probe_reasoning_capabilities(
         "default_reasoning_level": default_lvl,
         "native_reasoning_effort": !levels.is_empty(),
     });
+    // Only cache successes: a 401/403 (wrong key) or a transient failure must
+    // be re-probed so fixing the key is visible immediately.
     if code == 200 {
         cache_set(&ckey, res.clone(), 30.0);
     }
@@ -369,7 +373,44 @@ pub async fn get_full_status(
         )
     };
 
-    let reachable = code == 200 && st_opt.as_ref().map(|v| v.is_object()).unwrap_or(false);
+    let mut reachable = code == 200 && st_opt.as_ref().map(|v| v.is_object()).unwrap_or(false);
+    let mut fallback_auth = false;
+    // Strata's custom /v1/status does not exist on a plain llama-server
+    // (404 "File Not Found"). Fall back to the OpenAI-compatible surface
+    // (/v1/models + /props) so a llama.cpp engine configured as `strata`
+    // still reports reachable/model/context instead of a hard offline.
+    let mut fallback_model: Option<Value> = None;
+    let mut fallback_ctx: Option<Value> = None;
+    let mut fallback_ok = false;
+    if !reachable && code == 404 {
+        let (fcode, mdata, _) = http_json(
+            client,
+            &format!("{base}/v1/models"),
+            reqwest::Method::GET,
+            api_key,
+            None,
+            3.0,
+        )
+        .await;
+        if fcode == 401 || fcode == 403 {
+            fallback_auth = true;
+        }
+        if fcode == 200 {
+            if let Some(first) = mdata
+                .as_ref()
+                .and_then(|m| m["data"].as_array())
+                .and_then(|a| a.first())
+            {
+                fallback_model = first.get("id").cloned();
+                fallback_ctx = first
+                    .get("meta")
+                    .and_then(|m| m.get("n_ctx_train"))
+                    .cloned();
+            }
+            fallback_ok = true;
+            reachable = true;
+        }
+    }
     let caps = if reachable {
         probe_reasoning_capabilities(client, &base, api_key).await
     } else {
@@ -382,23 +423,34 @@ pub async fn get_full_status(
         .cloned()
         .unwrap_or(Value::Null);
     let model = if reachable {
-        st.get("model").cloned().unwrap_or(Value::Null)
+        st.get("model")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .or(fallback_model)
+            .unwrap_or(Value::Null)
     } else {
         cfg["strata"]["fallback_model"].clone()
     };
 
     json!({
         "desktop_reachable": reachable,
-        "auth_error": code == 401 || code == 403,
-        "http_status": code,
-        "error": if code == 200 { Value::Null } else { json!(raw.chars().take(200).collect::<String>()) },
+        "auth_error": if fallback_ok { false } else { code == 401 || code == 403 || fallback_auth },
+        "http_status": if fallback_ok { 200 } else { code },
+        "error": if reachable { Value::Null } else { json!(raw.chars().take(200).collect::<String>()) },
         "host": cfg["desktop"]["host"],
         "port": cfg["desktop"]["port"],
         "mac": cfg["desktop"]["mac"],
         "engine": if reachable { st["engine"].clone() } else { Value::Null },
         "model": model,
         "loaded": if reachable { st["loaded"].as_bool().unwrap_or(false) } else { false },
-        "context_native": if reachable { st["context"]["native"].clone() } else { Value::Null },
+        "context_native": if reachable {
+            match st["context"]["native"].clone() {
+                v if !v.is_null() => v,
+                _ => fallback_ctx.unwrap_or(Value::Null),
+            }
+        } else {
+            Value::Null
+        },
         "concurrency_serving": if reachable { st["concurrency"]["serving"].as_u64().unwrap_or(1) } else { 1 },
         "gpu": gpu,
         "reasoning_levels": caps["reasoning_levels"],

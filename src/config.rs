@@ -454,22 +454,25 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         return;
     }
 
-    // `type` comes only from the saved connection itself. Falling back to the
-    // cfg value here (pre-v5.10.6) re-read whatever the env/legacy layers just
-    // wrote (strata when STRATA_HOST is set), which silently overrode a saved
-    // llama.cpp connection whose payload lacked an explicit type.
+    // A typeless saved payload must NOT inherit whatever the env/legacy
+    // layers just wrote (strata when STRATA_HOST is set) — that was the
+    // "save reverts to Strata" bug. A saved connection without an explicit
+    // type is treated as llama.cpp (the default preset); only an explicit
+    // saved `type` (or nested `connection.type`) changes it.
     let ptype = saved
         .get("type")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            cfg["provider"]["type"]
-                .as_str()
+        .or_else(|| {
+            saved
+                .get("connection")
+                .and_then(|c| c.get("type"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("llama_cpp")
-                .to_string()
-        });
+        })
+        .unwrap_or_else(|| "llama_cpp".to_string());
     cfg["provider"]["type"] = json!(ptype);
 
     if let Some(u) = saved.get("base_url").and_then(|v| v.as_str()) {
