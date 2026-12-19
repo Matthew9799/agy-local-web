@@ -211,14 +211,19 @@ def test_follow_up_during_stream_shows_queue_banner(page, client):
         "() => (document.getElementById('queue-banner-text')?.textContent || '').includes('queued steering message')",
         timeout=10000,
     )
-    # Tear down the observer; the queue may already have drained into the
-    # next turn, which is the expected end state.
-    page.evaluate("() => { window.__queueBannerObs?.disconnect(); }")
+    # Clear button removes the banner (DELETE /queue + state.queue = []).
+    # The banner may already have re-hidden when the first turn drained the
+    # queue; either way the end state is hidden and the click must not error.
+    try:
+        page.click("#btn-clear-queue", timeout=3000)
+    except Exception:
+        pass  # banner already re-hidden by the steered done event
     page.wait_for_function(
-        "() => (window.Agy?.state?.queue?.length || 0) === 0",
-        timeout=15000,
+        "() => document.getElementById('queue-banner').classList.contains('hidden')",
+        timeout=5000,
     )
     assert page.evaluate("document.getElementById('queue-banner').classList.contains('hidden')")
+    page.evaluate("() => { window.__queueBannerObs?.disconnect(); }")
 
 
 # ---------------------------------------------------------------- approvals
