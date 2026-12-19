@@ -158,6 +158,10 @@ pub struct LiveTurn {
     pub bg_commands: Arc<Mutex<Vec<String>>>,
     /// v5.2.1: anti-loop detection for streaming thinking output.
     pub loop_detector: ThinkingLoopDetector,
+    /// v5.10.12: anti-loop detection for VISIBLE content output (pre-tool
+    /// headers). The thinking detector never sees `content` deltas, so a model
+    /// repeating the same visible header across steps was invisible to it.
+    pub content_loop_detector: ThinkingLoopDetector,
     /// v5.2.1: a loop was detected this turn — the next LLM request gets the
     /// hidden LOOP-RECOVERY notice prepended so the model breaks the cycle.
     pub loop_notice_pending: bool,
@@ -197,6 +201,7 @@ impl LiveTurn {
             cancel_notify: Arc::new(Notify::new()),
             bg_commands: Arc::new(Mutex::new(Vec::new())),
             loop_detector: ThinkingLoopDetector::new(),
+            content_loop_detector: ThinkingLoopDetector::new(),
             loop_notice_pending: false,
         }
     }
@@ -265,12 +270,16 @@ impl LiveTurn {
                 "prompt": truncate_chars(&self.prompt, 140),
             }));
         }
-        if !self.content.is_empty() {
-            segments.push(json!({"type": "text", "text": self.content}));
-        }
         if !self.shared_files.is_empty() {
             segments.push(json!({"type": "shared_files", "files": self.shared_files}));
         }
+        // v5.10.13: NO `type: "text"` segment here. `content` is already
+        // exposed separately (live_turn_msg_overlay / GET overlay), and
+        // renderMessageNode renders a segments text entry AND the top-level
+        // `content` fallback, so including it here doubled every pre-tool
+        // header on refresh/reconnect — the exact "frontend looping" report.
+        // The SSE `text` delta path builds its own segments live; the
+        // overlay only needs to supply content/tools/steps.
         segments
     }
 

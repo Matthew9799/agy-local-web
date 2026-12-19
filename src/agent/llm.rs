@@ -68,6 +68,9 @@ pub(super) struct StreamStepMetaCtx {
     pub enabled: bool,
     pub allow_ai_title: bool,
     pub meta_from_llm: bool,
+    /// v5.10.12: visible-content loop already reported this step (mirrors the
+    /// `loop_reported` flag used for thinking deltas).
+    pub content_loop_reported: bool,
 }
 
 fn parse_gemini_candidate_text(v: &Value) -> Option<String> {
@@ -233,6 +236,36 @@ impl AgentManager {
         );
     }
 
+    /// v5.10.12: feed a VISIBLE content delta into the content loop detector
+    /// and arm the same hidden restart notice as the thinking detector when a
+    /// repetition loop is detected. The thinking detector never sees `content`
+    /// deltas, so a model repeating the same pre-tool header across steps was
+    /// invisible to it. Returns true when a loop was reported (so the caller
+    /// can stop re-scanning the same episode).
+    /// NOTE (v5.10.13): the user report that surfaced this turned out to be a
+    /// frontend double-render of the overlay, not model repetition — the
+    /// detector is kept as a genuine safety net for real content loops.
+    fn feed_content_loop_detector(
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        visible: &str,
+        reported: &mut bool,
+    ) -> bool {
+        if visible.is_empty() || *reported {
+            return *reported;
+        }
+        let mut g = lock_unpoison(turn);
+        g.content_loop_detector.feed(visible);
+        if g.content_loop_detector.scan_due() {
+            if let Some(info) = g.content_loop_detector.scan() {
+                Self::report_loop_detected(&mut g, cid, &info);
+                *reported = true;
+                return true;
+            }
+        }
+        *reported
+    }
+
     fn apply_stream_text_chunk(
         &self,
         cid: &str,
@@ -254,13 +287,18 @@ impl AgentManager {
             let mut g = lock_unpoison(turn);
             g.content.push_str(&visible);
             g.emit("text", json!({"delta": visible}));
+            // v5.10.12: visible content gets its own loop detection — the
+            // thinking detector only ever sees `reasoning_content` deltas.
+            Self::feed_content_loop_detector(cid, turn, &visible, &mut meta_ctx.content_loop_reported);
         }
     }
 
     fn flush_meta_tail(
+        cid: &str,
         turn: &Arc<Mutex<LiveTurn>>,
         meta_parser: &mut StreamMetaParser,
         text: &mut String,
+        content_loop_reported: &mut bool,
     ) {
         let rem = meta_parser.finish();
         if !rem.is_empty() {
@@ -268,6 +306,7 @@ impl AgentManager {
             let mut g = lock_unpoison(turn);
             g.content.push_str(&rem);
             g.emit("text", json!({"delta": rem}));
+            Self::feed_content_loop_detector(cid, turn, &rem, content_loop_reported);
         }
     }
 
@@ -353,7 +392,7 @@ impl AgentManager {
             };
             let chunk = tokio::select! {
                 _ = cancel_notify.notified() => {
-                    Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+                    Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
                     return Ok(StepOutcome {
                         text,
                         tool_calls: Vec::new(),
@@ -485,7 +524,7 @@ impl AgentManager {
             finish_reason = "truncated".to_string();
         }
 
-        Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+        Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
 
         // Stream boundary: one last scan including the final (now-complete)
         // fragment, so a loop that only reaches its repeat count on the last
@@ -494,6 +533,11 @@ impl AgentManager {
             let mut g = lock_unpoison(turn);
             if !loop_reported {
                 if let Some(info) = g.loop_detector.scan_final() {
+                    Self::report_loop_detected(&mut g, cid, &info);
+                }
+            }
+            if !meta_ctx.content_loop_reported {
+                if let Some(info) = g.content_loop_detector.scan_final() {
                     Self::report_loop_detected(&mut g, cid, &info);
                 }
             }
@@ -580,7 +624,7 @@ impl AgentManager {
             };
             let chunk = tokio::select! {
                 _ = cancel_notify.notified() => {
-                    Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+                    Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
                     return Ok(StepOutcome {
                         text,
                         tool_calls: Vec::new(),
@@ -685,7 +729,7 @@ impl AgentManager {
             }
         }
 
-        Self::flush_meta_tail(turn, &mut meta_parser, &mut text);
+        Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
 
         // Stream boundary: one last scan including the final (now-complete)
         // fragment so a loop completing its last sentence is still caught.
@@ -693,6 +737,11 @@ impl AgentManager {
             let mut g = lock_unpoison(turn);
             if !loop_reported {
                 if let Some(info) = g.loop_detector.scan_final() {
+                    Self::report_loop_detected(&mut g, cid, &info);
+                }
+            }
+            if !meta_ctx.content_loop_reported {
+                if let Some(info) = g.content_loop_detector.scan_final() {
                     Self::report_loop_detected(&mut g, cid, &info);
                 }
             }

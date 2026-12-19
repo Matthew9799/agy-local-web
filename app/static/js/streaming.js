@@ -961,6 +961,16 @@
       const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
       if (lastSeg && lastSeg.type === "text" && activeTextEl && activeTextEl.parentElement === tl) {
         lastSeg.text += delta;
+      } else if (lastSeg && lastSeg.type === "text" && activeTextEl && !activeTextEl.isConnected) {
+        // v5.10.13: the live row was re-rendered from a snapshot (refresh /
+        // reconnect) and activeTextEl points at a detached node. Re-attach
+        // to the fresh timeline and keep appending to the same text segment
+        // instead of pushing a duplicate segment that renders twice.
+        lastSeg.text += delta;
+        activeTextEl = tl.querySelector(".md-body") || document.createElement("div");
+        if (!activeTextEl.classList.contains("md-body")) activeTextEl.className = "md-body";
+        activeTextEl.dataset.frozenCount = "0";
+        if (!activeTextEl.isConnected) tl.appendChild(activeTextEl);
       } else {
         asstMsg.segments.push({ type: "text", text: delta });
         activeTextEl = document.createElement("div");

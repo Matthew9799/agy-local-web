@@ -2515,6 +2515,43 @@ fn test_thinking_loop_short_sentences_ignored_v5_6_9() {
 }
 
 #[test]
+fn test_visible_content_loop_detector_catches_repeated_headers_v5_10_12() {
+    // The incident: the same pre-tool header sentence repeated across many
+    // steps. The thinking detector never sees `content` deltas, so this text
+    // must be fed to the visible-content detector directly.
+    let mut d = ThinkingLoopDetector::new();
+    let header = "All four wording edits landed. Now updating the prompt-contract tests to lock in the new behavior (medium reasoning block, corrected update_steps contract, header exception, 16k budget) and checking for other stale assertions.";
+    for _ in 0..4 {
+        d.feed(header);
+    }
+    let info = d
+        .scan()
+        .expect("repeated visible header must be detected by the content loop detector");
+    assert!(info.repeats >= 4, "got {info:?}");
+}
+
+#[test]
+fn test_build_live_segments_excludes_text_segment_v5_10_13() {
+    // Regression: build_live_segments previously pushed a `type: "text"`
+    // segment carrying the full `content`, while the GET overlay also
+    // returns `content` top-level. renderMessageNode renders segments text
+    // AND the content fallback, so every refresh/reconnect doubled the
+    // pre-tool header. The overlay must not emit a text segment.
+    let mut turn = LiveTurn::new("c1", 1, "p", false);
+    turn.content = "All four wording edits landed.".to_string();
+    turn.thinking = "thinking".to_string();
+    let segs = turn.build_live_segments();
+    assert!(
+        !segs.iter().any(|s| s["type"].as_str() == Some("text")),
+        "live segments must not carry a text segment (content is top-level), got {segs:?}"
+    );
+    assert!(
+        segs.iter().any(|s| s["type"].as_str() == Some("thinking")),
+        "thinking segment must still be present"
+    );
+}
+
+#[test]
 fn test_thinking_loop_scan_due_gate_v5_6_9() {
     // scan_due() gates the hot-path rescan: false until LOOP_SCAN_INTERVAL_CHARS
     // have arrived since the last scan, true after, and reset by scan().
