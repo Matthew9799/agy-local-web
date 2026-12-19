@@ -632,10 +632,33 @@ async fn activate_profile_handler(
     else {
         return Err(api_err(StatusCode::NOT_FOUND, "Profile not found"));
     };
-    let conn = prof
+    let mut conn = prof
         .get("connection")
         .cloned()
         .unwrap_or_else(|| prof.clone());
+    // Normalize the provider type BEFORE saving, using the effective type
+    // (top-level first, then nested) — a pre-v5.10.6 profile may carry only
+    // `connection.type`. Without this the saved connection did not
+    // self-identify its provider type and the effective type could drift to
+    // whatever the env/legacy layers assert (Strata when STRATA_HOST is set).
+    if let Some(co) = conn.as_object_mut() {
+        let has_type = co
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_type {
+            let nested_type = co
+                .get("connection")
+                .and_then(|c| c.get("type"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            if let Some(t) = nested_type {
+                co.insert("type".to_string(), json!(t.trim()));
+            }
+        }
+    }
     let _ = st.db.set_setting("llm_connection", &conn);
     invalidate_config_cache();
     let cfg = load_config(&st.db);

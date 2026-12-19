@@ -454,6 +454,10 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         return;
     }
 
+    // `type` comes only from the saved connection itself. Falling back to the
+    // cfg value here (pre-v5.10.6) re-read whatever the env/legacy layers just
+    // wrote (strata when STRATA_HOST is set), which silently overrode a saved
+    // llama.cpp connection whose payload lacked an explicit type.
     let ptype = saved
         .get("type")
         .and_then(|v| v.as_str())
@@ -462,6 +466,7 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         .unwrap_or_else(|| {
             cfg["provider"]["type"]
                 .as_str()
+                .filter(|s| !s.is_empty())
                 .unwrap_or("llama_cpp")
                 .to_string()
         });
@@ -561,6 +566,13 @@ pub fn load_config(db: &Database) -> Value {
     let mut cfg = default_config();
     let has_legacy_file = apply_legacy_file_layer(&mut cfg);
     apply_env_layer(&mut cfg, has_legacy_file);
+    // The DB layer (settings saved via the UI) is the single source of truth and
+    // MUST always run last: a saved connection is an explicit operator action and
+    // outranks the legacy file / env layers. Before v5.10.6 the env layer could
+    // re-assert provider.type=strata (STRATA_HOST in .env + AGY_LOCAL_CONFIG
+    // legacy file) whenever the saved payload carried no `type` key (e.g. an
+    // activated profile stored only a nested connection), silently flipping a
+    // saved llama.cpp connection back to Strata on the very next load.
     apply_db_layer(&mut cfg, db);
     cfg
 }
