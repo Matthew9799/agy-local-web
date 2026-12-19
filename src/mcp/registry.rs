@@ -192,14 +192,27 @@ pub fn seed_defaults() -> Vec<Value> {
                     "http://localhost:8080".to_string()
                 }
             });
+        // Tavily (optional): when TAVILY_API_KEY is set on the app process it is
+        // forwarded to the MCP child; when unset, the child falls back to
+        // ~/.tavily/config.json (the `tvly login` location) if it is visible
+        // on the mounted home dir. Either way, the default backend is
+        // Tavily (override with WEB_SEARCH_DEFAULT); the seed is never
+        // auto-enabled by the key alone — AGY_ENABLE_WEB_SEARCH still gates it.
+        let mut search_env = serde_json::Map::new();
+        search_env.insert("SEARXNG_URL".to_string(), json!(searx_url));
+        if let Ok(key) = std::env::var("TAVILY_API_KEY") {
+            if !key.trim().is_empty() {
+                search_env.insert("TAVILY_API_KEY".to_string(), json!(key.trim()));
+            }
+        }
         items.push(normalize_server(&json!({
             "id": "web_search",
-            "name": "Web Search (SearXNG)",
+            "name": "Web Search (SearXNG/Tavily)",
             "transport": "stdio",
             "command": "python3",
             "args": [search_path],
-            "env": {"SEARXNG_URL": searx_url},
-            "description": "Local SearXNG search + page fetch: web_search, web_fetch, search_engines, search_history",
+            "env": Value::Object(search_env),
+            "description": "Web search + page fetch: web_search, web_fetch, search_engines, search_history (SearXNG local, Tavily when a key is configured)",
             "enabled": env_truthy("AGY_ENABLE_WEB_SEARCH"),
             "source": "builtin",
             "source_path": search_path,
