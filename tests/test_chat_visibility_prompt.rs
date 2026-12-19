@@ -60,6 +60,42 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         "chat_visibility must mandate mid-task chat silence"
     );
     assert!(
+        prompt.contains("brief step header"),
+        "chat_visibility must allow a brief step header as the only mid-task text"
+    );
+    assert!(
+        !prompt.contains("contract violation"),
+        "chat_visibility must not call mid-task prose a contract violation (headers allowed)"
+    );
+    assert!(
+        prompt.contains("silent turn is not a broken turn"),
+        "chat_visibility must reassure that silent turns are valid"
+    );
+    assert!(
+        prompt.contains("Default to emitting ZERO assistant text"),
+        "chat_visibility must default to zero assistant text alongside tool calls"
+    );
+    assert!(
+        prompt.contains("<reasoning_effort>medium:"),
+        "default reasoning level must emit an explicit <reasoning_effort>medium block"
+    );
+    assert!(
+        prompt.contains("pass the `steps` array form"),
+        "plan_guidance must teach the steps-array form for full-card replacement"
+    );
+    assert!(
+        prompt.contains("do NOT replace the card"),
+        "plan_guidance must correct the index-less operations claim"
+    );
+    assert!(
+        prompt.contains("Update skipped: missing index (1-based)"),
+        "plan_guidance must name the runtime skip note for index-less operations"
+    );
+    assert!(
+        prompt.contains("see <plan_guidance> for the execution-order contract"),
+        "parallel_execution must defer to plan_guidance instead of duplicating the rule"
+    );
+    assert!(
         prompt.contains("Emit your ONE user-facing chat response only on the FINAL turn"),
         "chat_visibility must defer the user-facing response to the final turn"
     );
@@ -73,17 +109,13 @@ fn test_chat_visibility_block_present_in_main_prompt() {
         "chat_visibility must pin the final response to after the last tool result"
     );
     assert!(
-        prompt.contains("contract violation"),
-        "chat_visibility must make text-only mid-task replies an explicit violation"
-    );
-    assert!(
         prompt.contains("redundant overhead"),
         "chat_visibility must explain the app streams progress live (mid-task chat is redundant)"
     );
     // v5.4.9: inline [[CHAT_TITLE]] tags are banned permanently (titles are generated out-of-band via JSON).
     assert!(
-        prompt.contains("emit ZERO assistant text"),
-        "chat_visibility must explicitly ban assistant text alongside tool calls"
+        prompt.contains("Default to emitting ZERO assistant text"),
+        "chat_visibility must default to zero assistant text alongside tool calls"
     );
     assert!(
         !prompt.contains("Mid-task chat is NEVER shown to the user"),

@@ -195,7 +195,7 @@ fn test_block_budget_is_bounded() {
     }
     let block = agy_local_web::db::build_mandatory_notes_block(&mgr.db);
     assert!(
-        block.chars().count() <= 25_000,
+        block.chars().count() <= 16_500,
         "block must respect the hard char budget, got {}",
         block.chars().count()
     );

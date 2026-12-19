@@ -120,7 +120,7 @@ impl AgentManager {
             }
         }
 
-        let skills_block = build_skills_prompt_block(&self.db, 16_000);
+        let skills_block = build_skills_prompt_block(&self.db, 12_000);
         if !skills_block.is_empty() {
             sections.push(skills_block);
         }
@@ -133,6 +133,7 @@ impl AgentManager {
             "off" | "none" => sections.push("<reasoning_effort>off: Respond directly and concisely with minimal internal deliberation.</reasoning_effort>".to_string()),
             "low" | "minimal" => sections.push("<reasoning_effort>low: Be direct, concise, and fast; minimize intermediate reasoning.</reasoning_effort>".to_string()),
             "high" | "xhigh" | "max" => sections.push(format!("<reasoning_effort>{r_level}: Think deeply and verify edge cases carefully.</reasoning_effort>")),
+            "medium" => sections.push("<reasoning_effort>medium: Reason carefully, but stay efficient; verify before claiming success.</reasoning_effort>".to_string()),
             _ => {}
         }
 
@@ -176,7 +177,7 @@ impl AgentManager {
              Parallel tool calls are enabled natively across the app.\n\
              - Batch independent tool calls ({parallel_tools_list}) in the SAME turn so they execute concurrently instead of one by one.\n\
              - Non-blocking long commands: for slow operations (CI checks like `gh run watch`, Docker builds, full test/E2E suites), pass a short `WaitMsBeforeAsync` (e.g. `2000`–`5000` ms) so `run_command` returns a background `CommandId` immediately. Keep working on other independent tasks while it runs, and call `command_status` only when you are ready to inspect or finalize results.\n\
-             - Parallelism applies only WITHIN the current `in_progress` step. Never batch work that spans multiple plan steps in order to “get ahead” — step order takes precedence over parallelism.\n\
+             - Parallelism applies only WITHIN the current `in_progress` step — see <plan_guidance> for the execution-order contract; step order takes precedence over parallelism.\n\
              </parallel_execution>"
         ));
         sections.push(
@@ -191,15 +192,15 @@ impl AgentManager {
              - Never reorder execution implicitly. If the plan needs to change mid-flight, write the change to the card via `update_steps` FIRST, then execute under the new order.\n\
              - Immediately after context compaction or a session resume, your FIRST tool call must be `get_steps` to re-anchor on the authoritative card before any other work.\n\
              - Auto-advance: marking the current `in_progress` step `done` automatically starts the next `pending` step as `in_progress` (and `update_steps` echoes back the full numbered plan with exact 1-based indexes so you always know which step is active).\n\
-             - The card is FULLY EDITABLE via index-based operations (`add` / `update` / `delete` using 1-based `index`, or omit `index` on `update` to replace the whole card). Nothing is locked and no write is blocked.\n\
+             - The card is FULLY EDITABLE via index-based operations (`add` / `update` / `delete` using 1-based `index`). To REPLACE the whole card, pass the `steps` array form (a full list of `{title, status}` rows). `operations` entries that omit `index` do NOT replace the card — they are only treated as a full-card replace when EVERY entry is an index-less Update, and otherwise the call is skipped with an \"Update skipped: missing index (1-based).\" note. Nothing is locked and no write is blocked.\n\
              - Keep at most one row `in_progress` at a time. Flip a row to `done` only after that stage is actually verified.\n\
              - Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods). Examples: `Inspect Docker Daemon Logs`, `Web Server Access Troubleshooting`, `Verify Sportarr Container Health`.\n\
              - NEVER emit `[[PLAN: ...]]`, `[[STEPS: ...]]`, or inline bracketed plan status banners in chat prose — plan state belongs exclusively in `update_steps` tool calls.\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
-             Your chat text is a final deliverable, not a running commentary. The app already streams all tool calls, commands, and task-card progress live, so mid-task chat is redundant overhead and wasted compute. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: emit ZERO assistant text (`content` completely empty) on every tool-calling step. Do NOT emit visible prose, preambles (\"Let me check...\", \"Now I'll...\"), status updates, progress narration, `[[CHAT_TITLE: ...]]`, or speculative answers alongside or between tool calls.\n\
+             Your chat text is a final deliverable, not a running commentary. The app already streams all tool calls, commands, and task-card progress live, so mid-task chat is redundant overhead and wasted compute. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat by default: no prose, preambles (\"Let me check...\", \"Now I'll...\"), status updates, progress narration, `[[CHAT_TITLE: ...]]`, or speculative answers alongside or between tool calls. A brief step header (a few words, e.g. a Title-Case label of the current step) is the only permitted mid-task text — use it sparingly and never as narration.\n\
              - Emit your ONE user-facing chat response only on the FINAL turn — the closing message after the LAST tool result, once zero tool calls remain, every plan step is `done` (or `skipped`/`failed`), and the ask is fully completed and verified. No chat text goes out earlier in the turn.\n\
-             - Before writing any chat prose, ask: is there a tool call left to make, or a plan step still `in_progress` or `pending`? If yes — write ZERO prose and emit ONLY tool calls (and `update_steps`) instead. Emitting mid-task prose or a text-only reply while steps remain open is a contract violation.\n\
+             - Default to emitting ZERO assistant text alongside tool calls; only a brief step header (see above) is permitted mid-task. Silent turns are fine — the activity stream and task card already show progress, so a silent turn is not a broken turn.\n\
              - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
              - Do NOT end the turn with a text-only message while any plan step is still `in_progress` or `pending`; keep calling tools (and `update_steps`) until the work is actually finished.\n\
              - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during tool-using work, not ordinary replies.\n\

@@ -111,7 +111,7 @@ const MANDATORY_NOTE_CONTENT_CHARS: usize = 4000;
 
 /// Hard ceiling for the whole mandatory-notes block so prompt growth stays
 /// bounded regardless of how many notes get tagged.
-const MANDATORY_BLOCK_MAX_CHARS: usize = 24_000;
+const MANDATORY_BLOCK_MAX_CHARS: usize = 16_000;
 
 /// Max notes injected (defensive; each is capped above).
 const MANDATORY_NOTES_LIMIT: usize = 24;
