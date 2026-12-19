@@ -245,20 +245,24 @@ impl AgentManager {
     /// NOTE (v5.10.13): the user report that surfaced this turned out to be a
     /// frontend double-render of the overlay, not model repetition — the
     /// detector is kept as a genuine safety net for real content loops.
-    fn feed_content_loop_detector(
+    /// Feed a VISIBLE content delta into the content loop detector, taking the
+    /// turn lock exactly ONCE. Callers must NOT already hold the lock — the
+    /// previous shape called this helper while `g` was still alive, which
+    /// deadlocked every test that streamed visible text (std::sync::Mutex is
+    /// non-reentrant). Returns true when a loop was reported.
+    fn feed_content_loop_detector_locked(
+        g: &mut std::sync::MutexGuard<'_, LiveTurn>,
         cid: &str,
-        turn: &Arc<Mutex<LiveTurn>>,
         visible: &str,
         reported: &mut bool,
     ) -> bool {
         if visible.is_empty() || *reported {
             return *reported;
         }
-        let mut g = lock_unpoison(turn);
         g.content_loop_detector.feed(visible);
         if g.content_loop_detector.scan_due() {
             if let Some(info) = g.content_loop_detector.scan() {
-                Self::report_loop_detected(&mut g, cid, &info);
+                Self::report_loop_detected(g, cid, &info);
                 *reported = true;
                 return true;
             }
@@ -289,9 +293,11 @@ impl AgentManager {
             g.emit("text", json!({"delta": visible}));
             // v5.10.12: visible content gets its own loop detection — the
             // thinking detector only ever sees `reasoning_content` deltas.
-            Self::feed_content_loop_detector(
+            // Feed under the SAME guard (no second lock) — see
+            // feed_content_loop_detector_locked.
+            Self::feed_content_loop_detector_locked(
+                &mut g,
                 cid,
-                turn,
                 &visible,
                 &mut meta_ctx.content_loop_reported,
             );
@@ -311,7 +317,7 @@ impl AgentManager {
             let mut g = lock_unpoison(turn);
             g.content.push_str(&rem);
             g.emit("text", json!({"delta": rem}));
-            Self::feed_content_loop_detector(cid, turn, &rem, content_loop_reported);
+            Self::feed_content_loop_detector_locked(&mut g, cid, &rem, content_loop_reported);
         }
     }
 
