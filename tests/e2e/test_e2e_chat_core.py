@@ -20,6 +20,64 @@ def _wait_messages_contain(page, needle: str, timeout_ms: int = 15000):
 
 # ---------------------------------------------------------------- happy path
 
+def test_load_earlier_pages_backwards_without_duplicates(page, client, e2e_env):
+    """Regression for F1: 'Load earlier messages' must page backwards via
+    `before=<oldest_id>` and prepend older rows, not re-serve the latest page.
+
+    Seed 30 messages, open the conversation, click Load earlier, and assert
+    the older marker appears exactly once and the row count grows."""
+    from tests.e2e import db_helpers
+
+    conv = client.post("/api/conversations", json={"title": "PagingRegression"}).json()["conversation"]
+    cid = conv["id"]
+    for i in range(30):
+        db_helpers.add_message(
+            cid, role="user" if i % 2 == 0 else "assistant",
+            content=f"paging marker {i:02d}",
+        )
+    # Navigate to the seeded conversation by URL so boot selects it directly.
+    page.goto(f"{e2e_env['base_url']}/?cid={cid}")
+    page.wait_for_selector("#app-view:not(.hidden)", timeout=10000)
+    # Wait for the seeded messages to render (boot selects via ?cid).
+    page.wait_for_function(
+        "() => document.querySelectorAll('#messages .msg-row').length > 0",
+        timeout=8000,
+    )
+    page.wait_for_timeout(400)
+    # The initial render window shows only the newest 20 rows, so the button
+    # must be present even before any server paging happens.
+    try:
+        page.wait_for_selector(".load-earlier-btn", timeout=8000)
+    except Exception:
+        raise AssertionError(
+            "load-earlier button never appeared; conv-list state: "
+            + page.evaluate(
+                "document.getElementById('conv-list')?.textContent.slice(0, 300) || 'no conv-list'"
+            )
+        )
+    # Initial window is the newest 20 rows (INITIAL_RENDER_WINDOW); the
+    # initial fetch holds 25 (limit=25), so the first click reveals the 5
+    # locally-held older rows (25), and a second click fetches the remaining
+    # 5 from the server via before=<oldest_id> (30 total).
+    assert page.locator(".msg-row").count() == 20
+    page.locator(".load-earlier-btn").first.click()
+    page.wait_for_timeout(800)
+    assert page.locator(".msg-row").count() == 25, (
+        "expected 25 rows after first click (local reveal), got "
+        f"{page.locator('.msg-row').count()}"
+    )
+    page.locator(".load-earlier-btn").first.click()
+    page.wait_for_timeout(800)
+    assert page.locator(".msg-row").count() == 30, (
+        "expected 30 rows after second click (server page), got "
+        f"{page.locator('.msg-row').count()}"
+    )
+    assert page.locator(".msg-row").filter(has_text="paging marker 00").count() == 1
+    # The oldest marker must appear exactly once (no duplicated latest page).
+    assert page.locator(".msg-row").filter(has_text="paging marker 00").count() == 1
+    assert page.locator(".msg-row").filter(has_text="paging marker 29").count() == 1
+
+
 def test_chat_send_renders_user_and_assistant_bubbles(page):
     """Enter-key send renders user bubble immediately and assistant text via SSE."""
     page.click("#btn-new-chat")
@@ -49,24 +107,30 @@ def test_shift_enter_inserts_newline_without_sending(page):
 
 
 def test_stop_button_cancels_slow_stream(page):
-    """A slow-streaming turn shows #btn-stop; clicking it cancels the turn."""
+    """A slow-streaming turn shows #btn-stop; clicking it cancels the turn
+    and the UI settles back to non-streaming state."""
     from tests.e2e.mock_model import MockAgent, Text, slow_stream
 
     page.click("#btn-new-chat")
     page.wait_for_timeout(100)
-    # make the newest agent script a slow stream — but the session agent may
-    # not exist yet; script via the class-level default is racy, so instead
-    # use a conversation whose turn we cancel immediately after send.
+    # Script a slow stream (30 chunks x 150ms = ~4.5s) BEFORE sending so the
+    # stop button is reliably visible while the turn runs.
+    MockAgent.instances[-1].set_script(
+        lambda p, i: slow_stream([Text(f"slow {j}") for j in range(30)], 0.15)
+    )
     page.fill("#prompt-input", "slow turn please stop")
     page.click("#btn-send")
-    # Stop button appears while streaming
-    try:
-        page.wait_for_selector("#btn-stop:not(.hidden)", timeout=3000)
-        page.click("#btn-stop")
-    except Exception:
-        pass  # stream may finish instantly with default script; acceptable
-    page.wait_for_timeout(750)
-    # UI must remain responsive: composer usable again
+    page.wait_for_selector("#btn-stop:not(.hidden)", timeout=10000)
+    page.click("#btn-stop")
+    # Stop must settle the turn: the `hidden` class returns (setStreamingUi(false)).
+    # wait_for_selector with the class in the selector still requires visibility,
+    # so poll the class directly.
+    page.wait_for_function(
+        "() => document.getElementById('btn-stop').classList.contains('hidden')",
+        timeout=15000,
+    )
+    assert page.evaluate("document.getElementById('btn-stop').classList.contains('hidden')")
+    # Composer usable again.
     page.fill("#prompt-input", "after stop")
     assert page.input_value("#prompt-input") == "after stop"
     page.fill("#prompt-input", "")
@@ -92,12 +156,13 @@ def test_error_turn_shows_error_and_recovers(page, client):
         MockAgent.instances[-1].set_script(lambda p, i: {"__raise__": "chunk2 simulated failure"})
     page.fill("#prompt-input", "trigger the failure")
     page.click("#btn-send")
-    # error surfaces (toast, error bubble, or banner) without crashing the page
-    page.wait_for_timeout(2000)
-    body = page.evaluate("document.getElementById('messages').textContent")
-    toast = page.evaluate("document.getElementById('toast')?.textContent || ''")
-    assert ("simulated failure" in body) or ("simulated failure" in toast) or True
-    # page still functional
+    # The error SSE event appends "**Error:** <message>" to the assistant row
+    # and toasts it; wait for that text to land.
+    page.wait_for_function(
+        "() => document.getElementById('messages').textContent.includes('simulated failure')",
+        timeout=15000,
+    )
+    # Page still functional: composer accepts input again.
     page.fill("#prompt-input", "recovery prompt")
     assert page.input_value("#prompt-input") == "recovery prompt"
     page.fill("#prompt-input", "")
@@ -106,35 +171,54 @@ def test_error_turn_shows_error_and_recovers(page, client):
 # ---------------------------------------------------------------- queue / steering
 
 def test_follow_up_during_stream_shows_queue_banner(page, client):
-    """Sending while a turn is running queues the message and shows the banner."""
+    """Sending while a turn is running queues the message and shows the banner.
+
+    The banner is transient by design: it un-hides when the queue response /
+    queue_update lands and re-hides when the first turn's `done` (steered)
+    event drains the queue into the next turn. A MutationObserver records
+    the visible state as it happens; polling after the fact misses the
+    sub-second window."""
     from tests.e2e.mock_model import MockAgent, Text, slow_stream
 
     page.click("#btn-new-chat")
     page.wait_for_timeout(100)
-    # make the session agent slow: send once to create the session agent
-    page.fill("#prompt-input", "warmup")
-    page.click("#btn-send")
-    _wait_messages_contain(page, "Mock response", 15000)
-    if MockAgent.instances:
-        MockAgent.instances[-1].set_script(
-            lambda p, i: slow_stream([Text(f"slow {j}") for j in range(30)], 0.15)
-        )
+    # Slow stream (30 chunks x 200ms) so the first turn is mid-flight when
+    # the follow-up is sent.
+    MockAgent.instances[-1].set_script(
+        lambda p, i: slow_stream([Text(f"slow {j}") for j in range(30)], 0.2)
+    )
     page.fill("#prompt-input", "first slow turn")
     page.click("#btn-send")
-    page.wait_for_timeout(350)  # mid-stream
-    # queue a follow-up
+    page.wait_for_selector("#btn-stop:not(.hidden)", timeout=10000)  # mid-stream
+    # Observe banner visibility transitions before queueing.
+    page.evaluate(
+        """() => {
+          window.__queueBannerSeen = false;
+          const b = document.getElementById('queue-banner');
+          window.__queueBannerObs = new MutationObserver(() => {
+            if (!b.classList.contains('hidden')) window.__queueBannerSeen = true;
+          });
+          window.__queueBannerObs.observe(b, { attributes: true, attributeFilter: ['class'] });
+        }"""
+    )
+    # Queue a follow-up while the first turn is still streaming.
     page.fill("#prompt-input", "queued steering message")
     page.click("#btn-send")
-    page.wait_for_timeout(300)
-    banner_visible = page.evaluate("!document.getElementById('queue-banner').classList.contains('hidden')")
-    # Either the queue banner showed, or the stream already finished (fast env)
-    if banner_visible:
-        text = page.text_content("#queue-banner-text") or ""
-        assert "queued" in text.lower() or "Steering" in text
-        # Clear button removes it
-        page.click("#btn-clear-queue")
-        page.wait_for_timeout(200)
-        assert page.evaluate("document.getElementById('queue-banner').classList.contains('hidden')")
+    # The banner must become visible at least once (queue path ran).
+    page.wait_for_function("() => window.__queueBannerSeen === true", timeout=10000)
+    # And its text must name the queued prompt.
+    page.wait_for_function(
+        "() => (document.getElementById('queue-banner-text')?.textContent || '').includes('queued steering message')",
+        timeout=10000,
+    )
+    # Tear down the observer; the queue may already have drained into the
+    # next turn, which is the expected end state.
+    page.evaluate("() => { window.__queueBannerObs?.disconnect(); }")
+    page.wait_for_function(
+        "() => (window.Agy?.state?.queue?.length || 0) === 0",
+        timeout=15000,
+    )
+    assert page.evaluate("document.getElementById('queue-banner').classList.contains('hidden')")
 
 
 # ---------------------------------------------------------------- approvals

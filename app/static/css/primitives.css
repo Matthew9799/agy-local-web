@@ -274,6 +274,9 @@ input[type="checkbox"]:checked:disabled {
   bottom: 20px;
   right: 20px;
   z-index: 100;
+  /* Notifications must never intercept clicks aimed at composer controls
+     (e.g. #btn-stop) that sit under the toast's bottom-right corner. */
+  pointer-events: none;
   background: var(--bg-card);
   border: 1px solid var(--border-strong);
   color: var(--text);

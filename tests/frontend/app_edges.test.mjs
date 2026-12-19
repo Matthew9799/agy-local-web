@@ -33,12 +33,19 @@ test("load-earlier pagination, grouped workspaces, drag-drop, stop, jump, and te
     await ctx.flush(15);
     const doc = ctx.document;
 
-    // Load earlier messages button
+    // Load earlier messages button — must page backwards with `before=`
+    // (the server-side alias regression: `before_id` alone silently returned
+    // the latest page again). The mock above only serves the older message
+    // when `before` is present, so a wrong param name fails this assertion.
     const loadBtn = doc.querySelector(".load-earlier-btn");
     assert.ok(loadBtn);
     loadBtn.click();
     await ctx.flush(15);
     assert.ok(doc.getElementById("messages").textContent.includes("Older msg"));
+    assert.ok(
+      ctx.fetchCalls.some((c) => (c.search || "").includes("before=")),
+      "load-earlier must send ?before=<oldest_id>"
+    );
 
     // Toggle workspace grouping
     const grp = doc.getElementById("toggle-group-ws");

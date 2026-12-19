@@ -157,6 +157,92 @@ async fn test_sessions_and_auth_endpoints() {
     assert_eq!(st, StatusCode::OK);
 }
 
+/// Regression: the UI's "Load earlier messages" sends `?before=<id>` while the
+/// handler historically only accepted `before_id`. Serde ignores unknown query
+/// fields, so the older-page request silently returned the LATEST page again
+/// and the button looped. Both spellings must page backwards.
+#[tokio::test]
+async fn test_conv_get_before_alias_paging() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    env.login().await;
+
+    let (st, created, _) = env
+        .request(
+            Method::POST,
+            "/api/conversations",
+            Some(json!({"workspace": "/tmp"})),
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let cid = created["conversation"]["id"].as_str().unwrap().to_string();
+    for i in 0..12 {
+        env.db
+            .add_message(
+                &cid,
+                if i % 2 == 0 { "user" } else { "assistant" },
+                &format!("alias msg {i}"),
+                "",
+                &json!([]),
+                &json!({}),
+                &json!([]),
+                "done",
+            )
+            .unwrap();
+    }
+
+    let (st, latest, _) = env
+        .request(
+            Method::GET,
+            &format!("/api/conversations/{cid}?limit=5"),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 5);
+    assert_eq!(latest["has_more"], json!(true));
+    let cutoff = latest["oldest_id"].as_str().unwrap().to_string();
+
+    // The exact query the UI sends (messages.js:383).
+    let (st, older, _) = env
+        .request(
+            Method::GET,
+            &format!("/api/conversations/{cid}?limit=5&before={cutoff}"),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let older_msgs = older["messages"].as_array().unwrap();
+    assert_eq!(older_msgs.len(), 5);
+    assert!(
+        !older_msgs
+            .iter()
+            .any(|m| m["id"].as_str() == Some(cutoff.as_str())),
+        "before= must exclude the cutoff message"
+    );
+    assert!(
+        older["oldest_id"].as_str().unwrap() != cutoff,
+        "before= must advance oldest_id"
+    );
+    // The canonical spelling must behave identically.
+    let (st, older2, _) = env
+        .request(
+            Method::GET,
+            &format!("/api/conversations/{cid}?limit=5&before_id={cutoff}"),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        older2["messages"].as_array().unwrap().len(),
+        older_msgs.len()
+    );
+}
+
 #[tokio::test]
 async fn test_db_conversations_messages_pagination_fork_and_backup() {
     let _guard = common::ENV_LOCK.lock().await;
@@ -226,6 +312,32 @@ async fn test_db_conversations_messages_pagination_fork_and_backup() {
     assert_eq!(page1["messages"].as_array().unwrap().len(), 10);
     assert_eq!(page1["has_more"], json!(true));
     assert_eq!(page1["total_messages"], json!(35));
+
+    // Older-page walk (the "Load earlier messages" path): paging before the
+    // oldest id of page 1 must return the PREVIOUS window, not the latest page
+    // again, and must advance oldest_id / has_more monotonically.
+    let page1_oldest = page1["oldest_id"].as_str().unwrap().to_string();
+    let page2 = env.db.get_messages_page(cid, 10, Some(&page1_oldest));
+    let page2_msgs = page2["messages"].as_array().unwrap();
+    assert_eq!(page2_msgs.len(), 10);
+    assert_eq!(page2["has_more"], json!(true));
+    assert_ne!(
+        page2["oldest_id"].as_str().unwrap(),
+        page1_oldest,
+        "older page must advance oldest_id"
+    );
+    assert!(
+        !page2_msgs
+            .iter()
+            .any(|m| m["id"].as_str() == Some(page1_oldest.as_str())),
+        "older page must not include the cutoff message"
+    );
+    assert!(
+        page2_msgs
+            .iter()
+            .all(|m| m["content"].as_str().unwrap_or("").starts_with("msg ")),
+        "older page returns message rows"
+    );
 
     // Tool output lookup
     let tool = env.db.get_tool_output(&first_id, "t0").unwrap();

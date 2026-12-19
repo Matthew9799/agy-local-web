@@ -159,7 +159,10 @@ async fn create_conv_handler(
 struct ConvGetQuery {
     #[serde(default)]
     limit: Option<usize>,
-    #[serde(default)]
+    // The UI ("Load earlier messages") sends `before`; accept both spellings.
+    // Serde silently ignores unknown fields, so without the alias the older-page
+    // request fell through to the latest page and the button looped forever.
+    #[serde(default, alias = "before")]
     before_id: Option<String>,
 }
 
@@ -422,6 +425,34 @@ fn build_turn_sse_response(
             );
         }
         if already_done || saw_terminal {
+            if already_done && !saw_terminal {
+                // History was trimmed (LiveTurn caps it at 2000 entries) and
+                // the terminal event was evicted: synthesize one from a
+                // snapshot so the client settles instead of reconnecting.
+                let (content, thinking, tools, steps, file_changes, shared_files) = {
+                    let g = lock_unpoison(&turn);
+                    (
+                        g.content.clone(),
+                        g.thinking.clone(),
+                        g.tools.clone(),
+                        g.steps.clone(),
+                        g.file_changes.clone(),
+                        g.shared_files.clone(),
+                    )
+                };
+                yield Ok::<_, Infallible>(
+                    axum::response::sse::Event::default()
+                        .event("done")
+                        .data(json!({
+                            "content": content,
+                            "thinking": thinking,
+                            "tools": tools,
+                            "steps": steps,
+                            "file_changes": file_changes,
+                            "shared_files": shared_files,
+                        }).to_string()),
+                );
+            }
             return;
         }
         loop {
