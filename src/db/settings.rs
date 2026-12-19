@@ -25,6 +25,23 @@ impl Database {
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
                 params![key, serialized],
             )?;
+            // Verify the write is durable by reading it back. On a corrupt
+            // database the INSERT may appear to succeed (WAL write) while
+            // the row is not actually persisted, or the write may fail
+            // with "database disk image is malformed". Read-back catches
+            // both: a mismatch means the save did not take effect.
+            let read_back: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .ok();
+            if read_back.as_deref() != Some(serialized.as_str()) {
+                return Err(anyhow::anyhow!(
+                    "set_setting({key}) read-back mismatch: write did not persist"
+                ));
+            }
         }
         if key == "llm_connection" {
             crate::config::invalidate_config_cache();

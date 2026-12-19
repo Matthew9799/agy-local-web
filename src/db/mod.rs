@@ -85,6 +85,13 @@ impl Database {
                 .to_path_buf(),
             session_cache: Mutex::new(HashMap::new()),
         };
+        // Fail fast on a corrupt database instead of starting and then
+        // failing every save with "database disk image is malformed".
+        // quick_check catches the btree/freelist corruption that
+        // integrity_check reports, without the cost of a full integrity
+        // scan on a large database. A corrupt DB must refuse to start so
+        // the operator can salvage/rebuild it instead of losing writes.
+        db.check_db_integrity()?;
         db.init_schema()?;
         Ok(db)
     }
@@ -108,5 +115,30 @@ impl Database {
     pub fn checkpoint_wal(&self) {
         let conn = self.conn();
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Run `PRAGMA quick_check` and return an error unless it reports `ok`.
+    /// Catches the btree corruption (duplicate page references, bad page
+    /// headers) that makes every write fail with "database disk image is
+    /// malformed" while reads of individual rows may still succeed.
+    fn check_db_integrity(&self) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("PRAGMA quick_check")?;
+        let mut issues: Vec<String> = Vec::new();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            match row {
+                Ok(issue) => issues.push(issue),
+                Err(e) => return Err(anyhow::anyhow!("quick_check row error: {e}")),
+            }
+        }
+        if issues.iter().any(|i| i != "ok") {
+            let preview: Vec<&str> = issues.iter().take(5).map(String::as_str).collect();
+            return Err(anyhow::anyhow!(
+                "database integrity check failed ({} issue(s), first: {}): refusing to start on corrupt DB",
+                issues.len(),
+                preview.join(" | ")
+            ));
+        }
+        Ok(())
     }
 }
