@@ -1,0 +1,82 @@
+# SearXNG settings.yml overrides — agy-local-web web-search tuning.
+#
+# Mount this file over the SearXNG container's /etc/searxng/settings.yml
+# (e.g. `-v ./searxng-settings.yml:/etc/searxng/settings.yml:ro`) or copy it
+# into the SearXNG config volume. `use_default_settings: true` keeps every
+# upstream default; only the overrides below are applied.
+#
+# Tuned 2026-12-19 (v5.10.14) from live measurements against the local
+# instance. Keep `secret_key` and any site-specific values out of git history
+# if this file is ever made public — set them via the container env instead.
+#
+# Why each engine is disabled:
+#   google, google cse — suspended from this egress IP (HTTP 403 / 429,
+#                        suspended_time=180) in SearXNG logs; ship disabled
+#                        upstream. Re-enable only after a clean test query.
+#   qwant              — access denied (suspended_time=180), same as above.
+#   duckduckgo         — CAPTCHA with suspended_time=0, so it retried and
+#                        failed on every query, adding latency to all
+#                        searches. Re-enable only with a working captcha path.
+#   mojeek, startpage  — `inactive: true` upstream (Proof-of-Work CAPTCHA);
+#                        cannot be enabled via settings.yml. Do not add them.
+#   brave              — enabled. Returned 8/8 relevant results for the
+#                        2026-12-19 Rust Pin/Unpin test and backs off for
+#                        180s on rate-limit instead of failing every query.
+#   bing               — enabled. Always answers; result quality is lower
+#                        (game/Steam/Pinterest pollution on generic terms),
+#                        so it is the fallback, not the primary.
+#
+# The MCP client (`web_search_mcp.py`) mirrors this pool as
+# DEFAULT_ENGINES="brave,bing,wikipedia" and passes it as `engines=` on
+# every default search. `engines=` only *filters* the enabled pool — it
+# cannot resurrect `inactive` engines.
+
+use_default_settings: true
+
+server:
+  secret_key: "CHANGE-ME"
+  image_proxy: true
+
+outgoing:
+  # 2.0s (upstream default) was far below real-world engine latency — most
+  # engines timed out, leaving only rate-limited engines for general
+  # queries. 5.0s default / 8.0s max keeps the MCP's 6s SEARCH_TIMEOUT
+  # from being the first thing to give up.
+  request_timeout: 5.0
+  max_request_timeout: 8.0
+  pool_connections: 100
+  pool_maxsize: 20
+  enable_http2: true
+
+search:
+  formats:
+    - html
+    - json
+
+engines:
+  - name: wikidata
+    disabled: true
+
+  - name: brave
+    disabled: false
+
+  - name: duckduckgo
+    disabled: true
+
+  - name: ahmia
+    disabled: true
+
+  - name: torch
+    disabled: true
+
+  - name: google
+    disabled: true
+
+  - name: google cse
+    disabled: true
+
+  - name: bing
+    disabled: false
+
+  - name: qwant
+    disabled: true
