@@ -5,6 +5,7 @@
 .env
 .env.*
 target
+target-agent
 node_modules
 coverage
 reports
@@ -14,6 +15,13 @@ data
 *.db-wal
 *.db-shm
 *.sqlite*
+*.pem
+*.key
+.agy_web_secret
+initial_password.txt
+AUDIT_*.md
+.agents
+docs
 __pycache__
 .DS_Store
 tests

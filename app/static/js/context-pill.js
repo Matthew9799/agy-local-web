@@ -159,7 +159,7 @@
     if (!force && now - _ctxLastFetch < 2500) return;
     _ctxLastFetch = now;
     try {
-      const u = await api(`/api/conversations/${cid}/context`);
+      const u = await api(`/api/conversations/${encodeURIComponent(cid)}/context`);
       if (state.activeConvId !== cid) return;
       renderContextPill({ source: "none", ...u });
     } catch {}

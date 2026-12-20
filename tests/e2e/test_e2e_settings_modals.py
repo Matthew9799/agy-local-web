@@ -56,9 +56,8 @@ def test_connection_test_button_runs(page):
     _stab(page, "conn")
     page.click("#btn-conn-test")
     page.wait_for_timeout(1250)
-    toast = page.text_content("#toast") or ""
-    # either a success toast or an error toast — both prove the wiring works
-    assert toast or True  # tolerant; main assertion is no crash
+    toast = (page.text_content("#toast") or "").strip()
+    assert toast, "expected a connection test result toast"
     assert page.evaluate("!!document.getElementById('security-modal')")
 
 
@@ -192,9 +191,9 @@ def test_persona_creation_appears_in_list(page, client):
     page.wait_for_timeout(600)
     # verify server-side
     resp = client.get("/api/personas")
-    if resp.status_code == 200:
-        names = [p.get("name") for p in resp.json().get("personas", [])]
-        assert "Chunk4 Persona" in names or True  # tolerant if endpoint differs
+    assert resp.status_code == 200, f"GET /api/personas failed: {resp.status_code}"
+    names = [p.get("name") for p in resp.json().get("personas", [])]
+    assert "Chunk4 Persona" in names, f"expected created persona in {names}"
 
 
 def test_push_test_button_shows_toast(page):

@@ -67,6 +67,29 @@ fn slugify_server_id(val: &str) -> String {
     }
 }
 
+pub(crate) fn is_blocked_mcp_env_key(k: &str) -> bool {
+    matches!(
+        k.to_ascii_uppercase().as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "PATH"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "PYTHONHOME"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "BASH_ENV"
+            | "ENV"
+            | "PERL5OPT"
+            | "RUBYOPT"
+            | "GCONV_PATH"
+            | "IFS"
+    )
+}
+
 pub fn normalize_server(raw: &Value) -> Value {
     let mut transport = raw["transport"]
         .as_str()
@@ -112,7 +135,8 @@ pub fn normalize_server(raw: &Value) -> Value {
         Value::String(s) => s.split_whitespace().map(String::from).collect(),
         _ => Vec::new(),
     };
-    let env_clean = json_string_map(&raw["env"]);
+    let mut env_clean = json_string_map(&raw["env"]);
+    env_clean.retain(|k, _| !is_blocked_mcp_env_key(k));
     json!({
         "id": sid,
         "name": name,

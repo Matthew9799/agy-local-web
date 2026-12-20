@@ -239,7 +239,19 @@ async fn patch_wf_template_handler(
     if st.db.wf_template_get(&tid).is_none() {
         return Err(api_err(StatusCode::NOT_FOUND, "Template not found"));
     }
-    let name_opt = body["name"].as_str();
+    let name_opt = match body["name"].as_str() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(api_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Template name is required",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let steps_norm = if let Some(arr) = body["steps"].as_array() {
         Some(normalize_spec(arr).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?)
     } else {

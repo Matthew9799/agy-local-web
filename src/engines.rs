@@ -42,6 +42,21 @@ pub fn v1_url_from_base(base_url: &str) -> String {
     if norm.is_empty() {
         return String::new();
     }
+    if let Ok(mut parsed) = reqwest::Url::parse(&norm) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let p = parsed.path().trim_end_matches('/');
+        if p == "/v1" || p.ends_with("/v1") {
+            return parsed.as_str().trim_end_matches('/').to_string();
+        }
+        let next_path = if p.is_empty() {
+            "/v1".to_string()
+        } else {
+            format!("{p}/v1")
+        };
+        parsed.set_path(&next_path);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
     if norm.ends_with("/v1") {
         norm
     } else {
@@ -66,25 +81,21 @@ pub fn is_local_host(url: &str) -> bool {
         return false;
     };
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if h == "localhost"
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return match ip.to_canonical() {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00
+            }
+        };
+    }
+    h == "localhost"
         || h == "host.docker.internal"
         || h.ends_with(".localhost")
         || h.ends_with(".local")
         || h.ends_with(".lan")
         || !h.contains('.')
-    {
-        return true;
-    }
-    if let Ok(ip) = h.parse::<IpAddr>() {
-        return match ip.to_canonical() {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            IpAddr::V6(v6) => {
-                let segs = v6.segments();
-                v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80
-            }
-        };
-    }
-    false
 }
 
 pub fn auth_error_message(code: u16, had_key: bool, engine: &str) -> String {
@@ -456,7 +467,8 @@ async fn fetch_vllm_metrics_cached(
     api_key: Option<&str>,
     extra_headers: &BTreeMap<String, String>,
 ) -> Value {
-    let ckey = format!("vllm_metrics|{root}");
+    let fp = crate::strata::auth_fingerprint(api_key, extra_headers);
+    let ckey = format!("vllm_metrics|{root}|{fp}");
     if let Some(hit) = cache_get(&ckey) {
         return hit;
     }
@@ -956,7 +968,8 @@ async fn fetch_ollama_show_cached(
     api_key: Option<&str>,
     extra_headers: &BTreeMap<String, String>,
 ) -> Option<Value> {
-    let ckey = format!("ollama_show|{root}|{model}");
+    let fp = crate::strata::auth_fingerprint(api_key, extra_headers);
+    let ckey = format!("ollama_show|{root}|{model}|{fp}");
     if let Some(hit) = cache_get(&ckey) {
         return Some(hit);
     }
@@ -2071,7 +2084,7 @@ pub fn gemini_api_base_url() -> String {
 }
 
 async fn fetch_gemini_models_live(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     api_key: &str,
     timeout_secs: f64,
     use_cache: bool,
@@ -2088,21 +2101,35 @@ async fn fetch_gemini_models_live(
         }
     }
     let url = format!("{}/v1beta/models?pageSize=100", gemini_api_base_url());
+    if let Err(e) = crate::util::validate_outbound_url_resolved(&url, false, false).await {
+        return (0, Vec::new(), Some(format!("Blocked outbound URL: {e}")));
+    }
+    let mut key_hdr = match reqwest::header::HeaderValue::from_str(api_key.trim()) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                0,
+                Vec::new(),
+                Some("Invalid Gemini API key header value".to_string()),
+            )
+        }
+    };
+    key_hdr.set_sensitive(true);
     let clamped = if timeout_secs.is_finite() {
         timeout_secs.clamp(0.5, 30.0)
     } else {
         5.0
     };
-    let resp = match client
+    let resp = match crate::strata::no_redirect_client()
         .get(&url)
-        .header("x-goog-api-key", api_key.trim())
+        .header("x-goog-api-key", key_hdr)
         .header("Accept", "application/json")
         .timeout(Duration::from_secs_f64(clamped))
         .send()
         .await
     {
         Ok(r) => r,
-        Err(e) => return (0, Vec::new(), Some(e.to_string())),
+        Err(e) => return (0, Vec::new(), Some(e.without_url().to_string())),
     };
     let code = resp.status().as_u16();
     let raw = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
@@ -2231,10 +2258,6 @@ async fn probe_gemini(
             ctx,
             Value::Null,
         )
-    } else if !for_test && code == 0 {
-        // Offline / transient DNS error during background status poll: keep configured
-        // key marked usable with default model metadata rather than flapping offline.
-        (true, default_models, Vec::new(), 1_000_000, Value::Null)
     } else {
         (
             false,
@@ -2255,7 +2278,7 @@ async fn probe_gemini(
     };
     out["desktop_reachable"] = json!(ok);
     out["loaded"] = json!(ok);
-    out["http_status"] = json!(if ok && code == 0 { 200 } else { code });
+    out["http_status"] = json!(code);
     out["error"] = err_val;
     out["model"] = json!(active_model);
     let mlow = active_model.to_ascii_lowercase();
@@ -2805,6 +2828,15 @@ pub async fn load_engine_model(
                         4.0,
                     )
                     .await;
+                    if mc == 401 || mc == 403 {
+                        return json!({
+                            "ok": false,
+                            "loaded": false,
+                            "http_status": mc,
+                            "engine_mode": "router",
+                            "error": auth_error_message(mc, eff_key.is_some(), "llama-server"),
+                        });
+                    }
                     if mc == 200 {
                         if let Some(arr) = mjson.as_ref().and_then(|v| v["data"].as_array()) {
                             if let Some(item) = arr.iter().find(|it| {
@@ -2844,6 +2876,16 @@ pub async fn load_engine_model(
             // Single-model mode: wake via non-exempt endpoint if sleeping.
             let sleeping = st["sleeping"].as_bool().unwrap_or(false);
             let mdl = st["model"].as_str().unwrap_or("").to_string();
+            if st["loading"].as_bool() == Some(true) {
+                return json!({
+                    "ok": false,
+                    "loaded": false,
+                    "loading": true,
+                    "engine_mode": "single",
+                    "model": mdl,
+                    "error": st["error"],
+                });
+            }
             if !sleeping {
                 return json!({
                     "ok": true,
@@ -3041,7 +3083,7 @@ pub async fn load_engine_model(
             if (200..300).contains(&code) {
                 return json!({"ok": true, "loaded": true, "engine_mode": "vllm", "model": wanted});
             }
-            if code == 404 {
+            if code == 404 || code == 405 {
                 let (scode, _, sraw) = http_json_with_headers(
                     client,
                     &format!("{root}/resume_memory_occupation"),
@@ -3216,7 +3258,7 @@ pub async fn unload_engine_model(
                 return json!({"ok": false, "http_status": pc, "error": auth_error_message(pc, eff_key.is_some(), "Ollama")});
             }
             if pc != 200 {
-                return json!({"ok": false, "http_status": pc, "error": format!("Ollama /api/ps failed (HTTP {pc}): {praw}")});
+                return json!({"ok": false, "http_status": pc, "error": format!("Ollama /api/ps failed (HTTP {pc}): {}", praw.chars().take(200).collect::<String>())});
             }
             let running: Vec<String> = pjson
                 .as_ref()
@@ -3371,7 +3413,7 @@ pub async fn unload_engine_model(
             if (200..300).contains(&code) {
                 return json!({"ok": true, "sleeping": true, "level": level, "engine_mode": "vllm"});
             }
-            if code == 404 {
+            if code == 404 || code == 405 {
                 let (scode, _, sraw) = http_json_with_headers(
                     client,
                     &format!("{root}/release_memory_occupation"),
@@ -3441,7 +3483,8 @@ pub async fn get_engine_live_context(client: &reqwest::Client, cfg: &Value) -> V
         return empty;
     }
 
-    let ckey = format!("engine_live_ctx|{ptype}|{root}");
+    let fp = crate::strata::auth_fingerprint(eff_key, &hdrs);
+    let ckey = format!("engine_live_ctx|{ptype}|{root}|{fp}");
     if let Some(hit) = cache_get(&ckey) {
         return hit;
     }
@@ -3497,6 +3540,9 @@ pub async fn get_engine_live_context(client: &reqwest::Client, cfg: &Value) -> V
                 2.5,
             )
             .await;
+            if pc != 200 && sc != 200 {
+                return empty;
+            }
             let mut ctx_native = pval
                 .as_ref()
                 .and_then(|p| p["default_generation_settings"]["n_ctx"].as_u64())
@@ -3559,6 +3605,9 @@ pub async fn get_engine_live_context(client: &reqwest::Client, cfg: &Value) -> V
                 2.5,
             )
             .await;
+            if pc != 200 {
+                return empty;
+            }
             let mut ctx_native: Option<u64> = None;
             let mut vram_bytes: u64 = 0;
             let mut expires_at: Option<String> = None;
@@ -3609,6 +3658,9 @@ pub async fn get_engine_live_context(client: &reqwest::Client, cfg: &Value) -> V
                 false,
             )
             .await;
+            if st["desktop_reachable"].as_bool() != Some(true) {
+                return empty;
+            }
             json!({
                 "context_native": st["context_native"].clone(),
                 "context_used": Value::Null,
@@ -3622,6 +3674,9 @@ pub async fn get_engine_live_context(client: &reqwest::Client, cfg: &Value) -> V
         }
         "vllm" => {
             let m = fetch_vllm_metrics_cached(client, &root, eff_key, &hdrs).await;
+            if m.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                return empty;
+            }
             json!({
                 "context_native": Value::Null,
                 "context_used": Value::Null,
@@ -3639,6 +3694,19 @@ pub async fn get_engine_live_context(client: &reqwest::Client, cfg: &Value) -> V
         _ => empty,
     };
 
-    cache_set(&ckey, out.clone(), 2.0);
+    let has_data = !out["context_native"].is_null()
+        || !out["context_used"].is_null()
+        || !out["kv_cache_usage_pct"].is_null()
+        || !out["num_requests_running"].is_null()
+        || !out["vram_used_mib"].is_null()
+        || out["is_processing"].as_bool() == Some(true)
+        || out["sleeping"].as_bool() == Some(true)
+        || out["loaded_models"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+    if has_data {
+        cache_set(&ckey, out.clone(), 2.0);
+    }
     out
 }

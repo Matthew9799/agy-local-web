@@ -5,6 +5,10 @@ import path from "node:path";
 import vm from "node:vm";
 
 test("sw.js install, activate, fetch, push, notificationclick achieve ~100% coverage", async () => {
+  const prevSelf = globalThis.self;
+  const prevCaches = globalThis.caches;
+  const prevFetch = globalThis.fetch;
+  try {
   const listeners = {};
   const cacheStore = new Map();
   const addedAll = [];
@@ -130,4 +134,9 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
   listeners.notificationclick({ notification: { close: () => {}, data: {} }, waitUntil: (pr) => (p = pr) });
   await p;
   assert.equal(focused, true);
+  } finally {
+    globalThis.self = prevSelf;
+    globalThis.caches = prevCaches;
+    globalThis.fetch = prevFetch;
+  }
 });

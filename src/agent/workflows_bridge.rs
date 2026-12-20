@@ -84,8 +84,7 @@ impl AgentManager {
             }
         }
         let cid = st["child_conversation_id"].as_str().unwrap_or("");
-        if !cid.is_empty() && self.is_running(cid) {
-            self.start_or_queue(cid, trimmed);
+        if !cid.is_empty() && self.queue_if_running(cid, trimmed) {
             let clip: String = trimmed.chars().take(2000).collect();
             self.db.workflow_step_update(
                 wf_id,

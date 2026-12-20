@@ -176,6 +176,9 @@ pub fn add_subscription(
         anyhow::bail!("Missing push subscription keys (p256dh / auth)");
     }
     let ua_pub_bytes = decode_b64u_flex(&p256dh).context("Invalid base64 p256dh key")?;
+    if ua_pub_bytes.len() != 65 || ua_pub_bytes[0] != 0x04 {
+        anyhow::bail!("Push p256dh key must be a 65-byte uncompressed P-256 public key");
+    }
     let _ = PublicKey::from_sec1_bytes(&ua_pub_bytes).context("Invalid subscriber p256dh key")?;
     let auth_bytes = decode_b64u_flex(&auth).context("Invalid base64 auth secret")?;
     if auth_bytes.len() != 16 {
@@ -224,12 +227,19 @@ pub fn encrypt_webpush_aes128gcm(
         );
     }
     let ua_pub_bytes = decode_b64u_flex(ua_pub_b64)?;
+    if ua_pub_bytes.len() != 65 || ua_pub_bytes[0] != 0x04 {
+        anyhow::bail!("subscriber p256dh key must be 65-byte uncompressed SEC1");
+    }
     let auth_secret = decode_b64u_flex(auth_b64)?;
     let ua_pub =
         PublicKey::from_sec1_bytes(&ua_pub_bytes).context("invalid subscriber p256dh key")?;
-    // v5.5.0 (p256 0.14): subscriber public point is the raw uncompressed SEC1
-    // bytes themselves (0x04||X||Y); to_sec1_bytes replaces to_encoded_point.
-    let ua_pub_info: &[u8] = &ua_pub_bytes;
+    // Re-encode the validated point as uncompressed 65-byte SEC1 (0x04||X||Y).
+    let ua_pub_sec1 = ua_pub.to_sec1_bytes();
+    anyhow::ensure!(
+        ua_pub_sec1.len() == 65 && ua_pub_sec1[0] == 0x04,
+        "unexpected subscriber public key encoding"
+    );
+    let ua_pub_info: &[u8] = &ua_pub_sec1[..];
 
     // v5.5.0 (elliptic-curve 0.14): EphemeralSecret::random requires the
     // crate-local rand_core 0.10 CryptoRng; bridge via a getrandom shim.
@@ -327,8 +337,18 @@ enum DeliveryOutcome {
     Failed(String),
 }
 
+fn run_blocking_if_mt<T, F: FnOnce() -> T>(f: F) -> T {
+    let is_mt = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if is_mt {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 async fn deliver_single_push(
-    client: &reqwest::Client,
     signing_key: &SigningKey,
     pub_key: &str,
     sub_claim: &str,
@@ -352,18 +372,33 @@ async fn deliver_single_push(
     };
     let auth_hdr = format!("vapid t={}, k={}", jwt, pub_key);
     let insecure_ok = crate::util::env_truthy("AGY_ALLOW_INSECURE_PUSH");
-    if let Err(e) =
-        crate::util::validate_outbound_url_resolved(endpoint, !insecure_ok, !insecure_ok).await
+    let (parsed_url, addrs) = match crate::util::validate_outbound_url_resolved_addrs(
+        endpoint,
+        !insecure_ok,
+        !insecure_ok,
+    )
+    .await
     {
-        return DeliveryOutcome::Failed(format!("Blocked push endpoint: {e}"));
-    }
-    let no_redirect_client = reqwest::Client::builder()
+        Ok(v) => v,
+        Err(e) => return DeliveryOutcome::Failed(format!("Blocked push endpoint: {e}")),
+    };
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| client.clone());
+        .timeout(Duration::from_secs(10));
+    if !addrs.is_empty() {
+        if let Some(host) = parsed_url.host_str() {
+            let bare_host = host.trim_matches(['[', ']']);
+            if bare_host.parse::<std::net::IpAddr>().is_err() {
+                builder = builder.resolve_to_addrs(bare_host, &addrs);
+            }
+        }
+    }
+    let no_redirect_client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => return DeliveryOutcome::Failed(format!("Failed to build push client: {e}")),
+    };
     match no_redirect_client
-        .post(endpoint)
+        .post(parsed_url)
         .timeout(Duration::from_secs(10))
         .header("Authorization", auth_hdr)
         .header("Content-Encoding", "aes128gcm")
@@ -394,18 +429,26 @@ async fn deliver_single_push(
 
 pub async fn send_push(
     db: &Database,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     title: &str,
     body: &str,
     url: &str,
     tag: &str,
     origin_host: &str,
 ) -> Value {
-    let subs = list_subscriptions(db);
+    let (subs, vapid) = run_blocking_if_mt(|| {
+        let s = list_subscriptions(db);
+        let v = if s.is_empty() {
+            Ok(Value::Null)
+        } else {
+            ensure_vapid_keys(db, origin_host)
+        };
+        (s, v)
+    });
     if subs.is_empty() {
         return json!({"sent": 0, "failed": 0, "pruned": 0, "error": Value::Null});
     }
-    let vapid = match ensure_vapid_keys(db, origin_host) {
+    let vapid = match vapid {
         Ok(k) => k,
         Err(e) => return json!({"sent": 0, "failed": 1, "pruned": 0, "error": e.to_string()}),
     };
@@ -430,7 +473,7 @@ pub async fn send_push(
 
     let futs = subs
         .iter()
-        .map(|s| deliver_single_push(client, &signing_key, pub_key, &sub_claim, &payload_bytes, s));
+        .map(|s| deliver_single_push(&signing_key, pub_key, &sub_claim, &payload_bytes, s));
     let outcomes = futures_util::future::join_all(futs).await;
 
     let mut sent = 0u64;
@@ -454,15 +497,17 @@ pub async fn send_push(
 
     let pruned = stale_endpoints.len();
     if !stale_endpoints.is_empty() {
-        let _guard = lock_unpoison(&PUSH_SUBS_LOCK);
-        let kept: Vec<Value> = list_subscriptions(db)
-            .into_iter()
-            .filter(|s| {
-                let ep = s["endpoint"].as_str().unwrap_or("");
-                !stale_endpoints.iter().any(|st| st == ep)
-            })
-            .collect();
-        let _ = db.set_setting(PUSH_SUBS_SETTING, &Value::Array(kept));
+        run_blocking_if_mt(|| {
+            let _guard = lock_unpoison(&PUSH_SUBS_LOCK);
+            let kept: Vec<Value> = list_subscriptions(db)
+                .into_iter()
+                .filter(|s| {
+                    let ep = s["endpoint"].as_str().unwrap_or("");
+                    !stale_endpoints.iter().any(|st| st == ep)
+                })
+                .collect();
+            let _ = db.set_setting(PUSH_SUBS_SETTING, &Value::Array(kept));
+        });
     }
 
     json!({

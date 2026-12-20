@@ -50,8 +50,8 @@ function isCacheableResponse(res, origin) {
 
 self.addEventListener("fetch", (ev) => {
   const url = new URL(ev.request.url);
-  if (ev.request.method !== "GET" || url.pathname.startsWith("/api/")) return;
-  const isNavShell = url.origin === self.location.origin && (ev.request.mode === "navigate" || url.pathname === "/");
+  if (ev.request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/") || url.pathname === "/sw.js") return;
+  const isNavShell = url.origin === self.location.origin && url.pathname === "/";
   const cacheKey = isNavShell ? "/" : ev.request;
   // Review fix v5.5.9 (P2-7): vendor assets are no longer cache-first forever.
   // Stale-while-revalidate: serve the cached copy instantly but revalidate in
@@ -69,7 +69,7 @@ self.addEventListener("fetch", (ev) => {
               }
               return res;
             })
-            .catch(() => cached);
+            .catch(async () => cached || (await caches.match(cacheKey)) || Response.error());
           return cached || network;
         })
       )
@@ -100,7 +100,7 @@ self.addEventListener("fetch", (ev) => {
         }
         return res;
       })
-      .catch(() => caches.match(cacheKey))
+      .catch(async () => (await caches.match(cacheKey)) || Response.error())
   );
 });
 
@@ -144,10 +144,13 @@ self.addEventListener("notificationclick", (ev) => {
   ev.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const c of clients) {
-        let sameOrigin = false;
-        try { sameOrigin = new URL(c.url).origin === self.location.origin; } catch {}
+        let cur = null;
+        try { cur = new URL(c.url); } catch {}
+        const sameOrigin = Boolean(cur && cur.origin === self.location.origin);
         if (sameOrigin && "focus" in c) {
-          if (typeof c.navigate === "function" && targetUrl && !c.url.endsWith(targetUrl)) {
+          const curPath = cur.pathname + cur.search + cur.hash;
+          const alreadyAtRoot = targetUrl === "/" && cur.pathname === "/";
+          if (typeof c.navigate === "function" && targetUrl && !alreadyAtRoot && curPath !== targetUrl) {
             return c.navigate(targetUrl).then(() => c.focus()).catch(() => c.focus());
           }
           return c.focus();

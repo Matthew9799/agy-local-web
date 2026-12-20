@@ -14,7 +14,7 @@
       inlineCodes.push(`<code>${code}</code>`);
       return `\u0000ICODE${idx}\u0000`;
     });
-    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, (_, label, url) => {
       const idx = inlineLinks.length;
       inlineLinks.push({ label, url });
       return `\u0000ILINK${idx}\u0000`;
@@ -75,7 +75,7 @@
   }
 
   function isMermaidSource(code) {
-    return /^\s*(graph\s+|flowchart\s+|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie\b|journey|gitGraph|mindmap|timeline|quadrantChart|xychart|C4Context|sankey|block-beta|architecture-beta|packet-beta|radar-beta|treemap|zenuml|mermaid)/im.test(code);
+    return /^\s*(graph\s+|flowchart\s+|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie\b|journey|gitGraph|mindmap|timeline|quadrantChart|xychart|C4Context|sankey|block-beta|architecture-beta|packet-beta|radar-beta|treemap|zenuml|mermaid)/i.test(code);
   }
 
   function renderMarkdown(md, streaming = false) {
@@ -155,7 +155,7 @@
     });
     html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idxStr) => {
       const blk = codeBlocks[Number(idxStr)];
-      if (blk.lang === "mermaid" || (blk.lang !== "text" && isMermaidSource(blk.code))) {
+      if (blk.lang === "mermaid" || (!blk.lang && isMermaidSource(blk.code))) {
         return `<div class="mermaid-wrap"><div class="mermaid">${escapeHtml(blk.code)}</div></div>`;
       }
       if (isChartLang(blk.lang)) {
@@ -174,8 +174,9 @@
       btn.addEventListener("click", async () => {
         const pre = btn.closest(".code-block")?.querySelector("pre");
         if (!pre) return;
-        try { await navigator.clipboard.writeText(pre.innerText); btn.textContent = "Copied!"; setTimeout(() => (btn.textContent = "Copy"), 1500); }
-        catch { showToast("Clipboard unavailable"); }
+        const ok = await Agy.copyToClipboard(pre.innerText);
+        if (ok) { btn.textContent = "Copied!"; setTimeout(() => (btn.textContent = "Copy"), 1500); }
+        else showToast("Clipboard unavailable");
       });
     });
     const codeNodes = [...container.querySelectorAll("pre code:not([data-highlighted])")];
@@ -323,8 +324,8 @@
     pruneCharts();
     const nodes = [...container.querySelectorAll(".md-chart-block:not([data-chart-done])")];
     if (!nodes.length) return;
-    const run = () => {
-      const live = nodes.filter((n) => !n.dataset.chartDone);
+    const run = (checkConnected = false) => {
+      const live = nodes.filter((n) => (!checkConnected || n.isConnected) && !n.dataset.chartDone);
       if (!live.length) return;
       live.forEach((node) => {
         node.dataset.chartDone = "1";
@@ -341,8 +342,8 @@
         }
       });
     };
-    if (window.Chart) run();
-    else loadScriptOnce("/static/vendor/chart.umd.min.js").then(run).catch(() => {});
+    if (window.Chart) run(false);
+    else loadScriptOnce("/static/vendor/chart.umd.min.js").then(() => run(true)).catch(() => {});
   }
 
   Object.assign(Agy, {

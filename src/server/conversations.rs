@@ -175,9 +175,11 @@ async fn get_conv_handler(
     let Some(conv) = st.db.get_conversation(&cid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
-    let mut page = st
-        .db
-        .get_messages_page(&cid, q.limit.unwrap_or(100), q.before_id.as_deref());
+    let mut page = st.db.get_messages_page(
+        &cid,
+        q.limit.unwrap_or(100).clamp(1, 500),
+        q.before_id.as_deref(),
+    );
     let is_latest_page = q.before_id.as_deref().unwrap_or("").is_empty();
     if is_latest_page {
         if let Some((amid, live_c, live_t, live_tools, live_segs)) =
@@ -239,13 +241,52 @@ async fn get_tool_output_handler(
     Ok(Json(json!({"tool": t})))
 }
 
+const MUTABLE_CONV_KEYS: &[&str] = &[
+    "title",
+    "pinned",
+    "workspace",
+    "proxy_mode",
+    "backend",
+    "model",
+    "persona_id",
+    "lightweight",
+    "allow_all_tools",
+    "allow_outside_reads",
+    "review_file_edits",
+    "mcp_servers",
+    "reasoning_level",
+];
+
 async fn patch_conv_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let map = body.as_object().cloned().unwrap_or_default();
+    let Some(raw) = body.as_object() else {
+        return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
+    };
+    let mut map = serde_json::Map::new();
+    for (k, v) in raw {
+        if !MUTABLE_CONV_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "mcp_servers" {
+            let Some(arr) = v.as_array() else {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_servers must be an array of strings",
+                ));
+            };
+            if !arr.iter().all(|item| item.is_string()) {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "mcp_servers must contain only strings",
+                ));
+            }
+        }
+        map.insert(k.clone(), v.clone());
+    }
     let Some(conv) = st.db.update_conversation_fields(&cid, &map) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
@@ -279,7 +320,9 @@ async fn delete_conv_handler(
     tokio::spawn(async move {
         crate::llama_slots::clear_conversation_slots(&db_c, &cid_c).await;
     });
-    let _removed = backups::purge_conversation(&st.db, &cid);
+    let db_bk = st.db.clone();
+    let cid_bk = cid.clone();
+    let _ = tokio::task::spawn_blocking(move || backups::purge_conversation(&db_bk, &cid_bk)).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -687,7 +730,15 @@ async fn put_resume_note_handler(
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let note = body["note"].as_str().unwrap_or("");
+    if st.db.get_conversation(&cid).is_none() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
+    }
+    let Some(note) = body["note"].as_str() else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "note field must be a string",
+        ));
+    };
     let saved = st
         .db
         .agent_note_set(&cid, note)

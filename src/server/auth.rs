@@ -1,6 +1,9 @@
 //! Authentication, sessions, password management, TOTP 2FA, and WebAuthn passkey routes.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -15,11 +18,11 @@ use crate::auth::{
     begin_passkey_login, begin_passkey_registration, build_totp_uri, check_login_rate_limit,
     clear_login_failures, complete_passkey_login, complete_passkey_registration,
     create_session_token, extract_session_token, generate_totp_secret, get_client_ip,
-    get_default_username, get_totp_secret, is_totp_enabled, record_login_failure, render_qr_svg,
-    set_new_password, verify_password, verify_session_token, verify_totp_code, SESSION_COOKIE_NAME,
-    SESSION_TTL_SECONDS,
+    get_default_username, get_rp_info, get_totp_secret, is_totp_enabled, record_login_failure,
+    render_qr_svg, set_new_password, verify_password, verify_session_token,
+    verify_totp_code_for_db, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS,
 };
-use crate::util::env_truthy;
+use crate::util::{env_truthy, lock_unpoison};
 use crate::AppState;
 
 use super::common::{api_err, sess_sid, sess_user, ApiErr, AuthSession};
@@ -103,10 +106,62 @@ pub(super) fn routes() -> Router<AppState> {
         )
 }
 
-fn cookie_secure_suffix() -> &'static str {
-    let origin_https = std::env::var("AGY_WEB_ORIGIN")
-        .map(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
-        .unwrap_or(false);
+static PASSKEY_BEGIN_RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> =
+    OnceLock::new();
+
+fn check_passkey_begin_rate_limit(ip: &str) -> Result<(), u64> {
+    const WINDOW_SECS: f64 = 60.0;
+    const MAX_REQUESTS: usize = 20;
+    const MAX_IPS: usize = 4096;
+    let lock = PASSKEY_BEGIN_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = lock_unpoison(lock);
+    let now = Instant::now();
+    if map.len() >= MAX_IPS && !map.contains_key(ip) {
+        map.retain(|_, q| {
+            q.back()
+                .map(|t| now.duration_since(*t).as_secs_f64() <= WINDOW_SECS)
+                .unwrap_or(false)
+        });
+        while map.len() >= MAX_IPS {
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
+    }
+    let q = map.entry(ip.to_string()).or_default();
+    while let Some(&front) = q.front() {
+        if now.duration_since(front).as_secs_f64() > WINDOW_SECS {
+            q.pop_front();
+        } else {
+            break;
+        }
+    }
+    if q.len() >= MAX_REQUESTS {
+        let rem = q
+            .front()
+            .map(|&oldest| {
+                (WINDOW_SECS - now.duration_since(oldest).as_secs_f64())
+                    .max(1.0)
+                    .ceil() as u64
+            })
+            .unwrap_or(1);
+        return Err(rem);
+    }
+    q.push_back(now);
+    Ok(())
+}
+
+fn cookie_secure_suffix(headers: &HeaderMap) -> &'static str {
+    let origin_https = get_rp_info(headers)
+        .1
+        .to_ascii_lowercase()
+        .starts_with("https://");
     if env_truthy("AGY_FORCE_SECURE_COOKIE") || origin_https {
         "; Secure"
     } else {
@@ -114,16 +169,16 @@ fn cookie_secure_suffix() -> &'static str {
     }
 }
 
-fn set_session_cookie_header(token: &str) -> HeaderValue {
-    let secure = cookie_secure_suffix();
+fn set_session_cookie_header(token: &str, headers: &HeaderMap) -> HeaderValue {
+    let secure = cookie_secure_suffix(headers);
     let val = format!(
         "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}{secure}"
     );
     HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-fn clear_session_cookie_header() -> HeaderValue {
-    let secure = cookie_secure_suffix();
+fn clear_session_cookie_header(headers: &HeaderMap) -> HeaderValue {
+    let secure = cookie_secure_suffix(headers);
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"
     ))
@@ -174,7 +229,7 @@ async fn login_handler(
                 .into_response());
         }
         let secret = get_totp_secret(&st.db);
-        if !verify_totp_code(&secret, code, 1, true) {
+        if !verify_totp_code_for_db(&st.db, &secret, code, 1, true) {
             record_login_failure(&ip);
             return Ok((
                 StatusCode::UNAUTHORIZED,
@@ -198,8 +253,10 @@ async fn login_handler(
         "totp_enabled": is_totp_enabled(&st.db),
     }))
     .into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, set_session_cookie_header(&token));
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        set_session_cookie_header(&token, &headers),
+    );
     Ok(resp)
 }
 
@@ -214,7 +271,7 @@ async fn logout_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
     }
     let mut resp = Json(json!({"ok": true})).into_response();
     resp.headers_mut()
-        .insert(header::SET_COOKIE, clear_session_cookie_header());
+        .insert(header::SET_COOKIE, clear_session_cookie_header(&headers));
     resp
 }
 
@@ -359,10 +416,14 @@ async fn totp_setup_handler(
 #[derive(Deserialize)]
 struct TotpCodeReq {
     code: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    current_password: String,
 }
 
 async fn totp_enable_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -381,6 +442,23 @@ async fn totp_enable_handler(
             format!("Too many failed 2FA attempts. Try again in {wait}s."),
         ));
     }
+    let user = sess_user(&sess)?.to_string();
+    let pw = if !body.current_password.is_empty() {
+        body.current_password.clone()
+    } else {
+        body.password.clone()
+    };
+    let db_chk = st.db.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user, &pw))
+        .await
+        .unwrap_or(false);
+    if !pw_ok {
+        record_login_failure(&ip);
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "Current password required to enable 2FA",
+        ));
+    }
     let pending = st
         .db
         .get_setting("totp_pending_secret")
@@ -392,7 +470,7 @@ async fn totp_enable_handler(
             "Run /api/auth/totp/setup first",
         ));
     }
-    if !verify_totp_code(&pending, &body.code, 1, true) {
+    if !verify_totp_code_for_db(&st.db, &pending, &body.code, 1, true) {
         record_login_failure(&ip);
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -458,7 +536,7 @@ async fn totp_disable_handler(
             ));
         }
         let sec = get_totp_secret(&st.db);
-        if !verify_totp_code(&sec, &body.code, 1, true) {
+        if !verify_totp_code_for_db(&st.db, &sec, &body.code, 1, true) {
             record_login_failure(&ip);
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid 2FA code"));
         }
@@ -486,10 +564,42 @@ async fn list_passkeys_handler(
 async fn passkey_reg_begin_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
-    let user = sess_user(&sess)?;
-    Ok(Json(begin_passkey_registration(&st.db, user, &headers)))
+    let ip = get_client_ip(&headers, &addr.ip().to_string());
+    if let Err(wait) = check_login_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed attempts. Try again in {wait}s."),
+        ));
+    }
+    let user = sess_user(&sess)?.to_string();
+    let pw = body
+        .as_ref()
+        .and_then(|b| {
+            b["current_password"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| b["password"].as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+    let user_chk = user.clone();
+    let db_chk = st.db.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user_chk, &pw))
+        .await
+        .unwrap_or(false);
+    if !pw_ok {
+        record_login_failure(&ip);
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "Current password required to register a passkey",
+        ));
+    }
+    clear_login_failures(&ip);
+    Ok(Json(begin_passkey_registration(&st.db, &user, &headers)))
 }
 
 async fn passkey_reg_complete_handler(
@@ -529,6 +639,12 @@ async fn passkey_login_begin_handler(
         return Err(api_err(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Too many login attempts. Try again in {wait}s."),
+        ));
+    }
+    if let Err(wait) = check_passkey_begin_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many passkey login attempts. Try again in {wait}s."),
         ));
     }
     let user = body
@@ -577,7 +693,9 @@ async fn passkey_login_complete_handler(
     let (token, _) = create_session_token(&st.db, &user, &ip, ua)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut resp = Json(json!({"ok": true, "username": user})).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, set_session_cookie_header(&token));
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        set_session_cookie_header(&token, &headers),
+    );
     Ok(resp)
 }

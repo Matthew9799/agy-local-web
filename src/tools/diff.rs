@@ -1,8 +1,9 @@
 //! File snapshots, shared edit text transformation, structured diff entries, and approval previews.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
@@ -14,11 +15,25 @@ use super::path::{
 pub const DIFF_SNAPSHOT_MAX_BYTES: usize = 2_097_152;
 
 pub fn read_text_snapshot(path: &Path, max_bytes: usize) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() as usize > max_bytes {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    f.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -246,7 +261,7 @@ pub fn build_file_diff_entry(
 }
 
 pub fn compute_approval_diff(tool_name: &str, args: &Value, workspace: &str) -> String {
-    compute_approval_diff_inner(tool_name, args, workspace, None)
+    compute_approval_diff_inner(tool_name, args, workspace, Some((false, None)))
 }
 
 pub fn compute_approval_diff_with_policy(
@@ -273,20 +288,17 @@ fn compute_approval_diff_inner(
     let Some(raw_path) = extract_raw_path(args) else {
         return String::new();
     };
-    let p = if let Some((allow_outside_reads, db_dir)) = policy {
+    let p = {
+        let (allow_outside_reads, db_dir) = policy.unwrap_or((false, None));
         match resolve_workspace_path(raw_path, workspace, allow_outside_reads, true, db_dir) {
             Ok(rp) => rp,
             Err(_) => return String::new(),
         }
-    } else {
-        let b = expand_tilde(raw_path);
-        if b.is_absolute() {
-            b
-        } else {
-            PathBuf::from(workspace).join(b)
-        }
     };
-    let (old_text, existed) = if p.is_file() {
+    let (old_text, existed) = if std::fs::symlink_metadata(&p)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
         (read_text_snapshot(&p, 512_000).unwrap_or_default(), true)
     } else {
         (String::new(), false)
@@ -451,16 +463,29 @@ fn git_porcelain_paths(repo_root: &Path) -> Vec<(String, String)> {
 
 fn git_show_head(repo_root: &Path, rel_path: &str) -> Option<String> {
     let spec = format!("HEAD:{rel_path}");
-    let out = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .args(["show", &spec])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() || out.stdout.len() > DIFF_SNAPSHOT_MAX_BYTES {
+    let stdout = child.stdout.take()?;
+    let mut bytes = Vec::new();
+    let read_res = stdout
+        .take((DIFF_SNAPSHOT_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes);
+    if read_res.is_err() || bytes.len() > DIFF_SNAPSHOT_MAX_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn resolve_cmd_token(raw: &str, base: &Path) -> PathBuf {
@@ -479,12 +504,17 @@ pub fn capture_pre_shell_state(
     workspace: &str,
     raw_cwd: Option<&str>,
 ) -> PreShellFileState {
+    if workspace.trim().is_empty() {
+        return PreShellFileState::default();
+    }
     let base_ws = expand_tilde(workspace.trim());
+    let ws_root = canonicalize_partial_strict(&base_ws).unwrap_or_else(|_| base_ws.clone());
     let eff_cwd = raw_cwd
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|c| resolve_cmd_token(c, &base_ws))
-        .unwrap_or_else(|| canonicalize_partial_strict(&base_ws).unwrap_or(base_ws));
+        .map(|c| resolve_cmd_token(c, &ws_root))
+        .filter(|p| p.starts_with(&ws_root))
+        .unwrap_or_else(|| ws_root.clone());
 
     let tokens = split_shell_tokens(cmd);
     let mut cur_dirs = vec![eff_cwd.clone()];
@@ -498,7 +528,7 @@ pub fn capture_pre_shell_state(
         }
         if (t == "cd" || t == "-C") && idx + 1 < tokens.len() {
             let next_dir = resolve_cmd_token(&tokens[idx + 1], &eff_cwd);
-            if next_dir.is_dir() {
+            if next_dir.starts_with(&ws_root) && next_dir.is_dir() {
                 if !cur_dirs.contains(&next_dir) {
                     cur_dirs.push(next_dir.clone());
                 }
@@ -528,13 +558,17 @@ pub fn capture_pre_shell_state(
         }
         for base in &cur_dirs {
             let resolved = resolve_cmd_token(t, base);
+            if !resolved.starts_with(&ws_root) {
+                continue;
+            }
             if resolved.is_dir() {
                 if candidate_dirs.len() < 8 && !candidate_dirs.contains(&resolved) {
                     candidate_dirs.push(resolved);
                 }
             } else {
                 if let Some(parent) = resolved.parent() {
-                    if parent.is_dir()
+                    if parent.starts_with(&ws_root)
+                        && parent.is_dir()
                         && candidate_dirs.len() < 8
                         && !candidate_dirs.contains(&parent.to_path_buf())
                     {
@@ -555,11 +589,17 @@ pub fn capture_pre_shell_state(
             break;
         }
         if let Some(root) = git_repo_root(&dir) {
+            if !root.starts_with(&ws_root) {
+                continue;
+            }
             if seen_roots.insert(root.clone()) {
                 let mut pre_dirty = HashMap::new();
                 for (_xy, rel) in git_porcelain_paths(&root).into_iter().take(200) {
                     let abs = canonicalize_partial_strict(&root.join(&rel))
                         .unwrap_or_else(|_| root.join(&rel));
+                    if !abs.starts_with(&ws_root) {
+                        continue;
+                    }
                     pre_dirty.insert(
                         abs.clone(),
                         read_text_snapshot(&abs, DIFF_SNAPSHOT_MAX_BYTES),

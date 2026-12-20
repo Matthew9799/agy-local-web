@@ -33,7 +33,7 @@ export function sseBody(events) {
   };
 }
 
-export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubscribed = false } = {}) {
+export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubscribed = false, initialStorage = {} } = {}) {
   const url = initialCid ? `https://agy.local/?cid=${initialCid}` : "https://agy.local/";
   const dom = new JSDOM(INDEX_HTML, {
     url,
@@ -230,7 +230,7 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
   Object.defineProperty(doc, "visibilityState", { value: "visible", configurable: true });
 
   const fakeStorage = {
-    _m: new Map(),
+    _m: new Map(Object.entries(initialStorage || {})),
     get length() { return this._m.size; },
     key(i) { return Array.from(this._m.keys())[i] ?? null; },
     getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },

@@ -528,7 +528,7 @@ impl AgentManager {
             .or_else(|| status["strata"]["context_size"].as_i64())
             .unwrap_or(131072);
 
-        let is_running = self.get_live_turn(cid).is_some();
+        let is_running = self.is_running(cid);
         let live_ctx = get_live_context(&self.http, &cfg).await;
         let slot_matches_cid = live_ctx["slot_chat_id"].as_str() == Some(cid);
         let is_last_active = *lock_unpoison(&self.last_active_cid) == cid && saved_ctx_used > 0;

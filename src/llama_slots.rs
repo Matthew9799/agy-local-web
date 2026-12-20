@@ -30,6 +30,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -38,7 +39,7 @@ use sha2::{Digest, Sha256};
 use crate::config::load_config_cached;
 use crate::db::Database;
 use crate::providers::get_provider_upstream;
-use crate::util::json_string_map;
+use crate::util::{json_string_map, lock_unpoison};
 
 /// Setting key toggling the whole feature (Settings UI checkbox).
 pub const SETTING_KEY: &str = "llama_slot_caching";
@@ -192,14 +193,61 @@ fn clear_progress(db: &Database) {
 /// Serialized guard for the idle sweep loop (one sweep at a time).
 static IDLE_SWEEP_BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Per-process marker: the golden slot has been baked/restored this run, so
-/// the turn-start hook can skip all probing entirely.
-static GOLDEN_READY_THIS_RUN: AtomicBool = AtomicBool::new(false);
+/// RAII guard for atomic in-flight flags so async cancellation or panics
+/// always release the flag (and optionally reset an active `GOLDEN_PHASE`).
+struct BusyGuard {
+    flag: &'static AtomicBool,
+    reset_phase_on_drop: bool,
+}
 
-/// True when the golden slot is already warm in this process (baked or
-/// restored) — cheap gate checked on every turn start.
+impl BusyGuard {
+    fn acquire(flag: &'static AtomicBool, reset_phase_on_drop: bool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                flag,
+                reset_phase_on_drop,
+            })
+    }
+
+    fn disarm_phase_reset(&mut self) {
+        self.reset_phase_on_drop = false;
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if self.reset_phase_on_drop && golden_work_in_flight() {
+            set_phase(GoldenPhase::Idle);
+        }
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Per-process marker: `(root_url, prefix_hash)` for which the golden slot
+/// has been baked or restored this run.
+static GOLDEN_READY_STATE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// True when any golden slot has been baked/restored in this process.
 pub fn golden_ready_this_run() -> bool {
-    GOLDEN_READY_THIS_RUN.load(Ordering::SeqCst)
+    lock_unpoison(&GOLDEN_READY_STATE).is_some()
+}
+
+/// Clear the in-process golden readiness marker (e.g. after provider change or
+/// server restart).
+pub fn reset_golden_ready() {
+    *lock_unpoison(&GOLDEN_READY_STATE) = None;
+}
+
+fn set_golden_ready(root: &str, prefix_hash: &str) {
+    *lock_unpoison(&GOLDEN_READY_STATE) = Some((root.to_string(), prefix_hash.to_string()));
+}
+
+fn golden_ready_for(db: &Database, root: &str, prefix_hash: &str) -> bool {
+    let matches = lock_unpoison(&GOLDEN_READY_STATE)
+        .as_ref()
+        .is_some_and(|(r, h)| r == root && h == prefix_hash);
+    matches && !golden_stale(db)
 }
 
 fn now_secs_f64() -> f64 {
@@ -225,8 +273,16 @@ pub fn slot_cache_dir(db: &Database) -> PathBuf {
     data_dir(db).join(SLOT_CACHE_SUBDIR)
 }
 
-fn conv_slot_filename(cid: &str) -> String {
-    format!("{CONV_SLOT_PREFIX}{cid}.bin")
+fn conv_slot_filename(cid: &str) -> Option<String> {
+    if cid.is_empty()
+        || cid.len() > 64
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(format!("{CONV_SLOT_PREFIX}{cid}.bin"))
 }
 
 fn root_url(base_url: &str) -> String {
@@ -262,6 +318,8 @@ fn golden_enabled(db: &Database) -> bool {
 enum SlotProbe {
     /// `/slots` answered with a non-empty slot list: `(n_slots, save_supported)`.
     Ready(usize, bool),
+    /// The server responded to `/props` reporting `is_sleeping: true`.
+    Sleeping,
     /// The server responded to `/slots` but the route is missing/empty/non-JSON
     /// (404/405 or an empty array). Waiting longer will not change this.
     NoRoute,
@@ -282,15 +340,46 @@ fn authed_req(
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> reqwest::RequestBuilder {
     let mut req = req;
-    if let Some(k) = crate::strata::effective_api_key(api_key) {
+    let eff_key = crate::strata::effective_api_key(api_key);
+    if let Some(k) = eff_key {
         req = req.bearer_auth(k);
     }
-    for (k, v) in extra_headers {
-        if !k.trim().is_empty() {
-            req = req.header(k.as_str(), v.as_str());
-        }
+    crate::strata::apply_validated_extra_headers(req, extra_headers, eff_key.is_some())
+}
+
+async fn send_json_capped(
+    url: &str,
+    method: reqwest::Method,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+    payload: Option<&Value>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<(u16, Option<Value>)> {
+    if crate::util::validate_outbound_url_resolved(url, false, false)
+        .await
+        .is_err()
+    {
+        return None;
     }
-    req
+    let mut req = authed_req(
+        crate::strata::no_redirect_client().request(method, url),
+        api_key,
+        extra_headers,
+    )
+    .timeout(timeout);
+    if let Some(body) = payload {
+        req = req.json(body);
+    }
+    let resp = req.send().await.ok()?;
+    let code = resp.status().as_u16();
+    let raw = crate::util::read_response_text_capped(resp, max_bytes).await;
+    let parsed = if raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<Value>(&raw).ok()
+    };
+    Some((code, parsed))
 }
 
 fn upstream_auth(up: &Value) -> (String, std::collections::BTreeMap<String, String>) {
@@ -298,6 +387,28 @@ fn upstream_auth(up: &Value) -> (String, std::collections::BTreeMap<String, Stri
         up["api_key"].as_str().unwrap_or("").to_string(),
         json_string_map(&up["extra_headers"]),
     )
+}
+
+async fn fetch_props_sleep_skip(
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<Value> {
+    let (code, val) = send_json_capped(
+        &format!("{root}/props"),
+        reqwest::Method::GET,
+        api_key,
+        extra_headers,
+        None,
+        Duration::from_secs(2),
+        2 * 1024 * 1024,
+    )
+    .await?;
+    if (200..300).contains(&code) {
+        val
+    } else {
+        None
+    }
 }
 
 /// Probe the server's slot-management surface (tri-state; see [`SlotProbe`]).
@@ -320,47 +431,43 @@ async fn probe_slot_support(
 ) -> SlotProbe {
     // Check sleep-safe /props first so status polling never wakes a sleeping
     // llama-server or hits /slots when slots are disabled.
-    if let Ok(pr) = authed_req(client.get(format!("{root}/props")), api_key, extra_headers)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-    {
-        if pr.status().is_success() {
-            if let Ok(props) = pr.json::<Value>().await {
-                if props["is_sleeping"].as_bool() == Some(true)
-                    || props["endpoint_slots"].as_bool() == Some(false)
-                {
-                    return SlotProbe::NoRoute;
-                }
-            }
+    if let Some(props) = fetch_props_sleep_skip(root, api_key, extra_headers).await {
+        if props["is_sleeping"].as_bool() == Some(true) {
+            return SlotProbe::Sleeping;
+        }
+        if props["endpoint_slots"].as_bool() == Some(false) {
+            return SlotProbe::NoRoute;
         }
     }
-    let resp = match authed_req(client.get(format!("{root}/slots")), api_key, extra_headers)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return SlotProbe::Unreachable,
+    let Some((code, arr_opt)) = send_json_capped(
+        &format!("{root}/slots"),
+        reqwest::Method::GET,
+        api_key,
+        extra_headers,
+        None,
+        Duration::from_secs(2),
+        2 * 1024 * 1024,
+    )
+    .await
+    else {
+        return SlotProbe::Unreachable;
     };
-    let status = resp.status();
-    if !status.is_success() {
+    if !(200..300).contains(&code) {
         // 404/405 = the server is up but has no /slots route (mock endpoints,
         // slot-less builds): fail fast instead of polling for 90s.
-        if status.as_u16() == 404 || status.as_u16() == 405 {
+        if code == 404 || code == 405 {
             return SlotProbe::NoRoute;
         }
         // 401/403 with no usable key is also terminal for this probe: retrying
         // with the same credentials will never succeed. Callers degrade to
         // "unavailable" instead of spinning the 90s blocking wait.
-        if status.as_u16() == 401 || status.as_u16() == 403 {
+        if code == 401 || code == 403 {
             return SlotProbe::NoRoute;
         }
         return SlotProbe::Unreachable;
     }
-    let arr: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return SlotProbe::NoRoute,
+    let Some(arr) = arr_opt else {
+        return SlotProbe::NoRoute;
     };
     let Some(items) = arr.as_array() else {
         return SlotProbe::NoRoute;
@@ -401,90 +508,46 @@ async fn probe_slot_support_opt(
 /// Authoritative slot-save capability probe: POST a restore of a deliberately
 /// nonexistent filename to slot 0 and inspect the HTTP status. This writes NO
 /// file (unlike a save probe, which would litter the slot-cache dir with a
-/// throwaway .bin on every status poll). Returns `Some(true)` when the action
-/// is supported (any non-501 response — a supported server answers 400
-/// "invalid slot save file" for the missing file), `Some(false)` on the
-/// documented 501 "not supported" error, and `None` when the server is
-/// unreachable so the caller can degrade silently.
+/// throwaway .bin on every status poll). Returns `Some(true)` on 200/400,
+/// `Some(false)` on 404/405/501, and `None` (uncached) on auth/5xx/network
+/// errors so transient failures or wrong keys are never cached.
 async fn probe_slot_save_action(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     root: &str,
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<bool> {
-    let ckey = format!("llama_slot_save_cap|{root}");
+    let fp =
+        crate::strata::auth_fingerprint(crate::strata::effective_api_key(api_key), extra_headers);
+    let ckey = format!("llama_slot_save_cap|{root}|{fp}");
     if let Some(hit) = crate::cache::cache_get(&ckey) {
         if let Some(b) = hit["supported"].as_bool() {
             return Some(b);
         }
     }
     let url = format!("{root}/slots/0?action=restore");
-    let resp = authed_req(client.post(&url), api_key, extra_headers)
-        .timeout(Duration::from_secs(5))
-        .json(&json!({"filename": "__agy_capprobe_missing.bin"}))
-        .send()
-        .await
-        .ok()?;
-    let status = resp.status();
-    // Unsupported when:
-    // - 501: documented "server does not support slots action" (no --slot-save-path);
-    // - 404/405: the POST /slots/{id} route does not exist at all (e.g. a test
-    //   mock that only implements GET /slots, or an older server without the
-    //   slot-action surface) — waiting/retrying will not change this.
-    // Any other status (400 invalid-file for the probe name, or 200) means the
-    // action exists => slot saving is supported.
-    let code = status.as_u16();
-    let supported = code != 501 && code != 404 && code != 405;
+    let (code, _) = send_json_capped(
+        &url,
+        reqwest::Method::POST,
+        api_key,
+        extra_headers,
+        Some(&json!({"filename": "__agy_capprobe_missing.bin"})),
+        Duration::from_secs(5),
+        64 * 1024,
+    )
+    .await?;
+    let supported = match code {
+        200 | 400 => true,
+        404 | 405 | 501 => false,
+        _ => return None,
+    };
     crate::cache::cache_set(&ckey, json!({"supported": supported}), 300.0);
     Some(supported)
 }
 
-/// Find the slot that actually holds warmed KV state. llama-server assigns a
-/// request to the slot with the best prefix match / free capacity — with `-np`
-/// greater than 1 that is NOT necessarily slot 0 (verified empirically against
-/// build b13368, where a warm-up completion landed on slot 1 while slot 0
-/// stayed empty). Saving the wrong slot writes an empty KV file (zero tokens
-/// saved) that restores to nothing. So after warming, query `/slots` and pick
-/// the slot with the most `n_prompt_tokens`; fall back to slot 0 when the
-/// field is absent (single-slot or older builds) so behavior is unchanged.
-async fn find_warmed_slot(
-    client: &reqwest::Client,
-    root: &str,
-    api_key: &str,
-    extra_headers: &std::collections::BTreeMap<String, String>,
-) -> u32 {
-    let Ok(resp) = authed_req(client.get(format!("{root}/slots")), api_key, extra_headers)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    else {
-        return 0;
-    };
-    let Ok(arr) = resp.json::<Value>().await else {
-        return 0;
-    };
-    let Some(items) = arr.as_array() else {
-        return 0;
-    };
-    let mut best: Option<(u32, u64)> = None;
-    for item in items.iter() {
-        let Some(id) = item["id"].as_u64() else {
-            continue;
-        };
-        let n = item["n_prompt_tokens"].as_u64().unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-        if best.map(|(_, bn)| n > bn).unwrap_or(true) {
-            best = Some((id as u32, n));
-        }
-    }
-    best.map(|(id, _)| id).unwrap_or(0)
-}
-
 /// POST /slots/{id}?action=<save|restore|erase> with the documented body.
 async fn slot_action(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     root: &str,
     slot_id: u32,
     action: &str,
@@ -493,16 +556,21 @@ async fn slot_action(
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<Value> {
     let url = format!("{root}/slots/{slot_id}?action={action}");
-    let mut req =
-        authed_req(client.post(&url), api_key, extra_headers).timeout(Duration::from_secs(60));
-    if !filename.is_empty() {
-        req = req.json(&json!({"filename": filename}));
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
+    let body = (!filename.is_empty()).then(|| json!({"filename": filename}));
+    let (code, parsed) = send_json_capped(
+        &url,
+        reqwest::Method::POST,
+        api_key,
+        extra_headers,
+        body.as_ref(),
+        Duration::from_secs(60),
+        64 * 1024,
+    )
+    .await?;
+    if !(200..300).contains(&code) {
         return None;
     }
-    resp.json::<Value>().await.ok()
+    parsed
 }
 
 /// The static, conversation-independent prefix of the system prompt: the
@@ -577,7 +645,7 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         return json!({"ok": false, "skipped": true});
     }
     let dir = slot_cache_dir(db);
-    if std::fs::create_dir_all(&dir).is_err() {
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
         return json!({"ok": false, "error": "slot cache dir unavailable"});
     }
     let up = get_provider_upstream(&cfg);
@@ -598,50 +666,121 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
             "reason": "llama-server was not started with --slot-save-path; golden prefill unavailable"
         });
     }
+    // Confirm slot 0 exists and is idle before baking into it.
+    let Some((sc, Some(slots_val))) = send_json_capped(
+        &format!("{root}/slots"),
+        reqwest::Method::GET,
+        &api_key,
+        &extra_headers,
+        None,
+        Duration::from_secs(3),
+        2 * 1024 * 1024,
+    )
+    .await
+    else {
+        return json!({"ok": false, "skipped": true, "reason": "unable to inspect server slots"});
+    };
+    if !(200..300).contains(&sc) {
+        return json!({"ok": false, "skipped": true, "reason": "server /slots check failed"});
+    }
+    let Some(slot0) = slots_val.as_array().and_then(|arr| {
+        arr.iter()
+            .find(|s| s["id"].as_u64() == Some(0))
+            .or_else(|| arr.first())
+    }) else {
+        return json!({"ok": false, "skipped": true, "reason": "slot 0 unavailable"});
+    };
+    if slot0["is_processing"].as_bool() == Some(true) {
+        return json!({"ok": false, "skipped": true, "reason": "slot 0 is currently busy"});
+    }
+
     let prefix = static_system_prefix(db);
     if prefix.trim().is_empty() {
         return json!({"ok": false, "skipped": true});
     }
     let base = up["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+    let chat_url = format!("{base}/chat/completions");
+    if crate::util::validate_outbound_url_resolved(&chat_url, false, false)
+        .await
+        .is_err()
+    {
+        return json!({"ok": false, "error": "blocked outbound URL"});
+    }
     let mut body = json!({
-        "model": up["model"].as_str().unwrap_or("auto"),
         "messages": [{"role": "system", "content": prefix}],
         "max_tokens": 1,
+        "id_slot": 0,
         "cache_prompt": true,
         "stream": false,
     });
     if let Some(m) = up["model"]
         .as_str()
-        .filter(|s| !s.is_empty() && *s != "auto")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
     {
         body["model"] = json!(m);
     }
-    let mut req = client.post(format!("{base}/chat/completions")).json(&body);
-    let ak = up["api_key"].as_str().unwrap_or("");
-    if let Some(k) = crate::strata::effective_api_key(ak) {
-        req = req.bearer_auth(k);
-    }
-    for (hk, hv) in &extra_headers {
-        if !hk.trim().is_empty() {
-            req = req.header(hk.as_str(), hv.as_str());
-        }
-    }
-    let warmed = tokio::time::timeout(Duration::from_secs(300), req.send()).await;
-    let Ok(Ok(resp)) = warmed else {
+    let req = authed_req(
+        crate::strata::no_redirect_client().post(&chat_url),
+        &api_key,
+        &extra_headers,
+    )
+    .timeout(Duration::from_secs(300))
+    .json(&body);
+    let Ok(resp) = req.send().await else {
         return json!({"ok": false, "error": "warm prefill request failed or timed out"});
     };
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         return json!({"ok": false, "error": format!("warm prefill HTTP {code}")});
     }
-    // The warm-up completion landed on WHATEVER slot the server assigned (not
-    // necessarily slot 0 with -np > 1). Save that slot, not a hardcoded 0 —
-    // saving an empty slot writes a 0-token file that restores to nothing.
-    let warm_slot = find_warmed_slot(client, &root, &api_key, &extra_headers).await;
+    let resp_raw = crate::util::read_response_text_capped(resp, 64 * 1024).await;
+    let resp_json = serde_json::from_str::<Value>(&resp_raw).ok();
+    if let Some(returned_slot) = resp_json.as_ref().and_then(|v| v["id_slot"].as_u64()) {
+        if returned_slot != 0 {
+            return json!({
+                "ok": false,
+                "error": format!("warm prefill ran on slot {returned_slot} instead of pinned slot 0")
+            });
+        }
+    }
+    let prompt_tokens = resp_json
+        .as_ref()
+        .and_then(|v| v["usage"]["prompt_tokens"].as_u64());
+    if let Some(expected_pt) = prompt_tokens.filter(|&n| n > 0) {
+        if let Some((_, Some(post_slots))) = send_json_capped(
+            &format!("{root}/slots"),
+            reqwest::Method::GET,
+            &api_key,
+            &extra_headers,
+            None,
+            Duration::from_secs(3),
+            2 * 1024 * 1024,
+        )
+        .await
+        {
+            if let Some(s0) = post_slots
+                .as_array()
+                .and_then(|arr| arr.iter().find(|s| s["id"].as_u64() == Some(0)))
+            {
+                if s0["is_processing"].as_bool() == Some(true) {
+                    return json!({"ok": false, "error": "slot 0 became busy before save"});
+                }
+                if let Some(n_pt) = s0["n_prompt_tokens"].as_u64() {
+                    if n_pt == 0 || n_pt < expected_pt.saturating_sub(4) {
+                        return json!({
+                            "ok": false,
+                            "error": format!("slot 0 token count mismatch (got {n_pt}, expected ~{expected_pt})")
+                        });
+                    }
+                }
+            }
+        }
+    }
     match slot_action(
         client,
         &root,
-        warm_slot,
+        0,
         "save",
         GOLDEN_SLOT_FILENAME,
         &api_key,
@@ -650,8 +789,8 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     .await
     {
         Some(v) if v["n_saved"].as_u64().unwrap_or(0) > 0 => {
-            GOLDEN_READY_THIS_RUN.store(true, Ordering::SeqCst);
             let hash = golden_prefix_hash(db);
+            set_golden_ready(&root, &hash);
             let _ = db.set_setting(
                 "llama_golden_last_saved",
                 &json!({
@@ -677,17 +816,23 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
 /// very first run. Best-effort and non-blocking: any failure degrades
 /// silently to the normal first-prefill path.
 pub async fn ensure_golden_prefill(db: &Database, client: &reqwest::Client) {
-    if golden_ready_this_run() {
+    let cfg = load_config_cached(db);
+    if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
         return;
     }
-    if GOLDEN_RESTORE_BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let up = get_provider_upstream(&cfg);
+    let root = root_url(up["base_url"].as_str().unwrap_or(""));
+    if root.is_empty() {
         return;
     }
-    let result = ensure_golden_prefill_inner(db, client).await;
-    GOLDEN_RESTORE_BUSY.store(false, Ordering::SeqCst);
+    let hash = golden_prefix_hash(db);
+    if golden_ready_for(db, &root, &hash) {
+        return;
+    }
+    let Some(_guard) = BusyGuard::acquire(&GOLDEN_RESTORE_BUSY, false) else {
+        return;
+    };
+    let result = ensure_golden_prefill_inner(db, client, &up, &root, &hash).await;
     match result {
         Some(v) => tracing::info!(
             n_restored = v["n_restored"].as_u64().unwrap_or(0),
@@ -697,25 +842,25 @@ pub async fn ensure_golden_prefill(db: &Database, client: &reqwest::Client) {
     }
 }
 
-async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) -> Option<Value> {
-    let cfg = load_config_cached(db);
-    if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
-        return None;
-    }
+async fn ensure_golden_prefill_inner(
+    db: &Database,
+    client: &reqwest::Client,
+    up: &Value,
+    root: &str,
+    hash: &str,
+) -> Option<Value> {
     let dir = slot_cache_dir(db);
-    let up = get_provider_upstream(&cfg);
-    let root = root_url(up["base_url"].as_str().unwrap_or(""));
-    if root.is_empty() {
-        return None;
-    }
-    let (api_key, extra_headers) = upstream_auth(&up);
-    let (_, has_save_path) =
-        probe_slot_support_opt(client, &root, &api_key, &extra_headers).await?;
+    let (api_key, extra_headers) = upstream_auth(up);
+    let (_, has_save_path) = probe_slot_support_opt(client, root, &api_key, &extra_headers).await?;
     if !has_save_path {
         return None;
     }
     let golden_path = dir.join(GOLDEN_SLOT_FILENAME);
-    if !golden_path.is_file() || golden_stale(db) {
+    let has_file = tokio::fs::metadata(&golden_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !has_file || golden_stale(db) {
         // First run (or the static prefix changed): bake it now.
         let baked = bake_golden_slot(db, client).await;
         return if baked["ok"].as_bool().unwrap_or(false) {
@@ -728,7 +873,7 @@ async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) ->
     // request hits a warm KV prefix instead of re-prefilling the static prompt.
     let restored = slot_action(
         client,
-        &root,
+        root,
         0,
         "restore",
         GOLDEN_SLOT_FILENAME,
@@ -738,7 +883,7 @@ async fn ensure_golden_prefill_inner(db: &Database, client: &reqwest::Client) ->
     .await?;
     let n = restored["n_restored"].as_u64().unwrap_or(0);
     if n > 0 {
-        GOLDEN_READY_THIS_RUN.store(true, Ordering::SeqCst);
+        set_golden_ready(root, hash);
     }
     (n > 0).then_some(restored)
 }
@@ -759,9 +904,6 @@ const BLOCKING_HEALTH_WAIT_SECS: u64 = 90;
 /// - feature/toggle OFF or non-llama.cpp provider → immediate idle no-op;
 /// - success → phase=idle + hash persisted (next turn skips everything).
 pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Client) -> Value {
-    if golden_ready_this_run() {
-        return json!({"ok": true, "skipped": true, "reason": "already warm this run"});
-    }
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
         return json!({"ok": true, "skipped": true, "reason": "golden prefill disabled"});
@@ -771,10 +913,11 @@ pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Cli
     if root.is_empty() {
         return json!({"ok": true, "skipped": true, "reason": "no provider endpoint"});
     }
-    if GOLDEN_RESTORE_BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let hash = golden_prefix_hash(db);
+    if golden_ready_for(db, &root, &hash) {
+        return json!({"ok": true, "skipped": true, "reason": "already warm this run"});
+    }
+    let Some(mut guard) = BusyGuard::acquire(&GOLDEN_RESTORE_BUSY, true) else {
         // Another bake/restore is already running (startup task or parallel
         // turn): report its in-flight state instead of starting a second one.
         return json!({
@@ -783,10 +926,10 @@ pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Cli
             "phase": golden_phase().as_str(),
             "progress": golden_progress(db),
         });
-    }
+    };
     let (api_key, extra_headers) = upstream_auth(&up);
-    let result = run_blocking_golden(db, client, &root, &api_key, &extra_headers).await;
-    GOLDEN_RESTORE_BUSY.store(false, Ordering::SeqCst);
+    let result = run_blocking_golden(db, client, &root, &hash, &api_key, &extra_headers).await;
+    guard.disarm_phase_reset();
     result
 }
 
@@ -794,6 +937,7 @@ async fn run_blocking_golden(
     db: &Database,
     client: &reqwest::Client,
     root: &str,
+    hash: &str,
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Value {
@@ -816,6 +960,12 @@ async fn run_blocking_golden(
             SlotProbe::Ready(n, save) => {
                 slots = Some((n, save));
                 break;
+            }
+            SlotProbe::Sleeping => {
+                let err = "llama-server is sleeping; golden prefill deferred until wake";
+                set_phase(GoldenPhase::Idle);
+                write_progress(db, GoldenPhase::Idle, 0, err, "");
+                return json!({"ok": false, "skipped": true, "sleeping": true, "error": err});
             }
             SlotProbe::NoRoute => {
                 // The server answered /slots but the route is missing/empty —
@@ -863,8 +1013,12 @@ async fn run_blocking_golden(
     // Phase 2: restore (fast path) or bake (first run / stale hash).
     let dir = slot_cache_dir(db);
     let golden_path = dir.join(GOLDEN_SLOT_FILENAME);
+    let has_file = tokio::fs::metadata(&golden_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
     let stale = golden_stale(db);
-    if golden_path.is_file() && !stale {
+    if has_file && !stale {
         set_phase(GoldenPhase::Restoring);
         write_progress(
             db,
@@ -885,7 +1039,7 @@ async fn run_blocking_golden(
         .await
         {
             Some(v) if v["n_restored"].as_u64().unwrap_or(0) > 0 => {
-                GOLDEN_READY_THIS_RUN.store(true, Ordering::SeqCst);
+                set_golden_ready(root, hash);
                 set_phase(GoldenPhase::Idle);
                 clear_progress(db);
                 let n = v["n_restored"].as_u64().unwrap_or(0);
@@ -908,7 +1062,7 @@ async fn run_blocking_golden(
         db,
         GoldenPhase::Baking,
         55,
-        if stale && golden_path.is_file() {
+        if stale && has_file {
             "System prompt changed — re-baking golden slot…"
         } else {
             "Baking golden system-prompt slot (first run)…"
@@ -940,12 +1094,15 @@ pub async fn save_conversation_slot(
     cid: &str,
     slot_id: u32,
 ) -> Value {
+    let Some(filename) = conv_slot_filename(cid) else {
+        return json!({"ok": false, "skipped": true, "error": "invalid conversation id"});
+    };
     let cfg = load_config_cached(db);
-    if !slot_caching_enabled(db, &cfg) || cid.is_empty() {
+    if !slot_caching_enabled(db, &cfg) {
         return json!({"ok": false, "skipped": true});
     }
     let dir = slot_cache_dir(db);
-    if std::fs::create_dir_all(&dir).is_err() {
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
         return json!({"ok": false, "error": "slot cache dir unavailable"});
     }
     let up = get_provider_upstream(&cfg);
@@ -963,7 +1120,6 @@ pub async fn save_conversation_slot(
         return json!({"ok": false, "skipped": true, "reason": "no --slot-save-path"});
     }
     let slot_id = slot_id.min(n_slots.saturating_sub(1) as u32);
-    let filename = conv_slot_filename(cid);
     match slot_action(
         client,
         &root,
@@ -985,6 +1141,7 @@ pub async fn save_conversation_slot(
                     "ts": now_secs_f64(),
                 }),
             );
+            sweep_old_conv_files_async(dir, cid.to_string()).await;
             json!({"ok": true, "n_saved": v["n_saved"], "filename": filename})
         }
         _ => json!({"ok": false, "error": "slot save rejected"}),
@@ -995,60 +1152,66 @@ pub async fn save_conversation_slot(
 /// delete / transcript invalidate paths) and sweep old snapshots past the
 /// retention cap.
 pub async fn clear_conversation_slots(db: &Database, cid: &str) {
+    let Some(filename) = conv_slot_filename(cid) else {
+        return;
+    };
     let dir = slot_cache_dir(db);
-    let _ = std::fs::remove_file(dir.join(conv_slot_filename(cid)));
+    let _ = tokio::fs::remove_file(dir.join(filename)).await;
     let _ = db.delete_setting(&format!("llama_conv_slot:{cid}"));
-    sweep_old_conv_files(&dir, cid);
+    sweep_old_conv_files_async(dir, cid.to_string()).await;
+}
+
+async fn sweep_old_conv_files_async(dir: PathBuf, keep_cid: String) {
+    let _ = tokio::task::spawn_blocking(move || sweep_old_conv_files(&dir, &keep_cid)).await;
 }
 
 fn sweep_old_conv_files(dir: &Path, keep_cid: &str) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<PathBuf> = rd
+    let keep_name = conv_slot_filename(keep_cid);
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(CONV_SLOT_PREFIX))
-                .unwrap_or(false)
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            if !name.starts_with(CONV_SLOT_PREFIX) {
+                return false;
+            }
+            if keep_name.as_deref() == Some(name) {
+                return false;
+            }
+            true
+        })
+        .map(|p| {
+            let mtime = p
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (p, mtime)
         })
         .collect();
     if files.len() <= CONV_SLOT_MAX_FILES {
         return;
     }
-    files.sort();
-    let keep_name = conv_slot_filename(keep_cid);
-    let mut removed = 0usize;
-    let cap = CONV_SLOT_MAX_FILES.saturating_sub(1);
-    files.retain(|p| {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == keep_name || removed < cap {
-            true
-        } else {
-            removed += 1;
-            false
-        }
-    });
-    for old in files.into_iter().skip(cap.max(1)) {
+    // Newest first; keep CONV_SLOT_MAX_FILES (in addition to `keep_name`).
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (old, _) in files.into_iter().skip(CONV_SLOT_MAX_FILES) {
         let _ = std::fs::remove_file(old);
     }
 }
 
-/// Idle sweep (background tick, Tier 2): snapshot conversations that were
-/// touched recently but are NOT currently resident in the server's slots, so
-/// their KV state survives eviction and a restart can restore it. Bounded
-/// batch per tick; all probes best-effort.
+/// Idle sweep (background tick, Tier 2): snapshot conversations that are
+/// currently resident AND idle in a specific llama-server slot so their KV
+/// state survives eviction and a restart can restore it. Bounded batch per
+/// tick; all probes sleep-safe and best-effort.
 pub async fn sweep_idle_conversation_slots(db: &Database, client: &reqwest::Client) {
-    if IDLE_SWEEP_BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(_guard) = BusyGuard::acquire(&IDLE_SWEEP_BUSY, false) else {
         return;
-    }
+    };
     let saved = sweep_idle_conversation_slots_inner(db, client).await;
-    IDLE_SWEEP_BUSY.store(false, Ordering::SeqCst);
     if saved > 0 {
         tracing::info!(saved, "idle-swept conversation slot snapshots");
     }
@@ -1059,33 +1222,67 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
     if !slot_caching_enabled(db, &cfg) {
         return 0;
     }
-    let _dir = slot_cache_dir(db);
+    let dir = slot_cache_dir(db);
     let up = get_provider_upstream(&cfg);
     let root = root_url(up["base_url"].as_str().unwrap_or(""));
     if root.is_empty() {
         return 0;
     }
     let (api_key, extra_headers) = upstream_auth(&up);
-    let Ok(resp) = authed_req(
-        client.get(format!("{root}/slots")),
+    // Check sleep-safe /props first so the background sweep never wakes a
+    // sleeping llama-server or hits /slots when slots are disabled.
+    if let Some(props) = fetch_props_sleep_skip(&root, &api_key, &extra_headers).await {
+        if props["is_sleeping"].as_bool() == Some(true)
+            || props["endpoint_slots"].as_bool() == Some(false)
+            || props["role"]
+                .as_str()
+                .map(|r| r.eq_ignore_ascii_case("router"))
+                .unwrap_or(false)
+        {
+            return 0;
+        }
+    }
+    let Some((sc, Some(arr))) = send_json_capped(
+        &format!("{root}/slots"),
+        reqwest::Method::GET,
         &api_key,
         &extra_headers,
+        None,
+        Duration::from_secs(2),
+        2 * 1024 * 1024,
     )
-    .timeout(Duration::from_secs(2))
-    .send()
     .await
     else {
         return 0;
     };
-    if !resp.status().is_success() {
+    if !(200..300).contains(&sc) {
         return 0;
     }
-    let Ok(arr) = resp.json::<Value>().await else {
-        return 0;
-    };
     let Some(items) = arr.as_array() else {
         return 0;
     };
+    // Only snapshot conversations proven resident AND idle in an identified slot.
+    let mut resident_idle: std::collections::BTreeMap<String, u32> =
+        std::collections::BTreeMap::new();
+    for item in items.iter() {
+        if item["is_processing"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(slot_id) = item["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
+            continue;
+        };
+        if let Some(cid) = item
+            .get("chat_history")
+            .and_then(|h| h.get("chat_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| conv_slot_filename(s).is_some())
+        {
+            resident_idle.entry(cid.to_string()).or_insert(slot_id);
+        }
+    }
+    if resident_idle.is_empty() {
+        return 0;
+    }
     // The /slots JSON does not reliably expose slot_save_path (see
     // probe_slot_support); use the authoritative save-action probe instead of
     // silently skipping every sweep on builds that omit the field.
@@ -1095,34 +1292,27 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
     if !has_save_path {
         return 0;
     }
-    let n_slots = items.len();
-    // Conversations currently resident in a slot: skip them (their KV is hot).
-    let mut resident: Vec<String> = Vec::new();
-    for item in items.iter() {
-        if let Some(cid) = item
-            .get("chat_history")
-            .and_then(|h| h.get("chat_id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            resident.push(cid.to_string());
-        }
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
+        return 0;
     }
     let cutoff = now_secs_f64() - SNAPSHOT_COOLDOWN_SECS;
     let mut saved = 0usize;
     let mut considered = 0usize;
-    // Prefer an idle slot (last one) for snapshots; slot 0 stays golden.
-    let snap_slot = 1u32.min(n_slots.saturating_sub(1) as u32);
     for conv in db.list_conversations("") {
         if saved >= IDLE_SWEEP_BATCH {
             break;
         }
-        let Some(cid) = conv["id"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(cid) = conv["id"].as_str() else {
             continue;
         };
-        if resident.iter().any(|c| c == cid) {
+        let Some(filename) = conv_slot_filename(cid) else {
             continue;
-        }
+        };
+        // CRITICAL (P0-06): only snapshot conversations proven resident & idle
+        // in their own exact slot — never overwrite/save an unrelated slot.
+        let Some(&slot_id) = resident_idle.get(cid) else {
+            continue;
+        };
         let updated = conv["updated_at"].as_f64().unwrap_or(0.0);
         if updated < cutoff {
             continue; // untouched for >cooldown — nothing new to snapshot
@@ -1150,11 +1340,10 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
         if bytes < MIN_SNAPSHOT_BYTES {
             continue;
         }
-        let filename = conv_slot_filename(cid);
         if let Some(v) = slot_action(
             client,
             &root,
-            snap_slot,
+            slot_id,
             "save",
             &filename,
             &api_key,
@@ -1167,11 +1356,12 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
                     &format!("llama_conv_slot:{cid}"),
                     &json!({
                         "filename": filename,
-                        "slot": snap_slot,
+                        "slot": slot_id,
                         "n_saved": v["n_saved"],
                         "ts": now_secs_f64(),
                     }),
                 );
+                sweep_old_conv_files_async(dir.clone(), cid.to_string()).await;
                 saved += 1;
             }
         }
@@ -1192,26 +1382,38 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
     let mut probe_error: Option<String> = None;
     if enabled && !root.is_empty() {
         let (api_key, extra_headers) = upstream_auth(&up);
-        match probe_slot_support_opt(client, &root, &api_key, &extra_headers).await {
-            Some((n, sp)) => {
+        match probe_slot_support(client, &root, &api_key, &extra_headers).await {
+            SlotProbe::Ready(n, sp) => {
                 server_slots = Some(n);
                 server_save_path = sp;
             }
-            None => probe_error = Some("unreachable or /slots unavailable".to_string()),
+            SlotProbe::Sleeping => {
+                probe_error = Some("server is sleeping".to_string());
+            }
+            SlotProbe::NoRoute | SlotProbe::Unreachable => {
+                probe_error = Some("unreachable or /slots unavailable".to_string());
+            }
         }
     }
-    let golden_file = dir.join(GOLDEN_SLOT_FILENAME);
-    let conv_files = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with(CONV_SLOT_PREFIX)
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let dir_for_fs = dir.clone();
+    let (golden_file_present, conv_files) = tokio::task::spawn_blocking(move || {
+        let gf = dir_for_fs.join(GOLDEN_SLOT_FILENAME).is_file();
+        let cf = std::fs::read_dir(&dir_for_fs)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(CONV_SLOT_PREFIX)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        (gf, cf)
+    })
+    .await
+    .unwrap_or((false, 0));
+    let prefix_hash = golden_prefix_hash(db);
     let last_saved = db
         .get_setting("llama_golden_last_saved")
         .unwrap_or(json!({}));
@@ -1221,10 +1423,10 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
         "golden_blocking": golden_blocking_enabled(db),
         "cram_mib": db.get_setting(SETTING_KEY_CRAM_MIB).and_then(|v| v.as_i64()).unwrap_or(4096),
         "slot_cache_dir": dir.to_string_lossy(),
-        "golden_file_present": golden_file.is_file(),
-        "golden_ready_this_run": golden_ready_this_run(),
+        "golden_file_present": golden_file_present,
+        "golden_ready_this_run": golden_ready_for(db, &root, &prefix_hash),
         "golden_stale": golden_stale(db),
-        "golden_prefix_hash": golden_prefix_hash(db),
+        "golden_prefix_hash": prefix_hash,
         "golden_baked_hash": last_saved["hash"].as_str().unwrap_or(""),
         "golden_last_saved": last_saved,
         "golden_phase": golden_phase().as_str(),

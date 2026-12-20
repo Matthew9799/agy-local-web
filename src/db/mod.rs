@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::util::lock_unpoison;
@@ -44,6 +44,7 @@ pub fn hex10() -> String {
 
 pub struct Database {
     conn: Mutex<Connection>,
+    read_conn: Option<Mutex<Connection>>,
     db_path: PathBuf,
     db_dir: PathBuf,
     session_cache: Mutex<HashMap<String, SessionCacheEntry>>,
@@ -75,8 +76,9 @@ impl Database {
              PRAGMA temp_store=MEMORY;
              PRAGMA busy_timeout=5000;",
         )?;
-        let db = Self {
+        let mut db = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
             db_path: path.to_path_buf(),
             db_dir: path
                 .parent()
@@ -93,11 +95,37 @@ impl Database {
         // the operator can salvage/rebuild it instead of losing writes.
         db.check_db_integrity()?;
         db.init_schema()?;
+        if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
+            if let Ok(rconn) = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                if rconn
+                    .execute_batch(
+                        "PRAGMA query_only=ON;
+                         PRAGMA busy_timeout=5000;
+                         PRAGMA cache_size=-500;
+                         PRAGMA mmap_size=0;
+                         PRAGMA temp_store=MEMORY;",
+                    )
+                    .is_ok()
+                {
+                    db.read_conn = Some(Mutex::new(rconn));
+                }
+            }
+        }
         Ok(db)
     }
 
     pub(super) fn conn(&self) -> MutexGuard<'_, Connection> {
         lock_unpoison(&self.conn)
+    }
+
+    pub(super) fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(rc) => lock_unpoison(rc),
+            None => lock_unpoison(&self.conn),
+        }
     }
 
     pub(super) fn session_cache(&self) -> MutexGuard<'_, HashMap<String, SessionCacheEntry>> {

@@ -53,10 +53,10 @@ fn test_saved_llama_cpp_survives_strata_env_and_legacy_file() {
         }"#,
     )
     .expect("write legacy config");
+    let env = common::TestEnv::new();
     std::env::set_var("AGY_LOCAL_CONFIG", &legacy_path);
     std::env::set_var("STRATA_HOST", "192.168.2.128");
-
-    let env = common::TestEnv::new();
+    invalidate_config_cache();
     // Save a llama.cpp connection the way the settings UI does.
     env.db
         .set_setting(
@@ -89,6 +89,8 @@ fn test_saved_llama_cpp_survives_strata_env_and_legacy_file() {
     assert_eq!(cfg2["provider"]["type"].as_str(), Some("llama_cpp"));
 
     invalidate_config_cache();
+    std::env::remove_var("AGY_LOCAL_CONFIG");
+    std::env::remove_var("STRATA_HOST");
 }
 
 /// A saved connection whose payload carries no explicit `type` (pre-fix
@@ -99,9 +101,9 @@ fn test_saved_llama_cpp_survives_strata_env_and_legacy_file() {
 fn test_saved_connection_without_type_does_not_inherit_strata_from_env() {
     let _guard = common::ENV_TEST_LOCK.blocking_lock();
     scrub_legacy_env();
-    std::env::set_var("STRATA_HOST", "192.168.2.128");
-
     let env = common::TestEnv::new();
+    std::env::set_var("STRATA_HOST", "192.168.2.128");
+    invalidate_config_cache();
     env.db
         .set_setting(
             "llm_connection",
@@ -128,4 +130,6 @@ fn test_saved_connection_without_type_does_not_inherit_strata_from_env() {
     );
 
     invalidate_config_cache();
+    std::env::remove_var("AGY_LOCAL_CONFIG");
+    std::env::remove_var("STRATA_HOST");
 }

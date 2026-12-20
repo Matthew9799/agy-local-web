@@ -89,7 +89,7 @@ fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
     if host_exec_available() {
         let host_user = get_host_user();
         let inner = format!(
-            "cd {} 2>/dev/null || cd {}; exec /bin/bash -i",
+            "cd -- {} 2>/dev/null || cd -- {}; exec /bin/bash -i",
             sh_quote(workdir),
             sh_quote(default_ws)
         );
@@ -98,7 +98,7 @@ fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
             "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--",
         ]);
         if !host_user.is_empty() {
-            c.args(["su", "-s", "/bin/bash", &host_user, "-c", &inner]);
+            c.args(["su", "-s", "/bin/bash", "-c", &inner, "--", &host_user]);
         } else {
             c.args(["/bin/bash", "-c", &inner]);
         }
@@ -146,36 +146,39 @@ fn spawn_pty_child(
 }
 
 async fn write_pty_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) {
-    let mut written = 0;
-    while written < bytes.len() {
-        let Ok(mut guard) = master.writable().await else {
-            break;
-        };
-        match guard.try_io(|inner| {
-            let fd = inner.get_ref().as_raw_fd();
-            loop {
-                let rc = unsafe {
-                    libc::write(
-                        fd,
-                        bytes[written..].as_ptr() as *const libc::c_void,
-                        bytes.len() - written,
-                    )
-                };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+    let write_fut = async {
+        let mut written = 0;
+        while written < bytes.len() {
+            let Ok(mut guard) = master.writable().await else {
+                break;
+            };
+            match guard.try_io(|inner| {
+                let fd = inner.get_ref().as_raw_fd();
+                loop {
+                    let rc = unsafe {
+                        libc::write(
+                            fd,
+                            bytes[written..].as_ptr() as *const libc::c_void,
+                            bytes.len() - written,
+                        )
+                    };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    return Ok(rc as usize);
                 }
-                return Ok(rc as usize);
+            }) {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => written += n,
+                Err(_would_block) => continue,
             }
-        }) {
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => written += n,
-            Err(_would_block) => continue,
         }
-    }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), write_fut).await;
 }
 
 fn drain_utf8_stream(pending: &mut Vec<u8>) -> String {
@@ -314,7 +317,7 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
     if let Some(pid) = child_pid {
         unsafe {
             let pgid = libc::getpgid(pid as i32);
-            if pgid > 0 {
+            if pgid == pid as i32 && pgid != libc::getpgrp() {
                 libc::killpg(pgid, libc::SIGHUP);
                 libc::killpg(pgid, libc::SIGTERM);
             } else {
@@ -328,7 +331,7 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
         if !exited {
             unsafe {
                 let pgid = libc::getpgid(pid as i32);
-                if pgid > 0 {
+                if pgid == pid as i32 && pgid != libc::getpgrp() {
                     libc::killpg(pgid, libc::SIGKILL);
                 } else {
                     libc::kill(pid as i32, libc::SIGKILL);

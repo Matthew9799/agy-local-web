@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::auth::{extract_cookie, get_rp_info, SESSION_COOKIE_NAME};
+use crate::auth::get_rp_info;
 
 fn is_mutating_method(m: &Method) -> bool {
     matches!(
@@ -23,26 +23,29 @@ fn origin_matches_server(headers: &HeaderMap, origin: &str) -> bool {
         }
     }
     let (_, expected) = get_rp_info(headers);
-    let host_hdr = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost")
-        .trim()
-        .to_ascii_lowercase();
     origin_norm == expected.to_ascii_lowercase()
-        || origin_norm == format!("http://{host_hdr}")
-        || origin_norm == format!("https://{host_hdr}")
+}
+
+fn referer_origin(raw: &str) -> Option<String> {
+    let u = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let orig = u.origin();
+    if !orig.is_tuple() {
+        return None;
+    }
+    Some(orig.ascii_serialization().to_ascii_lowercase())
 }
 
 pub(super) async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
     if is_mutating_method(req.method()) {
         let headers = req.headers();
-        let has_cookie_auth = extract_cookie(headers, SESSION_COOKIE_NAME).is_some();
         let sfs = headers
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_ascii_lowercase());
-        if matches!(sfs.as_deref(), Some("cross-site")) {
+        if matches!(sfs.as_deref(), Some("cross-site" | "same-site")) {
             return (
                 StatusCode::FORBIDDEN,
                 "Cross-site mutating request blocked by CSRF policy",
@@ -62,12 +65,22 @@ pub(super) async fn security_headers_mw(req: Request<Body>, next: Next) -> Respo
                 )
                     .into_response();
             }
-        } else if has_cookie_auth && matches!(sfs.as_deref(), Some("same-site")) {
-            return (
-                StatusCode::FORBIDDEN,
-                "Same-site cross-origin mutating request missing Origin",
-            )
-                .into_response();
+        } else if let Some(referer) = headers
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match referer_origin(referer) {
+                Some(ref_orig) if origin_matches_server(headers, &ref_orig) => {}
+                _ => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Cross-origin mutating request blocked by CSRF policy",
+                    )
+                        .into_response();
+                }
+            }
         }
     }
 
@@ -82,6 +95,15 @@ pub(super) async fn security_headers_mw(req: Request<Body>, next: Next) -> Respo
         "referrer-policy",
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
+    let origin_https = std::env::var("AGY_WEB_ORIGIN")
+        .map(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
+        .unwrap_or(false);
+    if origin_https {
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     // v5.3.7 security fix (restores the CSP the deleted Python backend emitted):
     //   - script/style: self only, plus 'unsafe-inline' for styles because
     //     index.html uses inline `style=` attributes (no inline <script>

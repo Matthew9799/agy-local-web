@@ -100,6 +100,11 @@ fn test_slot_caching_gate_respects_toggle_off() {
 #[test]
 fn test_bake_skips_gracefully_without_server() {
     let (dir, mgr) = open_mgr();
+    let _ = mgr.db.set_setting(
+        "llm_connection",
+        &serde_json::json!({"type": "llama_cpp", "base_url": "http://127.0.0.1:1/v1", "model": "auto"}),
+    );
+    agy_local_web::config::invalidate_config_cache();
     let rt = tokio::runtime::Runtime::new().expect("rt");
     // No llama-server listening on the default preset URL: bake must return
     // a structured skip/error result, never panic or hang the caller.
@@ -339,6 +344,11 @@ fn test_blocking_golden_defaults_on_and_toggleable() {
 #[test]
 fn test_blocking_ensure_without_server_terminates_and_reports() {
     let (_dir, mgr) = open_mgr();
+    let _ = mgr.db.set_setting(
+        "llm_connection",
+        &serde_json::json!({"type": "llama_cpp", "base_url": "http://127.0.0.1:1/v1", "model": "auto"}),
+    );
+    agy_local_web::config::invalidate_config_cache();
     let rt = tokio::runtime::Runtime::new().expect("rt");
     // No llama-server listening: the blocking gate must terminate (fail soft)
     // and report ok=false with an error, never panic or wedge. The 90s health

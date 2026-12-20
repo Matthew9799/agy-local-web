@@ -304,8 +304,7 @@ impl Database {
         let deleted = tx
             .execute("DELETE FROM workflows WHERE id = ?1", params![wid])
             .unwrap_or(0);
-        let _ = tx.commit();
-        deleted > 0
+        tx.commit().is_ok() && deleted > 0
     }
 
     pub fn workflow_stats(&self, wid: &str) -> Value {

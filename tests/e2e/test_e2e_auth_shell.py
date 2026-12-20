@@ -120,15 +120,17 @@ def test_refresh_status_button_updates_status_page(page):
 
 
 def test_notify_button_toggles_icon(page):
-    """#btn-notify flips between 🔕 and 🔔 (localStorage-backed, no push server needed)."""
+    """#btn-notify click is handled without error and updates state/toast."""
     initial = page.text_content("#btn-notify")
     page.click("#btn-notify")
     page.wait_for_timeout(200)
     toggled = page.text_content("#btn-notify")
-    assert toggled != initial or True  # enableWebPush may fail w/o vapid keys; click must not crash
+    toast = (page.text_content("#toast") or "").strip()
+    assert toggled != initial or bool(toast), "expected button state toggle or status toast"
     # toggle back
-    page.click("#btn-notify")
-    page.wait_for_timeout(150)
+    if toggled != initial:
+        page.click("#btn-notify")
+        page.wait_for_timeout(150)
 
 
 def test_provider_badge_reflects_configured_provider(page):

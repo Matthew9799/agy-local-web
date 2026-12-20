@@ -34,15 +34,28 @@ pub fn get_internal_proxy_base_url() -> String {
 }
 
 pub fn normalize_v1_base_url(url: &str) -> String {
-    let u = url.trim().trim_end_matches('/');
+    let u = url.trim();
     if u.is_empty() {
         return String::new();
     }
-    if !u.contains("://") {
-        format!("http://{}", u)
-    } else {
+    let candidate = if u.contains("://") {
         u.to_string()
+    } else {
+        format!("http://{u}")
+    };
+    if let Ok(mut parsed) = reqwest::Url::parse(&candidate) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let norm_path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&norm_path);
+        return parsed.as_str().trim_end_matches('/').to_string();
     }
+    u.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 pub fn clean_model_display_name(raw: &str) -> String {
@@ -79,13 +92,34 @@ pub fn get_provider_upstream(cfg: &Value) -> Value {
     }
     let preset = &presets[&ptype];
     let (base_url, api_key, model) = if ptype == "strata" {
-        let fallback_direct = format!(
-            "http://{}:{}/v1",
-            cfg["desktop"]["host"]
-                .as_str()
-                .unwrap_or("host.docker.internal"),
-            cfg["desktop"]["port"].as_u64().unwrap_or(1234)
-        );
+        let raw_host = cfg["desktop"]["host"]
+            .as_str()
+            .unwrap_or("host.docker.internal")
+            .trim();
+        let host_unbracketed = raw_host.trim_matches(['[', ']']);
+        let safe_host = if !host_unbracketed.is_empty()
+            && !host_unbracketed
+                .chars()
+                .any(|c| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace() || c.is_control())
+        {
+            if host_unbracketed.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host_unbracketed}]")
+            } else {
+                raw_host.to_string()
+            }
+        } else {
+            String::new()
+        };
+        let safe_port = cfg["desktop"]["port"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(1234);
+        let fallback_direct = if safe_host.is_empty() {
+            String::new()
+        } else {
+            format!("http://{safe_host}:{safe_port}/v1")
+        };
         let bu = normalize_v1_base_url(
             prov["base_url"]
                 .as_str()

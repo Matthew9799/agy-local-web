@@ -188,14 +188,42 @@
 
   function isSafeAssetUrl(raw) {
     const u = String(raw || "").trim();
-    if (!u) return false;
-    if (u.startsWith("/") && !u.startsWith("//")) return true;
+    if (!u || /[\\\x00-\x1f\x7f]/.test(u)) return false;
     try {
-      const parsed = new URL(u, window.location?.origin || "http://localhost");
+      const locOrigin = window.location?.origin;
+      const base = (locOrigin && locOrigin !== "null") ? locOrigin : "http://localhost";
+      const parsed = new URL(u, base);
       return (
         (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-        parsed.origin === (window.location?.origin || parsed.origin)
+        parsed.origin === base
       );
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyToClipboard(text) {
+    const val = String(text ?? "");
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, val.length);
+      const ok = Boolean(document.execCommand && document.execCommand("copy"));
+      ta.remove();
+      return ok;
     } catch {
       return false;
     }
@@ -291,6 +319,11 @@
     state.attachments = [];
     state.contextConversations = [];
     state.profiles = [];
+    state.personas = [];
+    state.templates = [];
+    state.selectedMcp = [];
+    state.mcpScanDirs = [];
+    state.llamaSlots = null;
     state.mcpCatalog = [];
     state.availableModels = [];
     state.liveModelName = "";
@@ -424,6 +457,7 @@
     notifyTurnDone,
     api,
     isSafeAssetUrl,
+    copyToClipboard,
     readSseFrames,
     purgeSensitiveClientState,
     escapeHtml,

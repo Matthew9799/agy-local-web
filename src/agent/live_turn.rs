@@ -306,3 +306,38 @@ impl LiveTurn {
         })
     }
 }
+
+pub(crate) const MAX_TOOL_RESULT_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Cap a tool result string before storing/emitting it in `LiveTurn` previews
+/// (full output is still pushed onto the model request transcript).
+pub(crate) fn truncate_tool_result_preview(s: &str) -> String {
+    if s.len() <= MAX_TOOL_RESULT_PREVIEW_BYTES {
+        return s.to_string();
+    }
+    let cut = super::sanitize::floor_char_boundary(s, MAX_TOOL_RESULT_PREVIEW_BYTES);
+    let total = s.len();
+    format!(
+        "{}\n... [truncated for live preview, {total} bytes total]",
+        &s[..cut]
+    )
+}
+
+/// Cancel-safe waiter that resolves immediately if the turn is already
+/// cancelled or interrupted for a queued prompt. Enables the `Notify` waiter
+/// BEFORE locking `turn` and checking the flags so no wakeup can be lost.
+pub(crate) async fn wait_turn_cancel(turn: &Arc<Mutex<LiveTurn>>) {
+    let notify = lock_unpoison(turn).cancel_notify.clone();
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let g = lock_unpoison(turn);
+            if g.cancelled || g.interrupted_for_queue {
+                return;
+            }
+        }
+        notified.await;
+    }
+}

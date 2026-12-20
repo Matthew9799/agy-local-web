@@ -137,7 +137,6 @@ impl AgentManager {
             g.status_phase = Some(phase.clone());
             g.emit("status", phase);
         }
-        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         let mut cancelled_wait = false;
         loop {
@@ -151,7 +150,7 @@ impl AgentManager {
                 break;
             }
             tokio::select! {
-                _ = cancel_notify.notified() => {
+                _ = super::live_turn::wait_turn_cancel(turn) => {
                     cancelled_wait = true;
                     break;
                 }

@@ -249,9 +249,39 @@ where
         while let Ok((mut sock, _)) = listener.accept().await {
             let h = handler.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 32_768];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 8192];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head_s = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head_s.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                    if buf.len() >= 16 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).into_owned();
                 let mut parts = raw.splitn(2, "\r\n\r\n");
                 let head = parts.next().unwrap_or("");
                 let body = parts.next().unwrap_or("");

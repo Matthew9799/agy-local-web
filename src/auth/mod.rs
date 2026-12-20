@@ -17,8 +17,11 @@ use crate::util::lock_unpoison;
 pub const SESSION_COOKIE_NAME: &str = "agy_local_session";
 const LOGIN_WINDOW_SECONDS: f64 = 300.0;
 const LOGIN_MAX_FAILURES: usize = 5;
+const LOGIN_GLOBAL_MAX_FAILURES: usize = 100;
+const MAX_GLOBAL_RATE_LIMIT_ENTRIES: usize = 4096;
 
 static RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
+static GLOBAL_RATE_LIMIT: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
 
 pub(crate) use password::get_secret;
 pub use password::{
@@ -43,7 +46,7 @@ pub const SESSION_IDLE_TIMEOUT_SECONDS: u64 = 24 * 3600;
 pub const SESSION_TOUCH_WRITE_SECS: u64 = 60;
 pub use totp::{
     build_totp_uri, generate_totp_secret, get_totp_secret, is_totp_enabled, render_qr_svg,
-    verify_totp_code,
+    verify_totp_code, verify_totp_code_for_db,
 };
 pub use webauthn::{
     begin_passkey_login, begin_passkey_registration, complete_passkey_login,
@@ -107,14 +110,27 @@ impl IpNet {
         if bits > max {
             return None;
         }
-        Some(Self { net: ip, bits })
+        let canon = ip.to_canonical();
+        let eff_bits = if !ip.is_ipv4() && canon.is_ipv4() {
+            if bits < 96 {
+                return Some(Self { net: ip, bits });
+            }
+            bits - 96
+        } else {
+            bits
+        };
+        Some(Self {
+            net: canon,
+            bits: eff_bits,
+        })
     }
 
     fn contains(&self, other: &IpAddr) -> bool {
-        if self.net.is_ipv4() != other.is_ipv4() {
+        let net = self.net.to_canonical();
+        let probe = other.to_canonical();
+        if net.is_ipv4() != probe.is_ipv4() {
             return false;
         }
-        let (net, probe) = (&self.net, other);
         match (net, probe) {
             (IpAddr::V4(a), IpAddr::V4(b)) => {
                 if self.bits == 0 {
@@ -125,7 +141,7 @@ impl IpNet {
                 } else {
                     !0u32 << (32 - self.bits)
                 };
-                (u32::from(*a) & mask) == (u32::from(*b) & mask)
+                (u32::from(a) & mask) == (u32::from(b) & mask)
             }
             (IpAddr::V6(a), IpAddr::V6(b)) => {
                 if self.bits == 0 {
@@ -136,7 +152,7 @@ impl IpNet {
                 } else {
                     !0u128 << (128 - self.bits)
                 };
-                (u128::from(*a) & mask) == (u128::from(*b) & mask)
+                (u128::from(a) & mask) == (u128::from(b) & mask)
             }
             _ => false,
         }
@@ -167,26 +183,30 @@ pub fn get_client_ip(headers: &HeaderMap, peer_ip: &str) -> String {
     let parsed = peer_ip.trim().parse::<IpAddr>().ok();
     let peer_is_trusted = parsed.is_some_and(|p| is_trusted_proxy(&p));
     if peer_is_trusted {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            let hops: Vec<String> = xff
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            // Walk right-to-left skipping trusted proxy hops so a client-supplied
-            // leftmost X-Forwarded-For entry cannot spoof its IP for rate limiting.
-            for hop in hops.iter().rev() {
-                if let Ok(hop_ip) = hop.parse::<IpAddr>() {
-                    if !is_trusted_proxy(&hop_ip) {
-                        return hop.clone();
-                    }
-                } else {
-                    return hop.clone();
+        let mut hops: Vec<IpAddr> = Vec::new();
+        for hdr in headers.get_all("x-forwarded-for").iter() {
+            let Ok(xff) = hdr.to_str() else {
+                continue;
+            };
+            for part in xff.split(',') {
+                let s = part.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if let Ok(hop_ip) = s.parse::<IpAddr>() {
+                    hops.push(hop_ip.to_canonical());
                 }
             }
-            if let Some(first) = hops.first() {
-                return first.clone();
+        }
+        // Walk right-to-left skipping trusted proxy hops so a client-supplied
+        // leftmost X-Forwarded-For entry cannot spoof its IP for rate limiting.
+        for hop_ip in hops.iter().rev() {
+            if !is_trusted_proxy(hop_ip) {
+                return hop_ip.to_canonical().to_string();
             }
+        }
+        if let Some(first) = hops.first() {
+            return first.to_canonical().to_string();
         }
     }
     // Untrusted peer: always use the connection's peer IP, never XFF.
@@ -196,11 +216,46 @@ pub fn get_client_ip(headers: &HeaderMap, peer_ip: &str) -> String {
     }
 }
 
+fn rate_limit_key(ip: &str) -> String {
+    let trimmed = ip.trim();
+    if let Ok(parsed) = trimmed.parse::<IpAddr>() {
+        match parsed.to_canonical() {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => {
+                let masked = u128::from(v6) & (!0u128 << 64);
+                format!("{}/64", std::net::Ipv6Addr::from(masked))
+            }
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn check_login_rate_limit(ip: &str) -> Result<(), u64> {
+    let key = rate_limit_key(ip);
+    let now = Instant::now();
+    {
+        let global_lock = GLOBAL_RATE_LIMIT.get_or_init(|| Mutex::new(VecDeque::new()));
+        let mut gq = lock_unpoison(global_lock);
+        while let Some(&front) = gq.front() {
+            if now.duration_since(front).as_secs_f64() > LOGIN_WINDOW_SECONDS {
+                gq.pop_front();
+            } else {
+                break;
+            }
+        }
+        if gq.len() >= LOGIN_GLOBAL_MAX_FAILURES {
+            if let Some(&oldest) = gq.front() {
+                let rem = (LOGIN_WINDOW_SECONDS - now.duration_since(oldest).as_secs_f64())
+                    .max(1.0)
+                    .ceil() as u64;
+                return Err(rem);
+            }
+        }
+    }
     let lock = RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock_unpoison(lock);
-    let now = Instant::now();
-    if let Some(q) = map.get_mut(ip) {
+    if let Some(q) = map.get_mut(&key) {
         while let Some(&front) = q.front() {
             if now.duration_since(front).as_secs_f64() > LOGIN_WINDOW_SECONDS {
                 q.pop_front();
@@ -217,7 +272,7 @@ pub fn check_login_rate_limit(ip: &str) -> Result<(), u64> {
             }
         }
         if q.is_empty() {
-            map.remove(ip);
+            map.remove(&key);
         }
     }
     Ok(())
@@ -225,10 +280,26 @@ pub fn check_login_rate_limit(ip: &str) -> Result<(), u64> {
 
 pub fn record_login_failure(ip: &str) {
     const MAX_RATE_LIMIT_IPS: usize = 4096;
+    let key = rate_limit_key(ip);
+    let now = Instant::now();
+    {
+        let global_lock = GLOBAL_RATE_LIMIT.get_or_init(|| Mutex::new(VecDeque::new()));
+        let mut gq = lock_unpoison(global_lock);
+        while let Some(&front) = gq.front() {
+            if now.duration_since(front).as_secs_f64() > LOGIN_WINDOW_SECONDS {
+                gq.pop_front();
+            } else {
+                break;
+            }
+        }
+        while gq.len() >= MAX_GLOBAL_RATE_LIMIT_ENTRIES {
+            gq.pop_front();
+        }
+        gq.push_back(now);
+    }
     let lock = RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock_unpoison(lock);
-    let now = Instant::now();
-    if map.len() >= MAX_RATE_LIMIT_IPS && !map.contains_key(ip) {
+    if map.len() >= MAX_RATE_LIMIT_IPS && !map.contains_key(&key) {
         map.retain(|_, q| {
             q.back()
                 .map(|t| now.duration_since(*t).as_secs_f64() <= LOGIN_WINDOW_SECONDS)
@@ -246,17 +317,21 @@ pub fn record_login_failure(ip: &str) {
             }
         }
     }
-    map.entry(ip.to_string()).or_default().push_back(now);
+    map.entry(key).or_default().push_back(now);
 }
 
 pub fn clear_login_failures(ip: &str) {
+    let key = rate_limit_key(ip);
     let lock = RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
-    lock_unpoison(lock).remove(ip);
+    lock_unpoison(lock).remove(&key);
 }
 
 pub fn reset_rate_limits_and_caches() {
     if let Some(m) = RATE_LIMIT.get() {
         lock_unpoison(m).clear();
+    }
+    if let Some(g) = GLOBAL_RATE_LIMIT.get() {
+        lock_unpoison(g).clear();
     }
     password::clear_secret_cache();
     totp::clear_used_steps();

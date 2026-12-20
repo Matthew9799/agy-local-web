@@ -211,16 +211,23 @@ impl Database {
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
+        const MAX_SUBAGENT_MESSAGES: usize = 200;
         arr.push(json!({
             "role": role.chars().take(20).collect::<String>(),
             "text": text.chars().take(8000).collect::<String>(),
             "ts": now_ts(),
         }));
+        if arr.len() > MAX_SUBAGENT_MESSAGES {
+            let excess = arr.len() - MAX_SUBAGENT_MESSAGES;
+            arr.drain(..excess);
+        }
         let js = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string());
-        let _ = conn.execute(
+        if let Err(e) = conn.execute(
             "UPDATE subagent_runs SET messages_json = ?1 WHERE id = ?2",
             params![js, rid],
-        );
+        ) {
+            tracing::error!(run_id = rid, error = %e, "failed to persist subagent message");
+        }
         conn.query_row(
             "SELECT * FROM subagent_runs WHERE id = ?1",
             params![rid],

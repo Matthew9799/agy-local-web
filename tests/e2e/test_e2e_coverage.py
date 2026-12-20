@@ -244,7 +244,7 @@ def test_security_password_and_persona_fields_covered(page):
     page.click("#btn-close-security")
     # workspace custom input + persona select in sidebar
     page.wait_for_timeout(100)
-    assert page.query_selector("#workspace-custom") is not None or True
+    assert page.query_selector("#workspace-custom") is not None, "missing #workspace-custom"
     assert page.query_selector("#persona-select") is not None
     # live-thought toggle exists (may be hidden until a thought streams)
     assert page.query_selector("#btn-toggle-live-thought") is not None

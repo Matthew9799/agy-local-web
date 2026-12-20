@@ -57,7 +57,7 @@ impl Database {
     }
 
     pub fn get_conversation(&self, cid: &str) -> Option<Value> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT * FROM conversations WHERE id = ?1",
             params![cid],
@@ -67,7 +67,7 @@ impl Database {
     }
 
     pub fn list_conversations(&self, query: &str) -> Vec<Value> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let q = query.trim();
         let sql = if q.is_empty() {
             "SELECT * FROM conversations
@@ -158,12 +158,14 @@ impl Database {
             builder.push_real("updated_at", now);
         }
         let conn = self.conn();
-        let _ = builder.execute(
+        if let Err(e) = builder.execute(
             &conn,
             "conversations",
             "id = ?",
             [rusqlite::types::Value::Text(cid.to_string())],
-        );
+        ) {
+            tracing::error!(cid, error = %e, "failed to update conversation fields");
+        }
         conn.query_row(
             "SELECT * FROM conversations WHERE id = ?1",
             params![cid],
@@ -239,7 +241,7 @@ impl Database {
         let msgs: Vec<Value> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
+                    "SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
                 )
                 .ok()?;
             let rows: Vec<Value> = stmt

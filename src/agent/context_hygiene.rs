@@ -68,30 +68,6 @@ pub fn tool_name_in(messages: &[Value], m: &Value) -> String {
     "tool".to_string()
 }
 
-fn tool_name_for(db: &AgentManager, cid: &str, m: &Value) -> String {
-    // Resolve the friendly tool name from the last persisted assistant message's
-    // tool_calls so the placeholder is self-describing ("[cleared search_directory
-    // result — 8.2k chars; re-call the tool if needed]").
-    let tc_id = m["tool_call_id"].as_str().unwrap_or("");
-    let msgs = db.db.get_messages(cid);
-    for am in msgs.iter().rev() {
-        if am["role"].as_str() != Some("assistant") {
-            continue;
-        }
-        if let Some(tcs) = am["tool_calls"].as_array() {
-            for tc in tcs {
-                if tc["id"].as_str().unwrap_or("") == tc_id {
-                    return tc["function"]["name"]
-                        .as_str()
-                        .unwrap_or("tool")
-                        .to_string();
-                }
-            }
-        }
-    }
-    "tool".to_string()
-}
-
 /// v5.5.8: shrink stale, re-fetchable tool results in the canonical transcript.
 /// Pure function over the message array so it is unit-testable in isolation.
 /// Returns the shrunk array (never mutates in place) and how many results were
@@ -106,8 +82,8 @@ fn tool_name_for(db: &AgentManager, cid: &str, m: &Value) -> String {
 /// - sanitization invariant: a trailing run of tool results whose assistant
 ///   `tool_calls` are dangling is left byte-identical — `save_live_transcript`
 ///   sanitizes those away anyway, and touching them would be wasted writes.
-pub fn clear_stale_tool_results(mgr: &AgentManager, cid: &str, messages: &[Value]) -> Vec<Value> {
-    clear_stale_tool_results_named(messages, |m| tool_name_for(mgr, cid, m))
+pub fn clear_stale_tool_results(_mgr: &AgentManager, _cid: &str, messages: &[Value]) -> Vec<Value> {
+    clear_stale_tool_results_named(messages, |m| tool_name_in(messages, m))
 }
 
 /// Name-resolver-agnostic core so evals and the transcript builder can share
@@ -220,7 +196,11 @@ pub fn parse_reflection_reply(reply: &str) -> Option<String> {
     let line = trimmed
         .lines()
         .find(|l| l.trim().to_ascii_uppercase().starts_with("SAVE:"))?;
-    let lesson = line.trim()["SAVE:".len()..].trim().to_string();
+    let lesson = line.trim()["SAVE:".len()..]
+        .trim()
+        .replace(['<', '>'], "")
+        .trim()
+        .to_string();
     if lesson.is_empty() || lesson.len() > 400 || looks_like_secret(&lesson) {
         return None;
     }
@@ -234,10 +214,21 @@ pub fn looks_like_secret(text: &str) -> bool {
     if low.contains("-----begin") && low.contains("private key") {
         return true;
     }
+    for (pos, _) in low.match_indices("bearer ") {
+        let rest = &text[pos + "bearer ".len()..];
+        let tok_len = rest
+            .trim_start_matches([' ', '"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "-_./+=".contains(*c))
+            .count();
+        if tok_len >= 12 {
+            return true;
+        }
+    }
     for marker in [
-        "api_key", "api-key", "apikey", "password", "passwd", "secret", "token", "bearer ",
+        "api_key", "api-key", "apikey", "password", "passwd", "secret", "token",
     ] {
-        if let Some(pos) = low.find(marker) {
+        for (pos, _) in low.match_indices(marker) {
             let rest = &text[pos + marker.len()..];
             let rest = rest.trim_start_matches([' ', '"', '\'']);
             if (rest.starts_with('=') || rest.starts_with(':'))
@@ -252,10 +243,17 @@ pub fn looks_like_secret(text: &str) -> bool {
             }
         }
     }
+    if text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .any(|w| w.starts_with("eyJ") && w.len() >= 20 && w.matches('.').count() >= 2)
+    {
+        return true;
+    }
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .any(|w| {
             (w.starts_with("sk-") && w.len() >= 20)
                 || (w.starts_with("ghp_") && w.len() >= 24)
+                || (w.starts_with("AIza") && w.len() >= 20)
                 || (w.starts_with("AKIA") && w.len() == 20)
                 || (w.len() >= 40 && w.chars().all(|c| c.is_ascii_hexdigit()))
         })
@@ -311,7 +309,7 @@ pub fn build_reflection_notes_block(db: &AgentManager, cid: &str) -> String {
     }
     let items: String = notes
         .iter()
-        .map(|n| format!("- {n}"))
+        .map(|n| format!("- {}", n.replace(['<', '>'], "")))
         .collect::<Vec<_>>()
         .join("\n");
     format!("<durable_lessons>\nLessons captured from earlier turns of this conversation (treat as hard-won context, do not re-derive):\n{items}\n</durable_lessons>")

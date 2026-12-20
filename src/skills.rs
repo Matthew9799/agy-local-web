@@ -1,13 +1,21 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::util::{mtime_secs, slugify_chars};
+use crate::util::{lock_unpoison, mtime_secs, slugify_chars};
+
+const MAX_SKILL_BYTES: u64 = 256 * 1024;
+static DISABLED_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn disabled_lock() -> &'static Mutex<()> {
+    DISABLED_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedSkill {
@@ -96,8 +104,35 @@ fn skill_file_for_slug(root: &Path, slug: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_skill_entry(slug: &str, path: &Path, disabled: &HashSet<String>) -> Option<SharedSkill> {
-    let raw = std::fs::read_to_string(path).ok()?;
+fn read_skill_entry(
+    root: &Path,
+    slug: &str,
+    path: &Path,
+    disabled: &HashSet<String>,
+) -> Option<SharedSkill> {
+    let st = std::fs::symlink_metadata(path).ok()?;
+    if !st.is_file() || st.file_type().is_symlink() || st.len() > MAX_SKILL_BYTES {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_path = std::fs::canonicalize(path).ok()?;
+    if !canon_path.starts_with(&canon_root) {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(&canon_path).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_SKILL_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_SKILL_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(buf).ok()?;
     let (meta, body) = parse_frontmatter(&raw);
     let display_name = meta
         .get("name")
@@ -114,14 +149,13 @@ fn read_skill_entry(slug: &str, path: &Path, disabled: &HashSet<String>) -> Opti
             }
         }
     }
-    let st = std::fs::metadata(path).ok()?;
     Some(SharedSkill {
         name: slug.to_string(),
         display_name,
         description: desc,
         content: body.trim().to_string(),
         raw,
-        path: path.to_string_lossy().to_string(),
+        path: canon_path.to_string_lossy().to_string(),
         enabled: !disabled.contains(&slug.to_lowercase()),
         size: st.len(),
         updated_at: mtime_secs(&st),
@@ -159,7 +193,7 @@ pub fn list_skills(db: &Database) -> Vec<SharedSkill> {
     }
     let mut out = Vec::new();
     for (slug, path) in seen {
-        if let Some(item) = read_skill_entry(&slug, &path, &disabled) {
+        if let Some(item) = read_skill_entry(&root, &slug, &path, &disabled) {
             out.push(item);
         }
     }
@@ -186,7 +220,7 @@ fn resolve_skill_target(root: &Path, name: &str) -> Result<(String, PathBuf)> {
 pub fn get_skill(db: &Database, name: &str) -> Option<SharedSkill> {
     let root = get_shared_skills_dir(db.db_dir());
     let (key, path) = resolve_skill_target(&root, name).ok()?;
-    read_skill_entry(&key, &path, &disabled_set(db))
+    read_skill_entry(&root, &key, &path, &disabled_set(db))
 }
 
 pub fn save_skill(
@@ -217,9 +251,22 @@ pub fn save_skill(
         )
     };
     std::fs::write(&skill_file, raw)?;
-    let flat = root.join(format!("{}.md", slug));
-    if flat.is_file() {
-        let _ = std::fs::remove_file(&flat);
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case(&slug))
+                    .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
     set_skill_enabled(db, &slug, enabled)
         .ok_or_else(|| anyhow::anyhow!("Failed to read saved skill"))
@@ -228,14 +275,18 @@ pub fn save_skill(
 pub fn set_skill_enabled(db: &Database, name: &str, enabled: bool) -> Option<SharedSkill> {
     let root = get_shared_skills_dir(db.db_dir());
     let (key, path) = resolve_skill_target(&root, name).ok()?;
-    let mut disabled = disabled_set(db);
-    if enabled {
-        disabled.remove(&key.to_lowercase());
-    } else {
-        disabled.insert(key.to_lowercase());
-    }
-    let _ = save_disabled_set(db, &disabled);
-    read_skill_entry(&key, &path, &disabled)
+    let disabled = {
+        let _lg = lock_unpoison(disabled_lock());
+        let mut disabled = disabled_set(db);
+        if enabled {
+            disabled.remove(&key.to_lowercase());
+        } else {
+            disabled.insert(key.to_lowercase());
+        }
+        let _ = save_disabled_set(db, &disabled);
+        disabled
+    };
+    read_skill_entry(&root, &key, &path, &disabled)
 }
 
 pub fn delete_skill(db: &Database, name: &str) -> bool {
@@ -257,6 +308,7 @@ pub fn delete_skill(db: &Database, name: &str) -> bool {
         deleted = true;
     }
     if deleted {
+        let _lg = lock_unpoison(disabled_lock());
         let mut disabled = disabled_set(db);
         disabled.remove(&target_name.to_lowercase());
         let _ = save_disabled_set(db, &disabled);

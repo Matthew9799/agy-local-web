@@ -15,7 +15,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::auth::get_rp_info;
@@ -82,18 +82,7 @@ fn check_ws_origin(headers: &HeaderMap) -> Result<(), ApiErr> {
         }
     }
     let (_, expected) = get_rp_info(headers);
-    let host_hdr = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost")
-        .trim()
-        .to_ascii_lowercase();
-    let expected_http = format!("http://{host_hdr}");
-    let expected_https = format!("https://{host_hdr}");
-    if origin_norm == expected.to_ascii_lowercase()
-        || origin_norm == expected_http
-        || origin_norm == expected_https
-    {
+    if origin_norm == expected.to_ascii_lowercase() {
         return Ok(());
     }
     Err(api_err(StatusCode::FORBIDDEN, "WebSocket Origin mismatch"))
@@ -159,6 +148,7 @@ async fn docker_containers_handler(_auth: AuthSession) -> Result<Json<Value>, Ap
         Duration::from_secs(10),
         Command::new("docker")
             .args(["ps", "-a", "--format", "{{json .}}"])
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -195,11 +185,16 @@ async fn docker_restart_handler(
     if !valid_container_name(&name) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid container name"));
     }
-    let out = Command::new("docker")
-        .args(["restart", &name])
-        .output()
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        Command::new("docker")
+            .args(["restart", &name])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| api_err(StatusCode::GATEWAY_TIMEOUT, "docker restart timed out"))?
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if !out.status.success() {
         return Err(api_err(
             StatusCode::BAD_GATEWAY,
@@ -245,8 +240,10 @@ fn confine_files_path(db: &Database, raw: &str, for_write: bool) -> Result<PathB
             }
         }
     }
-    if let Ok(c) = std::fs::canonicalize(crate::skills::get_shared_skills_dir(db.db_dir())) {
-        allowed.push(c);
+    if !for_write {
+        if let Ok(c) = std::fs::canonicalize(crate::skills::get_shared_skills_dir(db.db_dir())) {
+            allowed.push(c);
+        }
     }
     let resolved = canonicalize_partial_strict(&p)
         .map_err(|_| api_err(StatusCode::FORBIDDEN, "Refusing unresolvable path"))?;
@@ -397,7 +394,12 @@ async fn write_file_handler(
     if path_str.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Path is required"));
     }
-    let content = body["content"].as_str().unwrap_or("");
+    let Some(content) = body["content"].as_str() else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "content field must be a string",
+        ));
+    };
     let p = files_confine(&st.db, path_str, true)?;
     // Review fix (P2): record a pre-write backup before overwriting/deleting
     // existing content, matching the agent file-edit safety pipeline.
@@ -440,6 +442,28 @@ struct GitDiffQuery {
     path: String,
 }
 
+async fn run_git_capped(ws: &str, args: &[&str]) -> Option<String> {
+    const MAX_GIT_BYTES: u64 = 2 * 1024 * 1024;
+    let mut child = Command::new("git")
+        .args(["-C", ws])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_GIT_BYTES);
+        let read_fut = limited.read_to_end(&mut buf);
+        let (_, _) = tokio::join!(read_fut, child.wait());
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+    .await
+    .ok()
+}
+
 async fn git_diff_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
@@ -455,34 +479,17 @@ async fn git_diff_handler(
     } else {
         files_confine(&st.db, req_ws, false)?.display().to_string()
     };
-    let status_out = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("git")
-            .args(["-C", &ws, "status", "--short"])
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
-    let diff_out = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("git").args(["-C", &ws, "diff"]).output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
-    let cap_utf8 = |b: &[u8]| -> String {
-        let slice = if b.len() > 2 * 1024 * 1024 {
-            &b[..2 * 1024 * 1024]
-        } else {
-            b
-        };
-        String::from_utf8_lossy(slice).into_owned()
-    };
+    if ws.starts_with('-') {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid workspace path"));
+    }
+    let status = run_git_capped(&ws, &["status", "--short"])
+        .await
+        .unwrap_or_default();
+    let diff = run_git_capped(&ws, &["diff"]).await.unwrap_or_default();
     Ok(Json(json!({
         "workspace": ws,
-        "status": status_out.map(|o| cap_utf8(&o.stdout)).unwrap_or_default(),
-        "diff": diff_out.map(|o| cap_utf8(&o.stdout)).unwrap_or_default(),
+        "status": status,
+        "diff": diff,
     })))
 }
 
@@ -509,6 +516,7 @@ async fn logs_sources_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr>
         Duration::from_secs(10),
         Command::new("docker")
             .args(["ps", "--format", "{{.Names}}"])
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -559,10 +567,62 @@ fn confine_log_path(raw: &str) -> Result<PathBuf, ApiErr> {
     Ok(resolved)
 }
 
+const MAX_LOG_STREAMS: usize = 16;
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
+static LOG_STREAM_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_LOG_STREAMS));
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<String> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    loop {
+        let buf = reader.fill_buf().await.ok()?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = pos.min(MAX_LOG_LINE_BYTES.saturating_sub(out.len()));
+                out.extend_from_slice(&buf[..take]);
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let avail = buf.len();
+        if !truncated {
+            let rem = MAX_LOG_LINE_BYTES.saturating_sub(out.len());
+            if rem == 0 {
+                truncated = true;
+            } else {
+                let take = avail.min(rem);
+                out.extend_from_slice(&buf[..take]);
+                if take < avail {
+                    truncated = true;
+                }
+            }
+        }
+        reader.consume(avail);
+    }
+    if out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 async fn logs_stream_handler(
     _auth: AuthSession,
     Query(q): Query<LogStreamQuery>,
 ) -> Result<Response, ApiErr> {
+    let permit = LOG_STREAM_SEMAPHORE.try_acquire().map_err(|_| {
+        api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent log streams",
+        )
+    })?;
     let src = q.source.clone();
     let tail = q.tail.clamp(10, 500);
     let spawned: Result<tokio::process::Child, std::io::Error> =
@@ -594,8 +654,8 @@ async fn logs_stream_handler(
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
         tokio::spawn(async move {
-            let mut r = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = r.next_line().await {
+            let mut r = BufReader::new(stdout);
+            while let Some(line) = read_bounded_line(&mut r).await {
                 if tx_out.send(line).await.is_err() {
                     break;
                 }
@@ -605,8 +665,8 @@ async fn logs_stream_handler(
     if let Some(stderr) = child.stderr.take() {
         let tx_err = tx.clone();
         tokio::spawn(async move {
-            let mut r = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = r.next_line().await {
+            let mut r = BufReader::new(stderr);
+            while let Some(line) = read_bounded_line(&mut r).await {
                 if tx_err.send(line).await.is_err() {
                     break;
                 }
@@ -615,6 +675,7 @@ async fn logs_stream_handler(
     }
     drop(tx);
     let sse = async_stream::stream! {
+        let _permit = permit;
         let mut child = child;
         loop {
             tokio::select! {

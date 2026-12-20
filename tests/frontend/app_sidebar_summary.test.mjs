@@ -113,16 +113,12 @@ test("sidebar: persisted width is restored and clamped on boot", async () => {
     const doc = ctx.document;
     // Simulate a saved width from a previous session, then re-mount: the value
     // must be applied and clamped into [220, 560].
-    ctx.window.localStorage.setItem("agy_sidebar_w", "9999");
-    const ctx2 = mountApp({ authed: true });
+    const ctx2 = mountApp({ authed: true, initialStorage: { agy_sidebar_w: "9999" } });
     try {
       await ctx2.flush(12);
-      const w = ctx2.window.getComputedStyle(ctx2.document.documentElement).getPropertyValue("--sidebar-w").trim();
-      // jsdom does not compute custom props through the var() fallback chain, so
-      // assert on the inline style the app sets on <html>.
       const inline = ctx2.document.documentElement.style.getPropertyValue("--sidebar-w");
-      assert.ok(inline === "" || inline === `${Math.min(9999, 560)}px`, `expected clamped width, got "${inline}"`);
-      void w;
+      const maxAllowed = Math.min(560, Math.floor(ctx2.window.innerWidth * 0.45));
+      assert.equal(inline, `${maxAllowed}px`, `expected clamped width, got "${inline}"`);
     } finally {
       ctx2.cleanup();
     }
@@ -176,9 +172,7 @@ test("sidebar: double-click on resizer resets to the default width", async () =>
     await ctx.flush(12);
     const doc = ctx.document;
     const win = ctx.window;
-    win.localStorage.setItem("agy_sidebar_w", "480");
-    // re-mount so the saved width is applied at boot
-    const ctx2 = mountApp({ authed: true });
+    const ctx2 = mountApp({ authed: true, initialStorage: { agy_sidebar_w: "480" } });
     try {
       await ctx2.flush(12);
       const doc2 = ctx2.document;

@@ -9,11 +9,6 @@ on:
       - '**.md'
       - 'LICENSE'
       - 'docs/**'
-  pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
-      - 'docs/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,7 +58,7 @@ jobs:
           if ! command -v cargo-audit >/dev/null 2>&1; then
             cargo install cargo-audit --locked
           fi
-          cargo audit
+          cargo audit --deny yanked
 
       - name: Run Rust tests (nextest, parallel process-per-test)
         run: |
@@ -88,10 +83,11 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=512
         run: |
-          # npm ci only when node_modules is missing or lockfile drifted; on a
-          # warm self-hosted runner this skips entirely.
-          if [ ! -d node_modules ] || [ package-lock.json -nt node_modules ]; then
+          LOCK_HASH=$(sha256sum package-lock.json | awk '{print $1}')
+          STAMP="node_modules/.lock-hash"
+          if [ ! -d node_modules ] || [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$LOCK_HASH" ]; then
             npm ci --ignore-scripts --no-audit
+            printf '%s\n' "$LOCK_HASH" > "$STAMP"
           fi
           # Review fix v5.5.9 (P3-7): make the audit gate real — fail on high or
           # critical advisories instead of swallowing the result with `|| true`.
@@ -102,13 +98,19 @@ jobs:
       # already present, so this is ~1s warm / one-time cold.
       - name: Setup Python E2E harness + Playwright browser
         run: |
-          if [ ! -x .venv/bin/pytest ] || [ ! -d "$HOME/.cache/ms-playwright" ]; then
+          REQ_HASH=$(sha256sum requirements.txt requirements-dev-e2e.txt | sha256sum | awk '{print $1}')
+          STAMP=".venv/.req-hash"
+          if [ ! -x .venv/bin/pytest ] || [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$REQ_HASH" ] || [ ! -d "$HOME/.cache/ms-playwright" ]; then
             python3 -m venv .venv
             .venv/bin/pip install --upgrade pip -q
             .venv/bin/pip install -r requirements.txt pytest pytest-asyncio httpx pytest-xdist -q
             .venv/bin/pip install -r requirements-dev-e2e.txt -q
             .venv/bin/playwright install chromium
+            printf '%s\n' "$REQ_HASH" > "$STAMP"
           fi
+
+      - name: Run salvage recovery regression test
+        run: .venv/bin/python scripts/test_salvage.py
 
       - name: Run UI contract & Playwright E2E UX suite against Rust binary
         run: |

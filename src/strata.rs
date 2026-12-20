@@ -14,23 +14,205 @@ const REASONING_ORDER: &[&str] = &[
 ];
 const PROBE_CACHE_TTL: f64 = 3.0;
 
-pub fn strata_base_url(cfg: &Value) -> String {
-    let host = cfg["desktop"]["host"]
+fn sanitize_desktop_host_port(cfg: &Value) -> Option<(String, u16)> {
+    let raw_host = cfg["desktop"]["host"]
         .as_str()
-        .unwrap_or("host.docker.internal");
-    let port = cfg["desktop"]["port"].as_u64().unwrap_or(1234);
-    format!("http://{}:{}", host, port)
+        .unwrap_or("host.docker.internal")
+        .trim();
+    let unbracketed = raw_host.trim_matches(['[', ']']);
+    if unbracketed.is_empty()
+        || unbracketed
+            .chars()
+            .any(|c| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let port = cfg["desktop"]["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(1234);
+    let host = if unbracketed.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{unbracketed}]")
+    } else {
+        raw_host.to_string()
+    };
+    Some((host, port))
+}
+
+fn root_url_preserving_scheme(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return String::new();
+    }
+    let cand = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("http://{t}")
+    };
+    if let Ok(mut parsed) = reqwest::Url::parse(&cand) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let p = parsed.path().trim_end_matches('/');
+        let root_path = p.strip_suffix("/v1").unwrap_or(p).to_string();
+        parsed.set_path(&root_path);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    t.strip_suffix("/v1").unwrap_or(t).to_string()
+}
+
+pub(crate) fn strata_upstream_resolved(
+    cfg: &Value,
+) -> (
+    String,
+    Option<String>,
+    String,
+    std::collections::BTreeMap<String, String>,
+) {
+    let ptype = cfg["provider"]["type"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
+    if ptype == "strata" {
+        let up = crate::providers::get_provider_upstream(cfg);
+        let base = root_url_preserving_scheme(up["base_url"].as_str().unwrap_or(""));
+        let api_key = up["api_key"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        let model = up["model"].as_str().unwrap_or("auto").to_string();
+        let hdrs = crate::util::json_string_map(&up["extra_headers"]);
+        return (base, api_key, model, hdrs);
+    }
+    let base = sanitize_desktop_host_port(cfg)
+        .map(|(h, p)| format!("http://{h}:{p}"))
+        .unwrap_or_default();
+    let api_key = cfg["strata"]["api_key"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg["provider"]["api_key"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(String::from);
+    let model = cfg["strata"]["model"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg["provider"]["model"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("auto")
+        .to_string();
+    (base, api_key, model, extra_headers)
+}
+
+pub fn strata_base_url(cfg: &Value) -> String {
+    let ptype = cfg["provider"]["type"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ptype == "strata" {
+        let up = crate::providers::get_provider_upstream(cfg);
+        return root_url_preserving_scheme(up["base_url"].as_str().unwrap_or(""));
+    }
+    sanitize_desktop_host_port(cfg)
+        .map(|(h, p)| format!("http://{h}:{p}"))
+        .unwrap_or_default()
+}
+
+/// Shared no-redirect HTTP client with a short connect timeout so callers
+/// never rebuild TLS pools per request and never follow redirects across hosts.
+pub(crate) fn no_redirect_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("failed to build shared no-redirect HTTP client")
+    })
+}
+
+/// Short SHA-256 fingerprint of `(api_key, extra_headers)` for cache isolation
+/// without embedding plaintext secrets in cache keys.
+pub(crate) fn auth_fingerprint(
+    api_key: Option<&str>,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(api_key.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    for (k, v) in extra_headers {
+        h.update(k.trim().to_ascii_lowercase().as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\n");
+    }
+    let hx = hex::encode(h.finalize());
+    hx[..16].to_string()
+}
+
+/// Validate and append user-configured `extra_headers`, rejecting CR/LF/control
+/// characters and skipping hop-by-hop headers (plus `authorization` when an
+/// API key is already set).
+pub(crate) fn apply_validated_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+    has_api_key: bool,
+) -> reqwest::RequestBuilder {
+    use reqwest::header::{HeaderName, HeaderValue};
+    for (hk, hv) in extra_headers {
+        let k = hk.trim();
+        if k.is_empty() {
+            continue;
+        }
+        if k.bytes().any(|b| b < 0x20 || b == 0x7f) || hv.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        let low = name.as_str();
+        if matches!(
+            low,
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ) || (has_api_key && low == "authorization")
+        {
+            continue;
+        }
+        let Ok(mut val) = HeaderValue::from_str(hv) else {
+            continue;
+        };
+        if matches!(
+            low,
+            "authorization" | "proxy-authorization" | "x-api-key" | "x-goog-api-key" | "cookie"
+        ) {
+            val.set_sensitive(true);
+        }
+        req = req.header(name, val);
+    }
+    req
 }
 
 fn probe_key(cfg: &Value, kind: &str) -> String {
+    let (base, api_key, _, extra_headers) = strata_upstream_resolved(cfg);
+    let fp = auth_fingerprint(
+        api_key.as_deref().and_then(effective_api_key),
+        &extra_headers,
+    );
     format!(
-        "strata_probe:{}|{}:{}|{}",
+        "strata_probe:{}|{}|{}|{}",
         kind,
-        cfg["desktop"]["host"]
-            .as_str()
-            .unwrap_or("host.docker.internal"),
-        cfg["desktop"]["port"].as_u64().unwrap_or(1234),
-        cfg["proxy"]["mode"].as_str().unwrap_or("auto")
+        base,
+        cfg["proxy"]["mode"].as_str().unwrap_or("auto"),
+        fp
     )
 }
 
@@ -162,7 +344,7 @@ pub fn key_is_usable(key: &str) -> bool {
 }
 
 pub async fn http_json_with_headers(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     url: &str,
     method: reqwest::Method,
     api_key: Option<&str>,
@@ -178,23 +360,16 @@ pub async fn http_json_with_headers(
     } else {
         5.0
     };
-    let req_client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs_f64(clamped))
-        .build()
-        .unwrap_or_else(|_| client.clone());
+    let req_client = no_redirect_client();
     let mut req = req_client
         .request(method, url)
         .timeout(Duration::from_secs_f64(clamped))
         .header("Accept", "application/json");
-    if let Some(k) = api_key.and_then(effective_api_key) {
+    let eff_key = api_key.and_then(effective_api_key);
+    if let Some(k) = eff_key {
         req = req.bearer_auth(k);
     }
-    for (hk, hv) in extra_headers {
-        if !hk.trim().is_empty() {
-            req = req.header(hk.as_str(), hv.as_str());
-        }
-    }
+    req = apply_validated_extra_headers(req, extra_headers, eff_key.is_some());
     if let Some(body) = payload {
         req = req.json(body);
     }
@@ -209,7 +384,7 @@ pub async fn http_json_with_headers(
             };
             (status, parsed, raw)
         }
-        Err(e) => (0, None, e.to_string()),
+        Err(e) => (0, None, e.without_url().to_string()),
     }
 }
 
@@ -252,6 +427,15 @@ pub(crate) fn extract_url_host_port(url: &str) -> (String, u16) {
 }
 
 pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
+    if url.trim().is_empty() {
+        return false;
+    }
+    if crate::util::validate_outbound_url_resolved(url, false, false)
+        .await
+        .is_err()
+    {
+        return false;
+    }
     let (host, port) = extract_url_host_port(url);
     if host.is_empty() {
         return false;
@@ -267,19 +451,32 @@ pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
     )
 }
 
-pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
+const MAX_WOL_BROADCASTS: usize = 16;
+
+fn validate_wol_mac(mac: &str) -> Result<([u8; 6], String)> {
+    if !mac.bytes().all(|b| {
+        b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'-') || b.is_ascii_whitespace()
+    }) {
+        anyhow::bail!("Invalid characters in MAC address: {:?}", mac);
+    }
     let clean: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if clean.len() != 12 {
         anyhow::bail!("Invalid MAC address: {:?}", mac);
     }
-    let mac_bytes = hex::decode(&clean)?;
+    let bytes_vec = hex::decode(&clean)?;
+    let mut mac_bytes = [0u8; 6];
+    mac_bytes.copy_from_slice(&bytes_vec);
     let canonical_mac = format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]
     );
+    Ok((mac_bytes, canonical_mac))
+}
+
+fn send_wol_udp_only(mac_bytes: &[u8; 6], broadcasts: &[String]) -> (Vec<String>, Vec<String>) {
     let mut pkt = vec![0xffu8; 6];
     for _ in 0..16 {
-        pkt.extend_from_slice(&mac_bytes);
+        pkt.extend_from_slice(mac_bytes);
     }
     let mut sent_to = Vec::new();
     let mut errors = Vec::new();
@@ -288,39 +485,88 @@ pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
             if let Err(e) = sock.set_broadcast(true) {
                 errors.push(format!("set_broadcast: {e}"));
             }
-            for target in broadcasts {
+            if broadcasts.len() > MAX_WOL_BROADCASTS {
+                errors.push(format!(
+                    "broadcast list capped at {MAX_WOL_BROADCASTS} entries"
+                ));
+            }
+            for target in broadcasts.iter().take(MAX_WOL_BROADCASTS) {
                 let t = target.trim();
                 if t.is_empty() {
                     continue;
                 }
-                let dest = if t.parse::<SocketAddr>().is_ok() {
-                    t.to_string()
-                } else if let Ok(ip) = t.parse::<std::net::IpAddr>() {
-                    SocketAddr::new(ip, 9).to_string()
-                } else {
-                    format!("{t}:9")
-                };
-                match dest.parse::<SocketAddr>() {
-                    Ok(sa) => match sock.send_to(&pkt, sa) {
-                        Ok(_) => sent_to.push(dest),
-                        Err(e) => errors.push(format!("{target}: {e}")),
+                let sa: SocketAddr = match t.parse::<SocketAddr>() {
+                    Ok(s) => s,
+                    Err(_) => match t.parse::<std::net::IpAddr>() {
+                        Ok(ip) => SocketAddr::new(ip, 9),
+                        Err(e) => {
+                            errors.push(format!("{target}: invalid target ({e})"));
+                            continue;
+                        }
                     },
-                    Err(e) => errors.push(format!("{target}: invalid target ({e})")),
+                };
+                let allowed_ip = match sa.ip() {
+                    std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_broadcast(),
+                    std::net::IpAddr::V6(_) => false,
+                };
+                if !allowed_ip || (sa.port() != 7 && sa.port() != 9) {
+                    errors.push(format!(
+                        "{target}: target must be IPv4 private or broadcast on port 7 or 9"
+                    ));
+                    continue;
+                }
+                match sock.send_to(&pkt, sa) {
+                    Ok(_) => sent_to.push(sa.to_string()),
+                    Err(e) => errors.push(format!("{target}: {e}")),
                 }
             }
         }
         Err(e) => errors.push(format!("udp_bind: {e}")),
     }
+    (sent_to, errors)
+}
+
+pub fn send_wol_sync(mac: &str, broadcasts: &[String]) -> Result<Value> {
+    let (mac_bytes, canonical_mac) = validate_wol_mac(mac)?;
+    let (mut sent_to, mut errors) = send_wol_udp_only(&mac_bytes, broadcasts);
     if sent_to.is_empty() {
         match Command::new("wakeonlan")
             .arg(&canonical_mac)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
         {
-            Ok(st) if st.success() => sent_to.push("wakeonlan-cli".to_string()),
-            Ok(st) => errors.push(format!("wakeonlan exited with {st}")),
+            Ok(mut child) => {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) if st.success() => {
+                            sent_to.push("wakeonlan-cli".to_string());
+                            break;
+                        }
+                        Ok(Some(st)) => {
+                            errors.push(format!("wakeonlan exited with {st}"));
+                            break;
+                        }
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                errors.push("wakeonlan timed out after 10s".to_string());
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            errors.push(format!("wakeonlan: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
             Err(e) => errors.push(format!("wakeonlan: {e}")),
         }
     }
@@ -340,11 +586,34 @@ pub async fn send_wol(cfg: &Value) -> Result<Value> {
         .map(|a| {
             a.iter()
                 .filter_map(|v| v.as_str().map(String::from))
+                .take(MAX_WOL_BROADCASTS)
                 .collect()
         })
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec!["255.255.255.255".to_string()]);
-    tokio::task::spawn_blocking(move || send_wol_sync(&mac, &broadcasts)).await?
+    let (mac_bytes, canonical_mac) = validate_wol_mac(&mac)?;
+    let (mut sent_to, mut errors) =
+        tokio::task::spawn_blocking(move || send_wol_udp_only(&mac_bytes, &broadcasts)).await?;
+    if sent_to.is_empty() {
+        let mut cmd = tokio::process::Command::new("wakeonlan");
+        cmd.arg(&canonical_mac)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(10), cmd.status()).await {
+            Ok(Ok(st)) if st.success() => sent_to.push("wakeonlan-cli".to_string()),
+            Ok(Ok(st)) => errors.push(format!("wakeonlan exited with {st}")),
+            Ok(Err(e)) => errors.push(format!("wakeonlan: {e}")),
+            Err(_) => errors.push("wakeonlan timed out after 10s".to_string()),
+        }
+    }
+    Ok(json!({
+        "ok": !sent_to.is_empty(),
+        "mac": canonical_mac,
+        "sent_to": sent_to,
+        "errors": errors,
+    }))
 }
 
 pub(crate) fn empty_reasoning_caps() -> Value {
@@ -360,27 +629,57 @@ pub fn reasoning_caps_cache_key(root: &str, api_key: Option<&str>) -> String {
     format!("reasoning_caps|{}|{}", root, &hx[..16])
 }
 
+/// Build a cache key for reasoning capabilities incorporating both `api_key`
+/// and `extra_headers` (delegates to [`reasoning_caps_cache_key`] when no
+/// extra headers are present so existing readers remain compatible).
+pub fn reasoning_caps_cache_key_with_headers(
+    root: &str,
+    api_key: Option<&str>,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if extra_headers.is_empty() {
+        return reasoning_caps_cache_key(root, api_key);
+    }
+    let fp = auth_fingerprint(api_key, extra_headers);
+    format!("reasoning_caps|{}|{}", root, fp)
+}
+
 pub async fn probe_reasoning_capabilities(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
 ) -> Value {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    probe_reasoning_capabilities_with_headers(
+        client,
+        base_url,
+        api_key,
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+}
+
+pub async fn probe_reasoning_capabilities_with_headers(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Value {
+    let root = root_url_preserving_scheme(base_url);
     if root.is_empty() {
         return empty_reasoning_caps();
     }
-    // Key by (root, SHA-256(api_key)) so a wrong key never serves a cached success
-    // from a previous good key, without storing plaintext secrets in cache keys.
-    let ckey = reasoning_caps_cache_key(root, api_key);
+    // Key by (root, SHA-256(api_key, extra_headers)) so a wrong key/header never
+    // serves a cached success from a previous good key.
+    let ckey = reasoning_caps_cache_key_with_headers(&root, api_key, extra_headers);
     if let Some(hit) = cache_get(&ckey) {
         return hit;
     }
-    let (code, props_opt, _) = http_json(
+    let (code, props_opt, _) = http_json_with_headers(
         client,
         &format!("{}/props", root),
         reqwest::Method::GET,
         api_key,
+        extra_headers,
         None,
         2.5,
     )
@@ -407,14 +706,36 @@ pub async fn get_full_status(
     cfg: &Value,
     skip_proxy_probes: bool,
 ) -> Value {
-    let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| cfg["provider"]["api_key"].as_str());
-    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
+    let (base, api_key_owned, strata_model, extra_headers) = strata_upstream_resolved(cfg);
+    let api_key = api_key_owned.as_deref();
     let lms2_url = cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or("");
     let lms_url = cfg["proxy"]["lms_proxy_url"].as_str().unwrap_or("");
+    if base.is_empty() {
+        return json!({
+            "desktop_reachable": false,
+            "auth_error": false,
+            "http_status": 0,
+            "error": "Invalid Strata host or URL",
+            "host": cfg["desktop"]["host"],
+            "port": cfg["desktop"]["port"],
+            "mac": cfg["desktop"]["mac"],
+            "engine": Value::Null,
+            "engine_mode": "strata",
+            "model": cfg["strata"]["fallback_model"].clone(),
+            "models": [],
+            "loaded_models": [],
+            "loaded": false,
+            "sleeping": false,
+            "loading": false,
+            "supports_wol": true,
+            "supports_load": true,
+            "supports_unload": true,
+            "proxies": {
+                "lms2-proxy": {"url": lms2_url, "reachable": false},
+                "lms-proxy": {"url": lms_url, "reachable": false},
+            }
+        });
+    }
 
     let status_url = format!("{}/v1/status", base);
     let ((code, st_opt, raw), lms2_ok, lms_ok) = if skip_proxy_probes {
@@ -457,7 +778,7 @@ pub async fn get_full_status(
             client,
             "Strata Engine",
             &format!("{base}/v1"),
-            cfg["strata"]["model"].as_str().unwrap_or("auto"),
+            &strata_model,
             api_key.unwrap_or(""),
             &extra_headers,
             3.0,
@@ -480,7 +801,7 @@ pub async fn get_full_status(
         }
     }
     let caps = if reachable {
-        probe_reasoning_capabilities(client, &base, api_key).await
+        probe_reasoning_capabilities_with_headers(client, &base, api_key, &extra_headers).await
     } else {
         empty_reasoning_caps()
     };
@@ -568,20 +889,24 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
 }
 
 pub(crate) async fn get_strata_live_context_direct(client: &reqwest::Client, cfg: &Value) -> Value {
-    let key = format!(
-        "strata_live_ctx|{}:{}",
-        cfg["desktop"]["host"].as_str().unwrap_or(""),
-        cfg["desktop"]["port"].as_u64().unwrap_or(1234)
-    );
+    let (base, api_key_owned, _, extra_headers) = strata_upstream_resolved(cfg);
+    let api_key = api_key_owned.as_deref();
+    if base.is_empty() {
+        return json!({
+            "context_native": Value::Null,
+            "context_used": Value::Null,
+            "cache_n": Value::Null,
+            "prompt_n": Value::Null,
+            "completion_tokens": Value::Null,
+            "is_processing": false,
+            "slot_chat_id": Value::Null,
+        });
+    }
+    let fp = auth_fingerprint(api_key.and_then(effective_api_key), &extra_headers);
+    let key = format!("strata_live_ctx|{base}|{fp}");
     if let Some(hit) = cache_get(&key) {
         return hit;
     }
-    let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| cfg["provider"]["api_key"].as_str());
-    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
     let status_url = format!("{}/v1/status", base);
     let slots_url = format!("{}/slots", base);
     let ((c_st, st_opt, _), (c_sl, sl_opt, _)) = tokio::join!(
@@ -682,12 +1007,11 @@ pub async fn llama_cpp_unload(client: &reqwest::Client, cfg: &Value) -> Value {
 }
 
 pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Value> {
-    let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg["provider"]["api_key"].as_str());
-    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
+    let (base, api_key_owned, _, extra_headers) = strata_upstream_resolved(cfg);
+    if base.is_empty() {
+        anyhow::bail!("Invalid Strata host or URL");
+    }
+    let api_key = api_key_owned.as_deref();
     let (code, st_opt, raw) = http_json_with_headers(
         client,
         &format!("{}/v1/status", base),
@@ -709,7 +1033,12 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
         );
     }
     let st = st_opt.filter(|_| code == 200).ok_or_else(|| {
-        anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw)
+        anyhow::anyhow!(
+            "Strata at {} is unreachable (HTTP {}: {})",
+            base,
+            code,
+            raw.chars().take(200).collect::<String>()
+        )
     })?;
     if st["loaded"].as_bool().unwrap_or(false) {
         return Ok(st);
@@ -735,7 +1064,11 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
     )
     .await;
     if lcode == 401 || lcode == 403 {
-        anyhow::bail!("Strata rejected API key on load (HTTP {}: {})", lcode, lraw);
+        anyhow::bail!(
+            "Strata rejected API key on load (HTTP {}: {})",
+            lcode,
+            lraw.chars().take(200).collect::<String>()
+        );
     }
     // llama.cpp single-model servers have no /v1/load or /v1/unload: a 404 here
     // means the endpoint is the wrong kind of server, not a transient failure.
@@ -748,7 +1081,11 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
         );
     }
     if lcode != 0 && !(200..300).contains(&lcode) {
-        anyhow::bail!("Strata load failed (HTTP {}: {})", lcode, lraw);
+        anyhow::bail!(
+            "Strata load failed (HTTP {}: {})",
+            lcode,
+            lraw.chars().take(200).collect::<String>()
+        );
     }
     if lcode == 200 {
         if let Some(obj) = lobj {
@@ -758,15 +1095,19 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
         }
     }
     while t0.elapsed().as_secs_f64() < timeout_secs {
-        let (c2, st2_opt, _) = http_json(
+        let (c2, st2_opt, _) = http_json_with_headers(
             client,
             &format!("{}/v1/status", base),
             reqwest::Method::GET,
             api_key,
+            &extra_headers,
             None,
             5.0,
         )
         .await;
+        if c2 == 401 || c2 == 403 {
+            anyhow::bail!("Strata rejected API key while polling load status (HTTP {c2})");
+        }
         if c2 == 200 {
             if let Some(st2) = st2_opt {
                 if st2["loaded"].as_bool().unwrap_or(false) {
@@ -783,12 +1124,15 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
 }
 
 pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
-    let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| cfg["provider"]["api_key"].as_str());
-    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
+    let (base, api_key_owned, _, extra_headers) = strata_upstream_resolved(cfg);
+    if base.is_empty() {
+        return json!({
+            "ok": false,
+            "http_status": 0,
+            "error": "Invalid Strata host or URL",
+        });
+    }
+    let api_key = api_key_owned.as_deref();
     let (code, obj, raw) = http_json_with_headers(
         client,
         &format!("{}/v1/unload", base),
@@ -840,9 +1184,19 @@ pub async fn resolve_proxy_url(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
-        .unwrap_or_else(|| format!("{}/v1", strata_base_url(cfg)));
+        .unwrap_or_else(|| {
+            let b = strata_base_url(cfg);
+            if b.is_empty() {
+                String::new()
+            } else {
+                format!("{b}/v1")
+            }
+        });
 
     if mode == "direct" {
+        if direct_url.is_empty() {
+            anyhow::bail!("Invalid direct URL or Strata host");
+        }
         return Ok((direct_url, "direct".to_string()));
     }
     if mode == "lms-proxy" {

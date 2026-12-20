@@ -190,6 +190,8 @@
     const isActive = c.id === state.activeConvId;
     const isMetaUpdated = (_metaFlashCids.get(c.id) || 0) > Date.now();
     item.dataset.convId = c.id;
+    item.setAttribute("role", "button");
+    item.setAttribute("tabindex", "0");
     item.className = "conv-item" + (isActive ? " active" : "") + (c.running ? " is-running" : "") + (isMetaUpdated ? " is-meta-updated" : "");
     const age = formatCompactAge(c.updated_at || c.created_at);
     const rightMeta = c.running
@@ -201,10 +203,10 @@
       </div>
       <div class="conv-right">${rightMeta}</div>
       <div class="conv-actions">
-        <button class="conv-act-btn pin" title="${c.pinned ? "Unpin" : "Pin"}">${iconSvg("pin", "agy-ic-xs")}</button>
-        <button class="conv-act-btn ren" title="Rename">${iconSvg("pencil", "agy-ic-xs")}</button>
-        <button class="conv-act-btn exp" title="Export Markdown">⤓</button>
-        <button class="conv-act-btn del" title="Delete">✕</button>
+        <button type="button" class="conv-act-btn pin" title="${c.pinned ? "Unpin" : "Pin"}" aria-label="${c.pinned ? "Unpin conversation" : "Pin conversation"}">${iconSvg("pin", "agy-ic-xs")}</button>
+        <button type="button" class="conv-act-btn ren" title="Rename" aria-label="Rename conversation">${iconSvg("pencil", "agy-ic-xs")}</button>
+        <button type="button" class="conv-act-btn exp" title="Export Markdown" aria-label="Export conversation as Markdown">⤓</button>
+        <button type="button" class="conv-act-btn del" title="Delete" aria-label="Delete conversation">✕</button>
       </div>
     `;
     item.draggable = true;
@@ -224,38 +226,59 @@
       selectConversation(c.id);
       Agy.closeSidebar();
     });
+    item.addEventListener("keydown", (ev) => {
+      if (ev.target !== item) return;
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        selectConversation(c.id);
+        Agy.closeSidebar();
+      }
+    });
     item.querySelector(".pin").addEventListener("click", async (ev) => {
       ev.stopPropagation();
       const next = !c.pinned;
-      await api(`/api/conversations/${c.id}`, { method: "PATCH", body: JSON.stringify({ pinned: next }) });
-      c.pinned = next;
-      await loadConversations($("conv-search").value);
+      try {
+        await api(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "PATCH", body: JSON.stringify({ pinned: next }) });
+        c.pinned = next;
+        await loadConversations($("conv-search").value);
+      } catch (e) { showToast(e.message || "Failed to pin conversation", 4000); }
     });
     item.querySelector(".ren").addEventListener("click", async (ev) => {
       ev.stopPropagation();
       const name = prompt("Rename conversation:", c.title);
       if (name && name.trim()) {
-        await api(`/api/conversations/${c.id}`, { method: "PATCH", body: JSON.stringify({ title: name.trim() }) });
-        c.title = name.trim();
-        renderConversations();
+        try {
+          await api(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "PATCH", body: JSON.stringify({ title: name.trim() }) });
+          c.title = name.trim();
+          renderConversations();
+        } catch (e) { showToast(e.message || "Failed to rename conversation", 4000); }
       }
     });
     item.querySelector(".exp").addEventListener("click", (ev) => {
       ev.stopPropagation();
       downloadViaFetch(`/api/conversations/${encodeURIComponent(c.id)}/export`, `${(c.title || c.id).replace(/[^a-z0-9_-]+/gi, "_")}.md`, c.id);
     });
-    item.querySelector(".del").addEventListener("click", async (ev) => {
+    const delBtn = item.querySelector(".del");
+    delBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      await api(`/api/conversations/${c.id}`, { method: "DELETE" });
-      state.conversations = state.conversations.filter((x) => x.id !== c.id);
-      if (state.activeConvId === c.id) {
-        state.activeConvId = state.conversations[0]?.id || null;
-        if (state.activeConvId) await selectConversation(state.activeConvId);
-        else clearActiveConversationState();
-      } else {
-        saveBootCache();
+      if (!window.confirm(`Delete conversation "${c.title || c.id}"?`)) return;
+      delBtn.disabled = true;
+      try {
+        await api(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+        try { localStorage.removeItem(`agy_draft_${c.id}`); } catch {}
+        state.conversations = state.conversations.filter((x) => x.id !== c.id);
+        if (state.activeConvId === c.id) {
+          state.activeConvId = state.conversations[0]?.id || null;
+          if (state.activeConvId) await selectConversation(state.activeConvId);
+          else clearActiveConversationState();
+        } else {
+          saveBootCache();
+        }
+        renderConversations();
+      } catch (e) {
+        delBtn.disabled = false;
+        showToast(e.message || "Failed to delete conversation", 4000);
       }
-      renderConversations();
     });
     return item;
   }
@@ -293,8 +316,11 @@
     }
   }
 
+  let _loadConvsSeq = 0;
   async function loadConversations(q = "") {
+    const mySeq = ++_loadConvsSeq;
     const data = await api(q ? `/api/conversations?q=${encodeURIComponent(q)}` : "/api/conversations");
+    if (mySeq !== _loadConvsSeq) return;
     state.conversations = data.conversations || [];
     renderConversations();
     if (!q && !state.activeConvId && state.conversations.length > 0) {
@@ -310,11 +336,14 @@
     if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
     _activeParentConvId = null;
     $("child-parent-banner")?.classList.add("hidden");
+    const pendingModel = state.pendingModel || undefined;
+    state.pendingModel = null;
     const data = await api("/api/conversations", {
       method: "POST",
       body: JSON.stringify({
         workspace: getSelectedWorkspace(),
         backend: $("backend-select").value,
+        ...(pendingModel ? { model: pendingModel } : {}),
         proxy_mode: $("proxy-select").value,
         persona_id: $("persona-select").value || "default",
         lightweight: $("toggle-lightweight").checked,
@@ -332,6 +361,11 @@
     state.messages = [];
     state.queue = [];
     state.artifacts = [];
+    state.attachments = [];
+    state.contextConversations = [];
+    Agy.renderAttachments?.();
+    const inpNew = $("prompt-input");
+    if (inpNew) { inpNew.value = ""; inpNew.style.height = "auto"; }
     state.hasMoreMessages = false;
     state.oldestMsgId = null;
     state.totalMessages = 0;
@@ -349,18 +383,21 @@
     return conv;
   }
 
+  const VALID_CID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
   function getInitialConvId() {
     try {
       const qs = new URLSearchParams(window.location.search || "");
       const fromUrl = (qs.get("cid") || "").trim();
-      if (fromUrl) return fromUrl;
+      if (fromUrl && VALID_CID_RE.test(fromUrl)) return fromUrl;
     } catch {}
     try {
       const fromTab = (sessionStorage.getItem("agy_tab_cid") || "").trim();
-      if (fromTab) return fromTab;
+      if (fromTab && VALID_CID_RE.test(fromTab)) return fromTab;
     } catch {}
     try {
-      return (localStorage.getItem("agy_last_cid") || "").trim();
+      const fromLocal = (localStorage.getItem("agy_last_cid") || "").trim();
+      if (fromLocal && VALID_CID_RE.test(fromLocal)) return fromLocal;
+      return "";
     } catch { return ""; }
   }
 
@@ -538,7 +575,7 @@
     let data = prefetchedData;
     if (!data) {
       try {
-        data = await api(`/api/conversations/${cid}?limit=25`);
+        data = await api(`/api/conversations/${encodeURIComponent(cid)}?limit=25`);
       } catch (e) {
         if (mySeq !== _selectConvSeq) return;
         if (e?.status === 404) {
@@ -603,6 +640,11 @@
     Agy.refreshOrchBoard?.();
     Agy.refreshWorkflowPanel?.();
     $("btn-workflow-new")?.classList.toggle("hidden", !conv.id);
+    state.attachments = [];
+    state.contextConversations = [];
+    Agy.renderAttachments?.();
+    const inpSel = $("prompt-input");
+    if (inpSel) { inpSel.value = ""; inpSel.style.height = "auto"; }
     restoreDraft(conv.id);
     saveBootCache();
 
@@ -635,24 +677,26 @@
     Agy.renotifyLoopNotice?.(cid);
   }
 
-  async function syncActiveConvSettings() {
+  async function syncActiveConvSettings(opts = {}) {
     if (!state.activeConvId) return;
     const ws = getSelectedWorkspace();
     $("active-workspace-pill").textContent = ws;
+    const body = {
+      workspace: ws,
+      backend: $("backend-select").value,
+      proxy_mode: $("proxy-select").value,
+      persona_id: $("persona-select").value || "default",
+      lightweight: $("toggle-lightweight").checked,
+      allow_all_tools: $("toggle-allow-all").checked,
+      allow_outside_reads: $("toggle-outside-reads").checked,
+      review_file_edits: $("toggle-review-edits").checked,
+      mcp_servers: state.selectedMcp,
+    };
+    if (opts && opts.model != null) body.model = opts.model;
     try {
-      const data = await api(`/api/conversations/${state.activeConvId}`, {
+      const data = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
         method: "PATCH",
-        body: JSON.stringify({
-          workspace: ws,
-          backend: $("backend-select").value,
-          proxy_mode: $("proxy-select").value,
-          persona_id: $("persona-select").value || "default",
-          lightweight: $("toggle-lightweight").checked,
-          allow_all_tools: $("toggle-allow-all").checked,
-          allow_outside_reads: $("toggle-outside-reads").checked,
-          review_file_edits: $("toggle-review-edits").checked,
-          mcp_servers: state.selectedMcp,
-        }),
+        body: JSON.stringify(body),
       });
       const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
       if (idx >= 0) state.conversations[idx] = { ...state.conversations[idx], ...data.conversation };

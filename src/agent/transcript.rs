@@ -14,6 +14,22 @@ use super::prompt::{INITIAL_REQUEST_MARKER, PUSH_SUMMARY_BOOKKEEPING_ASK};
 use super::AgentManager;
 
 impl AgentManager {
+    fn insert_live_transcript(&self, cid: &str, messages: Vec<Value>) {
+        let mut lts = lock_unpoison(&self.live_transcripts);
+        if lts.len() >= super::runner::MAX_LIVE_TRANSCRIPTS && !lts.contains_key(cid) {
+            let active: HashSet<String> = lock_unpoison(&self.turns).keys().cloned().collect();
+            lts.retain(|k, _| active.contains(k));
+            if lts.len() >= super::runner::MAX_LIVE_TRANSCRIPTS {
+                let drop_n = lts.len() - super::runner::MAX_LIVE_TRANSCRIPTS + 1;
+                let drop_keys: Vec<String> = lts.keys().take(drop_n).cloned().collect();
+                for k in drop_keys {
+                    lts.remove(&k);
+                }
+            }
+        }
+        lts.insert(cid.to_string(), messages);
+    }
+
     /// v5.4.0: load the canonical OpenAI message transcript for `cid` (hot
     /// in-memory cache first, then SQLite `live_transcript:{cid}`).
     pub fn load_live_transcript(&self, cid: &str) -> Option<Vec<Value>> {
@@ -28,7 +44,7 @@ impl AgentManager {
             return None;
         }
         let cloned = arr.clone();
-        lock_unpoison(&self.live_transcripts).insert(cid.to_string(), cloned.clone());
+        self.insert_live_transcript(cid, cloned.clone());
         Some(cloned)
     }
 
@@ -39,7 +55,7 @@ impl AgentManager {
         if sanitized.is_empty() || sanitized[0]["role"].as_str() != Some("system") {
             return;
         }
-        lock_unpoison(&self.live_transcripts).insert(cid.to_string(), sanitized.clone());
+        self.insert_live_transcript(cid, sanitized.clone());
         let _ = self
             .db
             .set_setting(&format!("live_transcript:{cid}"), &json!(sanitized));

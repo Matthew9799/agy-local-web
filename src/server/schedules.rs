@@ -109,9 +109,9 @@ async fn patch_schedule_handler(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.db.get_schedule(&sid).is_none() {
+    let Some(existing) = st.db.get_schedule(&sid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
-    }
+    };
     let Some(raw) = body.as_object() else {
         return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
     };
@@ -140,6 +140,16 @@ async fn patch_schedule_handler(
         }
         map.insert("cron_expr".to_string(), json!(cron_str));
     }
+    let mut steps_empty = existing["steps"]
+        .as_array()
+        .map(|a| a.is_empty())
+        .or_else(|| {
+            existing["steps_json"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                .map(|v| v.is_empty())
+        })
+        .unwrap_or(true);
     if let Some(steps_val) = raw.get("steps") {
         let arr = steps_val
             .as_array()
@@ -149,9 +159,22 @@ async fn patch_schedule_handler(
         } else {
             normalize_spec(arr).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?
         };
+        steps_empty = norm.is_empty();
         let sj = serde_json::to_string(&norm)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         map.insert("steps_json".to_string(), json!(sj));
+    }
+    let eff_prompt = map
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .or_else(|| existing["prompt"].as_str())
+        .unwrap_or("")
+        .trim();
+    if eff_prompt.is_empty() && steps_empty {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Provide either prompt or workflow steps",
+        ));
     }
     let Some(sched) = st.db.update_schedule_fields(&sid, &map) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));

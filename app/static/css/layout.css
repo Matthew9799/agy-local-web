@@ -230,8 +230,8 @@
   padding: 2px;
   gap: 2px;
 }
-.conv-item:hover .conv-actions { display: inline-flex; }
-.conv-item:hover .conv-right { opacity: 0; }
+.conv-item:hover .conv-actions, .conv-item:focus-within .conv-actions { display: inline-flex; }
+.conv-item:hover .conv-right, .conv-item:focus-within .conv-right { opacity: 0; }
 .conv-act-btn { border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 3px 5px; border-radius: 5px; font-size: 12px; }
 .conv-act-btn:hover { color: var(--text); background: rgba(148, 163, 184, 0.16); }
 .conv-act-btn.del:hover { color: var(--red); background: rgba(248, 113, 113, 0.16); }

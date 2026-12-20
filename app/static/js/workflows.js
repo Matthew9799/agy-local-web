@@ -47,12 +47,12 @@
       const stepRows = expanded
         ? (steps || []).map((s) => `
             <div class="wf-step-row is-${escapeHtml(s.status)}">
-              <span>${s.step_no}. ${escapeHtml(s.title || "Step")}</span>
+              <span>${Number(s.step_no) || 0}. ${escapeHtml(s.title || "Step")}</span>
               ${s.use_subagent ? `<span class="badge badge-indigo" title="Runs as subagent when enabled">${iconSvg("bolt", "agy-ic-xs")}</span>` : ""}
               <span class="wf-step-st">${escapeHtml(s.status)}${s.error ? ` — ${escapeHtml(String(s.error).slice(0, 60))}` : ""}</span>
               ${s.steer_text ? `<span class="wf-step-steered" title="Steering sent: ${escapeHtml(String(s.steer_text).slice(0, 120))}">${iconSvg("message", "agy-ic-xs agy-ic-accent")}</span>` : ""}
-              ${s.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-steer-step="${escapeHtml(wf.id)}:${s.step_no}" title="Steer this running step">${iconSvg("message", "agy-ic-xs")}Steer</button>` : ""}
-              ${s.status === "error" || s.status === "cancelled" ? `<button class="btn btn-ghost btn-xs" data-wf-retry-step="${escapeHtml(wf.id)}:${s.step_no}">↻</button>` : ""}
+              ${s.status === "running" ? `<button type="button" class="btn btn-ghost btn-xs" data-wf-steer-step="1" data-wf-id="${escapeHtml(wf.id)}" data-step-no="${Number(s.step_no) || 0}" title="Steer this running step" aria-label="Steer step ${Number(s.step_no) || 0}">${iconSvg("message", "agy-ic-xs")}Steer</button>` : ""}
+              ${s.status === "error" || s.status === "cancelled" ? `<button type="button" class="btn btn-ghost btn-xs" data-wf-retry-step="1" data-wf-id="${escapeHtml(wf.id)}" data-step-no="${Number(s.step_no) || 0}" title="Retry step ${Number(s.step_no) || 0}" aria-label="Retry step ${Number(s.step_no) || 0}">↻</button>` : ""}
             </div>`).join("")
         : "";
       return `
@@ -62,16 +62,16 @@
             ${wfStatusBadge(wf.status)}
           </div>
           <div class="wf-card-meta">
-            <span>${st.done ?? 0}/${st.total ?? (steps || []).length} steps</span>
-            ${st.running ? `<span>${st.running} running</span>` : ""}
-            ${st.failed ? `<span>${st.failed} failed</span>` : ""}
+            <span>${Number(st.done || 0)}/${Number(st.total ?? (steps || []).length)} steps</span>
+            ${Number(st.running || 0) ? `<span>${Number(st.running)} running</span>` : ""}
+            ${Number(st.failed || 0) ? `<span>${Number(st.failed)} failed</span>` : ""}
             ${st.tokens ? `<span>${escapeHtml(formatCompactToks(st.tokens))}</span>` : ""}
           </div>
           ${stepRows}
           <div class="wf-card-actions">
-            <button class="btn btn-ghost btn-xs" data-wf-toggle="${escapeHtml(wf.id)}">${expanded ? "▾ Hide steps" : "▸ Steps"}</button>
-            ${wf.status === "running" ? `<button class="btn btn-ghost btn-xs" data-wf-cancel="${escapeHtml(wf.id)}">✕ Cancel</button>` : ""}
-            ${wf.status !== "running" ? `<button class="btn btn-ghost btn-xs" data-wf-delete="${escapeHtml(wf.id)}">${iconSvg("trash", "agy-ic-xs")}Delete</button>` : ""}
+            <button type="button" class="btn btn-ghost btn-xs" data-wf-toggle="${escapeHtml(wf.id)}">${expanded ? "▾ Hide steps" : "▸ Steps"}</button>
+            ${wf.status === "running" ? `<button type="button" class="btn btn-ghost btn-xs" data-wf-cancel="${escapeHtml(wf.id)}">✕ Cancel</button>` : ""}
+            ${wf.status !== "running" ? `<button type="button" class="btn btn-ghost btn-xs" data-wf-delete="${escapeHtml(wf.id)}">${iconSvg("trash", "agy-ic-xs")}Delete</button>` : ""}
           </div>
         </div>`;
     }).join("");
@@ -94,7 +94,7 @@
       const { workflows } = await api("/api/workflows");
       const list = workflows || [];
       const detailed = await Promise.all(list.slice(0, 20).map(async (wf) => {
-        try { return await api(`/api/workflows/${wf.id}`); }
+        try { return await api(`/api/workflows/${encodeURIComponent(wf.id)}`); }
         catch { return { workflow: wf, steps: [], stats: {} }; }
       }));
       _wfCache = detailed;
@@ -134,7 +134,8 @@
     if (rows.children.length >= 16) { showToast("Max 16 steps"); return; }
     const row = document.createElement("div");
     row.className = "wf-row";
-    const lvl = Number(data.level || 0);
+    const rawLvl = Number(data.level);
+    const lvl = Number.isFinite(rawLvl) ? Math.max(0, Math.min(16, Math.trunc(rawLvl))) : 0;
     row.innerHTML = `
       <div class="wf-row-level">
         <span class="lvl-label">Level</span>
@@ -169,7 +170,7 @@
     const steps = wfRowsToSteps();
     if (!steps.length) { errEl.textContent = "Add at least one step prompt"; errEl.classList.remove("hidden"); return; }
     try {
-      const res = await api(`/api/conversations/${state.activeConvId}/workflows`, {
+      const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/workflows`, {
         method: "POST",
         body: JSON.stringify({ title: $("wf-title").value.trim(), steps }),
       });
@@ -192,28 +193,30 @@
         _wfOpenWid = _wfOpenWid === btn.dataset.wfToggle ? null : btn.dataset.wfToggle;
         renderWorkflowList();
       } else if (btn.dataset.wfCancel) {
-        await api(`/api/workflows/${btn.dataset.wfCancel}/cancel`, { method: "POST" });
+        await api(`/api/workflows/${encodeURIComponent(btn.dataset.wfCancel)}/cancel`, { method: "POST" });
         showToast("Workflow cancelled");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfDelete) {
-        await api(`/api/workflows/${btn.dataset.wfDelete}`, { method: "DELETE" });
+        await api(`/api/workflows/${encodeURIComponent(btn.dataset.wfDelete)}`, { method: "DELETE" });
         showToast("Workflow deleted");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfSteerStep) {
-        const [wid, stepNo] = btn.dataset.wfSteerStep.split(":");
+        const wid = btn.dataset.wfId || btn.dataset.wfSteerStep.split(":")[0];
+        const stepNo = btn.dataset.stepNo || btn.dataset.wfSteerStep.split(":")[1];
         const text = (window.prompt(`Steer step ${stepNo} — send a new instruction to the running step:`) || "").trim();
         if (!text) return;
-        await api(`/api/workflows/${wid}/steps/${stepNo}/steer`, { method: "POST", body: JSON.stringify({ text }) });
+        await api(`/api/workflows/${encodeURIComponent(wid)}/steps/${encodeURIComponent(stepNo)}/steer`, { method: "POST", body: JSON.stringify({ text }) });
         showToast("Steering instruction sent");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfRetryStep) {
-        const [wid, stepNo] = btn.dataset.wfRetryStep.split(":");
-        await api(`/api/workflows/${wid}/steps/${stepNo}/retry`, { method: "POST" });
+        const wid = btn.dataset.wfId || btn.dataset.wfRetryStep.split(":")[0];
+        const stepNo = btn.dataset.stepNo || btn.dataset.wfRetryStep.split(":")[1];
+        await api(`/api/workflows/${encodeURIComponent(wid)}/steps/${encodeURIComponent(stepNo)}/retry`, { method: "POST" });
         showToast("↻ Retrying step…");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfTplLaunch) {
         if (!state.activeConvId) { showToast("Open a conversation first"); return; }
-        const res = await api(`/api/workflow-templates/${btn.dataset.wfTplLaunch}/launch`, {
+        const res = await api(`/api/workflow-templates/${encodeURIComponent(btn.dataset.wfTplLaunch)}/launch`, {
           method: "POST",
           body: JSON.stringify({ conversation_id: state.activeConvId }),
         });
@@ -223,7 +226,7 @@
         refreshWorkflowPanel();
       } else if (btn.dataset.wfTplDel) {
         if (!confirm("Delete this workflow template?")) return;
-        await api(`/api/workflow-templates/${btn.dataset.wfTplDel}`, { method: "DELETE" });
+        await api(`/api/workflow-templates/${encodeURIComponent(btn.dataset.wfTplDel)}`, { method: "DELETE" });
         showToast("Template deleted");
         refreshWorkflowTemplates();
       }
@@ -253,10 +256,10 @@
           <span class="badge">${(t.steps || []).length} step${(t.steps || []).length === 1 ? "" : "s"}</span>
         </div>
         <div class="wf-card-actions">
-          <button class="btn btn-primary btn-xs" data-wf-tpl-launch="${escapeHtml(t.id)}">${iconSvg("play", "agy-ic-xs")}Launch</button>
-          <button class="btn btn-ghost btn-xs" data-wf-tpl-edit="${escapeHtml(t.id)}">Edit in builder</button>
-          <button class="btn btn-ghost btn-xs" data-wf-tpl-sched="${escapeHtml(t.id)}">Schedule…</button>
-          <button class="btn btn-danger btn-xs" data-wf-tpl-del="${escapeHtml(t.id)}">${iconSvg("trash", "agy-ic-xs")}</button>
+          <button type="button" class="btn btn-primary btn-xs" data-wf-tpl-launch="${escapeHtml(t.id)}">${iconSvg("play", "agy-ic-xs")}Launch</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-wf-tpl-edit="${escapeHtml(t.id)}">Edit in builder</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-wf-tpl-sched="${escapeHtml(t.id)}">Schedule…</button>
+          <button type="button" class="btn btn-danger btn-xs" data-wf-tpl-del="${escapeHtml(t.id)}" aria-label="Delete template ${escapeHtml(t.name || t.id)}">${iconSvg("trash", "agy-ic-xs")}</button>
         </div>
       </div>`).join("");
   }
@@ -349,7 +352,7 @@
       } else if (btn.id === "btn-wf-tpl-del") {
         if (!tpl) { showToast("Pick a template first"); return; }
         if (!confirm(`Delete template "${tpl.name}"?`)) return;
-        await api(`/api/workflow-templates/${tpl.id}`, { method: "DELETE" });
+        await api(`/api/workflow-templates/${encodeURIComponent(tpl.id)}`, { method: "DELETE" });
         showToast("Template deleted");
         await refreshWorkflowTemplates();
       }

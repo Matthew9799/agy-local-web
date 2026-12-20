@@ -31,11 +31,17 @@ pub fn generate_totp_secret() -> String {
     data_encoding::BASE32_NOPAD.encode(&b)
 }
 
+fn normalize_b32(secret_b32: &str) -> String {
+    secret_b32
+        .trim()
+        .to_uppercase()
+        .trim_end_matches('=')
+        .to_string()
+}
+
 fn totp_at(secret_b32: &str, counter: u64) -> Option<String> {
-    let clean = secret_b32.trim().to_uppercase();
-    let key = data_encoding::BASE32_NOPAD
-        .decode(clean.trim_end_matches('=').as_bytes())
-        .ok()?;
+    let clean = normalize_b32(secret_b32);
+    let key = data_encoding::BASE32_NOPAD.decode(clean.as_bytes()).ok()?;
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&key).ok()?;
     mac.update(&counter.to_be_bytes());
     let digest = mac.finalize().into_bytes();
@@ -47,15 +53,24 @@ fn totp_at(secret_b32: &str, counter: u64) -> Option<String> {
     Some(format!("{:06}", bin % 1_000_000))
 }
 
-pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool) -> bool {
+const TOTP_LAST_STEP_SETTING: &str = "totp_last_step";
+
+fn verify_totp_code_inner(
+    db: Option<&Database>,
+    secret_b32: &str,
+    code: &str,
+    window: i64,
+    consume: bool,
+) -> bool {
     let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if clean.len() != 6 {
         return false;
     }
+    let norm_secret = normalize_b32(secret_b32);
     let now = now_ts();
     let step = (now / 30.0).floor() as i64;
     let mut hasher = Sha256::new();
-    hasher.update(secret_b32.as_bytes());
+    hasher.update(norm_secret.as_bytes());
     let tag = hex::encode(hasher.finalize());
     let tag_short = &tag[..16];
 
@@ -64,7 +79,7 @@ pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool
         if cand_step < 0 {
             continue;
         }
-        if let Some(expected) = totp_at(secret_b32, cand_step as u64) {
+        if let Some(expected) = totp_at(&norm_secret, cand_step as u64) {
             if constant_time_eq(expected.as_bytes(), clean.as_bytes()) {
                 if consume {
                     let key = format!("{}:{}", tag_short, cand_step);
@@ -74,6 +89,20 @@ pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool
                     if let Some(&(last_step, _)) = last_map.get(tag_short) {
                         if cand_step <= last_step {
                             return false;
+                        }
+                    }
+
+                    // Check persisted monotonic last_step in SQLite when DB is provided.
+                    if let Some(database) = db {
+                        let persisted_map = database
+                            .get_setting(TOTP_LAST_STEP_SETTING)
+                            .and_then(|v| v.as_object().cloned());
+                        if let Some(ref obj) = persisted_map {
+                            if let Some(p_step) = obj.get(tag_short).and_then(|v| v.as_i64()) {
+                                if cand_step <= p_step {
+                                    return false;
+                                }
+                            }
                         }
                     }
 
@@ -111,6 +140,26 @@ pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool
                         }
                     }
                     last_map.insert(tag_short.to_string(), (cand_step, now));
+
+                    if let Some(database) = db {
+                        let mut obj = database
+                            .get_setting(TOTP_LAST_STEP_SETTING)
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        let cur = obj.get(tag_short).and_then(|v| v.as_i64()).unwrap_or(-1);
+                        if cand_step > cur {
+                            obj.insert(tag_short.to_string(), serde_json::json!(cand_step));
+                            if let Err(e) = database.set_setting(
+                                TOTP_LAST_STEP_SETTING,
+                                &serde_json::Value::Object(obj),
+                            ) {
+                                tracing::error!(error = %e, "failed to persist totp_last_step");
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
                 }
                 return true;
             }
@@ -119,11 +168,24 @@ pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool
     false
 }
 
+pub fn verify_totp_code(secret_b32: &str, code: &str, window: i64, consume: bool) -> bool {
+    verify_totp_code_inner(None, secret_b32, code, window, consume)
+}
+
+pub fn verify_totp_code_for_db(
+    db: &Database,
+    secret_b32: &str,
+    code: &str,
+    window: i64,
+    consume: bool,
+) -> bool {
+    verify_totp_code_inner(Some(db), secret_b32, code, window, consume)
+}
+
 pub fn is_totp_enabled(db: &Database) -> bool {
     db.get_setting("totp_enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-        && !get_totp_secret(db).is_empty()
 }
 
 pub fn get_totp_secret(db: &Database) -> String {

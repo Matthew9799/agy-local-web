@@ -738,21 +738,21 @@
           paired.push(computeInlineWordDiff(dels[k].text, adds[k].text));
         }
         for (let k = 0; k < dels.length; k++) {
-          const ln = dels[k].old != null ? String(dels[k].old) : "";
+          const ln = dels[k].old != null ? escapeHtml(String(dels[k].old)) : "";
           const html = k < pairCount ? paired[k].oldHtml : escapeHtml(dels[k].text || "");
           out.push(`<div class="dr-line del"><span class="dr-ln">${ln}</span><span class="dr-text">${html || " "}</span></div>`);
         }
         for (let k = 0; k < adds.length; k++) {
-          const ln = adds[k].new != null ? String(adds[k].new) : "";
+          const ln = adds[k].new != null ? escapeHtml(String(adds[k].new)) : "";
           const html = k < pairCount ? paired[k].newHtml : escapeHtml(adds[k].text || "");
           out.push(`<div class="dr-line add"><span class="dr-ln">${ln}</span><span class="dr-text">${html || " "}</span></div>`);
         }
       } else if (cur.type === "add") {
-        const ln = cur.new != null ? String(cur.new) : "";
+        const ln = cur.new != null ? escapeHtml(String(cur.new)) : "";
         out.push(`<div class="dr-line add"><span class="dr-ln">${ln}</span><span class="dr-text">${escapeHtml(cur.text || "") || " "}</span></div>`);
         i += 1;
       } else {
-        const ln = cur.new != null ? String(cur.new) : (cur.old != null ? String(cur.old) : "");
+        const ln = cur.new != null ? escapeHtml(String(cur.new)) : (cur.old != null ? escapeHtml(String(cur.old)) : "");
         out.push(`<div class="dr-line ctx"><span class="dr-ln">${ln}</span><span class="dr-text">${escapeHtml(cur.text || "") || " "}</span></div>`);
         i += 1;
       }

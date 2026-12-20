@@ -22,7 +22,9 @@ use crate::tools::{
 };
 use crate::util::{lock_unpoison, now_ts};
 
-use super::live_turn::{LiveTurn, PendingApproval, PendingQuestion};
+use super::live_turn::{
+    truncate_tool_result_preview, wait_turn_cancel, LiveTurn, PendingApproval, PendingQuestion,
+};
 use super::runner_common::{
     is_tool_error_output, parse_subagent_call_args, ToolStepTrack, TurnRunCtx, MAX_TERM_LRU,
 };
@@ -60,6 +62,7 @@ impl AgentManager {
         sub_meta: Option<(String, u64, f64)>,
         messages: &mut Vec<Value>,
     ) {
+        let result_preview = truncate_tool_result_preview(&tool_result);
         {
             let mut g = lock_unpoison(ctx.turn);
             g.running_tools = g.running_tools.saturating_sub(1);
@@ -68,7 +71,7 @@ impl AgentManager {
                 "name": fn_name,
                 "args": args_val,
                 "status": if tool_err.is_empty() { "done" } else { "error" },
-                "result": tool_result,
+                "result": result_preview,
                 "error": truncate_chars(&tool_err, 4_000),
             });
             if let Some((rid, toks, dur)) = sub_meta {
@@ -159,11 +162,14 @@ impl AgentManager {
         }
         if let Some(target_path) = extract_file_path_from_args(args_val, &ctx.workspace) {
             let key = target_path.display().to_string();
-            let mut g = lock_unpoison(ctx.turn);
-            if !g.file_snapshots.contains_key(&key) {
+            let already = lock_unpoison(ctx.turn).file_snapshots.contains_key(&key);
+            if !already {
                 let snap = read_text_snapshot(&target_path, DIFF_SNAPSHOT_MAX_BYTES);
-                g.file_snapshots.insert(key.clone(), snap);
-                g.edited_file_order.push(key);
+                let mut g = lock_unpoison(ctx.turn);
+                if !g.file_snapshots.contains_key(&key) {
+                    g.file_snapshots.insert(key.clone(), snap);
+                    g.edited_file_order.push(key);
+                }
             }
         }
         let backup_set_dir = file_modify_op(fn_name, args_val).and_then(|op| {
@@ -268,11 +274,14 @@ impl AgentManager {
             *track.step_called_update_steps = true;
             *track.steps_since_plan_update = 0;
             let ops = parse_step_operations(args_val);
-            let mut g = lock_unpoison(ctx.turn);
-            let (merged, note) = apply_step_operations(&g.steps, &ops);
-            let (merged, auto_started) = auto_start_next_pending_step(&merged);
-            g.steps = merged.clone();
-            g.emit("steps", json!({"steps": merged}));
+            let (merged, note, auto_started) = {
+                let mut g = lock_unpoison(ctx.turn);
+                let (merged, note) = apply_step_operations(&g.steps, &ops);
+                let (merged, auto_started) = auto_start_next_pending_step(&merged);
+                g.steps = merged.clone();
+                g.emit("steps", json!({"steps": merged}));
+                (merged, note, auto_started)
+            };
             let _ = self.db.plan_steps_set(ctx.cid, &merged);
             let auto_note = auto_started
                 .map(|(idx, t)| format!(" Auto-started step {idx} as in_progress: {t}."))
@@ -358,12 +367,20 @@ impl AgentManager {
         // Every enabled MCP tool's full schema is advertised on every request
         // (v5.8.0: lazy/deferred loading removed), so a dispatchable MCP call
         // always resolves here by its exposed name.
-        if let Some(mcp_spec) = ctx.mcp_map.get(fn_name) {
-            let out = crate::mcp::call_mcp_tool(&self.http, mcp_spec, args_val.clone()).await;
-            if is_tool_error_output(&out) {
-                *track.tool_err = out.clone();
+        if !ctx.read_only {
+            if let Some(mcp_spec) = ctx.mcp_map.get(fn_name) {
+                let out = tokio::select! {
+                    _ = wait_turn_cancel(ctx.turn) => {
+                        *track.tool_err = "Cancelled.".to_string();
+                        return "Cancelled.".to_string();
+                    }
+                    res = crate::mcp::call_mcp_tool(&self.http, mcp_spec, args_val.clone()) => res,
+                };
+                if is_tool_error_output(&out) {
+                    *track.tool_err = out.clone();
+                }
+                return out;
             }
-            return out;
         }
 
         let def_tid = lock_unpoison(&self.term_lru).get(ctx.cid).cloned();
@@ -489,8 +506,14 @@ impl AgentManager {
             tx,
         );
         let pub_json = ap.to_public_json();
-        lock_unpoison(&self.approvals).insert(aid.clone(), ap);
-        lock_unpoison(turn).emit("approval_required", pub_json);
+        {
+            let mut g = lock_unpoison(turn);
+            if g.cancelled || g.interrupted_for_queue {
+                return false;
+            }
+            lock_unpoison(&self.approvals).insert(aid.clone(), ap);
+            g.emit("approval_required", pub_json);
+        }
 
         let db_c = self.db.clone();
         let client_c = self.http.clone();
@@ -502,14 +525,13 @@ impl AgentManager {
             let _ = send_push(&db_c, &client_c, &title, &body, &url, &tag, "").await;
         });
 
-        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
         enum ApprovalWaitOutcome {
             Cancelled,
             TimedOut,
             Resolved(bool),
         }
         let outcome = tokio::select! {
-            _ = cancel_notify.notified() => ApprovalWaitOutcome::Cancelled,
+            _ = wait_turn_cancel(turn) => ApprovalWaitOutcome::Cancelled,
             _ = tokio::time::sleep(Duration::from_secs(APPROVAL_TIMEOUT_SECS)) => ApprovalWaitOutcome::TimedOut,
             r = rx => ApprovalWaitOutcome::Resolved(r.unwrap_or(false)),
         };
@@ -566,8 +588,15 @@ impl AgentManager {
             tx,
         );
         let pub_json = pq.to_public_json();
-        lock_unpoison(&self.pending_questions).insert(qid.clone(), pq);
-        lock_unpoison(turn).emit("question_required", pub_json);
+        {
+            let mut g = lock_unpoison(turn);
+            if g.cancelled || g.interrupted_for_queue {
+                *tool_err = "Cancelled by user.".to_string();
+                return "Cancelled by user.".to_string();
+            }
+            lock_unpoison(&self.pending_questions).insert(qid.clone(), pq);
+            g.emit("question_required", pub_json);
+        }
 
         let first_q = questions
             .first()
@@ -587,14 +616,13 @@ impl AgentManager {
             let _ = send_push(&db_c, &client_c, &push_title, &push_body, &url, &tag, "").await;
         });
 
-        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
         enum WaitOutcome {
             Cancelled,
             TimedOut,
             Resolved(Option<Value>),
         }
         let outcome = tokio::select! {
-            _ = cancel_notify.notified() => WaitOutcome::Cancelled,
+            _ = wait_turn_cancel(turn) => WaitOutcome::Cancelled,
             _ = tokio::time::sleep(Duration::from_secs(QUESTION_TIMEOUT_SECS)) => WaitOutcome::TimedOut,
             r = rx => WaitOutcome::Resolved(r.unwrap_or(None)),
         };

@@ -1,4 +1,4 @@
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -11,7 +11,8 @@ use sha2::Sha256;
 
 use super::Database;
 
-const ENC_PREFIX: &str = "enc:v1:";
+const ENC_PREFIX_V1: &str = "enc:v1:";
+const ENC_PREFIX_V2: &str = "enc:v2:";
 
 fn is_encrypted_setting_key(key: &str) -> bool {
     matches!(
@@ -21,6 +22,8 @@ fn is_encrypted_setting_key(key: &str) -> bool {
             | "gemini_api_key"
             | "totp_secret"
             | "totp_pending_secret"
+            | "vapid_keys"
+            | "push_subscriptions"
     )
 }
 
@@ -42,33 +45,116 @@ fn encrypt_setting_value(db: &Database, key: &str, plaintext: &str) -> Result<St
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: key.as_bytes(),
+            },
+        )
         .map_err(|_| anyhow::anyhow!("failed to encrypt setting({key})"))?;
     let mut buf = Vec::with_capacity(12 + ct.len());
     buf.extend_from_slice(&nonce_bytes);
     buf.extend_from_slice(&ct);
-    Ok(format!("{ENC_PREFIX}{}", B64.encode(buf)))
+    Ok(format!("{ENC_PREFIX_V2}{}", B64.encode(buf)))
 }
 
-fn decrypt_setting_value(db: &Database, raw: String) -> Option<String> {
-    let Some(b64) = raw.strip_prefix(ENC_PREFIX) else {
-        // Legacy plaintext row — still readable so upgrades stay seamless.
-        return Some(raw);
-    };
-    let blob = B64.decode(b64.as_bytes()).ok()?;
-    if blob.len() < 12 + 16 {
-        return None;
+fn decrypt_setting_value(db: &Database, key: &str, raw: String) -> Option<String> {
+    if let Some(b64) = raw.strip_prefix(ENC_PREFIX_V2) {
+        let blob = match B64.decode(b64.as_bytes()) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(setting = key, error = %e, "failed to base64-decode enc:v2 setting");
+                return None;
+            }
+        };
+        if blob.len() < 12 + 16 {
+            tracing::error!(
+                setting = key,
+                len = blob.len(),
+                "truncated enc:v2 setting blob"
+            );
+            return None;
+        }
+        let Some(cipher) = derive_settings_cipher(db) else {
+            tracing::error!(
+                setting = key,
+                "failed to derive settings cipher for enc:v2 decrypt"
+            );
+            return None;
+        };
+        let nonce = Nonce::from_slice(&blob[..12]);
+        let pt = match cipher.decrypt(
+            nonce,
+            Payload {
+                msg: &blob[12..],
+                aad: key.as_bytes(),
+            },
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                tracing::error!(setting = key, "failed to decrypt enc:v2 setting (wrong key, tampered ciphertext, or AAD mismatch)");
+                return None;
+            }
+        };
+        return match String::from_utf8(pt) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(setting = key, error = %e, "decrypted enc:v2 setting is not valid UTF-8");
+                None
+            }
+        };
     }
-    let cipher = derive_settings_cipher(db)?;
-    let nonce = Nonce::from_slice(&blob[..12]);
-    let pt = cipher.decrypt(nonce, &blob[12..]).ok()?;
-    String::from_utf8(pt).ok()
+    if let Some(b64) = raw.strip_prefix(ENC_PREFIX_V1) {
+        let blob = match B64.decode(b64.as_bytes()) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(setting = key, error = %e, "failed to base64-decode enc:v1 setting");
+                return None;
+            }
+        };
+        if blob.len() < 12 + 16 {
+            tracing::error!(
+                setting = key,
+                len = blob.len(),
+                "truncated enc:v1 setting blob"
+            );
+            return None;
+        }
+        let Some(cipher) = derive_settings_cipher(db) else {
+            tracing::error!(
+                setting = key,
+                "failed to derive settings cipher for enc:v1 decrypt"
+            );
+            return None;
+        };
+        let nonce = Nonce::from_slice(&blob[..12]);
+        let pt = match cipher.decrypt(nonce, &blob[12..]) {
+            Ok(p) => p,
+            Err(_) => {
+                tracing::error!(
+                    setting = key,
+                    "failed to decrypt enc:v1 setting (wrong key or tampered ciphertext)"
+                );
+                return None;
+            }
+        };
+        return match String::from_utf8(pt) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(setting = key, error = %e, "decrypted enc:v1 setting is not valid UTF-8");
+                None
+            }
+        };
+    }
+    // Legacy plaintext row — still readable so upgrades stay seamless.
+    Some(raw)
 }
 
 impl Database {
     pub fn get_setting(&self, key: &str) -> Option<Value> {
         let raw: String = {
-            let conn = self.conn();
+            let conn = self.read_conn();
             conn.query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params![key],
@@ -76,7 +162,7 @@ impl Database {
             )
             .ok()?
         };
-        let dec = decrypt_setting_value(self, raw)?;
+        let dec = decrypt_setting_value(self, key, raw)?;
         serde_json::from_str(&dec).ok().or(Some(Value::String(dec)))
     }
 

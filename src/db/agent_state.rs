@@ -105,9 +105,33 @@ pub struct AgentNoteRow {
 /// prompt (see build_mandatory_notes_block). Tagged via note_update/note_store.
 pub const MANDATORY_NOTE_TAG: &str = "mandatory";
 
+/// Per-note title cap for the injected block.
+const MANDATORY_NOTE_TITLE_CHARS: usize = 200;
+
 /// Per-note content cap for the injected block (the MCP store caps notes at
 /// 4000 chars, but older/foreign rows may be larger).
 const MANDATORY_NOTE_CONTENT_CHARS: usize = 4000;
+
+fn neutralize_mandatory_fence(s: &str) -> String {
+    let target = "</mandatory_notes>";
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains(target) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut rest = s;
+    loop {
+        let rest_low = rest.to_ascii_lowercase();
+        let Some(pos) = rest_low.find(target) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        out.push_str(r"<\/mandatory_notes>");
+        rest = &rest[pos + target.len()..];
+    }
+    out
+}
 
 /// Hard ceiling for the whole mandatory-notes block so prompt growth stays
 /// bounded regardless of how many notes get tagged.
@@ -149,8 +173,30 @@ impl Database {
     /// Rows tagged with the `mandatory` tag (case-insensitive; the MCP writes
     /// tags lowercased). Newest-first, bounded by `limit`.
     pub fn agent_notes_mandatory(&self, limit: usize) -> Vec<AgentNoteRow> {
-        self.agent_notes_list()
-            .into_iter()
+        let conn = self.conn();
+        let mut stmt = match conn.prepare(
+            "SELECT id, title, content, topic, tags_json FROM agent_notes
+             WHERE lower(tags_json) LIKE '%\"mandatory\"%'
+             ORDER BY updated_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<AgentNoteRow> = stmt
+            .query_map([], |r| {
+                let tags_json: String = r.get(4)?;
+                let tags = serde_json::from_str::<Vec<String>>(&tags_json).unwrap_or_default();
+                Ok(AgentNoteRow {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    content: r.get(2)?,
+                    topic: r.get(3)?,
+                    tags,
+                })
+            })
+            .map(|m| m.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        rows.into_iter()
             .filter(|n| {
                 n.tags
                     .iter()
@@ -200,12 +246,19 @@ pub fn render_mandatory_notes_block_for(notes: &[AgentNoteRow]) -> String {
     let budget = MANDATORY_BLOCK_MAX_CHARS.saturating_sub(out.chars().count());
     let mut used = 0usize;
     for note in notes {
-        let title = note.title.trim();
+        let title_raw: String = note
+            .title
+            .trim()
+            .chars()
+            .take(MANDATORY_NOTE_TITLE_CHARS)
+            .collect();
+        let title = neutralize_mandatory_fence(&title_raw);
         let mut body = note.content.trim().to_string();
         if body.chars().count() > MANDATORY_NOTE_CONTENT_CHARS {
             let clipped: String = body.chars().take(MANDATORY_NOTE_CONTENT_CHARS).collect();
             body = format!("{clipped}...[truncated]");
         }
+        let body = neutralize_mandatory_fence(&body);
         let entry = format!("### {}\n{}\n\n", title, body);
         let entry_chars = entry.chars().count();
         if used + entry_chars > budget {

@@ -12,7 +12,7 @@ use crate::db::Database;
 use crate::tools::truncate_chars;
 use crate::util::lock_unpoison;
 
-use super::live_turn::LiveTurn;
+use super::live_turn::{wait_turn_cancel, LiveTurn};
 use super::sanitize::{strip_thinking_blocks, StreamMetaParser};
 use super::AgentManager;
 
@@ -326,6 +326,138 @@ fn sanitize_gemini_model_id(model: &str) -> Result<String, String> {
     Ok(m.to_string())
 }
 
+const MAX_TOOL_ARGS_BYTES: usize = 4 * 1024 * 1024;
+const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+const ERROR_BODY_TIMEOUT_SECS: u64 = 15;
+const REQUEST_SEND_TIMEOUT_SECS: u64 = 600;
+
+fn format_inband_sse_error(provider: &str, err: &Value) -> String {
+    let detail = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    format!("{provider} error: {}", truncate_chars(&detail, 500))
+}
+
+/// Read a non-2xx HTTP error body with a 15s deadline, 64 KiB cap, and turn
+/// cancel select. Returns `None` when the turn was cancelled mid-read.
+async fn read_error_body_capped(
+    resp: reqwest::Response,
+    turn: &Arc<Mutex<LiveTurn>>,
+) -> Option<String> {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(ERROR_BODY_TIMEOUT_SECS);
+    while buf.len() < ERROR_BODY_MAX_BYTES {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline - now;
+        tokio::select! {
+            _ = wait_turn_cancel(turn) => return None,
+            res = tokio::time::timeout(rem, stream.next()) => {
+                match res {
+                    Ok(Some(Ok(chunk))) => {
+                        let take = (ERROR_BODY_MAX_BYTES - buf.len()).min(chunk.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Incremental `<think>` / `</think>` tag splitter safe across arbitrary SSE
+/// chunk boundaries. ASCII case-insensitive; byte indices match UTF-8 offsets
+/// because `to_ascii_lowercase()` never changes byte lengths.
+struct ThinkTagSplitter {
+    in_think: bool,
+    buf: String,
+}
+
+impl ThinkTagSplitter {
+    fn new() -> Self {
+        Self {
+            in_think: false,
+            buf: String::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        chunk: &str,
+        mut on_thought: impl FnMut(&str),
+        mut on_visible: impl FnMut(&str),
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.buf.push_str(chunk);
+        while !self.buf.is_empty() {
+            let (tag, next_state) = if self.in_think {
+                ("</think>", false)
+            } else {
+                ("<think>", true)
+            };
+            let low = self.buf.to_ascii_lowercase();
+            if let Some(pos) = low.find(tag) {
+                if pos > 0 {
+                    let seg = &self.buf[..pos];
+                    if self.in_think {
+                        on_thought(seg);
+                    } else {
+                        on_visible(seg);
+                    }
+                }
+                self.buf.drain(..pos + tag.len());
+                self.in_think = next_state;
+                continue;
+            }
+            let hold_from = low.rfind('<').filter(|&lt| {
+                let tail = &low[lt..];
+                tail.len() < tag.len() && tag.starts_with(tail)
+            });
+            if let Some(lt) = hold_from {
+                if lt > 0 {
+                    let seg = &self.buf[..lt];
+                    if self.in_think {
+                        on_thought(seg);
+                    } else {
+                        on_visible(seg);
+                    }
+                    self.buf.drain(..lt);
+                }
+                break;
+            }
+            if self.in_think {
+                on_thought(&self.buf);
+            } else {
+                on_visible(&self.buf);
+            }
+            self.buf.clear();
+        }
+    }
+
+    fn flush(&mut self, mut on_thought: impl FnMut(&str), mut on_visible: impl FnMut(&str)) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let rem = std::mem::take(&mut self.buf);
+        if self.in_think {
+            on_thought(&rem);
+        } else {
+            on_visible(&rem);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_openai_sse_payload(
     mgr: &AgentManager,
@@ -333,6 +465,7 @@ fn parse_openai_sse_payload(
     turn: &Arc<Mutex<LiveTurn>>,
     meta_ctx: &mut StreamStepMetaCtx,
     meta_parser: &mut StreamMetaParser,
+    think_splitter: &mut ThinkTagSplitter,
     line: &str,
     text: &mut String,
     prompt_tokens: &mut i64,
@@ -343,18 +476,23 @@ fn parse_openai_sse_payload(
     saw_done: &mut bool,
     loop_reported: &mut bool,
     tool_acc: &mut HashMap<usize, (String, String, String)>,
-) -> bool {
+) -> Result<bool, String> {
     if !line.starts_with("data:") {
-        return false;
+        return Ok(false);
     }
     let payload = line[5..].trim();
     if payload == "[DONE]" {
         *saw_done = true;
-        return true;
+        return Ok(true);
     }
     let Ok(v) = serde_json::from_str::<Value>(payload) else {
-        return false;
+        return Ok(false);
     };
+    if let Some(err) = v.get("error") {
+        if !err.is_null() {
+            return Err(format_inband_sse_error("LLM", err));
+        }
+    }
     if let Some(usage) = v.get("usage") {
         *prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(*prompt_tokens);
         *completion_tokens = usage["completion_tokens"]
@@ -373,7 +511,7 @@ fn parse_openai_sse_payload(
         }
     }
     let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
-        return false;
+        return Ok(false);
     };
     if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
         if !fr.is_empty() {
@@ -392,12 +530,39 @@ fn parse_openai_sse_payload(
     }
     if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
         if !c.is_empty() {
-            mgr.apply_stream_text_chunk(cid, turn, meta_ctx, meta_parser, c, text);
+            think_splitter.push(
+                c,
+                |t| mgr.push_thought_delta(cid, turn, t, loop_reported),
+                |vis| mgr.apply_stream_text_chunk(cid, turn, meta_ctx, meta_parser, vis, text),
+            );
         }
     }
     if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
         for tc in tcs {
-            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+            let idx = if let Some(i) = tc.get("index").and_then(|x| x.as_u64()) {
+                i as usize
+            } else if let Some(id) = tc
+                .get("id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((&existing_idx, _)) = tool_acc.iter().find(|(_, (eid, _, _))| eid == id)
+                {
+                    existing_idx
+                } else {
+                    let mut next = tool_acc.len();
+                    while tool_acc.contains_key(&next) {
+                        next += 1;
+                    }
+                    next
+                }
+            } else {
+                let mut next = tool_acc.len();
+                while tool_acc.contains_key(&next) {
+                    next += 1;
+                }
+                next
+            };
             let entry = tool_acc
                 .entry(idx)
                 .or_insert_with(|| (format!("call_{}", idx + 1), String::new(), String::new()));
@@ -410,11 +575,18 @@ fn parse_openai_sse_payload(
                 entry.1.push_str(n);
             }
             if let Some(a) = tc["function"]["arguments"].as_str() {
+                if entry.2.len().saturating_add(a.len()) > MAX_TOOL_ARGS_BYTES {
+                    return Err(format!(
+                        "Tool call `{}` arguments exceeded {} MiB limit",
+                        entry.1,
+                        MAX_TOOL_ARGS_BYTES / (1024 * 1024)
+                    ));
+                }
                 entry.2.push_str(a);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,13 +604,24 @@ fn parse_gemini_sse_payload(
     cache_n: &mut i64,
     finish_reason: &mut String,
     loop_reported: &mut bool,
-) {
+) -> Result<bool, String> {
     if !line.starts_with("data:") {
-        return;
+        return Ok(false);
     }
     let Ok(v) = serde_json::from_str::<Value>(line[5..].trim()) else {
-        return;
+        return Ok(false);
     };
+    if let Some(err) = v.get("error") {
+        if !err.is_null() {
+            return Err(format_inband_sse_error("Gemini", err));
+        }
+    }
+    if let Some(block_reason) = v["promptFeedback"]["blockReason"].as_str() {
+        let br = block_reason.trim();
+        if !br.is_empty() && !br.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED") {
+            return Err(format!("Gemini prompt blocked: {br}"));
+        }
+    }
     if let Some(um) = v.get("usageMetadata") {
         *prompt_tokens = um["promptTokenCount"].as_i64().unwrap_or(*prompt_tokens);
         *completion_tokens = um["candidatesTokenCount"]
@@ -447,8 +630,13 @@ fn parse_gemini_sse_payload(
         *cache_n = um["cachedContentTokenCount"].as_i64().unwrap_or(*cache_n);
     }
     if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
-        if fr.eq_ignore_ascii_case("MAX_TOKENS") {
+        let fr_t = fr.trim();
+        if fr_t.eq_ignore_ascii_case("STOP") {
+            *finish_reason = "stop".to_string();
+        } else if fr_t.eq_ignore_ascii_case("MAX_TOKENS") {
             *finish_reason = "length".to_string();
+        } else if !fr_t.is_empty() && !fr_t.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED") {
+            return Err(format!("Gemini stopped with finishReason: {fr_t}"));
         }
     }
     if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
@@ -466,6 +654,13 @@ fn parse_gemini_sse_payload(
             if let Some(fc) = p.get("functionCall") {
                 let fname = fc["name"].as_str().unwrap_or("tool");
                 let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                let args_str = fargs.to_string();
+                if args_str.len() > MAX_TOOL_ARGS_BYTES {
+                    return Err(format!(
+                        "Gemini tool call `{fname}` arguments exceeded {} MiB limit",
+                        MAX_TOOL_ARGS_BYTES / (1024 * 1024)
+                    ));
+                }
                 let call_id = format!(
                     "call_gm_{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..10]
@@ -473,11 +668,12 @@ fn parse_gemini_sse_payload(
                 tool_calls.push(json!({
                     "id": call_id,
                     "type": "function",
-                    "function": {"name": fname, "arguments": fargs.to_string()},
+                    "function": {"name": fname, "arguments": args_str},
                 }));
             }
         }
     }
+    Ok(false)
 }
 
 impl AgentManager {
@@ -668,10 +864,10 @@ impl AgentManager {
             req
         };
 
-        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
         let req = build_req(reasoning_opts.is_some());
+        let send_timeout = Duration::from_secs(REQUEST_SEND_TIMEOUT_SECS);
         let mut resp = tokio::select! {
-            _ = cancel_notify.notified() => {
+            _ = wait_turn_cancel(turn) => {
                 return Ok(StepOutcome {
                     text: String::new(),
                     tool_calls: Vec::new(),
@@ -682,7 +878,11 @@ impl AgentManager {
                     finish_reason: "cancelled".to_string(),
                 });
             }
-            res = req.send() => res.map_err(|e| format!("LLM request failed: {e}"))?,
+            res = tokio::time::timeout(send_timeout, req.send()) => match res {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(format!("LLM request failed: {e}")),
+                Err(_) => return Err(format!("LLM request timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
+            },
         };
         if reasoning_opts.is_some() && matches!(resp.status().as_u16(), 400 | 422) {
             tracing::warn!(
@@ -691,7 +891,7 @@ impl AgentManager {
             );
             let retry_req = build_req(false);
             resp = tokio::select! {
-                _ = cancel_notify.notified() => {
+                _ = wait_turn_cancel(turn) => {
                     return Ok(StepOutcome {
                         text: String::new(),
                         tool_calls: Vec::new(),
@@ -702,12 +902,26 @@ impl AgentManager {
                         finish_reason: "cancelled".to_string(),
                     });
                 }
-                res = retry_req.send() => res.map_err(|e| format!("LLM retry failed: {e}"))?,
+                res = tokio::time::timeout(send_timeout, retry_req.send()) => match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return Err(format!("LLM retry failed: {e}")),
+                    Err(_) => return Err(format!("LLM retry timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
+                },
             };
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
+            let Some(err_txt) = read_error_body_capped(resp, turn).await else {
+                return Ok(StepOutcome {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cache_n: 0,
+                    predicted_per_second: None,
+                    finish_reason: "cancelled".to_string(),
+                });
+            };
             return Err(format!(
                 "LLM HTTP {status}: {}",
                 truncate_chars(&err_txt, 500)
@@ -726,6 +940,7 @@ impl AgentManager {
         let mut received_any = false;
         let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
         let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled);
+        let mut think_splitter = ThinkTagSplitter::new();
         let mut loop_reported = false;
 
         'stream: loop {
@@ -735,7 +950,11 @@ impl AgentManager {
                 Duration::from_secs(600)
             };
             let chunk = tokio::select! {
-                _ = cancel_notify.notified() => {
+                _ = wait_turn_cancel(turn) => {
+                    think_splitter.flush(
+                        |t| self.push_thought_delta(cid, turn, t, &mut loop_reported),
+                        |vis| self.apply_stream_text_chunk(cid, turn, meta_ctx, &mut meta_parser, vis, &mut text),
+                    );
                     Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
                     return Ok(StepOutcome {
                         text,
@@ -764,6 +983,7 @@ impl AgentManager {
                         turn,
                         meta_ctx,
                         &mut meta_parser,
+                        &mut think_splitter,
                         &line,
                         &mut text,
                         &mut prompt_tokens,
@@ -774,7 +994,7 @@ impl AgentManager {
                         &mut saw_done,
                         &mut loop_reported,
                         &mut tool_acc,
-                    );
+                    )?;
                 }
                 break;
             };
@@ -799,6 +1019,7 @@ impl AgentManager {
                     turn,
                     meta_ctx,
                     &mut meta_parser,
+                    &mut think_splitter,
                     &line,
                     &mut text,
                     &mut prompt_tokens,
@@ -809,7 +1030,7 @@ impl AgentManager {
                     &mut saw_done,
                     &mut loop_reported,
                     &mut tool_acc,
-                ) {
+                )? {
                     raw_buf.drain(..consumed);
                     break 'stream;
                 }
@@ -823,6 +1044,12 @@ impl AgentManager {
             finish_reason = "truncated".to_string();
         }
 
+        think_splitter.flush(
+            |t| self.push_thought_delta(cid, turn, t, &mut loop_reported),
+            |vis| {
+                self.apply_stream_text_chunk(cid, turn, meta_ctx, &mut meta_parser, vis, &mut text)
+            },
+        );
         Self::flush_meta_tail(
             cid,
             turn,
@@ -905,14 +1132,14 @@ impl AgentManager {
             "{}/v1beta/models/{safe_model}:streamGenerateContent?alt=sse",
             crate::engines::gemini_api_base_url()
         );
-        let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
         let req = self
             .http
             .post(&url)
             .header("x-goog-api-key", api_key)
             .json(&payload);
+        let send_timeout = Duration::from_secs(REQUEST_SEND_TIMEOUT_SECS);
         let mut resp = tokio::select! {
-            _ = cancel_notify.notified() => {
+            _ = wait_turn_cancel(turn) => {
                 return Ok(StepOutcome {
                     text: String::new(),
                     tool_calls: Vec::new(),
@@ -923,7 +1150,11 @@ impl AgentManager {
                     finish_reason: "cancelled".to_string(),
                 });
             }
-            res = req.send() => res.map_err(|e| format!("Gemini request failed: {e}"))?,
+            res = tokio::time::timeout(send_timeout, req.send()) => match res {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(format!("Gemini request failed: {e}")),
+                Err(_) => return Err(format!("Gemini request timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
+            },
         };
         if has_thinking_cfg && resp.status().as_u16() == 400 {
             tracing::warn!(
@@ -947,7 +1178,7 @@ impl AgentManager {
                 .header("x-goog-api-key", api_key)
                 .json(&payload);
             resp = tokio::select! {
-                _ = cancel_notify.notified() => {
+                _ = wait_turn_cancel(turn) => {
                     return Ok(StepOutcome {
                         text: String::new(),
                         tool_calls: Vec::new(),
@@ -958,12 +1189,26 @@ impl AgentManager {
                         finish_reason: "cancelled".to_string(),
                     });
                 }
-                res = retry_req.send() => res.map_err(|e| format!("Gemini retry failed: {e}"))?,
+                res = tokio::time::timeout(send_timeout, retry_req.send()) => match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return Err(format!("Gemini retry failed: {e}")),
+                    Err(_) => return Err(format!("Gemini retry timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
+                },
             };
         }
         if !resp.status().is_success() {
             let st = resp.status();
-            let err = resp.text().await.unwrap_or_default();
+            let Some(err) = read_error_body_capped(resp, turn).await else {
+                return Ok(StepOutcome {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cache_n: 0,
+                    predicted_per_second: None,
+                    finish_reason: "cancelled".to_string(),
+                });
+            };
             return Err(format!("Gemini HTTP {st}: {}", truncate_chars(&err, 500)));
         }
 
@@ -979,14 +1224,14 @@ impl AgentManager {
         let mut loop_reported = false;
         let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled);
 
-        loop {
+        'gstream: loop {
             let idle_dur = if received_any {
                 Duration::from_secs(180)
             } else {
                 Duration::from_secs(600)
             };
             let chunk = tokio::select! {
-                _ = cancel_notify.notified() => {
+                _ = wait_turn_cancel(turn) => {
                     Self::flush_meta_tail(cid, turn, &mut meta_parser, &mut text, &mut meta_ctx.content_loop_reported);
                     return Ok(StepOutcome {
                         text,
@@ -1021,7 +1266,7 @@ impl AgentManager {
                         &mut cache_n,
                         &mut finish_reason,
                         &mut loop_reported,
-                    );
+                    )?;
                 }
                 break;
             };
@@ -1039,7 +1284,7 @@ impl AgentManager {
                     .trim()
                     .to_string();
                 consumed = nl + 1;
-                parse_gemini_sse_payload(
+                if parse_gemini_sse_payload(
                     self,
                     cid,
                     turn,
@@ -1053,11 +1298,18 @@ impl AgentManager {
                     &mut cache_n,
                     &mut finish_reason,
                     &mut loop_reported,
-                );
+                )? {
+                    raw_buf.drain(..consumed);
+                    break 'gstream;
+                }
             }
             if consumed > 0 {
                 raw_buf.drain(..consumed);
             }
+        }
+
+        if finish_reason.is_empty() && (!text.is_empty() || !tool_calls.is_empty()) {
+            finish_reason = "truncated".to_string();
         }
 
         Self::flush_meta_tail(

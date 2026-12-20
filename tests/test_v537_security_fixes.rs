@@ -197,7 +197,7 @@ async fn test_settings_allowlist_secret_redaction_git_diff_and_container_validat
             Some(serde_json::json!({
                 "id": "p-sec",
                 "name": "Secured",
-                "connection": {"type": "openai", "api_key": "••••"}
+                "connection": {"type": "openai", "base_url": "http://127.0.0.1:8080/v1", "api_key": "••••"}
             })),
             true,
         )

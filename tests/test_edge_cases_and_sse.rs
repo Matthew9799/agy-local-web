@@ -64,7 +64,7 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
         .request(
             Method::POST,
             "/api/auth/totp/enable",
-            Some(json!({"code": code})),
+            Some(json!({"code": code, "current_password": env.password})),
             true,
         )
         .await;
@@ -322,10 +322,11 @@ async fn test_sse_stream_chat_approvals_batches_and_workflow_on_error_continue()
         "batch should contain 2 runs"
     );
     assert_eq!(
-        stats["done"].as_u64().unwrap_or(0) + stats["failed"].as_u64().unwrap_or(0),
+        stats["done"].as_u64().unwrap_or(0),
         2,
-        "both batch runs should reach a terminal state (done or failed)"
+        "both batch runs should complete with status=done, got stats={stats}"
     );
+    assert_eq!(stats["failed"].as_u64().unwrap_or(1), 0);
     assert_eq!(
         stats["running"].as_u64().unwrap_or(1),
         0,

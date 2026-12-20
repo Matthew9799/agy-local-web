@@ -36,6 +36,12 @@
     superseded: iconSvg("undo", "agy-ic-sm agy-ic-muted"),
   };
 
+  const SAFE_STATUS_SET = new Set(["queued", "running", "done", "error", "cancelled", "superseded", "idle"]);
+  function safeStatusClass(st) {
+    const clean = String(st || "idle").toLowerCase().replace(/[^a-z_-]/g, "");
+    return SAFE_STATUS_SET.has(clean) ? clean : "idle";
+  }
+
   function isRunActive(r) {
     return r && (r.status === "running" || r.status === "queued");
   }
@@ -74,6 +80,7 @@
       }
       listEl.innerHTML = runs.map((r) => {
         const st = r.status || "done";
+        const stCls = safeStatusClass(st);
         const ts = new Date((r.created_at || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
         const roleTag = r.role ? `<span class="agent-role-pill ${roleClass(r.role)}">${escapeHtml(r.role)}</span>` : "";
         const preview = stripMarkdownPreview(r.result || r.error || r.prompt || "", 120);
@@ -82,31 +89,31 @@
         if (elap) metaParts.push(elap);
         if (r.tokens) metaParts.push(formatCompactToks(r.tokens));
         const cancelBtn = (st === "running" || st === "queued")
-          ? `<button class="btn btn-ghost btn-xs" data-subagent-cancel="${escapeHtml(r.id)}">Stop</button>` : "";
+          ? `<button type="button" class="btn btn-ghost btn-xs" data-subagent-cancel="${escapeHtml(r.id)}">Stop</button>` : "";
         const retryBtn = (st === "error" || st === "cancelled")
-          ? `<button class="btn btn-ghost btn-xs" data-subagent-retry="${escapeHtml(r.id)}">Retry</button>` : "";
-        const inspBtn = `<button class="btn btn-ghost btn-xs" data-subagent-inspect="${escapeHtml(r.id)}">Inspect</button>`;
+          ? `<button type="button" class="btn btn-ghost btn-xs" data-subagent-retry="${escapeHtml(r.id)}">Retry</button>` : "";
+        const inspBtn = `<button type="button" class="btn btn-ghost btn-xs" data-subagent-inspect="${escapeHtml(r.id)}">Inspect</button>`;
         return `<div class="session-row">
           <div style="min-width:0; flex:1;">
             <div style="display:flex; align-items:center; gap:7px;">
-              <span class="agent-state-dot ${escapeHtml(st)}">${st === "done" ? "✓" : st === "error" ? "!" : ""}</span>
+              <span class="agent-state-dot ${stCls}">${st === "done" ? "✓" : st === "error" ? "!" : ""}</span>
               ${roleTag}
               <strong class="truncate">${escapeHtml(r.title || "Subagent")}</strong>
             </div>
             <div class="muted tiny" style="margin-top:3px;">${escapeHtml(preview)} · ${escapeHtml(metaParts.join(" · "))}</div>
           </div>
           <div class="inline-row" style="gap:6px;">
-            <span class="agent-status-pill ${escapeHtml(st)}">${escapeHtml(st)}</span>${inspBtn}${retryBtn}${cancelBtn}
+            <span class="agent-status-pill ${stCls}">${escapeHtml(st)}</span>${inspBtn}${retryBtn}${cancelBtn}
           </div>
         </div>`;
       }).join("");
       listEl.querySelectorAll("[data-subagent-cancel]").forEach((b) => b.addEventListener("click", async () => {
-        try { await api(`/api/subagents/${b.dataset.subagentCancel}/cancel`, { method: "POST" }); showToast("Subagent stopped"); await loadSubagentRuns(); }
+        try { await api(`/api/subagents/${encodeURIComponent(b.dataset.subagentCancel)}/cancel`, { method: "POST" }); showToast("Subagent stopped"); await loadSubagentRuns(); }
         catch (e) { showToast(`Cancel failed: ${e.message}`); }
       }));
       listEl.querySelectorAll("[data-subagent-retry]").forEach((b) => b.addEventListener("click", async () => {
         try {
-          const res = await api(`/api/subagents/${b.dataset.subagentRetry}/retry`, { method: "POST" });
+          const res = await api(`/api/subagents/${encodeURIComponent(b.dataset.subagentRetry)}/retry`, { method: "POST" });
           showToast("Retrying subagent…");
           await loadSubagentRuns();
           if (res?.run?.id) {
@@ -279,7 +286,7 @@
     const stEl = $("sub-insp-status");
     const st = run.status || "idle";
     stEl.textContent = st;
-    stEl.className = `agent-status-pill ${escapeHtml(st)}`;
+    stEl.className = `agent-status-pill ${safeStatusClass(st)}`;
     const pills = [];
     if (run.model) pills.push(`<span class="sub-insp-pill">${escapeHtml(run.model)}</span>`);
     const elap = formatElapsed(run.created_at, run.finished_at);
@@ -458,7 +465,7 @@
     });
     if (!tasks.length) { showToast("Add at least one task prompt"); return; }
     try {
-      const res = await api(`/api/conversations/${state.activeConvId}/subagents/batch`, { method: "POST", body: JSON.stringify({ tasks }) });
+      const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/subagents/batch`, { method: "POST", body: JSON.stringify({ tasks }) });
       $("orch-batch-pop")?.classList.add("hidden");
       showToast(`Batch launched: ${res.runs.length} workers`);
       refreshOrchBoard();

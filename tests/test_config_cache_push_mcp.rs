@@ -51,7 +51,12 @@ fn test_config_presets_and_docker_loopback_rewrite() {
     assert_eq!(cfg2["provider"]["type"], json!("ollama"));
     assert_eq!(cfg2["provider"]["model"], json!("qwen3:14b"));
 
-    let _ = rewrite_loopback_for_docker("http://127.0.0.1:8080/v1");
+    std::env::set_var("IN_DOCKER", "1");
+    assert_eq!(
+        rewrite_loopback_for_docker("http://127.0.0.1:8080/v1"),
+        "http://host.docker.internal:8080/v1"
+    );
+    std::env::remove_var("IN_DOCKER");
 }
 
 #[tokio::test]
@@ -155,9 +160,15 @@ async fn test_strata_and_providers_mock_endpoints() {
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
 
-    let (levels, def_lvl) =
-        parse_reasoning_levels_from_template("reasoning_effort: low | medium | high");
-    assert!(!levels.is_empty() || def_lvl.is_empty());
+    let (levels, def_lvl) = parse_reasoning_levels_from_template(
+        "{% if reasoning_effort in ('low', 'medium', 'high') %}{% endif %}",
+    );
+    assert!(
+        levels.iter().any(|l| l == "low")
+            && levels.iter().any(|l| l == "medium")
+            && levels.iter().any(|l| l == "high"),
+        "expected parsed levels, got {levels:?} (default={def_lvl:?})"
+    );
 
     assert_eq!(
         clean_model_display_name("/models/Qwen3-Coder-30B-A3B-Q4_K_M.gguf"),

@@ -8,7 +8,8 @@ impl Database {
         let now = now_ts();
         let mut interrupted: Vec<Value> = Vec::new();
         let mut settled_plans: Vec<String> = Vec::new();
-        let (c_sub, c_sched, c_sruns, c_msg);
+        let (c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf);
+        let committed;
         {
             let mut conn = self.conn();
             let tx_res = conn.transaction();
@@ -108,13 +109,46 @@ impl Database {
                         [],
                     )
                     .unwrap_or(0);
-                let _ = tx.commit();
+                c_wf_steps = tx
+                    .execute(
+                        "UPDATE workflow_steps SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status = 'running'",
+                        params![now],
+                    )
+                    .unwrap_or(0);
+                c_wf = tx
+                    .execute(
+                        "UPDATE workflows SET status = 'error', finished_at = ?1 WHERE status = 'running'",
+                        params![now],
+                    )
+                    .unwrap_or(0);
+                committed = match tx.commit() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to commit orphaned state recovery transaction");
+                        false
+                    }
+                };
             } else {
                 c_sub = 0;
                 c_sched = 0;
                 c_sruns = 0;
                 c_msg = 0;
+                c_wf_steps = 0;
+                c_wf = 0;
+                committed = false;
             }
+        }
+        if !committed {
+            return json!({
+                "subagent_runs": 0,
+                "schedules": 0,
+                "schedule_runs": 0,
+                "messages": 0,
+                "workflow_steps": 0,
+                "workflows": 0,
+                "settled_plans": [],
+                "interrupted_conversations": [],
+            });
         }
         for item in &interrupted {
             if let Some(cid) = item["conversation_id"].as_str() {
@@ -162,6 +196,8 @@ impl Database {
             "schedules": c_sched,
             "schedule_runs": c_sruns,
             "messages": c_msg,
+            "workflow_steps": c_wf_steps,
+            "workflows": c_wf,
             "settled_plans": settled_plans,
             "interrupted_conversations": interrupted,
         })

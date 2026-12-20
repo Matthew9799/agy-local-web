@@ -121,7 +121,15 @@ pub fn execute_share_file(
                 resolved.display()
             ));
         }
-        let f = std::fs::File::open(&resolved)
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let f = open_opts
+            .open(&resolved)
             .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
         let meta = f
             .metadata()

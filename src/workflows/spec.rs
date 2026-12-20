@@ -293,9 +293,7 @@ pub fn interpolate(prompt: &str, results: &HashMap<String, (String, f64)>) -> St
         return prompt.to_string();
     }
     static RE_PREV: OnceLock<Regex> = OnceLock::new();
-    static RE_PREV_RES: OnceLock<Regex> = OnceLock::new();
-    let r1 = RE_PREV.get_or_init(|| Regex::new(r"\{\{\s*prev\s*\}\}").unwrap());
-    let r2 = RE_PREV_RES.get_or_init(|| Regex::new(r"\{\{\s*prev_result\s*\}\}").unwrap());
+    let re = RE_PREV.get_or_init(|| Regex::new(r"\{\{\s*(?:prev|prev_result)\s*\}\}").unwrap());
 
     let text = results
         .values()
@@ -303,8 +301,7 @@ pub fn interpolate(prompt: &str, results: &HashMap<String, (String, f64)>) -> St
         .map(|v| v.0.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("(no result)");
-    let out = r1.replace_all(prompt, NoExpand(text));
-    r2.replace_all(&out, NoExpand(text)).into_owned()
+    re.replace_all(prompt, NoExpand(text)).into_owned()
 }
 
 #[cfg(test)]
@@ -333,6 +330,19 @@ mod tests {
         assert_eq!(
             interpolate("Output: {{prev}} / {{prev_result}}", &res),
             "Output: cost is $0 and $1 $PATH / cost is $0 and $1 $PATH"
+        );
+    }
+
+    #[test]
+    fn interpolate_is_single_pass() {
+        let mut res = HashMap::new();
+        res.insert(
+            "s1".to_string(),
+            ("literal {{prev_result}}".to_string(), 1.0),
+        );
+        assert_eq!(
+            interpolate("X: {{prev}}", &res),
+            "X: literal {{prev_result}}"
         );
     }
 }

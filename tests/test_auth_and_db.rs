@@ -16,7 +16,7 @@ async fn test_password_hashing_and_python_pbkdf2_compat() {
 
     // Rust hash & verify
     let h = hash_password("s3cr3t-pass!");
-    assert!(h.starts_with("pbkdf2_sha256:200000:"));
+    assert!(h.starts_with("pbkdf2_sha256:600000:"));
     assert!(verify_password(&env.db, &env.username, &env.password));
     assert!(!verify_password(&env.db, &env.username, "wrong"));
     assert!(!verify_password(&env.db, "other-user", &env.password));
@@ -46,7 +46,7 @@ async fn test_plaintext_env_password_promoted_to_hash() {
     let stored = env.db.get_setting("password_hash").unwrap();
     let stored_s = stored.as_str().unwrap_or("").to_string();
     assert!(
-        stored_s.starts_with("pbkdf2_sha256:200000:"),
+        stored_s.starts_with("pbkdf2_sha256:600000:"),
         "plaintext env password must be promoted to a PBKDF2 hash, got: {stored_s}"
     );
     // Later logins verify against the hash, and the old plaintext no longer matches.

@@ -61,19 +61,25 @@
     state.slashMatches = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
     if (!state.slashMatches.length) { hideSlashPopover(); return; }
     state.slashIdx = Math.min(state.slashIdx, state.slashMatches.length - 1);
+    pop.setAttribute("role", "listbox");
     pop.innerHTML = "";
     state.slashMatches.forEach((c, idx) => {
       const el = document.createElement("div");
-      el.className = "slash-item" + (idx === state.slashIdx ? " selected" : "");
+      const isSelected = idx === state.slashIdx;
+      el.className = "slash-item" + (isSelected ? " selected" : "");
+      el.setAttribute("role", "option");
+      el.setAttribute("aria-selected", isSelected ? "true" : "false");
       el.innerHTML = `<span class="slash-cmd">${escapeHtml(c.cmd)}${c.args ? ` <span class="muted">${escapeHtml(c.args)}</span>` : ""}</span><span class="slash-desc">${escapeHtml(c.desc)}</span>`;
-      el.addEventListener("mousedown", (ev) => {
+      const pick = (ev) => {
         ev.preventDefault();
         const inp = $("prompt-input");
         inp.value = c.args ? `${c.cmd} ` : c.cmd;
         hideSlashPopover();
         if (!c.args) $("composer").requestSubmit();
         else inp.focus();
-      });
+      };
+      el.addEventListener("mousedown", pick);
+      el.addEventListener("click", pick);
       pop.appendChild(el);
     });
     pop.classList.remove("hidden");
@@ -155,7 +161,7 @@
     if (cmd === "/context") {
       let live = null;
       if (state.activeConvId) {
-        try { live = await api(`/api/conversations/${state.activeConvId}/context`); } catch {}
+        try { live = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/context`); } catch {}
       }
       const last = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
       const used = live ? Number(live.prompt_tokens ?? live.tokens_used ?? 0) : (last ? Number(last.usage.prompt_tokens || 0) : 0);
@@ -223,19 +229,27 @@
 
     if (cmd === "/diff") {
       const ws = getSelectedWorkspace();
-      const data = await api(`/api/git/diff?path=${encodeURIComponent(ws)}`);
-      if (!data.is_git_repo) {
-        appendTerminalOutput("/diff", `${ws} is not a Git repository.`, "info");
-      } else {
-        const body = [data.status ? `--- git status ---\n${data.status}` : "", data.diff || "(working tree clean)"].filter(Boolean).join("\n\n");
-        appendTerminalOutput(`/diff (${ws})`, body, data.diff ? "changes" : "clean");
+      try {
+        const data = await api(`/api/git/diff?path=${encodeURIComponent(ws)}`);
+        if (!data.is_git_repo) {
+          appendTerminalOutput("/diff", `${ws} is not a Git repository.`, "info");
+        } else {
+          const body = [data.status ? `--- git status ---\n${data.status}` : "", data.diff || "(working tree clean)"].filter(Boolean).join("\n\n");
+          appendTerminalOutput(`/diff (${ws})`, body, data.diff ? "changes" : "clean");
+        }
+      } catch (e) {
+        appendTerminalOutput("/diff", `Diff failed: ${e.message}`, "error");
       }
       return true;
     }
 
     if (cmd === "/wake") {
-      const res = await api("/api/strata/wake", { method: "POST" });
-      appendTerminalOutput("/wake", `Wake-on-LAN magic packet sent to ${res.mac}\nTargets: ${(res.sent_to || []).join(", ")}`, "sent");
+      try {
+        const res = await api("/api/strata/wake", { method: "POST" });
+        appendTerminalOutput("/wake", `Wake-on-LAN magic packet sent to ${res.mac}\nTargets: ${(res.sent_to || []).join(", ")}`, "sent");
+      } catch (e) {
+        appendTerminalOutput("/wake", `Wake failed: ${e.message}`, "error");
+      }
       return true;
     }
 
@@ -315,20 +329,28 @@
     return true;
   }
 
+  let _preSendInFlight = false;
   async function sendPrompt(rawPrompt) {
     let prompt = rawPrompt.trim();
     if (!prompt && !state.attachments.length && !state.contextConversations.length) return;
+    if (_preSendInFlight && !state.streaming) return;
 
+    const targetCidBeforeAwait = state.activeConvId;
+    const prevDraftRaw = rawPrompt;
     // v5.10.0: golden-prefill gate. When the active provider is llama.cpp and
     // the blocking pre-flight is ON, hold the first message until the golden
     // slot is baked/restored (banner + progress bar) so the turn never races a
     // cold KV slot. Non-llama providers and a disabled toggle skip this.
     const ls = state.llamaSlots || {};
     const isLlama = (state.connection?.type || "") === "llama_cpp";
-    if (isLlama && ls.enabled && ls.golden_blocking && !ls.golden_ready_this_run && !state.goldenPrefillBusy) {
-      const res = await Agy.runGoldenPrefillEnsure?.({ label: "Preparing cached system prompt…" });
-      // Even on failure we proceed: the backend degrades to a normal prefill.
-      void res;
+    if (isLlama && ls.enabled && ls.golden_blocking && !ls.golden_ready_this_run) {
+      _preSendInFlight = true;
+      try {
+        await Agy.runGoldenPrefillEnsure?.({ label: "Preparing cached system prompt…" });
+      } finally {
+        _preSendInFlight = false;
+      }
+      if (state.activeConvId !== targetCidBeforeAwait) return;
     }
 
     let forceCompact = false;
@@ -343,6 +365,19 @@
     if (prompt.startsWith("[AGY_COMPACT]")) {
       prompt = prompt.slice("[AGY_COMPACT]".length).replace(/^\n+/, "");
     }
+
+    const prevAttachments = [...state.attachments];
+    const prevContexts = [...state.contextConversations];
+    const restoreComposer = () => {
+      if (!state.attachments.length && prevAttachments.length) state.attachments = prevAttachments;
+      if (!state.contextConversations.length && prevContexts.length) state.contextConversations = prevContexts;
+      renderAttachments();
+      const inp = $("prompt-input");
+      if (inp && !inp.value) {
+        inp.value = prevDraftRaw;
+        Agy.saveDraft?.(state.activeConvId, prevDraftRaw);
+      }
+    };
 
     const contextConvIds = state.contextConversations.map((c) => c.id);
     if (state.attachments.length) {
@@ -360,12 +395,20 @@
     }
     renderAttachments();
 
-    if (!state.activeConvId) await createNewConversation();
+    if (!state.activeConvId) {
+      try {
+        await createNewConversation();
+      } catch (e) {
+        restoreComposer();
+        showToast(e.message || "Failed to create conversation", 4500);
+        return;
+      }
+    }
     const cid = state.activeConvId;
 
     if (state.streaming) {
       try {
-        const res = await api(`/api/conversations/${cid}/chat`, {
+        const res = await api(`/api/conversations/${encodeURIComponent(cid)}/chat`, {
           method: "POST",
           body: JSON.stringify({ prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }),
         });
@@ -376,6 +419,7 @@
           showToast("Follow-up queued");
         }
       } catch (e) {
+        restoreComposer();
         showToast(`Steer/queue failed: ${e.message}`, 4500);
       }
       return;
@@ -398,9 +442,10 @@
     state.abortController = ac;
     setStreamingUi(true, "Connecting…");
     let handingOffToQueue = false;
+    let streamStarted = false;
 
     try {
-      const res = await fetch(`/api/conversations/${cid}/chat`, {
+      const res = await fetch(`/api/conversations/${encodeURIComponent(cid)}/chat`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -409,6 +454,7 @@
       });
       if (res.status === 401) { Agy.showLogin(); return; }
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      streamStarted = true;
 
       let term = null;
       let streamErr = null;
@@ -425,30 +471,46 @@
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
           try {
-            asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = [];
-            const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
-            if (asstRow && asstRow.isConnected) {
-              asstRow.replaceWith(freshRow);
-            } else if (state.activeConvId === cid) {
-              $("empty-state")?.classList.add("hidden");
-              $("messages")?.appendChild(freshRow);
-            }
-            asstRow = freshRow;
-            asstRow.dataset.replaced = "1";
-            const r2 = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+            let resetArmed = false;
+            const resetOnFirstFrame = () => {
+              if (resetArmed) return null;
+              resetArmed = true;
+              asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
+              const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
+              if (asstRow && asstRow.isConnected) {
+                asstRow.replaceWith(freshRow);
+              } else if (state.activeConvId === cid) {
+                $("empty-state")?.classList.add("hidden");
+                $("messages")?.appendChild(freshRow);
+              }
+              asstRow = freshRow;
+              asstRow.dataset.replaced = "1";
+              return freshRow;
+            };
+            const r2 = await fetch(`/api/conversations/${encodeURIComponent(cid)}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+            if (state.activeConvId !== cid || ac.signal.aborted) break;
             if (r2.status === 401) { Agy.showLogin(); return; }
             if (r2.ok && r2.body) {
-              term = await consumeSseResponse(r2, cid, asstMsg, null, asstRow);
-              if (term === "idle" || term === "stale") {
-                const synced = await api(`/api/conversations/${cid}`).catch(() => null);
+              term = await consumeSseResponse(r2, cid, asstMsg, null, asstRow, resetOnFirstFrame);
+              if (state.activeConvId !== cid || ac.signal.aborted) break;
+              if (term === "idle" || term === "stale" || term === "resync") {
+                const synced = await api(`/api/conversations/${encodeURIComponent(cid)}`, { signal: ac.signal }).catch(() => null);
+                if (state.activeConvId !== cid || ac.signal.aborted) break;
                 if (synced?.messages) {
                   state.messages = synced.messages;
                   state.turnGen = Number(synced.gen || state.turnGen);
+                  state.queue = synced.queue || [];
+                  renderQueueBanner();
                   renderMessages();
                 }
+                if (term === "resync" && synced?.running) {
+                  handingOffToQueue = true;
+                  reconnectLiveTurn(cid);
+                  return;
+                }
               } else if (term) {
-                asstMsg.status = term === "error" ? "error" : "done";
-                finalizeAssistantRow(freshRow, asstMsg, state.messages.length - 1);
+                asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
+                finalizeAssistantRow(asstRow, asstMsg, state.messages.length - 1);
               }
               streamErr = null;
               break;
@@ -461,7 +523,7 @@
         if (streamErr && !term) throw streamErr;
       } else {
         asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
-        if (state.activeConvId === cid) {
+        if (state.activeConvId === cid && !ac.signal.aborted) {
           finalizeAssistantRow(asstRow, asstMsg, state.messages.length - 1);
         }
       }
@@ -469,29 +531,34 @@
       if (!ac.signal.aborted && state.activeConvId === cid) {
         updateContextPillFromMessages();
         refreshLiveContext(true);
-        notifyTurnDone(asstMsg.content);
+        if (term !== "cancelled") notifyTurnDone(asstMsg.content);
         refreshStatus();
       }
 
-      let check = null;
-      for (let i = 0; i < 3; i++) {
-        check = await api(`/api/conversations/${cid}`).catch(() => null);
-        if (check && (check.running || !check.queue?.length)) break;
-        await new Promise((r) => setTimeout(r, 400));
-      }
-      if (check && state.activeConvId === cid) {
-        state.queue = check.queue || [];
-        if (check.gen != null) state.turnGen = check.gen;
-        renderQueueBanner();
-        if (check.running) {
-          handingOffToQueue = true;
-          state.messages = check.messages || [];
-          renderMessages();
-          reconnectLiveTurn(cid);
+      if (state.activeConvId === cid && !ac.signal.aborted && term !== "cancelled") {
+        let check = null;
+        for (let i = 0; i < 3; i++) {
+          check = await api(`/api/conversations/${encodeURIComponent(cid)}`, { signal: ac.signal }).catch(() => null);
+          if (state.activeConvId !== cid || ac.signal.aborted) break;
+          if (check && (check.running || !check.queue?.length)) break;
+          await new Promise((r) => setTimeout(r, 400));
+          if (state.activeConvId !== cid || ac.signal.aborted) break;
+        }
+        if (check && state.activeConvId === cid && !ac.signal.aborted) {
+          state.queue = check.queue || [];
+          if (check.gen != null) state.turnGen = check.gen;
+          renderQueueBanner();
+          if (check.running) {
+            handingOffToQueue = true;
+            state.messages = check.messages || [];
+            renderMessages();
+            reconnectLiveTurn(cid);
+          }
         }
       }
     } catch (e) {
       if (e.name !== "AbortError") {
+        if (!streamStarted) restoreComposer();
         const errDelta = (asstMsg.content ? "\n\n" : "") + `**Error:** ${e.message}`;
         asstMsg.content += errDelta;
         if (Array.isArray(asstMsg.segments) && asstMsg.segments.length > 0) {

@@ -101,20 +101,15 @@ impl AgentManager {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(get_default_workspace);
-        let parent_allow_outside = parent["allow_outside_reads"].as_bool().unwrap_or(false);
         let ws = if !workspace.trim().is_empty() {
-            if !parent_allow_outside {
-                crate::tools::resolve_workspace_path(
-                    workspace.trim(),
-                    &parent_ws,
-                    false,
-                    false,
-                    Some(self.db.db_dir()),
-                )
-                .map(|p| p.display().to_string())?
-            } else {
-                workspace.trim().to_string()
-            }
+            crate::tools::resolve_workspace_path(
+                workspace.trim(),
+                &parent_ws,
+                false,
+                true,
+                Some(self.db.db_dir()),
+            )
+            .map(|p| p.display().to_string())?
         } else {
             parent_ws
         };
@@ -138,6 +133,15 @@ impl AgentManager {
                     .collect()
             })
             .unwrap_or_default();
+        let parent_allow_all = parent["allow_all_tools"].as_bool().unwrap_or(false);
+        let parent_allow_outside = parent["allow_outside_reads"].as_bool().unwrap_or(false);
+        let parent_review_edits = parent["review_file_edits"].as_bool().unwrap_or(true);
+        let (child_allow_all, child_allow_outside, child_review_edits) = if read_only {
+            (false, parent_allow_outside, true)
+        } else {
+            (parent_allow_all, parent_allow_outside, parent_review_edits)
+        };
+        let child_mcps: &[String] = if read_only { &[] } else { &parent_mcps };
         let child_conv = self
             .db
             .create_conversation(
@@ -148,10 +152,10 @@ impl AgentManager {
                 child_model,
                 parent["persona_id"].as_str().unwrap_or(""),
                 true,
-                true,
-                true,
-                false,
-                &parent_mcps,
+                child_allow_all,
+                child_allow_outside,
+                child_review_edits,
+                child_mcps,
                 "medium",
             )
             .map_err(|e| e.to_string())?;
@@ -372,15 +376,23 @@ impl AgentManager {
 
         let _slot_guard = if single_slot {
             lock_unpoison(&self.held_subagent_locks).insert(rid.clone());
-            let lock_fut = self.single_slot_subagent_lock.lock();
-            tokio::select! {
-                guard = lock_fut => Some(guard),
-                _ = notify.notified() => {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        self.finish_cancelled_subagent(&rid, &parent_cid);
-                        return;
+            let mut lock_fut = std::pin::pin!(self.single_slot_subagent_lock.lock());
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cancel_flag.load(Ordering::SeqCst) {
+                    self.finish_cancelled_subagent(&rid, &parent_cid);
+                    return;
+                }
+                tokio::select! {
+                    guard = &mut lock_fut => break Some(guard),
+                    _ = &mut notified => {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            self.finish_cancelled_subagent(&rid, &parent_cid);
+                            return;
+                        }
                     }
-                    Some(self.single_slot_subagent_lock.lock().await)
                 }
             }
         } else {
@@ -431,12 +443,15 @@ impl AgentManager {
             }
             cleanup.relay = Some(tokio::spawn(async move {
                 loop {
+                    let notified = notify_c.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if flag_for_relay.load(Ordering::SeqCst) {
                         lock_unpoison(&turn_for_relay).cancelled = true;
                         turn_cancel.notify_waiters();
                         break;
                     }
-                    notify_c.notified().await;
+                    notified.await;
                 }
             }));
 
@@ -517,7 +532,7 @@ impl AgentManager {
             let mut snaps = std::collections::HashMap::new();
             let mut order = Vec::new();
             for t in &cleanup.inserted_turns {
-                let g = lock_unpoison(t);
+                let mut g = lock_unpoison(t);
                 for p in &g.edited_file_order {
                     if !snaps.contains_key(p) {
                         if let Some(s) = g.file_snapshots.get(p) {
@@ -526,12 +541,13 @@ impl AgentManager {
                         }
                     }
                 }
-                for (p, s) in &g.file_snapshots {
-                    if !snaps.contains_key(p) {
-                        snaps.insert(p.clone(), s.clone());
-                        order.push(p.clone());
+                for (p, s) in g.file_snapshots.drain() {
+                    if !snaps.contains_key(&p) {
+                        snaps.insert(p.clone(), s);
+                        order.push(p);
                     }
                 }
+                g.file_snapshots.shrink_to_fit();
             }
             (snaps, order)
         };
@@ -629,7 +645,7 @@ impl AgentManager {
                 .unwrap_or("")
                 .to_string();
             if let Some(cid) = run["child_conversation_id"].as_str() {
-                self.cancel_turn(cid);
+                self.cancel_turn_inner(cid, false);
             }
             self.db.subagent_run_update(
                 rid,
@@ -656,6 +672,10 @@ impl AgentManager {
             .db
             .subagent_run_get(rid)
             .ok_or_else(|| "Subagent run not found".to_string())?;
+        let status = run["status"].as_str().unwrap_or("");
+        if !matches!(status, "queued" | "running") {
+            return Err(format!("Subagent is not active (status: {status})"));
+        }
         let cid = run["child_conversation_id"]
             .as_str()
             .unwrap_or("")
@@ -668,10 +688,28 @@ impl AgentManager {
             .subagent_run_add_message(rid, "user", trimmed)
             .unwrap_or(run);
         let messages = self.db.subagent_run_messages(rid);
-        let (queued, _) = self.start_or_queue(&cid, trimmed);
+        let queue_view: Vec<String> = {
+            let mut qs = lock_unpoison(&self.queues);
+            let q = qs.entry(cid.clone()).or_default();
+            if q.len() < 16 {
+                q.push_back((trimmed.to_string(), false));
+            }
+            q.iter().map(|(p, _)| p.clone()).collect()
+        };
+        if let Some(t) = lock_unpoison(&self.turns).get(&cid).cloned() {
+            let mut g = lock_unpoison(&t);
+            if !g.done && !g.cancelled {
+                g.interrupt_for_queue = true;
+                g.emit("queue_update", json!({"queue": queue_view}));
+                if g.running_tools == 0 {
+                    g.interrupted_for_queue = true;
+                    g.cancel_notify.notify_waiters();
+                }
+            }
+        }
         Ok(json!({
             "ok": true,
-            "queued": queued,
+            "queued": true,
             "run": updated_run,
             "messages": messages,
         }))

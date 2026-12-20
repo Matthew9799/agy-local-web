@@ -23,14 +23,20 @@
     if (!window.PublicKeyCredential) { showToast("Passkeys not supported on this browser"); return; }
     const devName = prompt("Name this passkey device (e.g. Matt's iPhone Face ID):", navigator.platform || "Face ID / Passkey");
     if (!devName) return;
+    const currentPassword = prompt("Confirm your current password to register a passkey:");
+    if (!currentPassword) return;
     try {
-      const opts = await api("/api/auth/passkey/register/options", { method: "POST" });
+      const opts = await api("/api/auth/passkey/register/options", {
+        method: "POST",
+        body: JSON.stringify({ current_password: currentPassword }),
+      });
       opts.challenge = b64uToBuf(opts.challenge);
       opts.user.id = b64uToBuf(opts.user.id);
       if (opts.excludeCredentials) {
         opts.excludeCredentials = opts.excludeCredentials.map((c) => ({ ...c, id: b64uToBuf(c.id) }));
       }
       const cred = await navigator.credentials.create({ publicKey: opts });
+      if (!cred) return;
       const payload = {
         id: cred.id,
         rawId: bufToB64u(cred.rawId),
@@ -68,6 +74,7 @@
         opts.allowCredentials = opts.allowCredentials.map((c) => ({ ...c, id: b64uToBuf(c.id) }));
       }
       const cred = await navigator.credentials.get({ publicKey: opts });
+      if (!cred) return;
       const payload = {
         id: cred.id,
         rawId: bufToB64u(cred.rawId),
@@ -111,12 +118,19 @@
           <div><strong>${iconSvg("lock", "agy-ic-sm")} ${escapeHtml(p.name)}</strong></div>
           <div class="muted small">Added ${new Date(p.created_at * 1000).toLocaleDateString()}${p.last_used_at ? ` · Last used ${new Date(p.last_used_at * 1000).toLocaleDateString()}` : ""}</div>
         </div>
-        <button class="btn btn-danger btn-xs btn-del-pk">Remove</button>
+        <button type="button" class="btn btn-danger btn-xs btn-del-pk" aria-label="Remove passkey ${escapeHtml(p.name)}">Remove</button>
       `;
-      row.querySelector(".btn-del-pk").addEventListener("click", async () => {
-        await api(`/api/security/passkeys/${encodeURIComponent(p.id)}`, { method: "DELETE" });
-        showToast("Passkey removed");
-        loadPasskeys();
+      const delBtn = row.querySelector(".btn-del-pk");
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          await api(`/api/security/passkeys/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+          showToast("Passkey removed");
+          await loadPasskeys();
+        } catch (e) {
+          showToast(e.message || "Failed to remove passkey", 4500);
+          delBtn.disabled = false;
+        }
       });
       list.appendChild(row);
     }
@@ -145,6 +159,8 @@
     if (state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
     if (state.ptyTerm) { try { state.ptyTerm.dispose(); } catch {} state.ptyTerm = null; }
     state.ptyFit = null;
+    state.goldenPrefillBusy = false;
+    Agy.setGoldenBanner?.(null);
     if (state._llamaSlotsTimer) { clearInterval(state._llamaSlotsTimer); state._llamaSlotsTimer = null; }
   }
 
@@ -161,7 +177,7 @@
       if (_sessionEpoch !== myEpoch) return;
       const pollCid = state.activeConvId;
       if (document.visibilityState !== "visible" || state.streaming || !pollCid) return;
-      api(`/api/conversations/${pollCid}/approvals`).then((d) => {
+      api(`/api/conversations/${encodeURIComponent(pollCid)}/approvals`).then((d) => {
         if (_sessionEpoch === myEpoch && state.activeConvId === pollCid && d && d.running && !state.streaming) {
           Agy.reconnectLiveTurn(pollCid);
         }
@@ -173,10 +189,27 @@
     teardownApp();
     Agy.purgeSensitiveClientState?.();
     try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}
+    if ($("login-pass")) $("login-pass").value = "";
+    if ($("login-totp")) $("login-totp").value = "";
+    $("login-totp-wrap")?.classList.add("hidden");
+    $("login-error")?.classList.add("hidden");
+    if ($("login-error")) $("login-error").textContent = "";
+    document.querySelectorAll(".modal-overlay").forEach((el) => el.classList.add("hidden"));
+    ["workflow-list-pop", "floating-agent-pill", "templates-popover", "slash-popover", "orch-batch-pop", "tools-drawer"].forEach((id) => {
+      $(id)?.classList.add("hidden");
+    });
+    ["uv-body", "diff-review-body", "sessions-list", "passkeys-list", "totp-qr", "totp-secret-text"].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    });
+    ["conn-api-key", "conn-extra-headers", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input"].forEach((id) => {
+      const el = $(id);
+      if (el && "value" in el) el.value = "";
+    });
     $("login-view").classList.remove("hidden");
     $("app-view").classList.add("hidden");
     if (window.PublicKeyCredential) $("btn-passkey-login").classList.remove("hidden");
-    $("login-pass").focus();
+    $("login-pass")?.focus();
   }
 
   function showApp() {

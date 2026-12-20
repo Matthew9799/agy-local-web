@@ -9,8 +9,11 @@ use zip::ZipArchive;
 
 const MAX_XML_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZIP_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
 const MAX_PDF_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PDF_PAGES: usize = 200;
+const MAX_DOCX_PARA_DEPTH: usize = 64;
 
 pub fn extract_document_text(path: &Path, ext: &str, max_chars: usize) -> String {
     let clean_ext = ext.trim().trim_start_matches('.').to_lowercase();
@@ -54,6 +57,7 @@ fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
         let pages = doc.get_pages();
         let mut page_nums: Vec<u32> = pages.keys().copied().collect();
         page_nums.sort();
+        page_nums.truncate(MAX_PDF_PAGES);
         let mut out_pages = Vec::new();
         let mut used = 0usize;
         for pnum in page_nums {
@@ -139,17 +143,13 @@ fn text_content<'i>(t: &BytesText<'i>) -> std::borrow::Cow<'i, str> {
 }
 
 fn collect_numbered_zip_entries(
-    zip: &mut ZipArchive<std::fs::File>,
+    zip: &ZipArchive<std::fs::File>,
     prefix: &str,
     suffix: &str,
 ) -> Vec<String> {
     let limit = zip.len().min(MAX_ZIP_ENTRIES);
     let mut entries: Vec<String> = (0..limit)
-        .filter_map(|i| {
-            zip.by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(String::from))
-        })
+        .filter_map(|i| zip.name_for_index(i)?.ok().map(|s| s.into_owned()))
         .filter(|n| n.starts_with(prefix) && n.ends_with(suffix))
         .collect();
     entries.sort_by_key(|name| {
@@ -163,11 +163,17 @@ fn collect_numbered_zip_entries(
     entries
 }
 
+fn open_capped_zip(path: &Path) -> Option<ZipArchive<std::fs::File>> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > MAX_ZIP_FILE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    ZipArchive::new(file).ok()
+}
+
 fn extract_docx_text(path: &Path, max_chars: usize) -> String {
-    let Ok(file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let Ok(mut zip) = ZipArchive::new(file) else {
+    let Some(mut zip) = open_capped_zip(path) else {
         return String::new();
     };
     let mut remaining = MAX_ZIP_TOTAL_BYTES;
@@ -178,19 +184,28 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
     reader.config_mut().trim_text(false);
     let mut paras = Vec::new();
     let mut para_stack: Vec<String> = Vec::new();
+    let mut para_overflow: usize = 0;
     let mut total_chars = 0usize;
     let mut t_depth: usize = 0;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name_str(e.name()).as_ref() {
-                "p" => para_stack.push(String::new()),
+                "p" => {
+                    if para_stack.len() < MAX_DOCX_PARA_DEPTH {
+                        para_stack.push(String::new());
+                    } else {
+                        para_overflow += 1;
+                    }
+                }
                 "t" if !para_stack.is_empty() => t_depth += 1,
                 _ => {}
             },
             Ok(Event::End(e)) => match local_name_str(e.name()).as_ref() {
                 "p" => {
-                    if let Some(cur_para) = para_stack.pop() {
+                    if para_overflow > 0 {
+                        para_overflow -= 1;
+                    } else if let Some(cur_para) = para_stack.pop() {
                         if !cur_para.trim().is_empty() {
                             total_chars = total_chars.saturating_add(cur_para.chars().count() + 1);
                             paras.push(cur_para);
@@ -327,7 +342,10 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String], max_chars: us
                 "c" => {
                     let budget = max_chars.saturating_sub(total_chars + cur_row_chars);
                     if budget == 0 {
-                        continue;
+                        if cur_row.iter().any(|x| !x.is_empty()) {
+                            rows_txt.push(cur_row.join(" | "));
+                        }
+                        break;
                     }
                     let raw = if cell_type == "s" {
                         if let Ok(idx) = cell_val.trim().parse::<usize>() {
@@ -371,10 +389,7 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String], max_chars: us
 }
 
 fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
-    let Ok(file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let Ok(mut zip) = ZipArchive::new(file) else {
+    let Some(mut zip) = open_capped_zip(path) else {
         return String::new();
     };
     let mut remaining = MAX_ZIP_TOTAL_BYTES;
@@ -382,7 +397,7 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
         .map(|sxml| parse_shared_strings(&sxml))
         .unwrap_or_default();
 
-    let sheets = collect_numbered_zip_entries(&mut zip, "xl/worksheets/sheet", ".xml");
+    let sheets = collect_numbered_zip_entries(&zip, "xl/worksheets/sheet", ".xml");
     let mut out_blocks = Vec::new();
     let mut used = 0usize;
     for (sidx, sf) in sheets.iter().enumerate() {
@@ -400,13 +415,10 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
 }
 
 fn extract_pptx_text(path: &Path, max_chars: usize) -> String {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Some(mut zip) = open_capped_zip(path) else {
         return String::new();
     };
-    let Ok(mut zip) = ZipArchive::new(file) else {
-        return String::new();
-    };
-    let slides = collect_numbered_zip_entries(&mut zip, "ppt/slides/slide", ".xml");
+    let slides = collect_numbered_zip_entries(&zip, "ppt/slides/slide", ".xml");
 
     let mut remaining = MAX_ZIP_TOTAL_BYTES;
     let mut out_blocks = Vec::new();
@@ -418,6 +430,7 @@ fn extract_pptx_text(path: &Path, max_chars: usize) -> String {
         let mut r = Reader::from_str(&xml);
         let mut buf = Vec::new();
         let mut texts = Vec::new();
+        let mut slide_chars = 0usize;
         let mut in_t = false;
         let mut cur = String::new();
         loop {
@@ -429,13 +442,19 @@ fn extract_pptx_text(path: &Path, max_chars: usize) -> String {
                 Ok(Event::End(e)) if local_name_str(e.name()).as_ref() == "t" => {
                     let trimmed = cur.trim();
                     if !trimmed.is_empty() {
+                        slide_chars = slide_chars.saturating_add(trimmed.chars().count() + 1);
                         texts.push(trimmed.to_string());
+                        if used.saturating_add(slide_chars) >= max_chars {
+                            break;
+                        }
                     }
                     in_t = false;
                 }
                 Ok(Event::Text(t)) if in_t => {
                     let txt = text_content(&t);
-                    cur.push_str(&txt);
+                    if cur.len() < max_chars.saturating_mul(4).max(4096) {
+                        cur.push_str(&txt);
+                    }
                 }
                 Ok(Event::Eof) | Err(_) => break,
                 _ => {}

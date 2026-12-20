@@ -172,12 +172,14 @@ impl Database {
             CREATE TABLE IF NOT EXISTS agent_resume_notes (
                 conversation_id TEXT PRIMARY KEY,
                 note TEXT NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS plan_steps (
                 conversation_id TEXT PRIMARY KEY,
                 steps_json TEXT NOT NULL DEFAULT '[]',
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS workflows (
                 id TEXT PRIMARY KEY,
@@ -213,7 +215,8 @@ impl Database {
                 max_retries INTEGER NOT NULL DEFAULT 0,
                 started_at REAL,
                 finished_at REAL,
-                UNIQUE(workflow_id, step_no)
+                UNIQUE(workflow_id, step_no),
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_workflow_steps_wf ON workflow_steps(workflow_id, step_no);
             CREATE TABLE IF NOT EXISTS workflow_templates (
@@ -232,7 +235,8 @@ impl Database {
                 started_at REAL NOT NULL,
                 finished_at REAL,
                 summary TEXT NOT NULL DEFAULT '',
-                output TEXT NOT NULL DEFAULT ''
+                output TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_schedule_runs_started ON schedule_runs(started_at DESC);
@@ -403,41 +407,152 @@ impl Database {
             )
             .optional()?;
         if migrated.is_none() {
-            conn.execute(
+            let mut conn_guard = conn;
+            let tx = conn_guard.transaction()?;
+            tx.execute(
                 "UPDATE conversations SET allow_all_tools = 0 WHERE allow_all_tools = 1",
                 [],
             )?;
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
                 params!["allow_all_tools_default_migrated", "true"],
             )?;
+            tx.commit()?;
+            return self.init_schema_tail(&mut conn_guard);
         }
+        let mut conn_guard = conn;
+        self.init_schema_tail(&mut conn_guard)
+    }
 
+    fn init_schema_tail(&self, conn: &mut Connection) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        ensure_column(conn, "schedules", "workflow_id", "TEXT NOT NULL DEFAULT ''");
         ensure_column(
-            &conn,
-            "schedules",
-            "workflow_id",
-            "TEXT NOT NULL DEFAULT ''",
-        );
-        ensure_column(
-            &conn,
+            conn,
             "schedules",
             "steps_json",
             "TEXT NOT NULL DEFAULT '[]'",
         );
 
+        // Migrate legacy tables missing ON DELETE CASCADE foreign keys safely,
+        // pruning orphan rows before rebuilding inside a transaction.
+        self.ensure_table_fk(
+            conn,
+            "agent_resume_notes",
+            "conversation_id",
+            "conversations",
+            r#"CREATE TABLE agent_resume_notes__fk_new (
+                conversation_id TEXT PRIMARY KEY,
+                note TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            )"#,
+            "conversation_id, note, updated_at",
+            &[],
+        );
+        self.ensure_table_fk(
+            conn,
+            "plan_steps",
+            "conversation_id",
+            "conversations",
+            r#"CREATE TABLE plan_steps__fk_new (
+                conversation_id TEXT PRIMARY KEY,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            )"#,
+            "conversation_id, steps_json, updated_at",
+            &[],
+        );
+        self.ensure_table_fk(
+            conn,
+            "workflow_steps",
+            "workflow_id",
+            "workflows",
+            r#"CREATE TABLE workflow_steps__fk_new (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                step_no INTEGER NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                log TEXT NOT NULL DEFAULT '',
+                run_id TEXT NOT NULL DEFAULT '',
+                child_conversation_id TEXT NOT NULL DEFAULT '',
+                attempt INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                steer_text TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                use_subagent INTEGER NOT NULL DEFAULT 0,
+                exec_mode TEXT NOT NULL DEFAULT 'auto',
+                on_error TEXT NOT NULL DEFAULT 'stop',
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                started_at REAL,
+                finished_at REAL,
+                role TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                workspace TEXT NOT NULL DEFAULT '',
+                read_only INTEGER NOT NULL DEFAULT 0,
+                conversation TEXT NOT NULL DEFAULT 'self',
+                UNIQUE(workflow_id, step_no),
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+            )"#,
+            "id, workflow_id, step_no, title, prompt, status, result, error, log, run_id, child_conversation_id, attempt, tokens, steer_text, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries, started_at, finished_at, role, model, workspace, read_only, conversation",
+            &["CREATE INDEX IF NOT EXISTS idx_workflow_steps_wf ON workflow_steps(workflow_id, step_no)"],
+        );
+        self.ensure_table_fk(
+            conn,
+            "schedule_runs",
+            "schedule_id",
+            "schedules",
+            r#"CREATE TABLE schedule_runs__fk_new (
+                id TEXT PRIMARY KEY,
+                schedule_id TEXT NOT NULL,
+                schedule_name TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                summary TEXT NOT NULL DEFAULT '',
+                output TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
+            )"#,
+            "id, schedule_id, schedule_name, conversation_id, status, started_at, finished_at, summary, output",
+            &[
+                "CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, started_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_schedule_runs_started ON schedule_runs(started_at DESC)",
+            ],
+        );
+
         // v5.5.9: neutralize the machine-specific default workspace baked into
-        // old schema DDL — new rows always get an explicit workspace from the
-        // API, but legacy rows pointing at one operator's home fall back to the
-        // configured default at read time (see schedules handlers).
-        conn.execute(
-            "UPDATE schedules SET workspace = '' WHERE workspace LIKE '/home/%'",
-            [],
-        )
-        .ok();
+        // old schema DDL — gated behind a one-time settings key so intentional
+        // operator workspaces under /home/... are preserved after first run.
+        let ws_migrated: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params!["schedules_legacy_home_workspace_migrated"],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ws_migrated.is_none() {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE schedules SET workspace = '' WHERE workspace LIKE '/home/%'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params!["schedules_legacy_home_workspace_migrated", "true"],
+            )?;
+            tx.commit()?;
+        }
 
         conn.execute_batch(
             r#"
+            CREATE INDEX IF NOT EXISTS idx_workflows_status_created ON workflows(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_subagent_runs_child ON subagent_runs(child_conversation_id);
             CREATE INDEX IF NOT EXISTS idx_subagent_runs_batch ON subagent_runs(batch_id);
             CREATE INDEX IF NOT EXISTS idx_subagent_runs_status ON subagent_runs(status);
@@ -462,5 +577,51 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_table_fk(
+        &self,
+        conn: &mut Connection,
+        table: &str,
+        fk_col: &str,
+        parent_table: &str,
+        create_new_sql: &str,
+        cols: &str,
+        indexes_sql: &[&str],
+    ) {
+        let has_fk = conn
+            .prepare(&format!("PRAGMA foreign_key_list({table})"))
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| r.get::<_, String>(2))?;
+                Ok(rows.flatten().any(|t| t == parent_table))
+            })
+            .unwrap_or(false);
+        if has_fk {
+            return;
+        }
+        let _ = conn.execute_batch("PRAGMA foreign_keys = OFF;");
+        let tmp_name = format!("{table}__fk_new");
+        let res = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(&format!("DROP TABLE IF EXISTS {tmp_name};"))?;
+            tx.execute_batch(create_new_sql)?;
+            tx.execute_batch(&format!(
+                "INSERT INTO {tmp_name} ({cols})
+                 SELECT {cols} FROM {table}
+                 WHERE {fk_col} IN (SELECT id FROM {parent_table});"
+            ))?;
+            tx.execute_batch(&format!(
+                "DROP TABLE {table}; ALTER TABLE {tmp_name} RENAME TO {table};"
+            ))?;
+            for idx_sql in indexes_sql {
+                tx.execute_batch(idx_sql)?;
+            }
+            tx.commit()
+        })();
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        if let Err(e) = res {
+            tracing::warn!(table, error = %e, "failed migrating table to add foreign key constraint");
+        }
     }
 }

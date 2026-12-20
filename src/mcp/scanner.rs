@@ -5,7 +5,8 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::registry::{
-    get_scan_dirs, import_mcp_json_config, list_servers, normalize_server, save_servers,
+    get_scan_dirs, import_mcp_json_config, is_blocked_mcp_env_key, list_servers, normalize_server,
+    save_servers,
 };
 use crate::db::Database;
 
@@ -149,18 +150,7 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
         if !existing_ids.contains(sid) && (sp.is_empty() || !existing_paths.contains(sp)) {
             let mut sanitized = item.clone();
             if let Some(env_obj) = sanitized.get_mut("env").and_then(|v| v.as_object_mut()) {
-                env_obj.retain(|k, _| {
-                    let up = k.to_ascii_uppercase();
-                    !matches!(
-                        up.as_str(),
-                        "LD_PRELOAD"
-                            | "LD_LIBRARY_PATH"
-                            | "DYLD_INSERT_LIBRARIES"
-                            | "PATH"
-                            | "PYTHONPATH"
-                            | "NODE_OPTIONS"
-                    )
-                });
+                env_obj.retain(|k, _| !is_blocked_mcp_env_key(k));
             }
             existing.push(sanitized.clone());
             existing_ids.insert(sid.to_string());

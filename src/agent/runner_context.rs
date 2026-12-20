@@ -111,7 +111,6 @@ pub(super) fn build_cold_start_messages(
                 "[PLAN RE-ANCHOR] Context was compacted/resumed. This is the authoritative persisted plan — work strictly in this row order and call `get_steps` if you need to confirm state:\n{}",
                 format_plan_status(plan_steps)
             ),
-            "hidden": 1,
         }));
     }
     let _ = (assistant_msg_id, user_msg_id);
@@ -212,7 +211,8 @@ mod tests {
         assert!(contents.iter().any(|c| c.contains("prior context digest")));
         assert!(contents.iter().any(|c| c.starts_with("Understood.")));
         assert!(contents.iter().any(|c| c.contains("[PLAN RE-ANCHOR]")));
-        // The plan re-anchor is flagged hidden so the UI does not render it.
+        // The plan re-anchor is an internal context message (no `hidden` field
+        // on the LLM wire payload).
         let anchor = out
             .iter()
             .find(|m| {
@@ -222,7 +222,7 @@ mod tests {
                     .contains("[PLAN RE-ANCHOR]")
             })
             .unwrap();
-        assert_eq!(anchor["hidden"], 1);
+        assert!(anchor.get("hidden").is_none());
     }
 
     #[test]

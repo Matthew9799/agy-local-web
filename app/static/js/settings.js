@@ -51,7 +51,7 @@
         <td><span class="badge">${escapeHtml(s.transport || "stdio")}</span></td>
         <td><code class="mcp-cmd mono tiny" title="${escapeHtml(endpoint)}">${escapeHtml(endpoint || "—")}</code></td>
         <td><span class="muted tiny">${escapeHtml(s.source || "manual")}</span></td>
-        <td><button type="button" class="icon-btn btn-mcp-del" title="Remove">✕</button></td>
+        <td><button type="button" class="icon-btn btn-mcp-del" title="Remove" aria-label="Remove MCP server ${escapeHtml(s.name || s.id)}">✕</button></td>
       `;
       tr.querySelector(".mcp-enable-chk").addEventListener("change", async (ev) => {
         try {
@@ -70,12 +70,14 @@
       });
       tr.querySelector(".btn-mcp-del").addEventListener("click", async () => {
         if (!confirm(`Remove MCP server "${s.name || s.id}"?`)) return;
-        const res = await api(`/api/mcp/servers/${encodeURIComponent(s.id)}`, { method: "DELETE" });
-        state.mcpCatalog = res.servers || [];
-        renderMcpList();
-        renderMcpTable();
-        showToast("MCP server removed");
-        Agy.refreshGoldenPrefillPanel?.();
+        try {
+          const res = await api(`/api/mcp/servers/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+          state.mcpCatalog = res.servers || [];
+          renderMcpList();
+          renderMcpTable();
+          showToast("MCP server removed");
+          Agy.refreshGoldenPrefillPanel?.();
+        } catch (e) { showToast(e.message || "Failed to remove MCP server", 4000); }
       });
       tbody.appendChild(tr);
     }
@@ -88,12 +90,14 @@
     for (const d of state.mcpScanDirs || []) {
       const chip = document.createElement("span");
       chip.className = "mcp-dir-chip";
-      chip.innerHTML = `<span>${escapeHtml(d)}</span><button type="button" title="Remove directory">✕</button>`;
+      chip.innerHTML = `<span>${escapeHtml(d)}</span><button type="button" title="Remove directory" aria-label="Remove scan directory ${escapeHtml(d)}">✕</button>`;
       chip.querySelector("button").addEventListener("click", async () => {
-        const next = (state.mcpScanDirs || []).filter((x) => x !== d);
-        const res = await api("/api/mcp/scan-dirs", { method: "PUT", body: JSON.stringify({ dirs: next }) });
-        state.mcpScanDirs = res.scan_dirs || [];
-        renderMcpScanDirs();
+        try {
+          const next = (state.mcpScanDirs || []).filter((x) => x !== d);
+          const res = await api("/api/mcp/scan-dirs", { method: "PUT", body: JSON.stringify({ dirs: next }) });
+          state.mcpScanDirs = res.scan_dirs || [];
+          renderMcpScanDirs();
+        } catch (e) { showToast(e.message || "Failed to remove directory", 4000); }
       });
       box.appendChild(chip);
     }
@@ -242,20 +246,23 @@
 
   function collectConnectionPayload() {
     const ptype = $("conn-type").value;
+    const meta = CONN_HINTS[ptype] || CONN_HINTS.openai_compat;
     let extraHeaders = {};
-    const rawHeaders = $("conn-extra-headers").value.trim();
-    if (rawHeaders) {
-      try {
-        const parsed = JSON.parse(rawHeaders);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Must be a JSON object");
-        extraHeaders = parsed;
-      } catch (e) {
-        throw new Error(`Invalid Extra Headers JSON: ${e.message}`);
+    if (meta.showHeaders) {
+      const rawHeaders = $("conn-extra-headers").value.trim();
+      if (rawHeaders) {
+        try {
+          const parsed = JSON.parse(rawHeaders);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Must be a JSON object");
+          extraHeaders = parsed;
+        } catch (e) {
+          throw new Error(`Invalid Extra Headers JSON: ${e.message}`);
+        }
       }
     }
     const payload = {
       type: ptype,
-      base_url: $("conn-base-url").value.trim(),
+      base_url: meta.showUrl ? $("conn-base-url").value.trim() : "",
       api_key: $("conn-api-key").value.trim() || null,
       clear_api_key: $("conn-clear-key").checked,
       model: $("conn-model").value.trim() || "auto",
@@ -407,10 +414,16 @@
           <div><strong>${escapeHtml(s.ip || "local")}</strong> ${s.is_current ? '<span class="badge badge-green">This device</span>' : ""}</div>
           <div class="muted small truncate">${escapeHtml((s.user_agent || "Unknown").slice(0, 48))} · ${new Date(s.last_seen * 1000).toLocaleString()}</div>
         </div>
-        ${s.is_current ? "" : '<button class="btn btn-danger btn-xs btn-rev">Revoke</button>'}
+        ${s.is_current ? "" : '<button type="button" class="btn btn-danger btn-xs btn-rev">Revoke</button>'}
       `;
       const rev = row.querySelector(".btn-rev");
-      if (rev) rev.addEventListener("click", async () => { await api(`/api/security/sessions/${s.id}`, { method: "DELETE" }); showToast("Session revoked"); loadSessions(); });
+      if (rev) rev.addEventListener("click", async () => {
+        try {
+          await api(`/api/security/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+          showToast("Session revoked");
+          loadSessions();
+        } catch (e) { showToast(e.message || "Failed to revoke session", 4000); }
+      });
       list.appendChild(row);
     }
   }
@@ -449,20 +462,24 @@
           </div>
           <div class="inline-row" style="gap:6px;">
             <button type="button" class="btn btn-ghost btn-xs skill-toggle">${sk.enabled ? "Disable" : "Enable"}</button>
-            <button type="button" class="btn btn-ghost btn-xs skill-del" title="Delete skill">✕</button>
+            <button type="button" class="btn btn-ghost btn-xs skill-del" title="Delete skill" aria-label="Delete skill ${escapeHtml(sk.name)}">✕</button>
           </div>
         `;
         row.querySelector(".skill-toggle")?.addEventListener("click", async () => {
-          await api(`/api/skills/${encodeURIComponent(sk.name)}`, {
-            method: "PATCH",
-            body: JSON.stringify({ enabled: !sk.enabled }),
-          });
-          await loadSharedSkills();
+          try {
+            await api(`/api/skills/${encodeURIComponent(sk.name)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ enabled: !sk.enabled }),
+            });
+            await loadSharedSkills();
+          } catch (e) { showToast(e.message || "Failed to toggle skill", 4000); }
         });
         row.querySelector(".skill-del")?.addEventListener("click", async () => {
-          await api(`/api/skills/${encodeURIComponent(sk.name)}`, { method: "DELETE" });
-          await loadSharedSkills();
-          showToast(`Deleted skill: ${sk.name}`);
+          try {
+            await api(`/api/skills/${encodeURIComponent(sk.name)}`, { method: "DELETE" });
+            await loadSharedSkills();
+            showToast(`Deleted skill: ${sk.name}`);
+          } catch (e) { showToast(e.message || "Failed to delete skill", 4000); }
         });
         list.appendChild(row);
       }

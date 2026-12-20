@@ -1183,7 +1183,7 @@ async fn test_reasoning_caps_across_engines_and_test_engine_connection() {
             return (
                 200,
                 "text/event-stream",
-                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":22,\"candidatesTokenCount\":5}}\n\n".to_string(),
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":22,\"candidatesTokenCount\":5}}\n\n".to_string(),
             );
         }
         (404, "application/json", "{}".to_string())

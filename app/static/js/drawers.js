@@ -24,60 +24,92 @@
     setDrawerMaximized,
   } = Agy;
 
-  async function initPtyTerminal(forceReconnect = false) {
-    if (!window.Terminal) {
-      try {
-        loadCssOnce("/static/vendor/xterm.min.css");
-        await loadScriptOnce("/static/vendor/xterm.min.js");
-        await loadScriptOnce("/static/vendor/addon-fit.min.js").catch(() => {});
-      } catch {
-        showToast("Failed to load terminal assets");
-        return;
-      }
-    }
-    if (!window.Terminal) return;
-    if (!state.ptyTerm) {
-      state.ptyTerm = new window.Terminal({
-        cursorBlink: true,
-        fontSize: 13,
-        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-        theme: { background: "#080b10", foreground: "#e6edf7", cursor: "#60a5fa" },
-      });
-      if (window.FitAddon) {
-        state.ptyFit = new window.FitAddon.FitAddon();
-        state.ptyTerm.loadAddon(state.ptyFit);
-      }
-      state.ptyTerm.open($("xterm-container"));
-      state.ptyTerm.onData((data) => {
-        if (state.ptyWs && state.ptyWs.readyState === WebSocket.OPEN) state.ptyWs.send(data);
-      });
-      window.addEventListener("resize", fitPty);
-    }
-    if (forceReconnect && state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
-    if (state.ptyWs && state.ptyWs.readyState <= WebSocket.OPEN) { fitPty(); return; }
+  let _ptyInitPromise = null;
+  let _ptyReconnectTimer = null;
+  let _ptyResizeObserver = null;
 
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws?cwd=${encodeURIComponent(getSelectedWorkspace())}`);
-    state.ptyWs = ws;
-    ws.onopen = () => { state.ptyRetries = 0; fitPty(); state.ptyTerm.focus(); };
-    ws.onmessage = (ev) => state.ptyTerm.write(ev.data);
-    ws.onclose = () => {
-      if (state.ptyWs !== ws) return;
-      state.ptyWs = null;
-      const termVisible = !$("tools-drawer").classList.contains("hidden") && !$("tab-terminal").classList.contains("hidden");
-      if (termVisible && state.ptyRetries < 5) {
-        state.ptyRetries += 1;
-        const delay = Math.min(8000, 1000 * Math.pow(2, state.ptyRetries - 1));
-        state.ptyTerm.write(`\r\n\x1b[33m[PTY disconnected — reconnecting in ${Math.round(delay / 1000)}s…]\x1b[0m\r\n`);
-        setTimeout(() => {
-          if (state.user && !$("tools-drawer").classList.contains("hidden") && !$("tab-terminal").classList.contains("hidden") && !state.ptyWs) {
-            initPtyTerminal(false);
-          }
-        }, delay);
-      } else {
-        state.ptyTerm.write("\r\n\x1b[33m[PTY disconnected — click Reconnect]\x1b[0m\r\n");
+  function closePtyTerminal() {
+    if (_ptyReconnectTimer) { clearTimeout(_ptyReconnectTimer); _ptyReconnectTimer = null; }
+    if (state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
+  }
+
+  async function initPtyTerminal(forceReconnect = false) {
+    if (_ptyInitPromise) return _ptyInitPromise;
+    _ptyInitPromise = (async () => {
+      if (forceReconnect && _ptyReconnectTimer) {
+        clearTimeout(_ptyReconnectTimer);
+        _ptyReconnectTimer = null;
       }
-    };
+      if (!window.Terminal) {
+        try {
+          loadCssOnce("/static/vendor/xterm.min.css");
+          await loadScriptOnce("/static/vendor/xterm.min.js");
+          await loadScriptOnce("/static/vendor/addon-fit.min.js").catch(() => {});
+        } catch {
+          showToast("Failed to load terminal assets");
+          return;
+        }
+      }
+      if (!window.Terminal) return;
+      if (!state.ptyTerm) {
+        state.ptyTerm = new window.Terminal({
+          cursorBlink: true,
+          fontSize: 13,
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+          theme: { background: "#080b10", foreground: "#e6edf7", cursor: "#60a5fa" },
+        });
+        if (window.FitAddon) {
+          state.ptyFit = new window.FitAddon.FitAddon();
+          state.ptyTerm.loadAddon(state.ptyFit);
+        }
+        const termContainer = $("xterm-container");
+        state.ptyTerm.open(termContainer);
+        state.ptyTerm.onData((data) => {
+          if (state.ptyWs && state.ptyWs.readyState === WebSocket.OPEN) state.ptyWs.send(data);
+        });
+        window.addEventListener("resize", fitPty);
+        if (typeof ResizeObserver !== "undefined" && termContainer && !_ptyResizeObserver) {
+          _ptyResizeObserver = new ResizeObserver(() => fitPty());
+          _ptyResizeObserver.observe(termContainer);
+        }
+      }
+      if (forceReconnect && state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
+      if (state.ptyWs && state.ptyWs.readyState <= WebSocket.OPEN) { fitPty(); return; }
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws?cwd=${encodeURIComponent(getSelectedWorkspace())}`);
+      state.ptyWs = ws;
+      ws.onopen = () => { state.ptyRetries = 0; fitPty(); state.ptyTerm?.focus(); };
+      ws.onmessage = (ev) => state.ptyTerm?.write(ev.data);
+      ws.onclose = (ev) => {
+        if (state.ptyWs !== ws) return;
+        state.ptyWs = null;
+        if (ev && (ev.code === 1008 || ev.code === 4401)) {
+          state.ptyTerm?.write("\r\n\x1b[31m[PTY unauthorized — please sign in again]\x1b[0m\r\n");
+          return;
+        }
+        const termVisible = !$("tools-drawer").classList.contains("hidden") && !$("tab-terminal").classList.contains("hidden");
+        if (termVisible && state.ptyRetries < 5) {
+          state.ptyRetries += 1;
+          const delay = Math.min(8000, 1000 * Math.pow(2, state.ptyRetries - 1));
+          state.ptyTerm?.write(`\r\n\x1b[33m[PTY disconnected — reconnecting in ${Math.round(delay / 1000)}s…]\x1b[0m\r\n`);
+          if (_ptyReconnectTimer) clearTimeout(_ptyReconnectTimer);
+          _ptyReconnectTimer = setTimeout(() => {
+            _ptyReconnectTimer = null;
+            if (state.user && !$("tools-drawer").classList.contains("hidden") && !$("tab-terminal").classList.contains("hidden") && !state.ptyWs) {
+              initPtyTerminal(false);
+            }
+          }, delay);
+        } else {
+          state.ptyTerm?.write("\r\n\x1b[33m[PTY disconnected — click Reconnect]\x1b[0m\r\n");
+        }
+      };
+    })();
+    try {
+      await _ptyInitPromise;
+    } finally {
+      _ptyInitPromise = null;
+    }
   }
 
   function fitPty() {
@@ -185,7 +217,7 @@
   async function loadOpsPanel() {
     try {
       const [ops, schedData] = await Promise.all([api("/api/ops/summary"), api("/api/schedules")]);
-      const diskHtml = (ops.disks || []).map((d) => `<div class="ops-metric"><div class="muted small">Disk ${escapeHtml(d.path)}</div><div class="val">${d.used_gb}/${d.total_gb} GB (${d.pct}%)</div></div>`).join("");
+      const diskHtml = (ops.disks || []).map((d) => `<div class="ops-metric"><div class="muted small">Disk ${escapeHtml(d.path)}</div><div class="val">${escapeHtml(d.used_gb)}/${escapeHtml(d.total_gb)} GB (${escapeHtml(d.pct)}%)</div></div>`).join("");
       $("ops-metrics").innerHTML = `
         <h4>Host Resources</h4>
         <div class="ops-grid">
@@ -269,26 +301,32 @@
               <div class="muted small truncate">Next: ${escapeHtml(nextStr)}${sc.last_status ? ` · Last: ${escapeHtml(sc.last_status)}` : ""}</div>
             </div>
             <div class="docker-btns">
-              <button class="btn btn-ghost btn-xs sc-run" title="Run now">${iconSvg("play", "agy-ic-xs")}</button>
-              ${sc.last_conversation_id ? '<button class="btn btn-ghost btn-xs sc-open" title="Open last run">↗</button>' : ""}
-              <button class="btn btn-ghost btn-xs sc-tog">${sc.enabled ? "On" : "Off"}</button>
-              <button class="btn btn-danger btn-xs sc-del">✕</button>
+              <button type="button" class="btn btn-ghost btn-xs sc-run" title="Run now" aria-label="Run schedule ${escapeHtml(sc.name)}">${iconSvg("play", "agy-ic-xs")}</button>
+              ${sc.last_conversation_id ? `<button type="button" class="btn btn-ghost btn-xs sc-open" title="Open last run" aria-label="Open last run for ${escapeHtml(sc.name)}">↗</button>` : ""}
+              <button type="button" class="btn btn-ghost btn-xs sc-tog">${sc.enabled ? "On" : "Off"}</button>
+              <button type="button" class="btn btn-danger btn-xs sc-del" aria-label="Delete schedule ${escapeHtml(sc.name)}">✕</button>
             </div>
           `;
           row.querySelector(".sc-run").addEventListener("click", async () => {
-            await api(`/api/schedules/${sc.id}/run`, { method: "POST" });
-            showToast(`Triggered "${sc.name}"`);
-            loadOpsPanel();
+            try {
+              await api(`/api/schedules/${encodeURIComponent(sc.id)}/run`, { method: "POST" });
+              showToast(`Triggered "${sc.name}"`);
+              loadOpsPanel();
+            } catch (e) { showToast(e.message || "Failed to run schedule", 4000); }
           });
           const openBtn = row.querySelector(".sc-open");
           if (openBtn) openBtn.addEventListener("click", () => selectConversation(sc.last_conversation_id));
           row.querySelector(".sc-tog").addEventListener("click", async () => {
-            await api(`/api/schedules/${sc.id}`, { method: "PATCH", body: JSON.stringify({ enabled: !sc.enabled }) });
-            loadOpsPanel();
+            try {
+              await api(`/api/schedules/${encodeURIComponent(sc.id)}`, { method: "PATCH", body: JSON.stringify({ enabled: !sc.enabled }) });
+              loadOpsPanel();
+            } catch (e) { showToast(e.message || "Failed to update schedule", 4000); }
           });
           row.querySelector(".sc-del").addEventListener("click", async () => {
-            await api(`/api/schedules/${sc.id}`, { method: "DELETE" });
-            loadOpsPanel();
+            try {
+              await api(`/api/schedules/${encodeURIComponent(sc.id)}`, { method: "DELETE" });
+              loadOpsPanel();
+            } catch (e) { showToast(e.message || "Failed to delete schedule", 4000); }
           });
           sb.appendChild(row);
         }
@@ -353,9 +391,10 @@
       const list = $("files-list");
       list.innerHTML = "";
       for (const e of data.entries) {
-        const row = document.createElement("div");
+        const row = document.createElement("button");
+        row.type = "button";
         row.className = "file-row";
-        row.innerHTML = `<span>${e.is_dir ? iconSvg("folder", "agy-ic-sm agy-ic-amber") : iconSvg("file-text", "agy-ic-sm agy-ic-muted")} ${escapeHtml(e.name)}</span><span class="muted small">${e.size != null ? `${e.size} B` : ""}</span>`;
+        row.innerHTML = `<span>${e.is_dir ? iconSvg("folder", "agy-ic-sm agy-ic-amber") : iconSvg("file-text", "agy-ic-sm agy-ic-muted")} ${escapeHtml(e.name)}</span><span class="muted small">${e.size != null ? `${escapeHtml(e.size)} B` : ""}</span>`;
         row.addEventListener("click", () => (e.is_dir ? loadFiles(e.path) : openFilePreview(e.path)));
         list.appendChild(row);
       }
@@ -531,25 +570,36 @@
     for (const a of state.artifacts) {
       const card = document.createElement("div");
       card.className = "artifact-card";
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
       card.innerHTML = `
         <div class="docker-head">
           <strong class="small truncate">${escapeHtml(a.title)}</strong>
-          <button class="conv-act-btn del" title="Delete">✕</button>
+          <button type="button" class="conv-act-btn del" title="Delete" aria-label="Delete artifact ${escapeHtml(a.title)}">✕</button>
         </div>
         <div class="muted small">${new Date(a.created_at * 1000).toLocaleString()}</div>
       `;
-      card.addEventListener("click", (ev) => {
-        if (ev.target.closest(".del")) return;
+      const openArt = () => {
         state.activeArtifact = a;
         $("artifact-title").textContent = a.title;
         $("artifact-body").innerHTML = renderMarkdown(a.content);
         enhanceRenderedMarkdown($("artifact-body"));
         $("artifact-viewer").classList.remove("hidden");
+      };
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest(".del")) return;
+        openArt();
+      });
+      card.addEventListener("keydown", (ev) => {
+        if (ev.target !== card) return;
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openArt(); }
       });
       card.querySelector(".del").addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        await api(`/api/artifacts/${a.id}`, { method: "DELETE" });
-        loadArtifacts();
+        try {
+          await api(`/api/artifacts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+          loadArtifacts();
+        } catch (e) { showToast(e.message || "Failed to delete artifact", 4000); }
       });
       list.appendChild(card);
     }
@@ -558,6 +608,7 @@
   function buildPaletteItems() {
     const items = [
       { label: "New conversation", cat: "Action", run: () => createNewConversation() },
+      { label: "New workflow", cat: "Action", run: () => Agy.openWorkflowModal?.() },
       { label: "Wake engine host (WoL)", cat: "Engine", run: async () => { try { const r = await api("/api/strata/wake", { method: "POST" }); showToast(r.ok ? `Wake-on-LAN sent (${r.mac || ""})` : (r.errors || ["Failed"]).join(", ")); } catch (e) { showToast(e.message); } } },
       { label: "Load / wake model", cat: "Engine", run: async () => { showToast("Loading / waking model…"); try { const r = await api("/api/strata/load", { method: "POST", body: JSON.stringify({}) }); await refreshStatus({ force: true }); showToast(r.ok === false ? (r.error || "Load failed") : (r.note || (r.already_loaded ? `Already loaded: ${r.model || "ready"}` : `Loaded: ${r.model || "ready"}`)), 4500); } catch (e) { showToast(e.message, 4500); } } },
       { label: "Unload / sleep model", cat: "Engine", run: async () => { try { const r = await api("/api/strata/unload", { method: "POST", body: JSON.stringify({}) }); await refreshStatus({ force: true }); showToast(r.ok === false ? (r.error || "Unload failed") : (r.unsupported ? (r.note || "Unload unsupported") : (r.sleeping ? "Engine sleeping" : "Model unloaded")), 4500); } catch (e) { showToast(e.message); } } },
@@ -596,10 +647,14 @@
     state.paletteItems = query ? all.filter((i) => i.label.toLowerCase().includes(query) || i.cat.toLowerCase().includes(query)) : all;
     state.paletteIdx = 0;
     const list = $("palette-list");
+    list.setAttribute("role", "listbox");
     list.innerHTML = "";
     state.paletteItems.forEach((item, idx) => {
       const row = document.createElement("div");
-      row.className = "palette-item" + (idx === state.paletteIdx ? " selected" : "");
+      const isSelected = idx === state.paletteIdx;
+      row.className = "palette-item" + (isSelected ? " selected" : "");
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", isSelected ? "true" : "false");
       row.innerHTML = `<span class="truncate">${escapeHtml(item.label)}</span><span class="palette-cat">${escapeHtml(item.cat)}</span>`;
       row.addEventListener("click", () => { closePalette(); item.run(); });
       list.appendChild(row);
@@ -611,6 +666,7 @@
 
   Object.assign(Agy, {
     initPtyTerminal,
+    closePtyTerminal,
     fitPty,
     selectDrawerTab,
     loadAutomationsHub,

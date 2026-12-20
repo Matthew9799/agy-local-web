@@ -10,6 +10,16 @@ use crate::db::Database;
 use crate::push::send_push;
 use crate::util::now_ts;
 
+fn step_timeout() -> Duration {
+    let secs = std::env::var("AGY_WORKFLOW_STEP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1800)
+        .clamp(10, 86_400);
+    Duration::from_secs(secs)
+}
+
 struct WorkflowRunningGuard {
     mgr: Arc<AgentManager>,
     wf_id: String,
@@ -171,7 +181,7 @@ async fn run_levels(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, no
                     let no = srow["step_no"].as_i64().unwrap_or((*i + 1) as i64);
                     by_no.get(&no).is_some_and(|s| {
                         s["status"].as_str() == Some("error")
-                            && s["on_error"].as_str().unwrap_or("stop") == "stop"
+                            && s["on_error"].as_str().unwrap_or("stop") != "continue"
                     })
                 })
             });
@@ -219,24 +229,37 @@ async fn run_step(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, idx:
         .unwrap_or_default();
 
     let dep_set: HashSet<i64> = parse_deps(&s).into_iter().map(|d| d as i64).collect();
-    let mut prev_results = HashMap::new();
+    let mut best_prev: Option<(String, String, f64, i64)> = None;
     for st in &steps {
         let st_no = st["step_no"].as_i64().unwrap_or(0);
         if st["status"].as_str() == Some("done")
             && st["id"].as_str() != Some(&step_id)
             && (dep_set.is_empty() || dep_set.contains(&st_no))
         {
-            prev_results.insert(
-                st["id"].as_str().unwrap_or("").to_string(),
-                (
+            let fin = st["finished_at"].as_f64().unwrap_or(0.0);
+            let is_newer = match &best_prev {
+                None => true,
+                Some((_, _, best_fin, best_no)) => fin
+                    .total_cmp(best_fin)
+                    .then_with(|| st_no.cmp(best_no))
+                    .is_gt(),
+            };
+            if is_newer {
+                best_prev = Some((
+                    st["id"].as_str().unwrap_or("").to_string(),
                     st["result"].as_str().unwrap_or("").to_string(),
-                    st["finished_at"].as_f64().unwrap_or(0.0),
-                ),
-            );
+                    fin,
+                    st_no,
+                ));
+            }
         }
     }
+    let mut prev_results = HashMap::new();
+    if let Some((id, res, fin, _)) = best_prev {
+        prev_results.insert(id, (res, fin));
+    }
     let prompt = interpolate(s["prompt"].as_str().unwrap_or(""), &prev_results);
-    let attempts = 1 + s["max_retries"].as_i64().unwrap_or(0);
+    let attempts = 1 + s["max_retries"].as_i64().unwrap_or(0).clamp(0, 3);
     let mut last_err = String::new();
 
     for attempt in 1..=attempts {
@@ -389,6 +412,13 @@ async fn exec_step(
         use_sub = false;
     }
 
+    if read_only_flag && !use_sub {
+        return json!({
+            "status": "error",
+            "error": "read_only workflow step requires subagent execution"
+        });
+    }
+
     if use_sub {
         match mgr.launch_subagent(
             parent_cid,
@@ -415,10 +445,15 @@ async fn exec_step(
                     None,
                     None,
                 );
+                let deadline = tokio::time::Instant::now() + step_timeout();
                 loop {
                     if mgr.is_workflow_cancelled(wf_id) {
                         mgr.cancel_subagent(&rid);
                         return json!({"status": "cancelled", "error": "Workflow cancelled while subagent ran"});
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        mgr.cancel_subagent(&rid);
+                        return json!({"status": "error", "error": "Workflow step timed out while waiting for subagent"});
                     }
                     let Some(cur) = db.subagent_run_get(&rid) else {
                         return json!({"status": "error", "error": "Subagent run vanished"});
@@ -450,8 +485,36 @@ async fn exec_step(
     let conv_spec = s["conversation"].as_str().unwrap_or("self");
     let cid = if conv_spec == "self" {
         parent_cid.to_string()
-    } else if let Some(c) = db.get_conversation(conv_spec) {
-        c["id"].as_str().unwrap_or("").to_string()
+    } else if let Some(target_conv) = db.get_conversation(conv_spec) {
+        let target_id = target_conv["id"].as_str().unwrap_or("").to_string();
+        if target_id != parent_cid {
+            let Some(parent_conv) = db.get_conversation(parent_cid) else {
+                return json!({
+                    "status": "error",
+                    "error": "Parent conversation not found; cannot verify target conversation privileges"
+                });
+            };
+            let p_allow_all = parent_conv["allow_all_tools"].as_bool().unwrap_or(false);
+            let p_allow_outside = parent_conv["allow_outside_reads"]
+                .as_bool()
+                .unwrap_or(false);
+            let p_skip_review = !parent_conv["review_file_edits"].as_bool().unwrap_or(true);
+            let t_allow_all = target_conv["allow_all_tools"].as_bool().unwrap_or(true);
+            let t_allow_outside = target_conv["allow_outside_reads"].as_bool().unwrap_or(true);
+            let t_skip_review = !target_conv["review_file_edits"].as_bool().unwrap_or(false);
+            if (t_allow_all && !p_allow_all)
+                || (t_allow_outside && !p_allow_outside)
+                || (t_skip_review && !p_skip_review)
+            {
+                return json!({
+                    "status": "error",
+                    "error": format!(
+                        "Target conversation '{conv_spec}' has broader privileges than the parent conversation"
+                    )
+                });
+            }
+        }
+        target_id
     } else {
         return json!({"status": "error", "error": format!("Conversation '{conv_spec}' not found")});
     };
@@ -484,8 +547,24 @@ async fn exec_step(
     if queued {
         return json!({"status": "error", "error": "Conversation turn was queued instead of started (race)"});
     }
-    if let Some(h) = handle {
-        let _ = h.await;
+    if let Some(mut h) = handle {
+        let deadline = tokio::time::Instant::now() + step_timeout();
+        loop {
+            if mgr.is_workflow_cancelled(wf_id) {
+                mgr.cancel_turn(&cid);
+                let _ = tokio::time::timeout(Duration::from_secs(10), &mut h).await;
+                return json!({"status": "cancelled", "error": "Workflow cancelled while step ran"});
+            }
+            if tokio::time::Instant::now() >= deadline {
+                mgr.cancel_turn(&cid);
+                let _ = tokio::time::timeout(Duration::from_secs(10), &mut h).await;
+                return json!({"status": "error", "error": "Workflow step timed out"});
+            }
+            tokio::select! {
+                _ = &mut h => break,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
     }
 
     let msgs = db.get_messages(&cid);
@@ -502,6 +581,9 @@ async fn exec_step(
         }
         if m["role"].as_str() != Some("assistant") {
             continue;
+        }
+        if m["status"].as_str() == Some("cancelled") {
+            return json!({"status": "cancelled", "error": "Conversation turn was cancelled"});
         }
         if m["status"].as_str() == Some("error") {
             last_err = m["content"]

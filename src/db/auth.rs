@@ -130,14 +130,15 @@ impl Database {
 
     pub fn list_sessions(&self, username: &str) -> Vec<Value> {
         let now = now_ts();
+        let idle_cutoff = now - SESSION_IDLE_TIMEOUT_SECONDS as f64;
         let conn = self.conn();
         let mut stmt = match conn.prepare(
-            "SELECT id, username, ip, user_agent, created_at, last_seen, expires_at FROM sessions WHERE username = ?1 AND revoked = 0 AND expires_at > ?2 ORDER BY last_seen DESC",
+            "SELECT id, username, ip, user_agent, created_at, last_seen, expires_at FROM sessions WHERE username = ?1 AND revoked = 0 AND expires_at > ?2 AND last_seen >= ?3 ORDER BY last_seen DESC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        stmt.query_map(params![username, now], row_to_object)
+        stmt.query_map(params![username, now, idle_cutoff], row_to_object)
             .ok()
             .map(|r| r.flatten().collect())
             .unwrap_or_default()
@@ -249,14 +250,20 @@ impl Database {
             .unwrap_or_default()
     }
 
-    pub fn update_passkey_usage(&self, cred_id: &str, sign_count: u64) {
-        let conn = self.conn();
-        if let Err(e) = conn.execute(
-            "UPDATE passkeys SET sign_count = ?1, last_used_at = ?2 WHERE id = ?3",
-            params![sign_count as i64, now_ts(), cred_id],
-        ) {
-            tracing::error!(cred_id, error = %e, "failed to update passkey sign_count");
+    pub fn update_passkey_usage(&self, cred_id: &str, sign_count: i64) -> Result<bool> {
+        if sign_count < 0 {
+            anyhow::bail!("negative passkey sign_count");
         }
+        let conn = self.conn();
+        let changed = conn
+            .execute(
+                "UPDATE passkeys SET sign_count = ?1, last_used_at = ?2 WHERE id = ?3 AND ((?1 = 0 AND sign_count = 0) OR sign_count < ?1)",
+                params![sign_count, now_ts(), cred_id],
+            )
+            .inspect_err(|e| {
+                tracing::error!(cred_id, error = %e, "failed to update passkey sign_count");
+            })?;
+        Ok(changed > 0)
     }
 
     pub fn delete_passkey(&self, cred_id: &str) -> bool {

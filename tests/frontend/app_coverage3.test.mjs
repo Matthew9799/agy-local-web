@@ -400,14 +400,26 @@ test("connection settings: type UI swap, test success/error, save with strata fi
     doc.getElementById("conn-lms2-url").value = "http://lms2/v1";
     doc.getElementById("conn-lms-url").value = "http://lms/v1";
 
-    // Invalid extra headers -> error box
+    // Invalid extra headers -> error box (must test on a provider type where headers are visible)
+    typeSel.value = "openai_compat";
+    typeSel.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+    await ctx.flush(4);
     doc.getElementById("conn-extra-headers").value = "[1,2]";
     doc.getElementById("btn-conn-test").click();
     await ctx.flush(8);
     assert.ok(doc.getElementById("conn-test-result").textContent.includes("Invalid Extra Headers"), "expected headers error");
+    doc.getElementById("conn-extra-headers").value = '{"X-T": "1"}';
+    typeSel.value = "strata";
+    typeSel.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+    await ctx.flush(4);
+    doc.getElementById("conn-strata-host").value = "192.168.1.50";
+    doc.getElementById("conn-strata-mac").value = "AA:BB:CC:DD:EE:FF";
+    doc.getElementById("conn-wol-enabled").checked = true;
+    doc.getElementById("conn-wol-broadcasts").value = "255.255.255.255, 192.168.1.255";
+    doc.getElementById("conn-lms2-url").value = "http://lms2/v1";
+    doc.getElementById("conn-lms-url").value = "http://lms/v1";
 
     // Valid headers + successful test with models (populateOnly path fills conn-model)
-    doc.getElementById("conn-extra-headers").value = '{"X-T": "1"}';
     doc.getElementById("conn-model").value = "auto";
     ctx.setRoute("POST /api/settings/connection/test", jsonRoute({ ok: true, models: ["m-a", "m-b", "m-c", "m-d", "m-e", "m-f", "m-g"], latency_ms: 42, context_native: 32768 }));
     doc.getElementById("btn-conn-fetch").click();

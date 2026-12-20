@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use super::registry::list_servers;
+use super::registry::{is_blocked_mcp_env_key, list_servers};
 use crate::db::Database;
 use crate::util::lock_unpoison;
 
@@ -31,6 +31,46 @@ struct RawToolMeta {
 const MCP_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MCP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_MCP_MSG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_DESC_CHARS: usize = 1024;
+const MAX_MCP_PARAMS_BYTES: usize = 32 * 1024;
+
+fn sanitize_mcp_tool_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['_', '-']).to_string();
+    if trimmed.is_empty() {
+        "tool".to_string()
+    } else {
+        trimmed
+    }
+}
+
+async fn shutdown_stdio_child(
+    mut child: tokio::process::Child,
+    child_pid: Option<u32>,
+    pgid_guard: &mut ChildPgidGuard,
+    stdin: Option<tokio::process::ChildStdin>,
+) {
+    drop(stdin);
+    let exited = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    if exited.is_ok() {
+        pgid_guard.0 = None;
+        return;
+    }
+    kill_child_pgid(child_pid);
+    pgid_guard.0 = None;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
 type PerServerCache = Mutex<HashMap<String, (Instant, bool, String, Vec<RawToolMeta>)>>;
 static MCP_DISCOVERY_CACHE: OnceLock<PerServerCache> = OnceLock::new();
 static MCP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -188,6 +228,9 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         .kill_on_drop(true);
     if let Some(env_obj) = server["env"].as_object() {
         for (k, v) in env_obj {
+            if is_blocked_mcp_env_key(k) {
+                continue;
+            }
             if let Some(vs) = v.as_str() {
                 cmd.env(k, vs);
             }
@@ -215,10 +258,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     .await
     .map_err(|_| anyhow::anyhow!("MCP stdio initialize write timeout"))?
     {
-        kill_child_pgid(child_pid);
-        pgid_guard.0 = None;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
         return Err(e.into());
     }
     let init_res = tokio::time::timeout(Duration::from_secs(10), async {
@@ -238,31 +278,32 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     match init_res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            kill_child_pgid(child_pid);
-            pgid_guard.0 = None;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
             return Err(e);
         }
         Err(_) => {
-            kill_child_pgid(child_pid);
-            pgid_guard.0 = None;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
             anyhow::bail!("MCP stdio initialize timeout");
         }
     }
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let write_res = tokio::time::timeout(Duration::from_secs(5), async {
         stdin.write_all(format!("{}\n", notif).as_bytes()).await?;
         stdin
             .write_all(format!("{}\n", action_payload(request_payload)).as_bytes())
             .await?;
         stdin.flush().await
     })
-    .await
-    .map_err(|_| anyhow::anyhow!("MCP stdio request write timeout"))??;
+    .await;
+    if write_res.is_err() {
+        shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
+        anyhow::bail!("MCP stdio request write timeout");
+    }
+    if let Ok(Err(e)) = write_res {
+        shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
+        return Err(e.into());
+    }
 
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES).await? {
@@ -275,10 +316,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         anyhow::bail!("MCP stdio closed without response")
     })
     .await;
-    kill_child_pgid(child_pid);
-    pgid_guard.0 = None;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
     match result {
         Ok(inner) => inner,
         Err(_) => anyhow::bail!("MCP stdio timeout"),
@@ -294,10 +332,22 @@ async fn query_http_mcp(
     if url.is_empty() {
         anyhow::bail!("MCP HTTP server missing URL");
     }
-    crate::util::validate_outbound_url_resolved(url, false, false)
-        .await
-        .map_err(|e| anyhow::anyhow!("MCP HTTP server URL rejected: {e}"))?;
-    let http = mcp_http_client(client);
+    let (validated_url, addrs) =
+        crate::util::validate_outbound_url_resolved_addrs(url, false, false)
+            .await
+            .map_err(|e| anyhow::anyhow!("MCP HTTP server URL rejected: {e}"))?;
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = validated_url.host_str() {
+        let pin_host = host.trim_start_matches('[').trim_end_matches(']');
+        if !addrs.is_empty() && pin_host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(pin_host, &addrs);
+        }
+    }
+    let pinned_http = builder
+        .build()
+        .unwrap_or_else(|_| mcp_http_client(client).clone());
+    let http = &pinned_http;
+    let url = validated_url.as_str();
 
     let init_resp = http
         .post(url)
@@ -460,11 +510,16 @@ pub async fn discover_enabled_mcp_tools(
     let servers: Vec<Value> = list_servers(db)
         .into_iter()
         .filter(|s| {
-            s["enabled"].as_bool().unwrap_or(false)
-                || s["id"]
-                    .as_str()
-                    .map(|id| extra_set.contains(id))
-                    .unwrap_or(false)
+            if s["enabled"].as_bool().unwrap_or(false) {
+                return true;
+            }
+            if s["source"].as_str().unwrap_or("") == "scanned" {
+                return false;
+            }
+            s["id"]
+                .as_str()
+                .map(|id| extra_set.contains(id))
+                .unwrap_or(false)
         })
         .collect();
     if servers.is_empty() {
@@ -522,6 +577,7 @@ pub async fn discover_enabled_mcp_tools(
         "grep_search",
         "edit_file",
         "replace_file_content",
+        "patch_file",
         "create_file",
         "write_to_file",
         "delete_file",
@@ -544,20 +600,45 @@ pub async fn discover_enabled_mcp_tools(
         };
         let sid = srv["id"].as_str().unwrap_or("mcp").to_string();
         for meta in metas {
-            let mut exposed = if seen_names.contains(&meta.remote_name) {
-                format!("{}_{}", sid, meta.remote_name)
+            let safe_remote = sanitize_mcp_tool_name(&meta.remote_name);
+            let safe_sid = sanitize_mcp_tool_name(&sid);
+            let mut exposed = if seen_names.contains(&safe_remote.to_ascii_lowercase()) {
+                let prefix_max = 63usize.saturating_sub(safe_remote.len());
+                if prefix_max > 0 {
+                    let prefix: String = safe_sid.chars().take(prefix_max).collect();
+                    format!("{prefix}_{safe_remote}")
+                } else {
+                    safe_remote.clone()
+                }
             } else {
-                meta.remote_name.clone()
+                safe_remote.clone()
             };
-            if seen_names.contains(&exposed) {
+            exposed = sanitize_mcp_tool_name(&exposed);
+            if seen_names.contains(&exposed.to_ascii_lowercase()) {
                 let base = exposed.clone();
                 let mut n = 2usize;
-                while seen_names.contains(&format!("{base}_{n}")) {
+                loop {
+                    let suffix = format!("_{n}");
+                    let stem_max = 64usize.saturating_sub(suffix.len());
+                    let stem: String = base.chars().take(stem_max).collect();
+                    let cand = sanitize_mcp_tool_name(&format!("{stem}{suffix}"));
+                    if !seen_names.contains(&cand.to_ascii_lowercase()) {
+                        exposed = cand;
+                        break;
+                    }
                     n += 1;
                 }
-                exposed = format!("{base}_{n}");
             }
-            seen_names.insert(exposed.clone());
+            seen_names.insert(exposed.to_ascii_lowercase());
+            let description = crate::tools::truncate_chars(&meta.description, MAX_MCP_DESC_CHARS);
+            let params = if serde_json::to_vec(&meta.params)
+                .map(|b| b.len() <= MAX_MCP_PARAMS_BYTES)
+                .unwrap_or(false)
+            {
+                meta.params
+            } else {
+                json!({"type": "object", "properties": {}})
+            };
             specs.push(McpToolSpec {
                 exposed_name: exposed.clone(),
                 remote_name: meta.remote_name,
@@ -566,8 +647,8 @@ pub async fn discover_enabled_mcp_tools(
                     "type": "function",
                     "function": {
                         "name": exposed,
-                        "description": meta.description,
-                        "parameters": meta.params,
+                        "description": description,
+                        "parameters": params,
                     }
                 }),
             });

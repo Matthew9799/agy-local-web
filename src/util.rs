@@ -119,16 +119,27 @@ pub fn json_string_map(v: &Value) -> BTreeMap<String, String> {
 }
 
 /// True if `ip` is link-local (including cloud metadata 169.254.169.254 / fe80::),
-/// unspecified (`0.0.0.0` / `::`), or — when `block_private` is true — loopback,
-/// RFC1918/ULA private, or multicast.
+/// unspecified / `0.0.0.0/8` / `::`, broadcast (`255.255.255.255`), or — when
+/// `block_private` is true — loopback, RFC1918/ULA private, CGNAT (`100.64.0.0/10`),
+/// reserved (`240.0.0.0/4`), or multicast.
 pub fn is_disallowed_ip(ip: IpAddr, block_private: bool) -> bool {
     let c = ip.to_canonical();
     match c {
         IpAddr::V4(v4) => {
-            if v4.is_link_local() || v4.is_unspecified() {
+            let o = v4.octets();
+            let is_zero_net = o[0] == 0;
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let is_reserved = o[0] >= 240;
+            if v4.is_link_local() || v4.is_unspecified() || is_zero_net || v4.is_broadcast() {
                 return true;
             }
-            if block_private && (v4.is_loopback() || v4.is_private() || v4.is_multicast()) {
+            if block_private
+                && (v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_multicast()
+                    || is_cgnat
+                    || is_reserved)
+            {
                 return true;
             }
             false
@@ -166,7 +177,13 @@ pub fn validate_outbound_url(
     let Some(host) = parsed.host_str() else {
         return Err("URL missing host".to_string());
     };
-    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_low = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_low.is_empty() {
+        return Err("URL missing host".to_string());
+    }
     if block_private
         && (host_low == "localhost"
             || host_low.ends_with(".localhost")
@@ -183,39 +200,79 @@ pub fn validate_outbound_url(
 }
 
 /// Validate an outbound URL including DNS resolution (blocks hostnames resolving
+/// to link-local / cloud metadata / unspecified / broadcast / 0.0.0.0/8 IPs, and
+/// private/loopback/CGNAT/reserved/multicast when `block_private` is true),
+/// returning the resolved `SocketAddr`s so callers can pin them against DNS rebinding.
+/// When `block_private` is true, DNS errors, timeouts, or empty results fail closed.
+pub async fn validate_outbound_url_resolved_addrs(
+    raw: &str,
+    require_https: bool,
+    block_private: bool,
+) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>), String> {
+    let parsed = validate_outbound_url(raw, require_https, block_private)?;
+    let Some(host) = parsed.host_str() else {
+        return Err("URL missing host".to_string());
+    };
+    let host_low = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(ip) = host_low.parse::<IpAddr>() {
+        return Ok((parsed, vec![std::net::SocketAddr::new(ip, port)]));
+    }
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host_low.as_str(), port)),
+    )
+    .await;
+    match lookup {
+        Ok(Ok(iter)) => {
+            let addrs: Vec<std::net::SocketAddr> = iter.collect();
+            if addrs.is_empty() {
+                if block_private {
+                    return Err("Endpoint host resolved to no addresses".to_string());
+                }
+                return Ok((parsed, Vec::new()));
+            }
+            for sa in &addrs {
+                if is_disallowed_ip(sa.ip(), block_private) {
+                    return Err(format!(
+                        "Endpoint host resolves to disallowed IP address ({})",
+                        sa.ip()
+                    ));
+                }
+            }
+            Ok((parsed, addrs))
+        }
+        Ok(Err(e)) => {
+            if block_private {
+                Err(format!("Failed to resolve endpoint host: {e}"))
+            } else {
+                Ok((parsed, Vec::new()))
+            }
+        }
+        Err(_) => {
+            if block_private {
+                Err("Timed out resolving endpoint host".to_string())
+            } else {
+                Ok((parsed, Vec::new()))
+            }
+        }
+    }
+}
+
+/// Validate an outbound URL including DNS resolution (blocks hostnames resolving
 /// to link-local / cloud metadata / unspecified IPs, and private/loopback when
-/// `block_private` is true). Best-effort DNS check: if lookup fails on a hostname
-/// (e.g., offline test or unreachable host), literal checks still apply.
+/// `block_private` is true). Fails closed on DNS error/timeout when `block_private` is true.
 pub async fn validate_outbound_url_resolved(
     raw: &str,
     require_https: bool,
     block_private: bool,
 ) -> Result<reqwest::Url, String> {
-    let parsed = validate_outbound_url(raw, require_https, block_private)?;
-    let Some(host) = parsed.host_str() else {
-        return Err("URL missing host".to_string());
-    };
-    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if host_low.parse::<IpAddr>().is_ok() {
-        return Ok(parsed);
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(Ok(addrs)) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host((host_low.as_str(), port)),
-    )
-    .await
-    {
-        for sa in addrs {
-            if is_disallowed_ip(sa.ip(), block_private) {
-                return Err(format!(
-                    "Endpoint host resolves to disallowed IP address ({})",
-                    sa.ip()
-                ));
-            }
-        }
-    }
-    Ok(parsed)
+    validate_outbound_url_resolved_addrs(raw, require_https, block_private)
+        .await
+        .map(|(url, _)| url)
 }
 
 /// Read an HTTP response body into UTF-8 text with a hard byte cap to prevent OOM.

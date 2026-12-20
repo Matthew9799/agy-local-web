@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -17,6 +17,8 @@ use crate::util::lock_unpoison;
 use super::truncate_chars;
 
 const BG_OUTPUT_CAP: usize = 120_000;
+const MAX_BG_TASKS: usize = 128;
+const MAX_PERSISTENT_TERMS: usize = 32;
 
 /// v5.5.3: hard enforcement of the file-CRUD policy — detect shell commands that
 /// perform file create/read/update/delete operations so `run_command` can reject
@@ -43,6 +45,12 @@ pub(crate) fn mask_quoted_and_heredocs(cmd: &str) -> String {
     // Copy non-special regions verbatim; blank out quoted spans and heredoc bodies.
     let mut i = 0usize;
     while i < bytes.len() {
+        // Skip bytes already masked by a heredoc body so quotes or `<<` inside
+        // the heredoc cannot affect scanning of later commands.
+        if let Some(&(_, end)) = masked_ranges.iter().find(|&&(s, e)| i >= s && i < e) {
+            i = end;
+            continue;
+        }
         // v5.6.7: heredoc detection MUST run before quote masking — an opener like
         // `<<'EOF'` or `<<"EOF"` contains quote characters, and masking them first
         // would swallow the `<<` operator so the body never gets masked.
@@ -134,11 +142,7 @@ pub(crate) fn mask_quoted_and_heredocs(cmd: &str) -> String {
                 i += 1;
             }
             _ => {
-                // v5.6.7: skip positions already masked by a heredoc body — re-copying
-                // them from the original text would undo the masking.
-                if !masked_ranges.iter().any(|&(s, e)| i >= s && i < e) {
-                    out[i] = bytes[i];
-                }
+                out[i] = bytes[i];
                 i += 1;
             }
         }
@@ -157,6 +161,51 @@ const CONTAINER_RUNTIME_BINS: &[&str] = &["docker", "podman", "nerdctl", "docker
 fn is_container_runtime_token(toks: &[&str], idx: usize) -> bool {
     let base = toks[idx].rsplit('/').next().unwrap_or(toks[idx]);
     CONTAINER_RUNTIME_BINS.contains(&base)
+}
+
+fn skip_container_runtime_invocation(toks: &[&str], mut idx: usize) -> usize {
+    idx += 1;
+    while idx < toks.len() && toks[idx].starts_with('-') {
+        let flag = toks[idx];
+        idx += 1;
+        if !flag.contains('=')
+            && matches!(
+                flag,
+                "-H" | "--host"
+                    | "-c"
+                    | "--context"
+                    | "--config"
+                    | "-l"
+                    | "--log-level"
+                    | "-f"
+                    | "--file"
+                    | "-p"
+                    | "--project-name"
+                    | "--env-file"
+                    | "--project-directory"
+                    | "--profile"
+            )
+            && idx < toks.len()
+        {
+            idx += 1;
+        }
+    }
+    if idx < toks.len() {
+        let sub = toks[idx];
+        if !matches!(sub, "|" | "&&" | "||" | ";") {
+            idx += 1;
+            if matches!(
+                sub,
+                "compose" | "container" | "image" | "volume" | "network" | "system" | "builder"
+            ) && idx < toks.len()
+                && !toks[idx].starts_with('-')
+                && !matches!(toks[idx], "|" | "&&" | "||" | ";")
+            {
+                idx += 1;
+            }
+        }
+    }
+    idx
 }
 
 pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
@@ -232,7 +281,7 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
     while i < cp_toks.len() {
         let base = cp_toks[i].rsplit('/').next().unwrap_or(cp_toks[i]);
         if is_container_runtime_token(&cp_toks, i) {
-            i += 1;
+            i = skip_container_runtime_invocation(&cp_toks, i);
             continue;
         }
         if base == "cp" {
@@ -246,7 +295,7 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
         let base = toks[i].rsplit('/').next().unwrap_or(toks[i]);
         // v5.6.7: container runtimes manage Docker objects, not workspace files.
         if is_container_runtime_token(&toks, i) {
-            i += 1;
+            i = skip_container_runtime_invocation(&toks, i);
             continue;
         }
         // v5.6.7: `rm -r/-rf/--recursive/-fr` targets a tree, which the file tools
@@ -300,27 +349,45 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
+fn is_valid_host_user(u: &str) -> bool {
+    let bytes = u.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 pub fn wrap_host_command(cmd: &str, workdir: &str) -> String {
     if !host_exec_available() {
         return cmd.to_string();
     }
     let default_ws = get_default_workspace();
-    let cwd = if workdir.trim().is_empty() {
-        default_ws.as_str()
+    let explicit_workdir = workdir.trim();
+    let inner = if !explicit_workdir.is_empty() {
+        format!("cd -- {} && {cmd}", sh_quote(explicit_workdir))
     } else {
-        workdir.trim()
+        format!(
+            "cd -- {} 2>/dev/null || cd -- {}; {cmd}",
+            sh_quote(&default_ws),
+            sh_quote(&default_ws)
+        )
     };
-    let inner = format!(
-        "cd -- {} 2>/dev/null || cd -- {}; {cmd}",
-        sh_quote(cwd),
-        sh_quote(&default_ws)
-    );
     let host_user = get_host_user();
     let ns_exec = if !host_user.is_empty() {
+        if !is_valid_host_user(&host_user) {
+            return "printf '%s\\n' 'Error: invalid AGY_HOST_USER configuration' >&2; exit 1"
+                .to_string();
+        }
         format!(
-            "nsenter --target 1 --mount --uts --ipc --net --pid -- su -s /bin/bash {} -c {}",
-            sh_quote(&host_user),
-            sh_quote(&inner)
+            "nsenter --target 1 --mount --uts --ipc --net --pid -- su -s /bin/bash -c {} -- {}",
+            sh_quote(&inner),
+            sh_quote(&host_user)
         )
     } else {
         format!(
@@ -420,8 +487,9 @@ pub struct BgCmdState {
 /// Finished bg commands / idle persistent terminals older than this are pruned (1h window).
 const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
 
-fn spawn_pipe_reader<R, F>(
+fn spawn_pipe_reader_notifying<R, F>(
     pipe: Option<R>,
+    done_signal: Option<Arc<(Mutex<usize>, Condvar)>>,
     mut append_chunk: F,
 ) -> Option<std::thread::JoinHandle<()>>
 where
@@ -429,7 +497,24 @@ where
     F: FnMut(&str) + Send + 'static,
 {
     let mut pipe = pipe?;
+    if let Some(ref sig) = done_signal {
+        let mut count = lock_unpoison(&sig.0);
+        *count += 1;
+    }
     Some(std::thread::spawn(move || {
+        struct DoneGuard(Option<Arc<(Mutex<usize>, Condvar)>>);
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                if let Some(sig) = self.0.take() {
+                    let mut count = lock_unpoison(&sig.0);
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        sig.1.notify_all();
+                    }
+                }
+            }
+        }
+        let _guard = DoneGuard(done_signal);
         let mut buf = [0u8; 4096];
         let mut pending: Vec<u8> = Vec::new();
         loop {
@@ -481,6 +566,14 @@ where
     }))
 }
 
+fn spawn_pipe_reader<R, F>(pipe: Option<R>, append_chunk: F) -> Option<std::thread::JoinHandle<()>>
+where
+    R: Read + Send + 'static,
+    F: FnMut(&str) + Send + 'static,
+{
+    spawn_pipe_reader_notifying(pipe, None, append_chunk)
+}
+
 fn append_bounded_tail(buf: &mut String, chunk: &str, cap: usize) {
     buf.push_str(chunk);
     if buf.len() > cap {
@@ -524,7 +617,7 @@ impl ShellPool {
         }
         for mut t in terms_to_kill {
             let pid = t.child.id();
-            kill_pgid_or_pid(pid, libc::SIGTERM);
+            kill_pgid_or_pid(pid, libc::SIGKILL);
             let _ = t.child.kill();
             let _ = t.child.wait();
         }
@@ -537,7 +630,7 @@ impl ShellPool {
     pub fn kill_term(&self, tid: &str) {
         if let Some(mut t) = lock_unpoison(&self.terms).remove(tid) {
             let pid = t.child.id();
-            kill_pgid_or_pid(pid, libc::SIGTERM);
+            kill_pgid_or_pid(pid, libc::SIGKILL);
             let _ = t.child.kill();
             let _ = t.child.wait();
         }
@@ -590,13 +683,34 @@ impl ShellPool {
                 None,
             );
         }
-        let cwd = args
+        let explicit_cwd = args
             .get("Cwd")
             .or_else(|| args.get("cwd"))
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(workspace);
+            .filter(|s| !s.is_empty());
+        let cwd_buf = if let Some(raw_cwd) = explicit_cwd {
+            let p = Path::new(raw_cwd);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                Path::new(workspace).join(p)
+            };
+            if !host_exec_available() && !resolved.is_dir() {
+                return (
+                    format!(
+                        "Error: Cwd does not exist or is not a directory: {}",
+                        resolved.display()
+                    ),
+                    None,
+                );
+            }
+            resolved
+        } else {
+            Path::new(workspace).to_path_buf()
+        };
+        let cwd_owned = cwd_buf.to_string_lossy().into_owned();
+        let cwd = cwd_owned.as_str();
         let wait_ms = args
             .get("WaitMsBeforeAsync")
             .or_else(|| args.get("wait_ms"))
@@ -625,7 +739,7 @@ impl ShellPool {
             return (out, Some(tid));
         }
 
-        let wrapped = wrap_host_command(cmd, cwd);
+        let wrapped = wrap_host_command(cmd, if explicit_cwd.is_some() { cwd } else { "" });
         let mut command = Command::new("/bin/bash");
         command
             .arg("-lc")
@@ -636,6 +750,37 @@ impl ShellPool {
             .stderr(Stdio::piped());
         if Path::new(cwd).is_dir() {
             command.current_dir(Path::new(cwd));
+        }
+        {
+            let mut pool = lock_unpoison(&self.bg_tasks);
+            pool.retain(|_, s| {
+                let g = lock_unpoison(s);
+                !g.done || g.finished_at.unwrap_or(g.created_at).elapsed() < BG_TASK_GRACE
+            });
+            while pool.len() >= MAX_BG_TASKS {
+                let oldest_done = pool
+                    .iter()
+                    .filter_map(|(k, s)| {
+                        let g = lock_unpoison(s);
+                        if g.done {
+                            Some((k.clone(), g.finished_at.unwrap_or(g.created_at)))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k);
+                if let Some(k) = oldest_done {
+                    pool.remove(&k);
+                } else {
+                    return (
+                        format!(
+                            "Error: maximum of {MAX_BG_TASKS} active background commands reached."
+                        ),
+                        None,
+                    );
+                }
+            }
         }
         let mut child = match command.spawn() {
             Ok(c) => c,
@@ -662,7 +807,8 @@ impl ShellPool {
             scope.register_bg(&bg_id);
         }
 
-        let out_handle = spawn_pipe_reader(stdout, {
+        let readers_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let _out_handle = spawn_pipe_reader_notifying(stdout, Some(readers_done.clone()), {
             let st = state.clone();
             move |line| {
                 let mut guard = lock_unpoison(&st);
@@ -671,7 +817,7 @@ impl ShellPool {
                 }
             }
         });
-        let err_handle = spawn_pipe_reader(stderr, {
+        let _err_handle = spawn_pipe_reader_notifying(stderr, Some(readers_done.clone()), {
             let st = state.clone();
             move |line| {
                 let mut guard = lock_unpoison(&st);
@@ -684,18 +830,37 @@ impl ShellPool {
         let st_wait = state.clone();
         std::thread::spawn(move || {
             let exit = child.wait().ok().and_then(|s| s.code());
-            if let Some(h) = out_handle {
-                let _ = h.join();
+            // Clear PID and close stdin immediately after wait() returns to avoid PID reuse kills.
+            {
+                let mut guard = lock_unpoison(&st_wait);
+                guard.pid = None;
+                guard.exit_code = exit;
+                *lock_unpoison(&guard.stdin) = None;
             }
-            if let Some(h) = err_handle {
-                let _ = h.join();
+            // Wait briefly for pipe readers to drain trailing output without hanging forever
+            // if a grandchild process inherited and kept stdout/stderr open.
+            let drain_deadline = Instant::now() + Duration::from_millis(500);
+            let mut count = lock_unpoison(&readers_done.0);
+            while *count > 0 {
+                let Some(rem) = drain_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (c, res) = match readers_done.1.wait_timeout(count, rem) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                count = c;
+                if res.timed_out() {
+                    break;
+                }
             }
+            drop(count);
             let mut guard = lock_unpoison(&st_wait);
             guard.done = true;
             guard.finished_at = Some(Instant::now());
-            guard.pid = None;
-            guard.exit_code = exit;
-            *lock_unpoison(&guard.stdin) = None;
         });
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -730,6 +895,7 @@ impl ShellPool {
     }
 
     fn exec_persistent(&self, tid: &str, cmd: &str, cwd: &str, wait_ms: u64) -> String {
+        let mut evicted_terms: Vec<PersistentTerm> = Vec::new();
         let exec_lock = {
             let mut pool = lock_unpoison(&self.terms);
             let needs_spawn = pool
@@ -737,6 +903,26 @@ impl ShellPool {
                 .map(|t| t.child.try_wait().ok().flatten().is_some())
                 .unwrap_or(true);
             if needs_spawn {
+                pool.retain(|_, t| !matches!(t.child.try_wait(), Ok(Some(_))));
+                while pool.len() >= MAX_PERSISTENT_TERMS {
+                    let oldest_idle = pool
+                        .iter()
+                        .filter(|(k, t)| k.as_str() != tid && t.exec_lock.try_lock().is_ok())
+                        .min_by_key(|(_, t)| t.last_used)
+                        .map(|(k, _)| k.clone());
+                    if let Some(evict_id) = oldest_idle {
+                        if let Some(t) = pool.remove(&evict_id) {
+                            evicted_terms.push(t);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if pool.len() >= MAX_PERSISTENT_TERMS && !pool.contains_key(tid) {
+                    return format!(
+                        "Error: maximum of {MAX_PERSISTENT_TERMS} active persistent terminals reached."
+                    );
+                }
                 let shell_cmd = wrap_host_command("exec /bin/bash", cwd);
                 let mut c = Command::new("/bin/bash");
                 c.arg("-c")
@@ -789,6 +975,11 @@ impl ShellPool {
             };
             term.exec_lock.clone()
         };
+        for mut old in evicted_terms {
+            kill_pgid_or_pid(old.child.id(), libc::SIGKILL);
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        }
 
         let _term_serialize = lock_unpoison(&exec_lock);
         let marker = format!("__AGY_DONE_{}__", Uuid::new_v4().simple());
@@ -822,15 +1013,19 @@ impl ShellPool {
         loop {
             {
                 let text = lock_unpoison(&output_buf);
-                if let Some(pos) = text.find(&marker) {
-                    let body = text[..pos].trim_end();
+                let mut matched = None;
+                for (pos, _) in text.match_indices(&marker) {
                     let after = &text[pos + marker.len()..];
-                    let code = after
-                        .trim_start_matches(':')
-                        .lines()
-                        .next()
-                        .and_then(|s| s.trim().parse::<i32>().ok())
-                        .unwrap_or(0);
+                    if let Some(rest) = after.strip_prefix(':') {
+                        if let Some(nl_pos) = rest.find('\n') {
+                            if let Ok(code) = rest[..nl_pos].trim().parse::<i32>() {
+                                matched = Some((pos, code));
+                            }
+                        }
+                    }
+                }
+                if let Some((pos, code)) = matched {
+                    let body = text[..pos].trim_end();
                     return format!(
                         "TerminalID: {tid}\nExit code: {code}\n{}",
                         truncate_chars(body, 32_000)
@@ -851,9 +1046,14 @@ impl ShellPool {
                 );
             }
             if Instant::now() >= deadline {
-                let text = lock_unpoison(&output_buf);
+                let text = lock_unpoison(&output_buf).clone();
+                if let Some(mut wedged) = lock_unpoison(&self.terms).remove(tid) {
+                    kill_pgid_or_pid(wedged.child.id(), libc::SIGKILL);
+                    let _ = wedged.child.kill();
+                    let _ = wedged.child.wait();
+                }
                 return format!(
-                    "TerminalID: {tid} (still running after {wait_ms}ms)\n{}",
+                    "TerminalID: {tid} (timed out after {wait_ms}ms; terminal terminated and reset)\n{}",
                     truncate_chars(&text, 16_000)
                 );
             }
@@ -906,31 +1106,22 @@ impl ShellPool {
         let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
             return format!("Error: unknown CommandId '{id}'");
         };
+        let terminate = args
+            .get("Terminate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if terminate {
+            if self.terminate_bg(id) {
+                return format!("Sent SIGTERM to command {id}.");
+            }
+            return format!("Command {id} has already finished.");
+        }
         if let Some(shape) =
             detect_shell_file_crud(args.get("Input").and_then(|v| v.as_str()).unwrap_or(""))
         {
             return format!(
                 "Error: send_command_input may NOT perform file CRUD ({shape}). Use the dedicated file tools (`create_file`, `edit_file`, `delete_file`) instead."
             );
-        }
-        let terminate = args
-            .get("Terminate")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if terminate {
-            let pid_opt = {
-                let g = lock_unpoison(&state);
-                if g.done {
-                    None
-                } else {
-                    g.pid
-                }
-            };
-            if let Some(pid) = pid_opt {
-                kill_pgid_or_pid(pid, libc::SIGTERM);
-                return format!("Sent SIGTERM to command {id}.");
-            }
-            return format!("Command {id} has already finished.");
         }
         let stdin_arc = lock_unpoison(&state).stdin.clone();
         let input = args.get("Input").and_then(|v| v.as_str()).unwrap_or("");

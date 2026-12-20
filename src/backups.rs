@@ -7,6 +7,7 @@
 //! new user message and the set has aged past `PRUNE_AFTER_SECS`.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -144,6 +145,57 @@ fn load_ledger(db: &Database) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn is_real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_safe_child_dir(root: &Path, candidate: &Path) -> bool {
+    if !is_real_dir(candidate) {
+        return false;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    if let Some(parent) = candidate.parent() {
+        if parent != root && parent.starts_with(root) && !is_real_dir(parent) {
+            return false;
+        }
+    }
+    let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_cand.starts_with(&canon_root) && canon_cand != canon_root
+}
+
+fn is_symlink_path(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Record a successful file modification into the turn's backup set.
 pub fn record_backup(
     db: &Database,
@@ -154,9 +206,9 @@ pub fn record_backup(
     pre_text: Option<&str>,
     parent_cid: Option<&str>,
 ) -> Option<PathBuf> {
-    let disk_size = std::fs::metadata(target)
+    let disk_size = std::fs::symlink_metadata(target)
         .ok()
-        .filter(|m| m.is_file())
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
         .map(|m| m.len());
     let size = match (disk_size, pre_text) {
         (Some(sz), _) => {
@@ -175,8 +227,9 @@ pub fn record_backup(
         (None, None) => return None,
     };
 
+    let root = backups_root_for_db(db);
     let set_dir = turn_set_dir_for_db(db, cid, turn_id);
-    if std::fs::create_dir_all(&set_dir).is_err() {
+    if std::fs::create_dir_all(&set_dir).is_err() || !is_safe_child_dir(&root, &set_dir) {
         return None;
     }
     let name = path_component(target);
@@ -184,13 +237,14 @@ pub fn record_backup(
     let orig_path = set_dir.join(format!("{name}.orig"));
 
     // Copy original bytes once per file per turn so multiple edits preserve the pre-turn state.
-    if matches!(op, "delete" | "edit" | "overwrite" | "append") && !orig_path.exists() {
+    if matches!(op, "delete" | "edit" | "overwrite" | "append")
+        && !orig_path.exists()
+        && !is_symlink_path(&orig_path)
+    {
         if let Some(text) = pre_text {
             let _ = std::fs::write(&orig_path, text.as_bytes());
-        } else if target.is_file() {
-            if let Ok(bytes) = std::fs::read(target) {
-                let _ = std::fs::write(&orig_path, bytes);
-            }
+        } else if let Some(bytes) = read_regular_file_capped(target, MAX_BACKUP_BYTES) {
+            let _ = std::fs::write(&orig_path, bytes);
         }
     }
 
@@ -198,15 +252,17 @@ pub fn record_backup(
         "op": op,
         "path": target.display().to_string(),
         "backup_file": format!("{name}.orig"),
-        "has_orig": orig_path.is_file(),
+        "has_orig": orig_path.is_file() && !is_symlink_path(&orig_path),
         "size": size,
         "ts": ts,
     });
     let meta_path = set_dir.join(format!("{name}.meta.json"));
-    let _ = std::fs::write(
-        &meta_path,
-        serde_json::to_string_pretty(&entry).unwrap_or_default(),
-    );
+    if !is_symlink_path(&meta_path) {
+        let _ = std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&entry).unwrap_or_default(),
+        );
+    }
 
     let _lg = lock_unpoison(ledger_lock());
     let mut ledger = load_ledger(db);
@@ -230,7 +286,17 @@ pub fn record_backup(
     }
     if ledger.len() > MAX_SETS_PER_CONV.saturating_mul(4) {
         let drain = ledger.len() - MAX_SETS_PER_CONV.saturating_mul(4);
-        ledger.drain(..drain);
+        let drained: Vec<Value> = ledger.drain(..drain).collect();
+        for old in drained {
+            let old_cid = old["cid"].as_str().unwrap_or("");
+            let old_tid = old["turn_id"].as_str().unwrap_or("");
+            if !old_cid.is_empty() && !old_tid.is_empty() {
+                let old_dir = turn_set_dir_for_db(db, old_cid, old_tid);
+                if is_safe_child_dir(&root, &old_dir) {
+                    let _ = std::fs::remove_dir_all(&old_dir);
+                }
+            }
+        }
     }
     let _ = db.set_setting(LEDGER_KEY, &Value::Array(ledger));
 
@@ -246,8 +312,9 @@ pub struct StaleSet {
 
 /// Delete a backup set directory immediately.
 pub fn purge_set(cid: &str, turn_id: &str) -> bool {
+    let root = backups_root();
     let dir = turn_set_dir(cid, turn_id);
-    if dir.is_dir() {
+    if is_safe_child_dir(&root, &dir) {
         return std::fs::remove_dir_all(&dir).is_ok();
     }
     false
@@ -257,13 +324,20 @@ pub fn purge_set(cid: &str, turn_id: &str) -> bool {
 /// confirmed by a newer user message in the conversation (or parent conversation).
 pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
     let now = now_ts();
+    let root = backups_root_for_db(db);
     let _lg = lock_unpoison(ledger_lock());
     let mut ledger = load_ledger(db);
     if ledger.is_empty() {
         return Vec::new();
     }
     let orig_len = ledger.len();
-    ledger.retain(|e| e.get("set_dir").is_some());
+    ledger.retain(|e| {
+        e["cid"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
+            && e["turn_id"]
+                .as_str()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+    });
 
     let mut confirm_cids: HashSet<String> = HashSet::new();
     for entry in &ledger {
@@ -286,13 +360,14 @@ pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
     let mut kept = Vec::new();
     let mut dropped_ghosts = false;
     for entry in ledger {
-        let dir = PathBuf::from(entry["set_dir"].as_str().unwrap_or(""));
-        if !dir.is_dir() {
+        let cid = entry["cid"].as_str().unwrap_or("");
+        let turn_id = entry["turn_id"].as_str().unwrap_or("");
+        let dir = turn_set_dir_for_db(db, cid, turn_id);
+        if !is_safe_child_dir(&root, &dir) {
             dropped_ghosts = true;
             continue;
         }
         let created = entry["created_at"].as_f64().unwrap_or(0.0);
-        let cid = entry["cid"].as_str().unwrap_or("");
         let parent = entry["parent_cid"].as_str().unwrap_or("");
         let age = now - created;
         let own_confirmed = last_user_msg.get(cid).copied().unwrap_or(0.0) > created;
@@ -323,7 +398,7 @@ pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
 pub fn prune_stale_sets(stale: &[StaleSet]) -> usize {
     let mut removed = 0;
     for s in stale {
-        if std::fs::remove_dir_all(&s.set_dir).is_ok() {
+        if is_real_dir(&s.set_dir) && std::fs::remove_dir_all(&s.set_dir).is_ok() {
             removed += 1;
         }
     }
@@ -333,6 +408,18 @@ pub fn prune_stale_sets(stale: &[StaleSet]) -> usize {
 /// Full cleanup sweep: prune sets confirmed + expired, then enforce per-conv cap.
 pub fn sweep_backups(db: &Database) -> usize {
     let mut removed = prune_stale_sets(&collect_stale_sets(db));
+    let now = now_ts();
+    let ledger_dirs: HashSet<PathBuf> = {
+        let _lg = lock_unpoison(ledger_lock());
+        load_ledger(db)
+            .into_iter()
+            .filter_map(|e| {
+                let cid = e["cid"].as_str().filter(|s| !s.is_empty())?;
+                let tid = e["turn_id"].as_str().filter(|s| !s.is_empty())?;
+                Some(turn_set_dir_for_db(db, cid, tid))
+            })
+            .collect()
+    };
 
     let root = backups_root_for_db(db);
     let Ok(conv_dirs) = std::fs::read_dir(&root) else {
@@ -340,7 +427,7 @@ pub fn sweep_backups(db: &Database) -> usize {
     };
     for conv in conv_dirs.flatten() {
         let conv_path = conv.path();
-        if !conv_path.is_dir() {
+        if !is_safe_child_dir(&root, &conv_path) {
             continue;
         }
         let Ok(sets) = std::fs::read_dir(&conv_path) else {
@@ -349,13 +436,27 @@ pub fn sweep_backups(db: &Database) -> usize {
         let mut set_dirs: Vec<(f64, PathBuf)> = sets
             .flatten()
             .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                if !meta.is_dir() {
+                let p = e.path();
+                if !is_safe_child_dir(&root, &p) {
                     return None;
                 }
-                Some((mtime_secs(&meta), e.path()))
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                Some((mtime_secs(&meta), p))
             })
             .collect();
+        // Reclaim aged directories that are no longer tracked in the ledger.
+        let mut remaining = Vec::with_capacity(set_dirs.len());
+        for (mtime, dir) in set_dirs.drain(..) {
+            if !ledger_dirs.contains(&dir)
+                && now - mtime >= PRUNE_AFTER_SECS
+                && std::fs::remove_dir_all(&dir).is_ok()
+            {
+                removed += 1;
+                continue;
+            }
+            remaining.push((mtime, dir));
+        }
+        set_dirs = remaining;
         if set_dirs.is_empty() {
             let _ = std::fs::remove_dir(&conv_path);
             continue;
@@ -365,7 +466,7 @@ pub fn sweep_backups(db: &Database) -> usize {
         }
         set_dirs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for (_, dir) in set_dirs.iter().take(set_dirs.len() - MAX_SETS_PER_CONV) {
-            if std::fs::remove_dir_all(dir).is_ok() {
+            if is_safe_child_dir(&root, dir) && std::fs::remove_dir_all(dir).is_ok() {
                 removed += 1;
             }
         }
@@ -376,9 +477,10 @@ pub fn sweep_backups(db: &Database) -> usize {
 
 /// Drop every backup set for one conversation.
 pub fn purge_conversation(db: &Database, cid: &str) -> usize {
-    let root = backups_root_for_db(db).join(safe_component(cid));
+    let root = backups_root_for_db(db);
+    let conv_dir = root.join(safe_component(cid));
     let mut removed = 0;
-    if root.is_dir() && std::fs::remove_dir_all(&root).is_ok() {
+    if is_safe_child_dir(&root, &conv_dir) && std::fs::remove_dir_all(&conv_dir).is_ok() {
         removed += 1;
     }
     let _lg = lock_unpoison(ledger_lock());

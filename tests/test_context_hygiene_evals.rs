@@ -195,7 +195,7 @@ fn should_parse_save_lesson_line() {
     let reply = "SKIP:\nSAVE: The mermaid renderer rejects <br/> inside node labels.";
     assert_eq!(
         parse_reflection_reply(reply).as_deref(),
-        Some("The mermaid renderer rejects <br/> inside node labels.")
+        Some("The mermaid renderer rejects br/ inside node labels.")
     );
 }
 

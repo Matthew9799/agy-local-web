@@ -115,6 +115,7 @@ impl AgentManager {
         // token prefill and long multi-minute streams are governed by per-chunk idle timeouts.
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

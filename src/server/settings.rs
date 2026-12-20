@@ -171,6 +171,8 @@ async fn validate_strata_host(host: &str) -> Result<(), ApiErr> {
         || trimmed.contains('/')
         || trimmed.contains('?')
         || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid strata_host"));
     }
@@ -252,6 +254,72 @@ fn url_origin(raw: &str) -> Option<(String, String, u16)> {
     let host = u.host_str()?.to_ascii_lowercase();
     let port = u.port_or_known_default()?;
     Some((u.scheme().to_ascii_lowercase(), host, port))
+}
+
+fn format_origin_tuple(scheme: &str, host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn effective_connection_origin(
+    ptype: &str,
+    base_url: &str,
+    strata_host: &str,
+    strata_port: u64,
+) -> Option<String> {
+    let ptype = ptype.trim().to_ascii_lowercase();
+    if ptype == "gemini" {
+        return Some("https://generativelanguage.googleapis.com:443".to_string());
+    }
+    if ptype == "strata" {
+        let base_trimmed = base_url.trim();
+        let scheme = if !base_trimmed.is_empty() {
+            url_origin(base_trimmed)
+                .map(|(s, _, _)| s)
+                .unwrap_or_else(|| "http".to_string())
+        } else {
+            "http".to_string()
+        };
+        let host = strata_host.trim();
+        if !host.is_empty() {
+            let port = if strata_port > 0 && strata_port <= u16::MAX as u64 {
+                strata_port as u16
+            } else {
+                1234
+            };
+            let probe = if host.contains(':') && !host.starts_with('[') {
+                format!("{scheme}://[{host}]:{port}/")
+            } else {
+                format!("{scheme}://{host}:{port}/")
+            };
+            return url_origin(&probe).map(|(s, h, p)| format_origin_tuple(&s, &h, p));
+        }
+        return url_origin(base_trimmed).map(|(s, h, p)| format_origin_tuple(&s, &h, p));
+    }
+    url_origin(base_url).map(|(s, h, p)| format_origin_tuple(&s, &h, p))
+}
+
+fn proxy_url_origin_unchanged(candidate_opt: Option<&str>, prev_opt: Option<&str>) -> bool {
+    match (
+        candidate_opt.map(str::trim).filter(|s| !s.is_empty()),
+        prev_opt.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, None) => true,
+        (Some(c), Some(p)) => url_origin(c).is_some() && url_origin(c) == url_origin(p),
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
+async fn validate_mcp_server_url(srv: &Value) -> Result<(), ApiErr> {
+    if let Some(u) = srv.get("url").and_then(|v| v.as_str()).map(str::trim) {
+        if !u.is_empty() {
+            validate_outbound_url(u, false, false).await?;
+        }
+    }
+    Ok(())
 }
 
 fn restore_masked_headers(new_val: &mut Value, prev_headers: &Value, same_origin: bool) {
@@ -409,31 +477,51 @@ async fn put_connection_handler(
     }
     let prev_cfg = load_config(&st.db);
     let prev_up = get_provider_upstream(&prev_cfg);
+    let prev_type = prev_up["type"].as_str().unwrap_or("");
     let prev_base = prev_up["base_url"].as_str().unwrap_or("").trim();
-    let strata_origin_changed = obj
+    let prev_sh = prev_cfg["desktop"]["host"].as_str().unwrap_or("").trim();
+    let prev_sp = prev_cfg["desktop"]["port"].as_u64().unwrap_or(1234);
+    let new_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let same_type = new_type.eq_ignore_ascii_case(prev_type);
+    let eff_new_base = if !new_base.is_empty() {
+        new_base.as_str()
+    } else if same_type && !obj.contains_key("base_url") {
+        prev_base
+    } else {
+        ""
+    };
+    let eff_new_sh = obj
         .get("strata_host")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_some_and(|sh| {
-            let prev_sh = prev_cfg["desktop"]["host"].as_str().unwrap_or("").trim();
-            !prev_sh.is_empty() && !sh.eq_ignore_ascii_case(prev_sh)
-        })
-        || obj
-            .get("strata_port")
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n > 0)
-            .is_some_and(|sp| {
-                let prev_sp = prev_cfg["desktop"]["port"].as_u64().unwrap_or(1234);
-                sp != prev_sp
-            });
-    let same_origin = if strata_origin_changed && new_base.is_empty() {
-        false
-    } else if new_base.is_empty() || prev_base.is_empty() {
-        true
-    } else {
-        url_origin(&new_base) == url_origin(prev_base)
+        .unwrap_or(prev_sh);
+    let eff_new_sp = obj
+        .get("strata_port")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .unwrap_or(prev_sp);
+    let prev_origin = effective_connection_origin(prev_type, prev_base, prev_sh, prev_sp);
+    let new_origin = effective_connection_origin(new_type, eff_new_base, eff_new_sh, eff_new_sp);
+    let eff_proxy = |key: &str| -> Option<&str> {
+        if obj.contains_key(key) {
+            obj.get(key).and_then(|v| v.as_str())
+        } else {
+            prev_cfg["proxy"][key].as_str()
+        }
     };
+    let proxy_ok = proxy_url_origin_unchanged(
+        eff_proxy("lms_proxy_url"),
+        prev_cfg["proxy"]["lms_proxy_url"].as_str(),
+    ) && proxy_url_origin_unchanged(
+        eff_proxy("lms2_proxy_url"),
+        prev_cfg["proxy"]["lms2_proxy_url"].as_str(),
+    );
+    let same_origin = prev_origin.is_some() && new_origin == prev_origin && proxy_ok;
 
     let prev = st.db.get_setting("llm_connection");
     let clear_key = obj
@@ -480,7 +568,9 @@ async fn put_connection_handler(
         ));
     }
     if val["type"].as_str() == Some("gemini") {
-        if let Some(k) = val["api_key"].as_str() {
+        if clear_key {
+            let _ = st.db.delete_setting("gemini_api_key");
+        } else if let Some(k) = val["api_key"].as_str() {
             if !k.is_empty() {
                 if let Err(e) = st.db.set_setting("gemini_api_key", &json!(k)) {
                     return Err(api_err(
@@ -510,12 +600,20 @@ async fn test_connection_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let mut cfg = load_config(&st.db);
     let prev_up = get_provider_upstream(&cfg);
+    let prev_type = prev_up["type"].as_str().unwrap_or("").to_string();
     let prev_base = prev_up["base_url"]
         .as_str()
         .unwrap_or("")
         .trim()
         .to_string();
-    let mut same_origin = true;
+    let prev_sh = cfg["desktop"]["host"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let prev_sp = cfg["desktop"]["port"].as_u64().unwrap_or(1234);
+    let prev_lms = cfg["proxy"]["lms_proxy_url"].as_str().map(str::to_string);
+    let prev_lms2 = cfg["proxy"]["lms2_proxy_url"].as_str().map(str::to_string);
     if let Some(obj) = body.as_object() {
         for key in ["lms2_proxy_url", "lms_proxy_url"] {
             if let Some(u) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
@@ -527,33 +625,58 @@ async fn test_connection_handler(
         if let Some(sh) = obj.get("strata_host").and_then(|v| v.as_str()) {
             validate_strata_host(sh).await?;
         }
-        let mut has_new_base = false;
         if let Some(new_base) = obj.get("base_url").and_then(|v| v.as_str()).map(str::trim) {
             if !new_base.is_empty() {
-                has_new_base = true;
                 validate_outbound_url(new_base, false, false).await?;
-                if !prev_base.is_empty() {
-                    same_origin = url_origin(new_base) == url_origin(&prev_base);
-                }
             }
         }
-        let strata_host_changed = obj
+        let new_type = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&prev_type);
+        let same_type = new_type.eq_ignore_ascii_case(&prev_type);
+        let eff_new_base = obj
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(if same_type && !obj.contains_key("base_url") {
+                Some(prev_base.as_str())
+            } else {
+                None
+            })
+            .unwrap_or("");
+        let eff_new_sh = obj
             .get("strata_host")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .is_some_and(|sh| {
-                let prev_sh = cfg["desktop"]["host"].as_str().unwrap_or("").trim();
-                !prev_sh.is_empty() && !sh.eq_ignore_ascii_case(prev_sh)
-            });
-        let strata_port_changed = obj
+            .unwrap_or(&prev_sh);
+        let eff_new_sp = obj
             .get("strata_port")
             .and_then(|v| v.as_u64())
             .filter(|&n| n > 0)
-            .is_some_and(|sp| sp != cfg["desktop"]["port"].as_u64().unwrap_or(1234));
-        if !has_new_base && (strata_host_changed || strata_port_changed) {
-            same_origin = false;
-        }
+            .unwrap_or(prev_sp);
+        let prev_origin = effective_connection_origin(&prev_type, &prev_base, &prev_sh, prev_sp);
+        let new_origin =
+            effective_connection_origin(new_type, eff_new_base, eff_new_sh, eff_new_sp);
+        let eff_proxy = |key: &str, prev: Option<&str>| -> Option<String> {
+            if obj.contains_key(key) {
+                obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
+            } else {
+                prev.map(str::to_string)
+            }
+        };
+        let proxy_ok = proxy_url_origin_unchanged(
+            eff_proxy("lms_proxy_url", prev_lms.as_deref()).as_deref(),
+            prev_lms.as_deref(),
+        ) && proxy_url_origin_unchanged(
+            eff_proxy("lms2_proxy_url", prev_lms2.as_deref()).as_deref(),
+            prev_lms2.as_deref(),
+        );
+        let same_origin = prev_origin.is_some() && new_origin == prev_origin && proxy_ok;
         if let Some(prov) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
             if !same_origin {
                 if !obj
@@ -713,33 +836,57 @@ async fn save_profile_handler(
     }
 
     let stored_conn = st.db.get_setting("llm_connection");
-    let origins_match = |candidate: Option<&str>, reference: Option<&str>| -> bool {
-        match (
-            candidate.map(str::trim).filter(|s| !s.is_empty()),
-            reference.map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            (Some(a), Some(b)) => url_origin(a) == url_origin(b),
-            (None, _) => true,
-            (Some(_), None) => false,
-        }
+    let field_str = |v: &Value, key: &str| -> Option<String> {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                v.get("connection")
+                    .and_then(|c| c.get(key))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
     };
-    let prof_new_base = body.get("base_url").and_then(|v| v.as_str()).or_else(|| {
-        body.get("connection")
-            .and_then(|c| c.get("base_url"))
-            .and_then(|v| v.as_str())
-    });
-    let ep_prev_base = existing_prof.as_ref().and_then(|ep| {
-        ep.get("base_url").and_then(|v| v.as_str()).or_else(|| {
-            ep.get("connection")
-                .and_then(|c| c.get("base_url"))
-                .and_then(|v| v.as_str())
-        })
-    });
-    let sc_prev_base = stored_conn
-        .as_ref()
-        .and_then(|sc| sc.get("base_url").and_then(|v| v.as_str()));
-    let same_origin_ep = origins_match(prof_new_base, ep_prev_base);
-    let same_origin_sc = origins_match(prof_new_base, sc_prev_base);
+    let field_u64 = |v: &Value, key: &str| -> u64 {
+        v.get(key)
+            .and_then(|x| x.as_u64())
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                v.get("connection")
+                    .and_then(|c| c.get(key))
+                    .and_then(|x| x.as_u64())
+                    .filter(|&n| n > 0)
+            })
+            .unwrap_or(1234)
+    };
+    let conn_origin = |v: &Value| -> Option<String> {
+        let ptype = field_str(v, "type").unwrap_or_default();
+        let base = field_str(v, "base_url").unwrap_or_default();
+        let sh = field_str(v, "strata_host").unwrap_or_default();
+        let sp = field_u64(v, "strata_port");
+        effective_connection_origin(&ptype, &base, &sh, sp)
+    };
+    let ref_matches = |reference: Option<&Value>| -> bool {
+        let Some(r) = reference else {
+            return false;
+        };
+        let new_orig = conn_origin(&body);
+        let ref_orig = conn_origin(r);
+        let new_lms = field_str(&body, "lms_proxy_url");
+        let ref_lms = field_str(r, "lms_proxy_url");
+        let new_lms2 = field_str(&body, "lms2_proxy_url");
+        let ref_lms2 = field_str(r, "lms2_proxy_url");
+        ref_orig.is_some()
+            && new_orig == ref_orig
+            && proxy_url_origin_unchanged(new_lms.as_deref(), ref_lms.as_deref())
+            && proxy_url_origin_unchanged(new_lms2.as_deref(), ref_lms2.as_deref())
+    };
+    let same_origin_ep = ref_matches(existing_prof.as_ref());
+    let same_origin_sc = ref_matches(stored_conn.as_ref());
 
     let restore_key = |field_key: Option<&str>, nested: bool| -> Option<Value> {
         if field_key == Some(MASKED_SECRET) {
@@ -1202,6 +1349,7 @@ async fn add_mcp_handler(
     State(st): State<AppState>,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    validate_mcp_server_url(&body).await?;
     if let Some(sid) = body["id"].as_str().map(str::to_string) {
         let prev = list_servers(&st.db)
             .into_iter()
@@ -1237,6 +1385,7 @@ async fn patch_mcp_handler(
         }
     }
     restore_masked_mcp_env(&mut servers[pos], Some(&prev));
+    validate_mcp_server_url(&servers[pos]).await?;
     let saved = save_servers(&st.db, &servers);
     let updated = saved
         .iter()
@@ -1279,6 +1428,9 @@ async fn import_mcp_handler(
         body.clone()
     };
     let imported = import_mcp_json_config(&parsed, "manual_import", auto_enable);
+    for srv in &imported {
+        validate_mcp_server_url(srv).await?;
+    }
     for srv in &imported {
         upsert_server(&st.db, srv);
     }

@@ -223,7 +223,9 @@ pub fn get_shared_max_age_secs() -> f64 {
 }
 
 pub fn in_docker() -> bool {
-    std::env::var("IN_DOCKER").unwrap_or_default().trim() == "1"
+    std::env::var("IN_DOCKER")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
 }
 
 pub(crate) fn which_exists(bin: &str) -> bool {

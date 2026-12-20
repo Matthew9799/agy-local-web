@@ -23,6 +23,8 @@ const MAX_CHALLENGES: usize = 512;
 struct WebauthnChal {
     chal: Vec<u8>,
     username: String,
+    rp_id: String,
+    origin: String,
     ts: f64,
 }
 static WEBAUTHN_REG_CHALS: OnceLock<Mutex<HashMap<String, WebauthnChal>>> = OnceLock::new();
@@ -57,6 +59,30 @@ fn extract_host_only(authority: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+fn validated_host_header(raw_host: &str) -> String {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@'))
+    {
+        return "localhost".to_string();
+    }
+    let Ok(parsed) = reqwest::Url::parse(&format!("http://{trimmed}")) else {
+        return "localhost".to_string();
+    };
+    if parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return "localhost".to_string();
+    }
+    trimmed.to_string()
+}
+
 /// v5.3.7 security hardening: rp_id and the expected origin are derived from
 /// `AGY_WEB_ORIGIN` or the *server-side* `Host` header only (never client-supplied
 /// `X-Forwarded-Host` / `X-Forwarded-Proto`).
@@ -64,6 +90,17 @@ pub fn get_rp_info(headers: &HeaderMap) -> (String, String) {
     if let Ok(pinned) = std::env::var("AGY_WEB_ORIGIN") {
         let t = pinned.trim().trim_end_matches('/');
         if !t.is_empty() {
+            if let Ok(parsed) = reqwest::Url::parse(t) {
+                if matches!(parsed.scheme(), "http" | "https")
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                {
+                    if let Some(host) = parsed.host_str() {
+                        let rp_id = host.trim_matches(['[', ']']).to_ascii_lowercase();
+                        return (rp_id, parsed.origin().ascii_serialization());
+                    }
+                }
+            }
             let auth = t
                 .trim_start_matches("https://")
                 .trim_start_matches("http://");
@@ -74,15 +111,10 @@ pub fn get_rp_info(headers: &HeaderMap) -> (String, String) {
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost")
-        .trim();
-    let host = if raw_host.is_empty() {
-        "localhost".to_string()
-    } else {
-        raw_host.to_string()
-    };
+        .unwrap_or("localhost");
+    let host = validated_host_header(raw_host);
     let rp_id = extract_host_only(&host);
-    let proto = if is_loopback_request(headers) {
+    let proto = if matches!(rp_id.as_str(), "localhost" | "127.0.0.1" | "::1") {
         "http"
     } else {
         "https"
@@ -91,13 +123,15 @@ pub fn get_rp_info(headers: &HeaderMap) -> (String, String) {
     (rp_id, origin)
 }
 
+#[cfg(test)]
 fn is_loopback_request(headers: &HeaderMap) -> bool {
     let raw = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
+    let host = validated_host_header(raw);
     matches!(
-        extract_host_only(raw).as_str(),
+        extract_host_only(&host).as_str(),
         "localhost" | "127.0.0.1" | "::1"
     )
 }
@@ -107,6 +141,8 @@ fn store_challenge_in(
     key: &str,
     chal: Vec<u8>,
     username: &str,
+    rp_id: &str,
+    origin: &str,
 ) {
     let now = now_ts();
     let lock = store.get_or_init(|| Mutex::new(HashMap::new()));
@@ -130,6 +166,8 @@ fn store_challenge_in(
         WebauthnChal {
             chal,
             username: username.to_string(),
+            rp_id: rp_id.to_string(),
+            origin: origin.to_string(),
             ts: now,
         },
     );
@@ -148,7 +186,7 @@ fn pop_challenge_in(
 }
 
 pub fn begin_passkey_registration(db: &Database, username: &str, headers: &HeaderMap) -> Value {
-    let (rp_id, _) = get_rp_info(headers);
+    let (rp_id, origin) = get_rp_info(headers);
     let mut chal = [0u8; 32];
     OsRng.fill_bytes(&mut chal);
     store_challenge_in(
@@ -156,6 +194,8 @@ pub fn begin_passkey_registration(db: &Database, username: &str, headers: &Heade
         &format!("reg:{}", username),
         chal.to_vec(),
         username,
+        &rp_id,
+        &origin,
     );
 
     let existing = db.list_passkeys(username);
@@ -312,12 +352,13 @@ pub fn complete_passkey_registration(
     username: &str,
     name: &str,
     credential: &Value,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
 ) -> Result<Value> {
-    let expected_chal = pop_challenge_in(&WEBAUTHN_REG_CHALS, &format!("reg:{}", username))
-        .ok_or_else(|| anyhow::anyhow!("Registration challenge expired; try again."))?
-        .chal;
-    let (rp_id, origin) = get_rp_info(headers);
+    let chal_entry = pop_challenge_in(&WEBAUTHN_REG_CHALS, &format!("reg:{}", username))
+        .ok_or_else(|| anyhow::anyhow!("Registration challenge expired; try again."))?;
+    let expected_chal = chal_entry.chal;
+    let rp_id = chal_entry.rp_id;
+    let origin = chal_entry.origin;
 
     let cd_b64 = credential["response"]["clientDataJSON"]
         .as_str()
@@ -352,6 +393,9 @@ pub fn complete_passkey_registration(
     let sign_count =
         u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]) as u64;
     let cred_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
+    if cred_len == 0 || cred_len > 1023 {
+        anyhow::bail!("Invalid credentialId length in authData");
+    }
     if auth_data.len() < 55 + cred_len {
         anyhow::bail!("Truncated credentialId in authData");
     }
@@ -392,7 +436,7 @@ pub fn complete_passkey_registration(
 }
 
 pub fn begin_passkey_login(db: &Database, username: &str, headers: &HeaderMap) -> Result<Value> {
-    let (rp_id, _) = get_rp_info(headers);
+    let (rp_id, origin) = get_rp_info(headers);
     let creds = db.list_passkeys(username);
     if creds.is_empty() {
         anyhow::bail!("No passkeys registered for this account yet.");
@@ -407,6 +451,8 @@ pub fn begin_passkey_login(db: &Database, username: &str, headers: &HeaderMap) -
         &format!("auth:{}", chal_id),
         chal.to_vec(),
         username,
+        &rp_id,
+        &origin,
     );
 
     let allow: Vec<Value> = creds
@@ -422,7 +468,7 @@ pub fn begin_passkey_login(db: &Database, username: &str, headers: &HeaderMap) -
         "timeout": 60000,
         "rpId": rp_id,
         "allowCredentials": allow,
-        "userVerification": "preferred",
+        "userVerification": "required",
         "challenge_id": chal_id,
     }))
 }
@@ -432,7 +478,7 @@ pub fn complete_passkey_login(
     username: &str,
     challenge_id: &str,
     credential: &Value,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
 ) -> Result<String> {
     let chal_entry = pop_challenge_in(&WEBAUTHN_AUTH_CHALS, &format!("auth:{}", challenge_id))
         .ok_or_else(|| anyhow::anyhow!("Login challenge expired; try again."))?;
@@ -440,6 +486,8 @@ pub fn complete_passkey_login(
         anyhow::bail!("Login challenge user mismatch.");
     }
     let expected_chal = chal_entry.chal;
+    let rp_id = chal_entry.rp_id;
+    let origin = chal_entry.origin;
     let cred_id = credential["id"].as_str().unwrap_or("");
     let stored = db
         .get_passkey(cred_id)
@@ -448,7 +496,6 @@ pub fn complete_passkey_login(
         anyhow::bail!("Unknown passkey credential.");
     }
 
-    let (rp_id, origin) = get_rp_info(headers);
     let resp = &credential["response"];
     let cd_bytes = decode_b64u_flex(resp["clientDataJSON"].as_str().unwrap_or(""))?;
     check_client_data(&cd_bytes, "webauthn.get", &expected_chal, &origin)?;
@@ -463,6 +510,9 @@ pub fn complete_passkey_login(
     }
     if (auth_data[32] & 0x01) == 0 {
         anyhow::bail!("User presence bit missing");
+    }
+    if crate::auth::is_totp_enabled(db) && (auth_data[32] & 0x04) == 0 {
+        anyhow::bail!("User verification required when 2FA is enabled");
     }
     let new_sign_count =
         u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]) as u64;
@@ -498,8 +548,11 @@ pub fn complete_passkey_login(
         }
     }
 
-    db.update_passkey_usage(cred_id, new_sign_count);
-    Ok(username.to_string())
+    match db.update_passkey_usage(cred_id, new_sign_count as i64) {
+        Ok(true) => Ok(username.to_string()),
+        Ok(false) => anyhow::bail!("Passkey counter update rejected (concurrent replay)"),
+        Err(e) => anyhow::bail!("Failed to update passkey usage: {e}"),
+    }
 }
 
 #[cfg(test)]

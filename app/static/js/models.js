@@ -86,6 +86,32 @@
     }
   }
 
+  function isRemoteBackend(activeBackend, conn) {
+    const b = String(activeBackend || "").toLowerCase();
+    const t = String(conn?.type || "").toLowerCase();
+    if (b === "gemini" || t === "gemini") return true;
+    const rawUrl = String(conn?.base_url || conn?.strata_host || "").trim();
+    if (rawUrl) {
+      try {
+        const u = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`);
+        const h = u.hostname.toLowerCase();
+        const isLocalHost =
+          h === "localhost" ||
+          h === "127.0.0.1" ||
+          h === "::1" ||
+          h === "host.docker.internal" ||
+          h.endsWith(".local") ||
+          /^10\./.test(h) ||
+          /^192\.168\./.test(h) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+        if (!isLocalHost) return true;
+        return false;
+      } catch {}
+    }
+    if (["strata", "llama_cpp", "ollama", "lm_studio", "vllm"].includes(t)) return false;
+    return t === "openai_compat";
+  }
+
   function getActiveModelDisplay() {
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
     const backend = activeConv?.backend || $("backend-select")?.value || "primary";
@@ -93,14 +119,16 @@
       const gm = (activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "")
         || (state.connection?.type === "gemini" ? state.liveModelName : "")
         || "Gemini Cloud";
-      return { name: gm, backend: "gemini" };
+      return { name: gm, backend: "gemini", isRemote: true, localityLabel: "Cloud" };
     }
     const convModel = activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "";
     const connModel = state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "";
     const liveName = state.liveModelName || "";
     const raw = convModel || liveName || connModel || state.connection?.label || "Primary Model";
     const pretty = raw.split("/").pop().replace(/\.gguf$/i, "");
-    return { name: pretty || raw, backend: state.connection?.type || backend };
+    const remote = isRemoteBackend(backend, state.connection);
+    const localityLabel = state.connection?.type === "gemini" ? "Cloud" : (remote ? "Remote" : "Local");
+    return { name: pretty || raw, backend: state.connection?.type || backend, isRemote: remote, localityLabel };
   }
 
   function syncComposerModelChip() {
@@ -108,7 +136,7 @@
     const rawLevel = activeConv?.reasoning_level || state.reasoningLevel || state.defaultReasoningLevel || "medium";
     const level = resolveEffectiveReasoningLevel(rawLevel);
     state.reasoningLevel = level;
-    const { name, backend } = getActiveModelDisplay();
+    const { name, backend, isRemote, localityLabel } = getActiveModelDisplay();
     const brand = resolveModelBrand(name, backend);
     const rLabel = formatReasoningLabel(level);
 
@@ -118,6 +146,20 @@
     if (nm) nm.textContent = name;
     const rl = $("composer-reasoning-label");
     if (rl) rl.textContent = rLabel;
+    const picker = $("btn-model-picker");
+    if (picker) {
+      let locBadge = $("composer-locality-badge");
+      if (!locBadge) {
+        locBadge = document.createElement("span");
+        locBadge.id = "composer-locality-badge";
+        const chev = picker.querySelector(".composer-chev");
+        if (chev) picker.insertBefore(locBadge, chev);
+        else picker.appendChild(locBadge);
+      }
+      locBadge.textContent = localityLabel;
+      locBadge.className = `badge ${isRemote ? "badge-amber" : "badge-green"}`;
+      locBadge.title = isRemote ? "Remote/cloud inference endpoint" : "Local inference endpoint";
+    }
 
     const uIc = $("usage-model-icon");
     if (uIc) uIc.src = brand.icon;
@@ -186,20 +228,31 @@
     for (const t of state.templates) {
       const row = document.createElement("div");
       row.className = "tpl-row";
-      row.innerHTML = `<span class="truncate">${escapeHtml(t.name)}</span>${t.is_builtin ? "" : '<button class="conv-act-btn del" title="Delete">✕</button>'}`;
-      row.addEventListener("click", (ev) => {
-        if (ev.target.closest(".del")) return;
+      row.setAttribute("role", "button");
+      row.setAttribute("tabindex", "0");
+      row.innerHTML = `<span class="truncate">${escapeHtml(t.name)}</span>${t.is_builtin ? "" : '<button type="button" class="conv-act-btn del" title="Delete" aria-label="Delete template">✕</button>'}`;
+      const useTpl = () => {
         $("prompt-input").value = t.prompt;
         $("templates-popover").classList.add("hidden");
         $("prompt-input").focus();
+      };
+      row.addEventListener("click", (ev) => {
+        if (ev.target.closest(".del")) return;
+        useTpl();
+      });
+      row.addEventListener("keydown", (ev) => {
+        if (ev.target !== row) return;
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); useTpl(); }
       });
       const del = row.querySelector(".del");
       if (del) {
         del.addEventListener("click", async (ev) => {
           ev.stopPropagation();
-          await api(`/api/templates/${t.id}`, { method: "DELETE" });
-          state.templates = state.templates.filter((x) => x.id !== t.id);
-          renderTemplates();
+          try {
+            await api(`/api/templates/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+            state.templates = state.templates.filter((x) => x.id !== t.id);
+            renderTemplates();
+          } catch (e) { showToast(e.message || "Failed to delete template", 4000); }
         });
       }
       list.appendChild(row);
@@ -232,15 +285,17 @@
           </div>
           <div class="inline-row" style="gap:4px">
             <button type="button" class="btn btn-primary btn-xs btn-prof-use">Use</button>
-            <button type="button" class="btn btn-danger btn-xs btn-prof-del">✕</button>
+            <button type="button" class="btn btn-danger btn-xs btn-prof-del" aria-label="Delete profile ${escapeHtml(p.name)}">✕</button>
           </div>
         `;
         row.querySelector(".btn-prof-use").addEventListener("click", () => activateProfile(p.id));
         row.querySelector(".btn-prof-del").addEventListener("click", async () => {
-          const res = await api(`/api/settings/profiles/${encodeURIComponent(p.id)}`, { method: "DELETE" });
-          state.profiles = res.profiles || [];
-          renderProfilesUi();
-          showToast(`Deleted profile "${p.name}"`);
+          try {
+            const res = await api(`/api/settings/profiles/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+            state.profiles = res.profiles || [];
+            renderProfilesUi();
+            showToast(`Deleted profile "${p.name}"`);
+          } catch (e) { showToast(e.message || "Failed to delete profile", 4000); }
         });
         list.appendChild(row);
       }
@@ -252,9 +307,25 @@
     try {
       const res = await api(`/api/settings/profiles/${encodeURIComponent(pid)}/activate`, { method: "POST" });
       state.connection = res.connection;
+      state.liveModelName = "";
+      state.availableModels = [];
+      const bSel = $("backend-select");
+      if (bSel) bSel.value = "primary";
+      if (state.activeConvId) {
+        try {
+          const convRes = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ backend: "primary", model: "auto" }),
+          });
+          const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+          if (idx >= 0 && convRes?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...convRes.conversation };
+        } catch {}
+      } else {
+        state.pendingModel = "auto";
+      }
       Agy.populateConnectionForm?.(res.connection);
       Agy.applyProviderChrome?.(res.connection.type, res.connection.label);
-      await Agy.refreshStatus?.();
+      await Agy.refreshStatus?.({ force: true });
       syncComposerModelChip();
       renderModelSheetList();
       showToast(`Switched to "${res.profile_name}"`);
@@ -336,15 +407,23 @@
     const rLabel = formatReasoningLabel(state.reasoningLevel);
 
     const entries = [];
-    const primaryName = state.liveModelName || (state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "") || state.connection?.label || "Primary Local Model";
-    const activeIsPrimary = activeBackend !== "gemini" && (!activeModel || activeModel === "auto" || activeModel === primaryName);
+    const activeProfileId = state.connection?.active_profile_id || "";
+    const isProfActive = (prof) =>
+      activeBackend !== "gemini" &&
+      Boolean(activeProfileId && prof.id === activeProfileId) &&
+      (!activeModel || activeModel === "auto" || activeModel === prof.model);
+    const anyProfActive = (state.profiles || []).some(isProfActive);
+    const primaryName = state.liveModelName || (state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "") || state.connection?.label || "Primary Model";
+    const primaryRemote = isRemoteBackend("primary", state.connection);
+    const primaryLocality = state.connection?.type === "gemini" ? "Cloud" : (primaryRemote ? "Remote" : "Local");
+    const activeIsPrimary = !anyProfActive && activeBackend !== "gemini" && (!activeModel || activeModel === "auto" || activeModel === primaryName);
     entries.push({
       key: "primary:auto",
       name: primaryName.split("/").pop().replace(/\.gguf$/i, ""),
       backend: "primary",
       model: "auto",
       brandHint: state.connection?.type || "strata",
-      badge: state.connection?.label || "Local",
+      badge: state.connection?.label ? `${state.connection.label} · ${primaryLocality}` : primaryLocality,
       active: activeIsPrimary,
     });
 
@@ -363,16 +442,16 @@
       });
     }
 
-    const activeProfileId = state.connection?.active_profile_id || "";
     for (const prof of state.profiles || []) {
+      const profLoc = isRemoteBackend("primary", prof) ? (prof.type === "gemini" ? "Cloud" : "Remote") : "Local";
       entries.push({
         key: `profile:${prof.id}`,
         name: prof.model && prof.model !== "auto" ? prof.model : prof.name,
         backend: "profile",
         profileId: prof.id,
         brandHint: prof.type || "",
-        badge: prof.name,
-        active: Boolean(activeProfileId && prof.id === activeProfileId),
+        badge: `${prof.name} · ${profLoc}`,
+        active: isProfActive(prof),
       });
     }
 
@@ -407,19 +486,35 @@
         try {
           if (item.backend === "profile" && item.profileId) {
             await api(`/api/settings/profiles/${encodeURIComponent(item.profileId)}/activate`, { method: "POST" });
+            state.liveModelName = "";
+            state.availableModels = [];
+            const sel = $("backend-select");
+            if (sel) sel.value = "primary";
+            if (state.activeConvId) {
+              const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ backend: "primary", model: "auto" }),
+              });
+              const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+              if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
+            } else {
+              state.pendingModel = "auto";
+            }
             await loadConfig();
-            await Agy.refreshStatus?.();
+            await Agy.refreshStatus?.({ force: true });
             showToast(`Switched profile: ${item.badge || item.name}`);
           } else {
             const sel = $("backend-select");
             if (sel) sel.value = item.backend === "gemini" ? "gemini" : "primary";
             if (state.activeConvId) {
-              const res = await api(`/api/conversations/${state.activeConvId}`, {
+              const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
                 method: "PATCH",
                 body: JSON.stringify({ backend: item.backend === "gemini" ? "gemini" : "primary", model: item.model || "auto" }),
               });
               const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
               if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
+            } else {
+              state.pendingModel = item.model || "auto";
             }
             await Agy.refreshStatus?.({ force: true });
             await Agy.refreshLiveContext?.(true);
@@ -444,7 +539,7 @@
     renderModelSheetList();
     if (state.activeConvId) {
       try {
-        const res = await api(`/api/conversations/${state.activeConvId}`, {
+        const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
           method: "PATCH",
           body: JSON.stringify({ reasoning_level: clean }),
         });
@@ -548,6 +643,7 @@
     resolveEffectiveReasoningLevel,
     renderReasoningSeg,
     setReasoningLevel,
+    isRemoteBackend,
     getActiveModelDisplay,
     syncComposerModelChip,
     syncUsageRings,

@@ -8,9 +8,26 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::diff::apply_edits_to_text;
-use super::path::{expand_tilde, extract_raw_path, resolve_workspace_path};
+use super::path::{
+    canonicalize_partial_strict, expand_tilde, extract_raw_path, resolve_workspace_path,
+};
 use super::shell::ShellPool;
 use super::truncate_chars;
+
+fn open_nofollow_opts() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts
+}
+
+fn open_nofollow_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = open_nofollow_opts();
+    opts.read(true).open(path)
+}
 
 const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 25_000;
@@ -92,7 +109,7 @@ fn read_file_tool(
     if !sym_meta.is_file() {
         return format!("Error: not a regular file: {}", rp.display());
     }
-    let Ok(f) = std::fs::File::open(&rp) else {
+    let Ok(f) = open_nofollow_read(&rp) else {
         return format!("Error: file not found: {}", rp.display());
     };
     let Ok(meta) = f.metadata() else {
@@ -276,10 +293,13 @@ fn search_directory_tool(
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(f) = std::fs::File::open(entry.path()) else {
+        let Ok(f) = open_nofollow_read(entry.path()) else {
             continue;
         };
-        if f.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let Ok(meta) = f.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 1_000_000 {
             continue;
         }
         let mut bytes = Vec::new();
@@ -335,13 +355,16 @@ fn edit_file_tool(
     if !sym_meta.is_file() {
         return format!("Error: not a regular file: {}", rp.display());
     }
-    let Ok(f) = std::fs::File::open(&rp) else {
+    let Ok(f) = open_nofollow_read(&rp) else {
         return format!("Error reading {}", rp.display());
     };
     let Ok(meta) = f.metadata() else {
         return format!("Error reading {}", rp.display());
     };
-    if !meta.is_file() || meta.len() > MAX_READ_FILE_BYTES {
+    if !meta.is_file() {
+        return format!("Error: not a regular file: {}", rp.display());
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
         return format!(
             "Error: {} exceeds maximum editable file size ({} bytes).",
             rp.display(),
@@ -378,10 +401,30 @@ fn edit_file_tool(
         rp.file_name().and_then(|n| n.to_str()).unwrap_or("edit"),
         uuid::Uuid::new_v4().simple()
     ));
-    if let Err(e) = std::fs::write(&tmp_path, &text) {
+    let mut tmp_file = match open_nofollow_opts()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+    {
+        Ok(tf) => tf,
+        Err(e) => {
+            return format!("Error writing {}: {e}", rp.display());
+        }
+    };
+    if let Err(e) = tmp_file
+        .write_all(text.as_bytes())
+        .and_then(|_| tmp_file.flush())
+    {
+        drop(tmp_file);
         let _ = std::fs::remove_file(&tmp_path);
         return format!("Error writing {}: {e}", rp.display());
     }
+    if let Err(e) = tmp_file.set_permissions(meta.permissions()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return format!("Error writing {}: {e}", rp.display());
+    }
+    drop(tmp_file);
     if let Err(e) = std::fs::rename(&tmp_path, &rp) {
         let _ = std::fs::remove_file(&tmp_path);
         return format!("Error writing {}: {e}", rp.display());
@@ -426,17 +469,13 @@ fn create_file_tool(
         let _ = std::fs::create_dir_all(parent);
     }
     let res = if append {
-        std::fs::OpenOptions::new()
+        open_nofollow_opts()
             .create(true)
             .append(true)
             .open(&rp)
             .and_then(|mut f| f.write_all(content.as_bytes()))
     } else if !overwrite {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&rp)
-        {
+        match open_nofollow_opts().write(true).create_new(true).open(&rp) {
             Ok(mut f) => f.write_all(content.as_bytes()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return format!(
@@ -447,7 +486,12 @@ fn create_file_tool(
             Err(e) => Err(e),
         }
     } else {
-        std::fs::write(&rp, content)
+        open_nofollow_opts()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&rp)
+            .and_then(|mut f| f.write_all(content.as_bytes()))
     };
     match res {
         Ok(()) => format!("Wrote {} ({} bytes)", rp.display(), content.len()),
@@ -462,7 +506,19 @@ fn delete_file_tool(
     db_dir: Option<&Path>,
 ) -> String {
     let raw = extract_raw_path(args).unwrap_or("");
-    let expanded = expand_tilde(raw.trim());
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return "Error: path is required.".to_string();
+    }
+    let stripped_raw = {
+        let s = trimmed_raw.trim_end_matches('/');
+        if s.is_empty() {
+            trimmed_raw
+        } else {
+            s
+        }
+    };
+    let expanded = expand_tilde(stripped_raw);
     let candidate = if expanded.is_absolute() {
         expanded
     } else {
@@ -495,10 +551,19 @@ fn delete_file_tool(
             };
         }
     }
-    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, true, db_dir) {
+    let rp = match resolve_workspace_path(trimmed_raw, workspace, allow_outside_reads, true, db_dir)
+    {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Ok(ws_root) = canonicalize_partial_strict(Path::new(workspace)) {
+        if rp == ws_root {
+            return format!(
+                "Error: refusing to delete workspace root {}.",
+                ws_root.display()
+            );
+        }
+    }
     if rp.is_dir() {
         let recursive = args
             .get("Recursive")

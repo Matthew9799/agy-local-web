@@ -28,8 +28,7 @@ use crate::tools::{
 use crate::util::{lock_unpoison, now_ts};
 
 use super::context_hygiene;
-use super::live_turn::LiveTurn;
-use super::live_turn::LiveTurnOverlay;
+use super::live_turn::{wait_turn_cancel, LiveTurn, LiveTurnOverlay};
 use super::llm::{StepOutcome, StreamStepMetaCtx};
 use super::prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER};
 use super::runner_approvals::ActiveTurnGuard;
@@ -49,9 +48,50 @@ use super::transcript::{
 use super::AgentManager;
 
 const MAX_CONV_LOCKS: usize = 512;
-const MAX_LIVE_TRANSCRIPTS: usize = 128;
+pub(super) const MAX_LIVE_TRANSCRIPTS: usize = 128;
 const MAX_TURN_GENS: usize = 1024;
 const MAX_WF_CANCELLED: usize = 256;
+const MAX_RETAINED_FINISHED_TURNS: usize = 128;
+const MAX_TURN_STEPS: u32 = 100;
+const DONE_HISTORY_CAP: usize = 64;
+
+/// RAII safety net for `execute_single_turn`: if the turn future panics or is
+/// dropped unexpectedly before reaching a terminal path, mark `done = true` and
+/// emit an `error` event so SSE subscribers and `is_running` never wedge.
+struct TurnDoneGuard {
+    turn: Arc<Mutex<LiveTurn>>,
+    armed: bool,
+}
+
+impl TurnDoneGuard {
+    fn new(turn: Arc<Mutex<LiveTurn>>) -> Self {
+        Self { turn, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnDoneGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut g = lock_unpoison(&self.turn);
+        if !g.done {
+            g.done = true;
+            g.file_snapshots.clear();
+            g.emit(
+                "error",
+                json!({
+                    "status": "error",
+                    "message": "Turn aborted unexpectedly",
+                }),
+            );
+        }
+    }
+}
 
 impl AgentManager {
     pub fn conv_lock(&self, cid: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -206,7 +246,7 @@ impl AgentManager {
         let mut turns_guard = lock_unpoison(&self.turns);
         if let Some(existing) = turns_guard.get(cid).cloned() {
             let mut g = lock_unpoison(&existing);
-            if !g.done {
+            if !g.done && !g.cancelled {
                 let mut qs = lock_unpoison(&self.queues);
                 let q = qs.entry(cid.to_string()).or_default();
                 if q.len() < 16 {
@@ -262,7 +302,44 @@ impl AgentManager {
         (false, Some(handle))
     }
 
+    /// Atomically enqueue `prompt` ONLY if `cid` currently has an active,
+    /// non-done, non-cancelled turn. Returns `true` when queued.
+    pub fn queue_if_running(&self, cid: &str, raw_prompt: &str) -> bool {
+        let force_compact = raw_prompt.starts_with(COMPACT_MARKER);
+        let prompt = if force_compact {
+            raw_prompt[COMPACT_MARKER.len()..].trim_start().to_string()
+        } else {
+            raw_prompt.to_string()
+        };
+        let turns_guard = lock_unpoison(&self.turns);
+        let Some(existing) = turns_guard.get(cid).cloned() else {
+            return false;
+        };
+        let mut g = lock_unpoison(&existing);
+        if g.done || g.cancelled {
+            return false;
+        }
+        let mut qs = lock_unpoison(&self.queues);
+        let q = qs.entry(cid.to_string()).or_default();
+        if q.len() < 16 {
+            q.push_back((prompt, force_compact));
+        }
+        let queue_view: Vec<String> = q.iter().map(|(p, _)| p.clone()).collect();
+        drop(qs);
+        g.interrupt_for_queue = true;
+        g.emit("queue_update", json!({"queue": queue_view}));
+        if g.running_tools == 0 {
+            g.interrupted_for_queue = true;
+            g.cancel_notify.notify_waiters();
+        }
+        true
+    }
+
     pub fn cancel_turn(&self, cid: &str) -> bool {
+        self.cancel_turn_inner(cid, true)
+    }
+
+    pub(super) fn cancel_turn_inner(&self, cid: &str, record_tombstone: bool) -> bool {
         lock_unpoison(&self.queues).remove(cid);
         let mut canceled_any = false;
         if let Some(t) = lock_unpoison(&self.turns).get(cid).cloned() {
@@ -275,7 +352,7 @@ impl AgentManager {
                 canceled_any = true;
             }
         }
-        if !canceled_any {
+        if !canceled_any && record_tombstone {
             // Audit F1: no unfinished turn to flag yet — the Stop click raced
             // turn creation. Record a short-lived tombstone so start_or_queue
             // self-cancels the turn when it is inserted, instead of the
@@ -302,9 +379,19 @@ impl AgentManager {
     }
 
     pub fn reset_conversation(&self, cid: &str) {
-        self.cancel_turn(cid);
+        self.cancel_turn_inner(cid, false);
+        lock_unpoison(&self.cancel_tombstones).remove(cid);
         self.invalidate_live_transcript(cid);
-        lock_unpoison(&self.conv_locks).remove(cid);
+        {
+            let mut locks = lock_unpoison(&self.conv_locks);
+            if locks
+                .get(cid)
+                .map(|v| Arc::strong_count(v) == 1)
+                .unwrap_or(false)
+            {
+                locks.remove(cid);
+            }
+        }
         if let Some(tid) = lock_unpoison(&self.term_lru).remove(cid) {
             self.shell_pool.kill_term(&tid);
         }
@@ -341,6 +428,31 @@ impl AgentManager {
                 }
             }
         }
+        // Cap total retained finished turns (evict oldest first).
+        {
+            let mut done_entries: Vec<(String, f64)> = {
+                let done_since = lock_unpoison(&self.turn_done_since);
+                done_since.iter().map(|(k, v)| (k.clone(), *v)).collect()
+            };
+            if done_entries.len() > MAX_RETAINED_FINISHED_TURNS {
+                done_entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let to_drop = done_entries.len() - MAX_RETAINED_FINISHED_TURNS;
+                let mut turns = lock_unpoison(&self.turns);
+                let mut done_since = lock_unpoison(&self.turn_done_since);
+                for (cid, _) in done_entries.into_iter().take(to_drop) {
+                    let still_done = turns
+                        .get(&cid)
+                        .map(|t| lock_unpoison(t).done)
+                        .unwrap_or(false);
+                    if still_done {
+                        turns.remove(&cid);
+                        done_since.remove(&cid);
+                    }
+                }
+            }
+        }
+        // Prune expired cancel tombstones (TTL = 10s).
+        lock_unpoison(&self.cancel_tombstones).retain(|_, ts| now - *ts <= 10.0);
         {
             let mut lts = lock_unpoison(&self.live_transcripts);
             if lts.len() > MAX_LIVE_TRANSCRIPTS {
@@ -583,6 +695,40 @@ impl AgentManager {
         )
     }
 
+    fn finish_turn_cancelled_early(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        assistant_msg_id: &str,
+        subagent_run_id: &str,
+        done_guard: &mut TurnDoneGuard,
+    ) {
+        if !assistant_msg_id.is_empty() {
+            let _ = self.db.update_message(
+                assistant_msg_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("cancelled"),
+            );
+        }
+        if subagent_run_id.is_empty() {
+            self.invalidate_live_transcript(cid);
+        }
+        let mut g = lock_unpoison(turn);
+        g.emit(
+            "cancelled",
+            json!({"status": "cancelled", "assistant_msg_id": assistant_msg_id}),
+        );
+        g.done = true;
+        g.emit("turn_end", json!({"status": "cancelled"}));
+        g.file_snapshots.clear();
+        g.file_snapshots.shrink_to_fit();
+        done_guard.disarm();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_single_turn(
         self: &Arc<Self>,
@@ -595,11 +741,8 @@ impl AgentManager {
         subagent_role: &str,
         subagent_run_id: &str,
     ) -> Option<(String, bool, Arc<Mutex<LiveTurn>>)> {
-        let _conv_lock = if subagent_run_id.is_empty() {
-            Some(self.conv_lock(cid).lock_owned().await)
-        } else {
-            None
-        };
+        let mut done_guard = TurnDoneGuard::new(turn.clone());
+        let _conv_lock = self.conv_lock(cid).lock_owned().await;
 
         // Audit F1: a Stop that raced turn creation pre-cancels the fresh
         // turn. Short-circuit before any model load / LLM call so the turn
@@ -609,6 +752,7 @@ impl AgentManager {
             g.emit("cancelled", json!({"status": "cancelled"}));
             g.done = true;
             g.emit("turn_end", json!({"status": "cancelled"}));
+            done_guard.disarm();
             return None;
         }
 
@@ -617,6 +761,7 @@ impl AgentManager {
             g.emit("error", json!({"message": "Conversation not found"}));
             g.done = true;
             g.emit("turn_end", json!({"status": "error"}));
+            done_guard.disarm();
             return None;
         };
 
@@ -703,6 +848,10 @@ impl AgentManager {
                 &display_model,
             )
             .await;
+            if lock_unpoison(turn).cancelled {
+                self.finish_turn_cancelled_early(cid, turn, "", subagent_run_id, &mut done_guard);
+                return None;
+            }
         }
 
         if force_compact {
@@ -712,6 +861,10 @@ impl AgentManager {
             );
             self.perform_compaction(cid, &upstream).await;
             lock_unpoison(turn).emit("compaction", json!({"active": false, "mode": "manual"}));
+            if lock_unpoison(turn).cancelled {
+                self.finish_turn_cancelled_early(cid, turn, "", subagent_run_id, &mut done_guard);
+                return None;
+            }
         }
 
         if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
@@ -772,9 +925,9 @@ impl AgentManager {
             .and_then(|v| v["id"].as_str().map(str::to_string))
             .unwrap_or_default();
 
+        let persisted = self.db.plan_steps_get(cid);
         {
             let mut g = lock_unpoison(turn);
-            let persisted = self.db.plan_steps_get(cid);
             if !persisted.is_empty()
                 && persisted
                     .iter()
@@ -821,33 +974,62 @@ impl AgentManager {
         // stale prefix hash, e.g. MCP list or persona changes).
         if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
             if crate::llama_slots::golden_blocking_enabled(&self.db) {
-                let mut waited = std::pin::pin!(
-                    crate::llama_slots::ensure_golden_prefill_blocking(&self.db, &self.http)
-                );
                 loop {
-                    tokio::select! {
-                        res = &mut waited => {
-                            let ok = res["ok"].as_bool().unwrap_or(false);
-                            if !ok && res["in_flight"].as_bool().unwrap_or(false) {
-                                continue;
+                    if lock_unpoison(turn).cancelled {
+                        break;
+                    }
+                    let mut waited = std::pin::pin!(
+                        crate::llama_slots::ensure_golden_prefill_blocking(&self.db, &self.http)
+                    );
+                    let retry_in_flight = loop {
+                        tokio::select! {
+                            _ = wait_turn_cancel(turn) => {
+                                lock_unpoison(turn).emit(
+                                    "golden_prefill",
+                                    json!({"done": true, "ok": false, "cancelled": true}),
+                                );
+                                break false;
                             }
-                            turn.lock().unwrap().emit(
-                                "golden_prefill",
-                                json!({"done": true, "ok": ok, "result": res}),
-                            );
-                            break;
+                            res = &mut waited => {
+                                if res["in_flight"].as_bool().unwrap_or(false) {
+                                    break true;
+                                }
+                                let ok = res["ok"].as_bool().unwrap_or(false);
+                                lock_unpoison(turn).emit(
+                                    "golden_prefill",
+                                    json!({"done": true, "ok": ok, "result": res}),
+                                );
+                                break false;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(400)) => {
+                                let prog = crate::llama_slots::golden_progress(&self.db);
+                                lock_unpoison(turn).emit(
+                                    "golden_prefill",
+                                    json!({"done": false, "progress": prog}),
+                                );
+                            }
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(400)) => {
-                            let prog = crate::llama_slots::golden_progress(&self.db);
-                            turn.lock().unwrap().emit(
-                                "golden_prefill",
-                                json!({"done": false, "progress": prog}),
-                            );
-                        }
+                    };
+                    if !retry_in_flight {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = wait_turn_cancel(turn) => break,
+                        _ = tokio::time::sleep(Duration::from_millis(400)) => {}
                     }
                 }
             } else {
                 crate::llama_slots::ensure_golden_prefill(&self.db, &self.http).await;
+            }
+            if lock_unpoison(turn).cancelled {
+                self.finish_turn_cancelled_early(
+                    cid,
+                    turn,
+                    &assistant_msg_id,
+                    subagent_run_id,
+                    &mut done_guard,
+                );
+                return None;
             }
         }
 
@@ -864,8 +1046,21 @@ impl AgentManager {
                     .collect()
             })
             .unwrap_or_default();
-        let mcp_tools =
-            crate::mcp::discover_enabled_mcp_tools(&self.http, &self.db, &selected_mcp_ids).await;
+        let mcp_tools = if read_only {
+            Vec::new()
+        } else {
+            crate::mcp::discover_enabled_mcp_tools(&self.http, &self.db, &selected_mcp_ids).await
+        };
+        if lock_unpoison(turn).cancelled {
+            self.finish_turn_cancelled_early(
+                cid,
+                turn,
+                &assistant_msg_id,
+                subagent_run_id,
+                &mut done_guard,
+            );
+            return None;
+        }
         let mcp_map: HashMap<String, crate::mcp::McpToolSpec> = mcp_tools
             .iter()
             .map(|t| (t.exposed_name.clone(), t.clone()))
@@ -969,6 +1164,16 @@ impl AgentManager {
         let gkey_for_status = super::llm::get_gemini_api_key(&self.db);
         let turn_status =
             crate::providers::get_unified_status(&self.http, &cfg, &gkey_for_status).await;
+        if lock_unpoison(turn).cancelled {
+            self.finish_turn_cancelled_early(
+                cid,
+                turn,
+                &assistant_msg_id,
+                subagent_run_id,
+                &mut done_guard,
+            );
+            return None;
+        }
         // Resolve "auto"/"default" and map display names to exact wire raw_id from models_detail.
         let details = turn_status["models_detail"].as_array();
         let is_chat_detail = |d: &Value| {
@@ -1070,9 +1275,9 @@ impl AgentManager {
         // bookkeeping matches stream_openai_step byte-for-byte.
         if !is_gemini {
             let root = crate::engines::root_url_from_base(&base_url);
-            let ckey = format!(
-                "reasoning_caps|{root}|{}",
-                crate::strata::effective_api_key(&api_key).unwrap_or("")
+            let ckey = crate::strata::reasoning_caps_cache_key(
+                &root,
+                crate::strata::effective_api_key(&api_key),
             );
             crate::cache::cache_set(
                 &ckey,
@@ -1108,9 +1313,20 @@ impl AgentManager {
             content_loop_reported: false,
         };
 
+        let max_turn_steps: u32 = std::env::var("AGY_MAX_TURN_STEPS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_TURN_STEPS);
         let mut step_iter: u32 = 0;
         loop {
             step_iter += 1;
+            if step_iter > max_turn_steps {
+                final_status = "error".to_string();
+                loop_error = format!("Turn exceeded maximum step limit ({max_turn_steps}).");
+                completed_naturally = true;
+                break;
+            }
             {
                 let g = lock_unpoison(turn);
                 if g.cancelled {
@@ -1147,19 +1363,21 @@ impl AgentManager {
             }
 
             let notice_pending = lock_unpoison(turn).loop_notice_pending;
-            if notice_pending && !is_gemini {
+            if notice_pending {
                 {
                     let mut g = lock_unpoison(turn);
                     g.loop_notice_pending = false;
                     g.loop_detector.reset();
                     g.content_loop_detector.reset();
                 }
-                tracing::info!(
-                    cid = cid,
-                    step = step_iter,
-                    "injecting LOOP-RECOVERY notice after detected thinking loop"
-                );
-                messages.push(json!({"role": "user", "content": super::LOOP_RESTART_NOTICE}));
+                if !is_gemini {
+                    tracing::info!(
+                        cid = cid,
+                        step = step_iter,
+                        "injecting LOOP-RECOVERY notice after detected thinking loop"
+                    );
+                    messages.push(json!({"role": "user", "content": super::LOOP_RESTART_NOTICE}));
+                }
             }
 
             // The advertised tool set is FIXED for the whole turn (all enabled
@@ -1472,14 +1690,16 @@ impl AgentManager {
         self.refresh_turn_file_changes(turn, &run_ctx.workspace)
             .await;
 
-        let (final_content, final_thinking, final_tools, final_steps) = {
+        let (final_content, final_thinking, final_tools, final_steps, fin_steps_to_persist) = {
             let mut g = lock_unpoison(turn);
             let fin_steps = finalize_steps(&g.steps, &final_status);
-            if !fin_steps.is_empty() {
+            let fin_steps_to_persist = if !fin_steps.is_empty() {
                 g.steps = fin_steps.clone();
                 g.emit("steps", json!({"steps": fin_steps}));
-                let _ = self.db.plan_steps_set(cid, &fin_steps);
-            }
+                Some(fin_steps)
+            } else {
+                None
+            };
             if !loop_error.is_empty() && g.content.is_empty() {
                 g.content = format!("Error: {loop_error}");
             }
@@ -1500,8 +1720,12 @@ impl AgentManager {
                 g.thinking.clone(),
                 g.tools.clone(),
                 segments,
+                fin_steps_to_persist,
             )
         };
+        if let Some(fin_steps) = fin_steps_to_persist {
+            let _ = self.db.plan_steps_set(cid, &fin_steps);
+        }
 
         let final_prompt_occ = if last_prompt_tokens > 0 {
             last_prompt_tokens
@@ -1591,8 +1815,20 @@ impl AgentManager {
         // shrunk transcript as the new canonical prefix so the next turn starts
         // smaller with zero extra eviction. The post-turn reflection one-shot runs
         // as a separate short request, so it cannot touch the conversation KV prefix.
+        let mut push_messages: Option<Vec<Value>> = None;
         if final_transcript_saved {
-            self.save_live_transcript_hygiene(cid, &messages);
+            let clearing_enabled = self
+                .db
+                .get_setting("agent_tool_result_clearing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if clearing_enabled {
+                let shrunk = context_hygiene::clear_stale_tool_results(self, cid, &messages);
+                self.save_live_transcript(cid, &shrunk);
+                push_messages = Some(shrunk);
+            } else {
+                self.save_live_transcript(cid, &messages);
+            }
             if context_hygiene::reflection_enabled(self) && !final_content.trim().is_empty() {
                 // Curate from the turn's actual tool trajectory, not the final
                 // reply text: lessons should be about what was DONE.
@@ -1613,6 +1849,8 @@ impl AgentManager {
                     }
                 });
             }
+        } else if subagent_run_id.is_empty() && final_status != "done" {
+            self.invalidate_live_transcript(cid);
         }
 
         if subagent_run_id.is_empty()
@@ -1623,7 +1861,8 @@ impl AgentManager {
         {
             // Same fixed tool set as the last streamed step: tools render ahead
             // of the messages, so any difference invalidates the KV prefix.
-            self.send_turn_push(cid, &final_content, &upstream, &messages, &tool_schemas)
+            let msgs_for_push = push_messages.as_deref().unwrap_or(&messages);
+            self.send_turn_push(cid, &final_content, &upstream, msgs_for_push, &tool_schemas)
                 .await;
         }
 
@@ -1673,6 +1912,18 @@ impl AgentManager {
             }
             let cur_gen = g.gen;
             let was_cancelled = g.cancelled;
+            // Release heavy snapshot/history buffers once a top-level turn is settled.
+            // Subagent turns keep file_snapshots until `subagents.rs` merges them into the parent turn.
+            if subagent_run_id.is_empty() {
+                g.file_snapshots.clear();
+                g.file_snapshots.shrink_to_fit();
+            }
+            if g.history.len() > DONE_HISTORY_CAP {
+                let drop_n = g.history.len() - DONE_HISTORY_CAP;
+                g.history.drain(..drop_n);
+                g.history.shrink_to_fit();
+            }
+            done_guard.disarm();
             drop(g);
 
             if !was_cancelled
@@ -1782,7 +2033,8 @@ impl AgentManager {
                 } else if is_plan_bookkeeping_tool(&low)
                     || (!ctx.orchestrator_only
                         && (is_parallel_read_fs_tool(&low)
-                            || (ctx.mcp_map.contains_key(fn_name)
+                            || (!ctx.read_only
+                                && ctx.mcp_map.contains_key(fn_name)
                                 && !needs_approval(&ctx.approval_mode, fn_name))))
                 {
                     continue;
@@ -1853,7 +2105,8 @@ impl AgentManager {
                 if is_plan_bookkeeping_tool(&low) {
                     continue;
                 }
-                let is_mcp = ctx.mcp_map.contains_key(&fn_name)
+                let is_mcp = !ctx.read_only
+                    && ctx.mcp_map.contains_key(&fn_name)
                     && !needs_approval(&ctx.approval_mode, &fn_name);
                 let is_parallel_fs = is_parallel_read_fs_tool(&low)
                     || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
@@ -1962,6 +2215,34 @@ impl AgentManager {
 
         let mut step_called_update_steps = false;
         for (tc_pos, tc) in step.tool_calls.iter().enumerate() {
+            if lock_unpoison(ctx.turn).cancelled {
+                let remaining_handles: Vec<(usize, ParallelToolJoin)> =
+                    prelaunched_parallel.drain().map(|(_, v)| v).collect();
+                for (_, h) in &remaining_handles {
+                    h.abort();
+                }
+                let remaining_subs: Vec<(String, usize, f64)> =
+                    prelaunched_subs.drain().map(|(_, v)| v).collect();
+                for (rid, _, _) in &remaining_subs {
+                    self.cancel_subagent(rid);
+                }
+                let mut g = lock_unpoison(ctx.turn);
+                for (t_idx, _) in remaining_handles {
+                    g.running_tools = g.running_tools.saturating_sub(1);
+                    if t_idx < g.tools.len() {
+                        g.tools[t_idx]["status"] = json!("error");
+                        g.tools[t_idx]["error"] = json!("Cancelled by user.");
+                    }
+                }
+                for (_, t_idx, _) in remaining_subs {
+                    g.running_tools = g.running_tools.saturating_sub(1);
+                    if t_idx < g.tools.len() {
+                        g.tools[t_idx]["status"] = json!("error");
+                        g.tools[t_idx]["error"] = json!("Cancelled by user.");
+                    }
+                }
+                break;
+            }
             let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
             let fn_name = tc["function"]["name"]
                 .as_str()
@@ -2068,14 +2349,26 @@ impl AgentManager {
                 sub_meta = Some((rid, toks, dur));
                 res
             } else if let Some((_, handle)) = prelaunched_par {
-                let (out, err, used_tid, pre_shell) = handle.await.unwrap_or_else(|e| {
-                    (
-                        format!("Error: tool panicked: {e}"),
-                        format!("Tool panicked: {e}"),
-                        None,
-                        None,
-                    )
-                });
+                let mut handle = handle;
+                let (out, err, used_tid, pre_shell) = tokio::select! {
+                    _ = wait_turn_cancel(ctx.turn) => {
+                        handle.abort();
+                        let msg = if lock_unpoison(ctx.turn).cancelled {
+                            "Cancelled by user."
+                        } else {
+                            "Interrupted for queued message."
+                        };
+                        (msg.to_string(), msg.to_string(), None, None)
+                    }
+                    res = &mut handle => res.unwrap_or_else(|e| {
+                        (
+                            format!("Error: tool panicked: {e}"),
+                            format!("Tool panicked: {e}"),
+                            None,
+                            None,
+                        )
+                    }),
+                };
                 if let Some(tid) = used_tid {
                     lock_unpoison(&self.term_lru).insert(ctx.cid.to_string(), tid);
                 }

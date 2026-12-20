@@ -101,11 +101,18 @@
     banner.classList.remove("hidden");
   }
 
+  function syncSendDisabled() {
+    const sendBtn = $("btn-send");
+    if (sendBtn) sendBtn.disabled = Boolean(state.goldenPrefillBusy && !state.streaming);
+  }
+
+  let _goldenEnsurePromise = null;
   function handleGoldenPrefillEvent(payload) {
     const done = Boolean(payload && payload.done);
     if (done) {
       const ok = payload.ok !== false;
       state.goldenPrefillBusy = false;
+      syncSendDisabled();
       setGoldenBanner(null);
       const res = payload.result || {};
       if (!ok) {
@@ -117,6 +124,7 @@
     }
     const prog = (payload && payload.progress) || {};
     state.goldenPrefillBusy = true;
+    syncSendDisabled();
     setGoldenBanner(prog.phase || "baking", prog.pct, prog.detail || prog.error || "");
   }
 
@@ -127,28 +135,44 @@
   // user hasn't sent a message. The banner only appears for user-initiated sends.
   async function runGoldenPrefillEnsure(opts = {}) {
     const showBanner = !opts.silent;
+    if (_goldenEnsurePromise && !opts.force) return _goldenEnsurePromise;
     if (state.goldenPrefillBusy && !opts.force) return { ok: true, in_flight: true };
-    if (showBanner) state.goldenPrefillBusy = true;
-    if (showBanner) setGoldenBanner("waiting_engine", 4, opts.label || "Preparing cached system prompt…");
-    try {
-      const res = await api("/api/llama-slots/ensure", { method: "POST" });
-      const ok = res && res.ok !== false && !res.error;
-      if (showBanner) state.goldenPrefillBusy = false;
-      if (showBanner) setGoldenBanner(null);
-      if (!ok) {
-        const err = (res && (res.error || res.reason)) || "golden prefill unavailable";
-        if (!opts.silent) showToast(`Golden prefill: ${err}`, 5000);
-      } else if (!res.skipped && !opts.silent) {
-        showToast(res.restored ? "Golden prefill restored — chats start instantly" : "Golden prefill baked — chats start instantly", 3500);
-      }
-      Agy.refreshGoldenPrefillPanel?.();
-      return res || {};
-    } catch (e) {
-      if (showBanner) state.goldenPrefillBusy = false;
-      if (showBanner) setGoldenBanner(null);
-      if (!opts.silent) showToast(`Golden prefill check failed: ${e.message}`, 4500);
-      return { ok: false, error: e.message };
+    if (showBanner) {
+      state.goldenPrefillBusy = true;
+      syncSendDisabled();
+      setGoldenBanner("waiting_engine", 4, opts.label || "Preparing cached system prompt…");
     }
+    const p = (async () => {
+      try {
+        const res = await api("/api/llama-slots/ensure", { method: "POST" });
+        const ok = res && res.ok !== false && !res.error;
+        if (showBanner) {
+          state.goldenPrefillBusy = false;
+          syncSendDisabled();
+          setGoldenBanner(null);
+        }
+        if (!ok) {
+          const err = (res && (res.error || res.reason)) || "golden prefill unavailable";
+          if (!opts.silent) showToast(`Golden prefill: ${err}`, 5000);
+        } else if (!res.skipped && !opts.silent) {
+          showToast(res.restored ? "Golden prefill restored — chats start instantly" : "Golden prefill baked — chats start instantly", 3500);
+        }
+        Agy.refreshGoldenPrefillPanel?.();
+        return res || {};
+      } catch (e) {
+        if (showBanner) {
+          state.goldenPrefillBusy = false;
+          syncSendDisabled();
+          setGoldenBanner(null);
+        }
+        if (!opts.silent) showToast(`Golden prefill check failed: ${e.message}`, 4500);
+        return { ok: false, error: e.message };
+      } finally {
+        if (_goldenEnsurePromise === p) _goldenEnsurePromise = null;
+      }
+    })();
+    _goldenEnsurePromise = p;
+    return p;
   }
 
   let _lastThoughtPeekUpdate = 0;
@@ -199,7 +223,7 @@
   async function syncPendingApprovals(cid) {
     if (!cid || state.activeConvId !== cid) return;
     try {
-      const data = await api(`/api/conversations/${cid}/approvals`);
+      const data = await api(`/api/conversations/${encodeURIComponent(cid)}/approvals`);
       const pendingList = data.pending || [];
       const pendingIds = new Set(pendingList.map((p) => p.approval_id));
       const pendingQuestions = data.pending_questions || [];
@@ -437,6 +461,7 @@
       updateLiveThoughtPeek("");
     }
     if (bannerText) $("stream-banner-text").textContent = bannerText;
+    syncSendDisabled();
     syncFloatingPill(bannerText);
   }
 
@@ -512,8 +537,13 @@
     `;
     const decide = async (allow) => {
       card.querySelectorAll("button").forEach((b) => (b.disabled = true));
-      await api(`/api/approvals/${payload.approval_id}`, { method: "POST", body: JSON.stringify({ allow }) }).catch(() => {});
-      markApprovalResolved(payload.approval_id, allow, false);
+      try {
+        await api(`/api/approvals/${encodeURIComponent(payload.approval_id)}`, { method: "POST", body: JSON.stringify({ allow }) });
+        markApprovalResolved(payload.approval_id, allow, false);
+      } catch (e) {
+        card.querySelectorAll("button").forEach((b) => (b.disabled = false));
+        showToast(`Approval failed: ${e.message || "try again"}`, 4500);
+      }
     };
     card.querySelector(".btn-allow").addEventListener("click", () => decide(true));
     card.querySelector(".btn-deny").addEventListener("click", () => decide(false));
@@ -679,12 +709,18 @@
               custom_text: customValues[i].trim(),
             })),
           };
-      await api(`/api/questions/${payload.question_id}`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      }).catch(() => {});
-      markQuestionResolved(payload.question_id);
-      setLiveActivity(skipped ? "Prompt skipped — continuing…" : "Answer sent — continuing…", "");
+      try {
+        await api(`/api/questions/${encodeURIComponent(payload.question_id)}`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        markQuestionResolved(payload.question_id);
+        setLiveActivity(skipped ? "Prompt skipped — continuing…" : "Answer sent — continuing…", "");
+      } catch (e) {
+        card.querySelectorAll("button, input, textarea").forEach((el) => { el.disabled = false; });
+        refreshValidity();
+        showToast(`Failed to send answer: ${e.message || "try again"}`, 4500);
+      }
     };
 
     card.querySelectorAll(".question-custom-input").forEach((inp) => {
@@ -967,8 +1003,14 @@
         // to the fresh timeline and keep appending to the same text segment
         // instead of pushing a duplicate segment that renders twice.
         lastSeg.text += delta;
-        activeTextEl = tl.querySelector(".md-body") || document.createElement("div");
-        if (!activeTextEl.classList.contains("md-body")) activeTextEl.className = "md-body";
+        const lastEl = tl.lastElementChild;
+        if (lastEl && lastEl.classList?.contains("md-body")) {
+          activeTextEl = lastEl;
+        } else {
+          activeTextEl = document.createElement("div");
+          activeTextEl.className = "md-body";
+          tl.appendChild(activeTextEl);
+        }
         activeTextEl.dataset.frozenCount = "0";
         if (!activeTextEl.isConnected) tl.appendChild(activeTextEl);
       } else {
@@ -1156,7 +1198,7 @@
                 if (activeStep && activeStep.title) setLiveActivity(activeStep.title, "");
               }
             }
-            scrollToBottom(false);
+            if (isActiveConv()) scrollToBottom(false);
           } else if (evName === "file_changes" && Array.isArray(payload.files) && payload.files.length) {
             const fcSeg = {
               type: "file_changes",
@@ -1187,7 +1229,7 @@
                 else wrapEl.appendChild(fresh);
               }
             }
-            scrollToBottom(false);
+            if (isActiveConv()) scrollToBottom(false);
           } else if (evName === "loop_detected") {
             if (isActiveConv()) {
               stopStartupProgress();
@@ -1300,10 +1342,12 @@
               }
             }
           } else if (evName === "approval_mode") {
-            renderApprovalModePill(payload.mode, {
-              allow_all_tools: Boolean(payload.allow_all_tools),
-              review_file_edits: Boolean(payload.review_file_edits),
-            });
+            if (isActiveConv()) {
+              renderApprovalModePill(payload.mode, {
+                allow_all_tools: Boolean(payload.allow_all_tools),
+                review_file_edits: Boolean(payload.review_file_edits),
+              });
+            }
           } else if (evName === "approval_required") {
             if (isActiveConv()) {
               setLiveActivity(`Waiting for approval: ${payload.name}`, summarizeToolArgs(payload.name, payload.args));
@@ -1362,7 +1406,7 @@
             const errDelta = (asstMsg.content ? "\n\n" : "") + `**Error:** ${payload.message || "Unknown error"}`;
             asstMsg.content += errDelta;
             appendTextDelta(errDelta);
-            showToast(payload.message || "Stream error", 4500);
+            if (isActiveConv()) showToast(payload.message || "Stream error", 4500);
           } else if (evName === "cancelled") {
             terminalEvent = "cancelled";
             for (const t of asstMsg.tools) {
@@ -1373,7 +1417,7 @@
               renderQueueBanner();
             }
             settleLiveUi("cancelled");
-            showToast("Generation stopped");
+            if (isActiveConv()) showToast("Generation stopped");
           }
         },
         {
@@ -1398,7 +1442,15 @@
     return terminalEvent;
   }
 
+  let _reconnectCid = null;
   async function reconnectLiveTurn(cid, existingRow = null) {
+    if (!cid) return;
+    if (_reconnectCid === cid && state.abortController && !state.abortController.signal.aborted) return;
+    if (state.abortController) {
+      try { state.abortController.abort(); } catch {}
+      state.abortController = null;
+    }
+    _reconnectCid = cid;
     let asstMsg = state.messages[state.messages.length - 1];
     let asstRow = existingRow;
     if (!asstMsg || asstMsg.role !== "assistant") {
@@ -1450,6 +1502,7 @@
           return freshRow;
         };
         const res = await fetch(`/api/conversations/${encodeURIComponent(cid)}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+        if (state.activeConvId !== cid || ac.signal.aborted) return;
         if (res.status === 401) { Agy.showLogin(); return; }
         if (res.status === 404 || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
           term = "error";
@@ -1457,10 +1510,12 @@
         }
         if (res.ok && res.body) {
           term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
+          if (state.activeConvId !== cid || ac.signal.aborted) return;
         }
       }
-      if ((term === "idle" || term === "stale" || term === "resync") && state.activeConvId === cid) {
-        const synced = await api(`/api/conversations/${encodeURIComponent(cid)}`).catch(() => null);
+      if ((term === "idle" || term === "stale" || term === "resync") && state.activeConvId === cid && !ac.signal.aborted) {
+        const synced = await api(`/api/conversations/${encodeURIComponent(cid)}`, { signal: ac.signal }).catch(() => null);
+        if (state.activeConvId !== cid || ac.signal.aborted) return;
         if (synced?.messages) {
           state.messages = synced.messages;
           state.turnGen = Number(synced.gen || state.turnGen);
@@ -1468,9 +1523,15 @@
           renderQueueBanner();
           renderMessages();
         }
+        if (term === "resync" && synced?.running) {
+          handingOffToQueue = true;
+          if (_reconnectCid === cid) _reconnectCid = null;
+          reconnectLiveTurn(cid);
+          return;
+        }
       } else {
         asstMsg.status = (term === "error" || term === null) ? "error" : (term === "cancelled" ? "cancelled" : "done");
-        if (state.activeConvId === cid) {
+        if (state.activeConvId === cid && !ac.signal.aborted) {
           finalizeAssistantRow(asstRow, asstMsg, state.messages.length - 1);
         }
       }
@@ -1484,11 +1545,13 @@
         const prevGen = Number(state.turnGen || 0);
         let check = null;
         for (let i = 0; i < 3; i++) {
-          check = await api(`/api/conversations/${cid}`).catch(() => null);
+          check = await api(`/api/conversations/${encodeURIComponent(cid)}`, { signal: ac.signal }).catch(() => null);
+          if (state.activeConvId !== cid || ac.signal.aborted) return;
           if (check && (check.running || !check.queue?.length)) break;
           await new Promise((r) => setTimeout(r, 400));
+          if (state.activeConvId !== cid || ac.signal.aborted) return;
         }
-        if (check && state.activeConvId === cid) {
+        if (check && state.activeConvId === cid && !ac.signal.aborted) {
           state.queue = check.queue || [];
           const nextGen = check.gen != null ? Number(check.gen) : prevGen;
           state.turnGen = nextGen;
@@ -1497,6 +1560,7 @@
             handingOffToQueue = true;
             state.messages = check.messages || [];
             renderMessages();
+            if (_reconnectCid === cid) _reconnectCid = null;
             reconnectLiveTurn(cid);
           }
         }
@@ -1504,6 +1568,7 @@
     } catch (e) {
       if (e.name !== "AbortError") showToast(e.message);
     } finally {
+      if (_reconnectCid === cid && !handingOffToQueue) _reconnectCid = null;
       if (state.abortController === ac && !handingOffToQueue) {
         state.abortController = null;
         setStreamingUi(false);

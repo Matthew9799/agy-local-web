@@ -134,8 +134,8 @@
         ev.preventDefault(); first.focus();
       }
     });
-    // Track & restore focus when any .modal-overlay opens or closes.
-    let _lastFocusedBeforeModal = null;
+    // Track & restore focus when any .modal-overlay opens or closes (supports nested modals).
+    const _modalFocusStack = [];
     if (typeof MutationObserver !== "undefined") {
       const modalObs = new MutationObserver((muts) => {
         for (const m of muts) {
@@ -145,13 +145,19 @@
           const wasHidden = (m.oldValue || "").split(/\s+/).includes("hidden");
           if (wasHidden && !isHidden) {
             if (document.activeElement && !el.contains(document.activeElement)) {
-              _lastFocusedBeforeModal = document.activeElement;
+              _modalFocusStack.push(document.activeElement);
+            }
+            if (!el.contains(document.activeElement)) {
+              const firstFocusable = [...el.querySelectorAll(FOCUSABLE_SEL)].find((n) => n.offsetParent !== null);
+              if (firstFocusable && typeof firstFocusable.focus === "function") {
+                try { firstFocusable.focus(); } catch {}
+              }
             }
           } else if (!wasHidden && isHidden) {
             const anyOpen = [...document.querySelectorAll(".modal-overlay")].some((o) => !o.classList.contains("hidden"));
-            if (!anyOpen && _lastFocusedBeforeModal && typeof _lastFocusedBeforeModal.focus === "function") {
-              const prev = _lastFocusedBeforeModal;
-              _lastFocusedBeforeModal = null;
+            const prev = _modalFocusStack.pop();
+            if (!anyOpen) _modalFocusStack.length = 0;
+            if (prev && prev.isConnected && typeof prev.focus === "function") {
               try { prev.focus(); } catch {}
             }
           }
@@ -164,9 +170,9 @@
     // ---- Sidebar resize: drag the edge handle to set width, persisted per browser ----
     const SIDEBAR_W_KEY = "agy_sidebar_w";
     const SIDEBAR_W_MIN = 220;
-    const SIDEBAR_W_MAX = 560;
     const applySidebarWidth = (px) => {
-      const w = Math.max(SIDEBAR_W_MIN, Math.min(SIDEBAR_W_MAX, Math.round(px)));
+      const maxW = Math.min(560, Math.floor((window.innerWidth || 1280) * 0.45));
+      const w = Math.max(SIDEBAR_W_MIN, Math.min(Math.max(SIDEBAR_W_MIN, maxW), Math.round(px)));
       document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
       $("sidebar").classList.toggle("is-narrow", w < 260);
       return w;
@@ -252,18 +258,26 @@
       else if (ev.key === "ArrowUp") { ev.preventDefault(); state.paletteIdx = (state.paletteIdx - 1 + state.paletteItems.length) % state.paletteItems.length; }
       else if (ev.key === "Enter") { ev.preventDefault(); const it = state.paletteItems[state.paletteIdx]; closePalette(); it?.run(); return; }
       else return;
-      [...$("palette-list").children].forEach((el, i) => el.classList.toggle("selected", i === state.paletteIdx));
+      [...$("palette-list").children].forEach((el, i) => {
+        const sel = i === state.paletteIdx;
+        el.classList.toggle("selected", sel);
+        el.setAttribute("aria-selected", sel ? "true" : "false");
+      });
     });
 
     $("login-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       $("login-error").classList.add("hidden");
+      const username = $("login-user").value;
+      const password = $("login-pass").value;
+      const totpCode = $("login-totp").value.trim() || null;
+      $("login-pass").value = "";
       try {
         const res = await api("/api/auth/login", {
           method: "POST",
-          body: JSON.stringify({ username: $("login-user").value, password: $("login-pass").value, totp_code: $("login-totp").value.trim() || null }),
+          body: JSON.stringify({ username, password, totp_code: totpCode }),
         });
-        state.user = res.username || $("login-user").value.trim() || "admin";
+        state.user = res.username || username.trim() || "admin";
         $("login-totp").value = "";
         $("login-totp-wrap").classList.add("hidden");
         await bootApp();
@@ -350,7 +364,7 @@
       if (!isCustom) syncActiveConvSettings();
     });
     $("workspace-custom").addEventListener("change", syncActiveConvSettings);
-    $("backend-select").addEventListener("change", syncActiveConvSettings);
+    $("backend-select").addEventListener("change", () => syncActiveConvSettings({ model: "auto" }));
     $("persona-select").addEventListener("change", syncActiveConvSettings);
     $("proxy-select").addEventListener("change", syncActiveConvSettings);
     $("toggle-lightweight").addEventListener("change", syncActiveConvSettings);
@@ -366,8 +380,10 @@
 
     $("idle-unload-select").addEventListener("change", async () => {
       const mins = Number($("idle-unload-select").value);
-      await api("/api/settings", { method: "PATCH", body: JSON.stringify({ idle_unload_minutes: mins }) });
-      showToast(mins ? `Auto-unload set to ${mins} min` : "Auto-unload disabled");
+      try {
+        await api("/api/settings", { method: "PATCH", body: JSON.stringify({ idle_unload_minutes: mins }) });
+        showToast(mins ? `Auto-unload set to ${mins} min` : "Auto-unload disabled");
+      } catch (e) { showToast(e.message || "Failed to update auto-unload", 4500); }
     });
 
     // v5.9.0: llama.cpp slot-caching + mandatory-notes toggles.
@@ -456,21 +472,25 @@
       if (!name) return;
       const body = prompt("Template prompt text:");
       if (!body) return;
-      const res = await api("/api/templates", { method: "POST", body: JSON.stringify({ name, prompt: body }) });
-      state.templates.push(res.template);
-      renderTemplates();
+      try {
+        const res = await api("/api/templates", { method: "POST", body: JSON.stringify({ name, prompt: body }) });
+        state.templates.push(res.template);
+        renderTemplates();
+      } catch (e) { showToast(e.message || "Failed to save template", 4500); }
     });
 
     $("btn-clear-queue").addEventListener("click", async () => {
       if (!state.activeConvId) return;
-      await api(`/api/conversations/${state.activeConvId}/queue`, { method: "DELETE" });
-      state.queue = [];
-      Agy.renderQueueBanner();
+      try {
+        await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/queue`, { method: "DELETE" });
+        state.queue = [];
+        Agy.renderQueueBanner();
+      } catch (e) { showToast(e.message || "Failed to clear queue", 4500); }
     });
 
     $("btn-terminal").addEventListener("click", () => {
       $("tools-drawer").classList.toggle("hidden");
-      if ($("tools-drawer").classList.contains("hidden")) stopLogStream();
+      if ($("tools-drawer").classList.contains("hidden")) { stopLogStream(); Agy.closePtyTerminal?.(); }
       else {
         const activeTab = document.querySelector(".tab-btn.active")?.dataset.tab || "terminal";
         selectDrawerTab(activeTab);
@@ -480,6 +500,7 @@
       setDrawerMaximized(false);
       $("tools-drawer").classList.add("hidden");
       stopLogStream();
+      Agy.closePtyTerminal?.();
     });
     $("btn-drawer-maximize")?.addEventListener("click", () => setDrawerMaximized(!state.drawerMaximized));
     $("btn-refresh-automations")?.addEventListener("click", loadAutomationsHub);
@@ -542,7 +563,11 @@
     $("btn-log-toggle").addEventListener("click", toggleLogStream);
     $("btn-refresh-artifacts").addEventListener("click", loadArtifacts);
     $("btn-artifact-close").addEventListener("click", () => $("artifact-viewer").classList.add("hidden"));
-    $("btn-artifact-copy").addEventListener("click", async () => { if (state.activeArtifact) { await navigator.clipboard.writeText(state.activeArtifact.content); showToast("Artifact copied"); } });
+    $("btn-artifact-copy").addEventListener("click", async () => {
+      if (!state.activeArtifact) return;
+      const ok = await Agy.copyToClipboard(state.activeArtifact.content);
+      showToast(ok ? "Artifact copied" : "Clipboard unavailable");
+    });
     $("btn-artifact-dl").addEventListener("click", () => {
       if (!state.activeArtifact) return;
       const blob = new Blob([state.activeArtifact.content], { type: "text/markdown" });
@@ -590,12 +615,12 @@
     // v5.10.0: manual golden-prefill re-bake (sidebar panel under MCP Servers).
     $("btn-golden-regen")?.addEventListener("click", () => Agy.rebakeGoldenPrefill?.());
     function openMcpSettingsShortcut() {
+      if (!state.user || $("app-view")?.classList.contains("hidden")) return;
       closeSidebar();
       openSecurityModal("mcp");
       const fold = document.querySelector(".sidebar-config-fold");
       if (fold && !fold.open) fold.open = true;
     }
-    if (location.hash === "#mcp") openMcpSettingsShortcut();
     window.addEventListener("hashchange", () => { if (location.hash === "#mcp") openMcpSettingsShortcut(); });
     $("btn-close-security").addEventListener("click", () => $("security-modal").classList.add("hidden"));
     $("security-modal").addEventListener("click", (ev) => { if (ev.target === $("security-modal")) $("security-modal").classList.add("hidden"); });
@@ -709,8 +734,8 @@
         for (const m of state.messages) {
           const t = (m.tools || []).find((x) => x.id === tid);
           if (t?.result) {
-            await navigator.clipboard?.writeText(t.result).catch(() => {});
-            showToast("Subagent report copied");
+            const ok = await Agy.copyToClipboard(t.result);
+            showToast(ok ? "Subagent report copied" : "Clipboard unavailable");
             return;
           }
         }
@@ -726,14 +751,14 @@
     $("btn-sub-insp-synth")?.addEventListener("click", async () => {
       const rid = getInspectedRunId();
       if (!rid) return;
-      try { await api(`/api/subagents/${rid}/synthesize`, { method: "POST" }); showToast("↙ Inserted result into parent chat"); }
+      try { await api(`/api/subagents/${encodeURIComponent(rid)}/synthesize`, { method: "POST" }); showToast("↙ Inserted result into parent chat"); }
       catch (e) { showToast(`Insert failed: ${e.message}`); }
     });
     $("btn-sub-insp-retry")?.addEventListener("click", async () => {
       const rid = getInspectedRunId();
       if (!rid) return;
       try {
-        const res = await api(`/api/subagents/${rid}/retry`, { method: "POST" });
+        const res = await api(`/api/subagents/${encodeURIComponent(rid)}/retry`, { method: "POST" });
         showToast("↻ Retrying subagent…");
         refreshOrchBoard();
         if (res?.run?.id) inspectSubagentRun(res.run.id);
@@ -742,7 +767,7 @@
     $("btn-sub-insp-cancel")?.addEventListener("click", async () => {
       const rid = getInspectedRunId();
       if (!rid) return;
-      try { await api(`/api/subagents/${rid}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
+      try { await api(`/api/subagents/${encodeURIComponent(rid)}/cancel`, { method: "POST" }); showToast("Subagent cancelled"); }
       catch (e) { showToast(`Cancel failed: ${e.message}`); }
       refreshOrchBoard();
     });
@@ -754,7 +779,7 @@
       const text = (inp?.value || "").trim();
       if (!text) return;
       try {
-        const res = await api(`/api/subagents/${rid}/steer`, { method: "POST", body: JSON.stringify({ text }) });
+        const res = await api(`/api/subagents/${encodeURIComponent(rid)}/steer`, { method: "POST", body: JSON.stringify({ text }) });
         inp.value = "";
         Agy.renderInspectorThread(res.messages || []);
         showToast("Steering instruction sent");
@@ -763,6 +788,9 @@
     $("btn-workflow-new")?.addEventListener("click", openWorkflowModal);
     $("btn-close-workflow")?.addEventListener("click", () => $("workflow-modal")?.classList.add("hidden"));
     $("btn-wf-cancel")?.addEventListener("click", () => $("workflow-modal")?.classList.add("hidden"));
+    $("workflow-modal")?.addEventListener("click", (ev) => {
+      if (ev.target === $("workflow-modal")) $("workflow-modal").classList.add("hidden");
+    });
     $("btn-close-diff-review")?.addEventListener("click", closeDiffReviewModal);
     $("diff-review-modal")?.addEventListener("click", (ev) => {
       if (ev.target === $("diff-review-modal")) closeDiffReviewModal();
@@ -836,11 +864,13 @@
     $("btn-mcp-add-dir")?.addEventListener("click", async () => {
       const dir = $("mcp-scan-dir-input").value.trim();
       if (!dir) return;
-      const next = [...new Set([...(state.mcpScanDirs || []), dir])];
-      const res = await api("/api/mcp/scan-dirs", { method: "PUT", body: JSON.stringify({ dirs: next }) });
-      state.mcpScanDirs = res.scan_dirs || [];
-      $("mcp-scan-dir-input").value = "";
-      await loadMcpSettings(true);
+      try {
+        const next = [...new Set([...(state.mcpScanDirs || []), dir])];
+        const res = await api("/api/mcp/scan-dirs", { method: "PUT", body: JSON.stringify({ dirs: next }) });
+        state.mcpScanDirs = res.scan_dirs || [];
+        $("mcp-scan-dir-input").value = "";
+        await loadMcpSettings(true);
+      } catch (e) { showToast(e.message || "Failed to add directory", 4500); }
     });
     $("conn-type").addEventListener("change", (ev) => applyConnectionTypeUI(ev.target.value, true));
     $("btn-conn-test").addEventListener("click", () => runConnectionTest(false));
@@ -853,6 +883,7 @@
       try {
         const payload = collectConnectionPayload();
         const res = await api("/api/settings/profiles", { method: "POST", body: JSON.stringify({ name: name.trim(), connection: payload }) });
+        $("conn-api-key").value = "";
         state.profiles = res.profiles || [];
         renderProfilesUi();
         showToast(`Saved profile "${name.trim()}"`);
@@ -864,19 +895,25 @@
       if (pid) await activateProfile(pid);
     });
     $("btn-save-gemini-key").addEventListener("click", async () => {
-      const res = await api("/api/settings", { method: "PATCH", body: JSON.stringify({ gemini_api_key: $("gemini-key-input").value.trim() }) });
-      state.geminiConfigured = Boolean(res.gemini_configured);
-      $("gemini-key-input").value = "";
-      updateSecurityBadges();
-      showToast(state.geminiConfigured ? "Gemini API key saved" : "Gemini API key cleared");
+      const val = $("gemini-key-input").value.trim();
+      if (!val && state.geminiConfigured && !window.confirm("Clear stored Gemini API key?")) return;
+      try {
+        const res = await api("/api/settings", { method: "PATCH", body: JSON.stringify({ gemini_api_key: val }) });
+        state.geminiConfigured = Boolean(res.gemini_configured);
+        $("gemini-key-input").value = "";
+        updateSecurityBadges();
+        showToast(state.geminiConfigured ? "Gemini API key saved" : "Gemini API key cleared");
+      } catch (e) { showToast(e.message || "Failed to update Gemini key", 4500); }
     });
     $("persona-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const res = await api("/api/personas", { method: "POST", body: JSON.stringify({ name: $("persona-name").value, instructions: $("persona-instr").value }) });
-      state.personas.push(res.persona);
-      populatePersonas();
-      $("persona-name").value = ""; $("persona-instr").value = "";
-      showToast(`Added persona "${res.persona.name}"`);
+      try {
+        const res = await api("/api/personas", { method: "POST", body: JSON.stringify({ name: $("persona-name").value, instructions: $("persona-instr").value }) });
+        state.personas.push(res.persona);
+        populatePersonas();
+        $("persona-name").value = ""; $("persona-instr").value = "";
+        showToast(`Added persona "${res.persona.name}"`);
+      } catch (e) { showToast(e.message || "Failed to add persona", 4500); }
     });
     $("btn-totp-setup").addEventListener("click", async () => {
       try {
@@ -894,8 +931,10 @@
       } catch (e) { showToast(e.message, 4000); }
     });
     $("btn-totp-confirm").addEventListener("click", async () => {
+      const currentPassword = prompt("Confirm your current password to enable 2FA:");
+      if (!currentPassword) return;
       try {
-        await api("/api/security/totp/enable", { method: "POST", body: JSON.stringify({ code: $("totp-verify-input").value.trim() }) });
+        await api("/api/security/totp/enable", { method: "POST", body: JSON.stringify({ code: $("totp-verify-input").value.trim(), current_password: currentPassword }) });
         state.totpEnabled = true; updateSecurityBadges(); $("totp-setup-box").classList.add("hidden"); $("totp-verify-input").value = ""; showToast("2FA enabled!");
       } catch (e) { showToast(e.message, 4000); }
     });
@@ -913,9 +952,11 @@
       } catch (e) { showToast(e.message, 4000); }
     });
     $("btn-revoke-others").addEventListener("click", async () => {
-      const res = await api("/api/security/sessions/revoke-others", { method: "POST" });
-      showToast(`Revoked ${res.revoked} other session(s)`);
-      loadSessions();
+      try {
+        const res = await api("/api/security/sessions/revoke-others", { method: "POST" });
+        showToast(`Revoked ${res.revoked} other session(s)`);
+        loadSessions();
+      } catch (e) { showToast(e.message || "Failed to revoke sessions", 4500); }
     });
 
     document.querySelectorAll(".chip").forEach((chip) => chip.addEventListener("click", () => sendPrompt(chip.dataset.prompt)));
@@ -1055,7 +1096,7 @@
           }
         } else {
           const visCid = state.activeConvId;
-          api(`/api/conversations/${visCid}/approvals`).then((d) => {
+          api(`/api/conversations/${encodeURIComponent(visCid)}/approvals`).then((d) => {
             if (state.activeConvId === visCid && d && d.running && !state.streaming) reconnectLiveTurn(visCid);
           }).catch(() => {});
         }
@@ -1085,7 +1126,7 @@
     settleActiveCancelledUi();
     const cid = state.activeConvId;
     if (cid) {
-      await api(`/api/conversations/${cid}/cancel`, { method: "POST" }).catch(() => {});
+      await api(`/api/conversations/${encodeURIComponent(cid)}/cancel`, { method: "POST" }).catch(() => {});
       if (state.activeConvId === cid) {
         state.turnGen += 1;
         refreshLiveContext(true);
@@ -1159,6 +1200,12 @@
         .then((ls) => { state.llamaSlots = ls; Agy.refreshGoldenPrefillPanel?.(); })
         .catch(() => {});
     }, 20000);
+    if (location.hash === "#mcp") {
+      closeSidebar();
+      openSecurityModal("mcp");
+      const fold = document.querySelector(".sidebar-config-fold");
+      if (fold && !fold.open) fold.open = true;
+    }
   }
 
   async function init() {

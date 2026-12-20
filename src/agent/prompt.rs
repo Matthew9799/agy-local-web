@@ -90,10 +90,23 @@ impl AgentManager {
         // extracted post-turn are injected here for every subsequent turn.
         // Stable within a conversation once written (the reflection one-shot is
         // spawned at turn end, after this prompt is built), so KV-prefix-safe.
+        // Defensive framing: `build_reflection_notes_block` strips `<`/`>` from
+        // every stored lesson (and we verify the inner body here too) so no
+        // lesson can emit a closing `</durable_lessons>` tag.
         if subagent_role.is_empty() {
             let lessons_block = build_reflection_notes_block(self, cid);
             if !lessons_block.is_empty() {
-                sections.push(lessons_block);
+                let inner = lessons_block
+                    .strip_prefix("<durable_lessons>\n")
+                    .and_then(|s| s.strip_suffix("\n</durable_lessons>"))
+                    .map(|body| {
+                        format!(
+                            "<durable_lessons>\n{}\n</durable_lessons>",
+                            body.replace(['<', '>'], "")
+                        )
+                    })
+                    .unwrap_or(lessons_block);
+                sections.push(inner);
             }
         }
 

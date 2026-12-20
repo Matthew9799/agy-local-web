@@ -1,6 +1,7 @@
 //! Host operations summary, fail2ban unban, admin scripts, and SQLite/file backups routes.
 
 use std::net::IpAddr;
+use std::process::Stdio;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -9,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -88,7 +90,10 @@ async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> 
     for dp in get_disk_paths() {
         if let Ok(Ok(out)) = tokio::time::timeout(
             Duration::from_secs(10),
-            Command::new("df").args(["-P", "-B1", "--", &dp]).output(),
+            Command::new("df")
+                .args(["-P", "-B1", "--", &dp])
+                .kill_on_drop(true)
+                .output(),
         )
         .await
         {
@@ -122,7 +127,10 @@ async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> 
     if std::path::Path::new("/var/run/fail2ban/fail2ban.sock").exists() {
         if let Ok(Ok(out)) = tokio::time::timeout(
             Duration::from_secs(10),
-            Command::new("fail2ban-client").arg("status").output(),
+            Command::new("fail2ban-client")
+                .arg("status")
+                .kill_on_drop(true)
+                .output(),
         )
         .await
         {
@@ -136,6 +144,7 @@ async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> 
                         Duration::from_secs(10),
                         Command::new("fail2ban-client")
                             .args(["status", jn])
+                            .kill_on_drop(true)
                             .output(),
                     )
                     .await
@@ -212,6 +221,7 @@ async fn fail2ban_unban_handler(
         Duration::from_secs(15),
         Command::new("fail2ban-client")
             .args(["set", jail, "unbanip", &ip_str])
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -265,26 +275,44 @@ async fn ops_run_script_handler(
     }
     // v5.5.0 hardening: audit-log every allowlisted script execution.
     tracing::info!(target: "agy::audit", script = %name, path = %resolved.display(), "ops run-script executed");
-    let out = tokio::time::timeout(
-        Duration::from_secs(120),
-        Command::new("/bin/bash").arg("--").arg(&resolved).output(),
-    )
+    const MAX_SCRIPT_OUT: u64 = 256 * 1024;
+    let mut child = Command::new("/bin/bash")
+        .arg("--")
+        .arg(&resolved)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let run_res = tokio::time::timeout(Duration::from_secs(120), async {
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(s) = stdout_pipe {
+                let _ = s.take(MAX_SCRIPT_OUT).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(s) = stderr_pipe {
+                let _ = s.take(MAX_SCRIPT_OUT).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout, stderr, status) = tokio::join!(read_out, read_err, child.wait());
+        status.map(|st| (st, stdout, stderr))
+    })
     .await
     .map_err(|_| api_err(StatusCode::GATEWAY_TIMEOUT, "Script timed out after 120s"))?
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let cap_out = |b: &[u8]| -> String {
-        let s = if b.len() > 256 * 1024 {
-            &b[..256 * 1024]
-        } else {
-            b
-        };
-        String::from_utf8_lossy(s).into_owned()
-    };
+    let (status, stdout, stderr) = run_res;
     Ok(Json(json!({
-        "ok": out.status.success(),
-        "exit_code": out.status.code(),
-        "stdout": cap_out(&out.stdout),
-        "stderr": cap_out(&out.stderr),
+        "ok": status.success(),
+        "exit_code": status.code(),
+        "stdout": String::from_utf8_lossy(&stdout).into_owned(),
+        "stderr": String::from_utf8_lossy(&stderr).into_owned(),
     })))
 }
 
@@ -317,18 +345,15 @@ async fn backup_export_handler(
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let file = match tokio::fs::File::open(&tmp).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-        }
-    };
+    let cleanup = TempFileCleanup(tmp.clone());
+    let file = tokio::fs::File::open(&tmp)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     // Stream from disk so large SQLite backups never buffer whole in RAM; clean up temp file on stream drop.
     let reader = tokio_util::io::ReaderStream::new(file);
     let stream = async_stream::stream! {
-        let _cleanup = TempFileCleanup(tmp);
+        let _cleanup = cleanup;
         futures_util::pin_mut!(reader);
         while let Some(chunk) = futures_util::StreamExt::next(&mut reader).await {
             yield chunk;

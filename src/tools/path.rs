@@ -171,7 +171,7 @@ pub fn resolve_workspace_path(
     let target = if p.is_absolute() { p } else { ws_root.join(p) };
     let resolved = canonicalize_partial_strict(&target)?;
 
-    if !allow_outside_reads {
+    if for_write || !allow_outside_reads {
         let mut allowed = vec![ws_root.clone()];
         if !for_write {
             if let Some(sk_dir) = skills_dir {
@@ -207,6 +207,16 @@ mod tests {
             None,
         )
         .expect_err("expected outside-workspace traversal error");
+        assert!(err.contains("outside the active workspace"), "got {err}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn write_is_always_confined_even_when_allow_outside_reads_is_true() {
+        let ws = std::env::temp_dir().join("agy_test_ws_path_write_iso");
+        let _ = std::fs::create_dir_all(&ws);
+        let err = resolve_workspace_path("../outside.txt", ws.to_str().unwrap(), true, true, None)
+            .expect_err("expected outside-workspace write error");
         assert!(err.contains("outside the active workspace"), "got {err}");
         let _ = std::fs::remove_dir_all(&ws);
     }

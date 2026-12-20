@@ -62,7 +62,7 @@
     if (!modal || !body) return;
 
     const mySeq = ++_uploadViewerSeq;
-    const isSafeAssetUrl = Agy.isSafeAssetUrl || ((u) => Boolean(u && (u.startsWith("/") && !u.startsWith("//"))));
+    const isSafeAssetUrl = typeof Agy.isSafeAssetUrl === "function" ? Agy.isSafeAssetUrl : (() => false);
     const name = fileMeta.name || fileMeta.original_name || "Uploaded file";
     const info = getUploadBadgeInfo(name);
     if (badgeEl) {
@@ -159,7 +159,7 @@
         : "";
 
       card.innerHTML = `
-        <div class="shared-file-main">
+        <div class="shared-file-main" role="button" tabindex="0" aria-label="Preview ${escapeHtml(f.name)}">
           ${visualHtml}
           <div class="shared-file-info">
             <div class="shared-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
@@ -174,7 +174,11 @@
       `;
 
       const openPreview = () => openUploadViewer(f);
-      card.querySelector(".shared-file-main").addEventListener("click", openPreview);
+      const mainEl = card.querySelector(".shared-file-main");
+      mainEl.addEventListener("click", openPreview);
+      mainEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openPreview(); }
+      });
       card.querySelector(".act-shared-preview").addEventListener("click", (ev) => {
         ev.stopPropagation();
         openPreview();
@@ -197,7 +201,7 @@
   function parseUserMessageAttachments(rawText) {
     let text = String(rawText || "");
     const files = [];
-    text = text.replace(/\[Attached file:\s*([^\]]+?)\s*\(([^)]+)\)\]\s*```[\s\S]*?```/g, (_m, fname, fpath) => {
+    text = text.replace(/^\[Attached file:\s*([^\n]+?)\s*\(([^\]\n]+)\)\]\r?\n```[^\n]*\r?\n[\s\S]*?```(?=\r?\n\r?\n|\[Attached|\s*$)/gm, (_m, fname, fpath) => {
       const cleanPath = String(fpath || "").trim();
       const stored = cleanPath.split("/").pop() || "";
       files.push({
@@ -232,7 +236,7 @@
       const chip = document.createElement("span");
       chip.className = "attach-chip conv-ctx-chip";
       chip.dataset.convContextId = c.id;
-      chip.innerHTML = `<span>${iconSvg("message", "agy-ic-xs")} Context: ${escapeHtml(c.title)}</span><button type="button" title="Remove context">✕</button>`;
+      chip.innerHTML = `<span>${iconSvg("message", "agy-ic-xs")} Context: ${escapeHtml(c.title)}</span><button type="button" title="Remove context" aria-label="Remove context conversation">✕</button>`;
       chip.querySelector("button").addEventListener("click", () => {
         state.contextConversations.splice(idx, 1);
         renderAttachments();
@@ -242,9 +246,12 @@
     state.attachments.forEach((a, idx) => {
       const card = document.createElement("div");
       card.className = "attach-chip upload-card";
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-label", `Preview attachment ${a.name || ""}`);
       const info = getUploadBadgeInfo(a.name);
       const rawThumb = a.preview_url || a.url || "";
-      const safeThumb = (Agy.isSafeAssetUrl ? Agy.isSafeAssetUrl(rawThumb) : true) ? rawThumb : "";
+      const safeThumb = (typeof Agy.isSafeAssetUrl === "function" && Agy.isSafeAssetUrl(rawThumb)) ? rawThumb : "";
       const badgeHtml = (a.is_image && safeThumb)
         ? `<img class="upload-card-thumb" src="${escapeHtml(safeThumb)}" alt="" />`
         : `<span class="upload-badge ${info.cls}">${escapeHtml(info.label)}</span>`;
@@ -252,6 +259,10 @@
       card.addEventListener("click", (ev) => {
         if (ev.target.closest(".upload-card-remove")) return;
         openUploadViewer(a);
+      });
+      card.addEventListener("keydown", (ev) => {
+        if (ev.target !== card) return;
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openUploadViewer(a); }
       });
       card.querySelector(".upload-card-remove").addEventListener("click", (ev) => {
         ev.stopPropagation();

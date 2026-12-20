@@ -39,7 +39,7 @@ fn validate_static_rel(rel: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn serve_static_rel(
+async fn serve_static_rel(
     state: &AppState,
     rel: &str,
     cache_control: &str,
@@ -50,11 +50,16 @@ fn serve_static_rel(
     }
     let disk_path = state.static_dir.join(rel);
     let disk_bytes = if let (Ok(base_canon), Ok(file_canon)) = (
-        std::fs::canonicalize(&state.static_dir),
-        std::fs::canonicalize(&disk_path),
+        tokio::fs::canonicalize(&state.static_dir).await,
+        tokio::fs::canonicalize(&disk_path).await,
     ) {
-        if file_canon.starts_with(&base_canon) && file_canon.is_file() {
-            std::fs::read(&file_canon).ok()
+        if file_canon.starts_with(&base_canon)
+            && tokio::fs::metadata(&file_canon)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        {
+            tokio::fs::read(&file_canon).await.ok()
         } else {
             None
         }
@@ -87,23 +92,23 @@ fn serve_static_rel(
 }
 
 async fn index_handler(State(st): State<AppState>) -> Response {
-    serve_static_rel(&st, "index.html", "no-cache", &[])
+    serve_static_rel(&st, "index.html", "no-cache", &[]).await
 }
 
 async fn favicon_handler(State(st): State<AppState>) -> Response {
-    serve_static_rel(&st, "favicon.ico", "public, max-age=86400", &[])
+    serve_static_rel(&st, "favicon.ico", "public, max-age=86400", &[]).await
 }
 
 async fn apple_icon_handler(State(st): State<AppState>) -> Response {
-    serve_static_rel(&st, "apple-touch-icon.png", "public, max-age=86400", &[])
+    serve_static_rel(&st, "apple-touch-icon.png", "public, max-age=86400", &[]).await
 }
 
 async fn sw_handler(State(st): State<AppState>) -> Response {
-    serve_static_rel(&st, "sw.js", "no-cache", &[("Service-Worker-Allowed", "/")])
+    serve_static_rel(&st, "sw.js", "no-cache", &[("Service-Worker-Allowed", "/")]).await
 }
 
 async fn manifest_handler(State(st): State<AppState>) -> Response {
-    serve_static_rel(&st, "manifest.json", "no-cache", &[])
+    serve_static_rel(&st, "manifest.json", "no-cache", &[]).await
 }
 
 async fn static_handler(State(st): State<AppState>, AxumPath(path): AxumPath<String>) -> Response {
@@ -116,7 +121,7 @@ async fn static_handler(State(st): State<AppState>, AxumPath(path): AxumPath<Str
     } else {
         "no-cache"
     };
-    serve_static_rel(&st, rel, cc, &[])
+    serve_static_rel(&st, rel, cc, &[]).await
 }
 
 async fn health_handler(State(st): State<AppState>) -> Json<Value> {

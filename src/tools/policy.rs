@@ -17,7 +17,6 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "command_status"
             | "update_steps"
             | "get_steps"
-            | "invoke_subagent"
     )
 }
 
@@ -93,7 +92,6 @@ pub fn needs_approval(approval_mode: &str, tool_name: &str) -> bool {
             | "command_status"
             | "update_steps"
             | "get_steps"
-            | "invoke_subagent"
             | "ask_user"
     )
 }

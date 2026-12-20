@@ -153,7 +153,8 @@ test("retry-step action posts to the step retry endpoint", async () => {
     await ctx.flush(5);
     const retryBtn = pop.querySelector("[data-wf-retry-step]");
     assert.ok(retryBtn, "retry button shown for errored step");
-    assert.equal(retryBtn.dataset.wfRetryStep, "wf1:1");
+    assert.equal(retryBtn.dataset.wfId, "wf1");
+    assert.equal(retryBtn.dataset.wfRetryStep, "1");
 
     let retried = null;
     ctx.setRoute("POST /api/workflows/wf1/steps/1/retry", (opts) => {
@@ -174,11 +175,12 @@ test("workflow_update SSE event updates chip without reload", async () => {
     initialCid: "c1",
     routes: {
       ...baseRoutes(),
-      "GET /api/conversations/c1/stream?gen=": () => ({
+      "POST /api/conversations/c1/chat": () => ({
         ok: true,
         status: 200,
         headers: { get: () => "text/event-stream" },
         body: sseBody([
+          ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
           ["workflow_update", { workflow: { ...WF, status: "done" } }],
           ["done", {}],
         ]),
@@ -221,18 +223,22 @@ test("steer action prompts for text and posts to the step steer endpoint", async
     await ctx.flush(5);
     const steerBtn = pop.querySelector("[data-wf-steer-step]");
     assert.ok(steerBtn, "steer button shown for running step");
-    assert.equal(steerBtn.dataset.wfSteerStep, "wf1:1");
+    assert.equal(steerBtn.dataset.wfId, "wf1");
+    assert.equal(steerBtn.dataset.wfSteerStep, "1");
 
     // override the helper's default prompt stub for this interaction
     globalThis.__promptOverride = () => "wrap up and summarize";
     let steered = null;
-    ctx.setRoute("POST /api/workflows/wf1/steps/1/steer", (opts) => {
-      steered = opts;
-      return jsonRoute({ ok: true, step: { ...runningSteps[0], steer_text: "wrap up and summarize" } })(opts);
-    });
-    steerBtn.dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
-    await ctx.flush(10);
-    delete globalThis.__promptOverride;
+    try {
+      ctx.setRoute("POST /api/workflows/wf1/steps/1/steer", (opts) => {
+        steered = opts;
+        return jsonRoute({ ok: true, step: { ...runningSteps[0], steer_text: "wrap up and summarize" } })(opts);
+      });
+      steerBtn.dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+      await ctx.flush(10);
+    } finally {
+      delete globalThis.__promptOverride;
+    }
     assert.ok(steered, "steer POST fired");
     assert.equal(JSON.parse(steered.body).text, "wrap up and summarize");
   } finally {
@@ -397,13 +403,16 @@ test("schedule button prompts for cron and posts a workflow schedule", async () 
 
     globalThis.__promptOverride = () => "0 8 * * *";
     let posted = null;
-    ctx.setRoute("POST /api/schedules", (opts) => {
-      posted = JSON.parse(opts.body);
-      return jsonRoute({ ok: true, schedule: { id: "sc1" } })(opts);
-    });
-    doc.querySelector("#wf-tpl-list [data-wf-tpl-sched]").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
-    await ctx.flush(15);
-    delete globalThis.__promptOverride;
+    try {
+      ctx.setRoute("POST /api/schedules", (opts) => {
+        posted = JSON.parse(opts.body);
+        return jsonRoute({ ok: true, schedule: { id: "sc1" } })(opts);
+      });
+      doc.querySelector("#wf-tpl-list [data-wf-tpl-sched]").dispatchEvent(new ctx.window.MouseEvent("click", { bubbles: true }));
+      await ctx.flush(15);
+    } finally {
+      delete globalThis.__promptOverride;
+    }
 
     assert.ok(posted, "schedule POST fired");
     assert.equal(posted.cron_expr, "0 8 * * *");

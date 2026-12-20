@@ -80,6 +80,9 @@ async fn internal_llm_proxy_handler(
         target_url.push('?');
         target_url.push_str(&q);
     }
+    if let Err(e) = crate::util::validate_outbound_url_resolved(&target_url, false, false).await {
+        return Err(api_err(StatusCode::BAD_REQUEST, e));
+    }
     let ak = upstream["api_key"].as_str().unwrap_or("");
     let extra_hdrs = json_string_map(&upstream["extra_headers"]);
     let ptype = upstream["type"].as_str().unwrap_or("");
@@ -140,7 +143,7 @@ async fn internal_llm_proxy_handler(
                 last_err = format!("HTTP {}", resp.status());
             }
             Err(e) => {
-                last_err = e.to_string();
+                last_err = e.without_url().to_string();
             }
         }
         if can_auto_load && attempt == 0 {

@@ -28,6 +28,8 @@ services:
       - AGY_WEB_SECRET=${AGY_WEB_SECRET:-}
       - AGY_FORCE_SECURE_COOKIE=${AGY_FORCE_SECURE_COOKIE:-0}
       - AGY_TRUSTED_PROXIES=${AGY_TRUSTED_PROXIES:-}
+      - AGY_WEB_ORIGIN=${AGY_WEB_ORIGIN:-}
+      - AGY_FILES_UNRESTRICTED=${AGY_FILES_UNRESTRICTED:-0}
       - AGY_HOST_EXEC=0
 
       # --- Primary LLM Provider (all of these can also be configured live in Settings -> LLM Connection) ---
@@ -40,6 +42,8 @@ services:
 
       # --- Optional Gemini Cloud Fallback ---
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      # --- Optional Tavily Web Search API Key ---
+      - TAVILY_API_KEY=${TAVILY_API_KEY:-}
 
       # --- Workspace ---
       - AGY_DEFAULT_WORKSPACE=/workspace

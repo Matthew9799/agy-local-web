@@ -139,6 +139,46 @@ fn sanitize_upload_filename(orig_name: &str) -> String {
     cleaned
 }
 
+struct SpoolGuard {
+    path: Option<PathBuf>,
+}
+
+impl SpoolGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn sanitize_disposition_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if (' '..='~').contains(&c) && !matches!(c, '"' | '\\' | ';') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
+}
+
 async fn upload_file_handler(
     _auth: AuthSession,
     mut multipart: Multipart,
@@ -148,6 +188,7 @@ async fn upload_file_handler(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
     const MAX_TOTAL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_UPLOAD_FILES: usize = 32;
     let mut total_bytes: usize = 0;
     let mut uploaded = Vec::new();
     loop {
@@ -160,6 +201,12 @@ async fn upload_file_handler(
         let Some(mut field) = next else {
             break;
         };
+        if uploaded.len() >= MAX_UPLOAD_FILES {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                format!("Too many files in upload request (max {MAX_UPLOAD_FILES})"),
+            ));
+        }
         let orig_name = field.file_name().unwrap_or("upload.bin").to_string();
         let safe_name = sanitize_upload_filename(&orig_name);
         let stored_name = format!(
@@ -172,8 +219,9 @@ async fn upload_file_handler(
         // Review fix v5.5.9 (P1): spool each part to disk while streaming
         // instead of accumulating whole parts in RAM (32 MB/file and 64 MB/request
         // previously piled up on the heap for every in-flight upload). Limits are
-        // enforced on the fly; the spool file is removed on any error path.
+        // enforced on the fly; the spool file is removed on any error or abort path.
         let spool_path = upload_dir.join(format!("{}.part", Uuid::new_v4().simple()));
+        let mut spool_guard = SpoolGuard::new(spool_path.clone());
         let mut written: usize = 0;
         let spool_result = async {
             use tokio::io::AsyncWriteExt;
@@ -215,20 +263,17 @@ async fn upload_file_handler(
             Ok(())
         }
         .await;
-        if let Err(err) = spool_result {
-            let _ = tokio::fs::remove_file(&spool_path).await;
-            return Err(err);
-        }
+        spool_result?;
         let size = written;
         total_bytes = total_bytes.saturating_add(size);
         let dest = upload_dir.join(&stored_name);
         if let Err(e) = tokio::fs::rename(&spool_path, &dest).await {
-            let _ = tokio::fs::remove_file(&spool_path).await;
             return Err(api_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to finalize upload: {e}"),
             ));
         }
+        spool_guard.disarm();
         let ext = dest
             .extension()
             .and_then(|s| s.to_str())
@@ -272,7 +317,10 @@ fn svg_attachment_response(fname: &str, len: u64, body: axum::body::Body) -> Res
             (header::CONTENT_TYPE, "image/svg+xml".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", fname.replace('"', "_")),
+                format!(
+                    "attachment; filename=\"{}\"",
+                    sanitize_disposition_filename(fname)
+                ),
             ),
             // v5.5.0 hardening: sandboxed CSP + nosniff so a future inline
             // reuse of this response can never execute active SVG content.
@@ -303,25 +351,30 @@ async fn preview_upload_handler(
         .to_ascii_lowercase();
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
         const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-        let p_c = p.clone();
-        let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            let md = std::fs::metadata(&p_c)?;
-            if md.len() > MAX_IMAGE_BYTES {
-                return Err(std::io::Error::other("image exceeds 32MB preview limit"));
-            }
-            std::fs::read(&p_c)
-        })
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let file = tokio::fs::File::open(&p)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .len();
+        if len > MAX_IMAGE_BYTES {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "image exceeds 32MB preview limit",
+            ));
+        }
         let mime = mime_guess::from_path(&p).first_or_octet_stream();
+        let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
         return Ok((
             [
                 (header::CONTENT_TYPE, mime.as_ref().to_string()),
                 (header::CONTENT_DISPOSITION, "inline".to_string()),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
             ],
-            bytes,
+            body,
         )
             .into_response());
     }
@@ -415,28 +468,31 @@ async fn preview_shared_handler(
     .await
     .unwrap_or(0);
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
-        // Review fix (P2): never block async workers on file reads; bound the
-        // buffered image size so a huge file cannot be read whole into memory.
         const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-        let p_c = p.clone();
-        let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            let md = std::fs::metadata(&p_c)?;
-            if md.len() > MAX_IMAGE_BYTES {
-                return Err(std::io::Error::other("image exceeds 32MB preview limit"));
-            }
-            std::fs::read(&p_c)
-        })
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let file = tokio::fs::File::open(&p)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .len();
+        if len > MAX_IMAGE_BYTES {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "image exceeds 32MB preview limit",
+            ));
+        }
         let mime = mime_guess::from_path(&p).first_or_octet_stream();
+        let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
         return Ok((
             [
                 (header::CONTENT_TYPE, mime.as_ref().to_string()),
                 (header::CONTENT_DISPOSITION, "inline".to_string()),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
             ],
-            bytes,
+            body,
         )
             .into_response());
     }
@@ -506,30 +562,48 @@ async fn download_shared_handler(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let clean_name = display_name_from_stored(&fname).replace('"', "_");
+    let clean_name = sanitize_disposition_filename(display_name_from_stored(&fname));
     // Only PDFs and safe raster images may ever be served inline (when ?inline=1);
-    // everything else (including SVG and HTML) is strictly `attachment` + `nosniff`.
+    // everything else (including SVG and HTML) is strictly `attachment` + `nosniff` + sandbox CSP.
     let want_inline = matches!(q.inline.as_deref(), Some("1" | "true"));
     let allow_inline = want_inline
         && matches!(
             ext.as_str(),
             "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp"
         );
-    let disposition = if allow_inline {
-        format!("inline; filename=\"{clean_name}\"")
+    if allow_inline {
+        Ok((
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{clean_name}\""),
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
+            ],
+            body,
+        )
+            .into_response())
     } else {
-        format!("attachment; filename=\"{clean_name}\"")
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime.as_ref().to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
-        ],
-        body,
-    )
-        .into_response())
+        Ok((
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{clean_name}\""),
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'".to_string(),
+                ),
+                (header::CONTENT_LENGTH, len.to_string()),
+            ],
+            body,
+        )
+            .into_response())
+    }
 }
 
 fn confine_dir_filename(base: &Path, fname: &str) -> Result<PathBuf, ApiErr> {
@@ -587,7 +661,7 @@ async fn download_upload_handler(
     // Only safe raster images and PDFs may render inline; active documents
     // (HTML, XHTML, JS, XML, etc.) are forced to download as attachments with
     // sandbox CSP so uploaded files cannot execute scripts under 'self'.
-    let clean_name = display_name_from_stored(&fname).replace('"', "_");
+    let clean_name = sanitize_disposition_filename(display_name_from_stored(&fname));
     let allow_inline = matches!(
         ext.as_str(),
         "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp"
