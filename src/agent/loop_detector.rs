@@ -29,6 +29,14 @@ pub const LOOP_SENTENCE_WINDOW: usize = 6000;
 pub const LOOP_SENTENCE_MIN_CHARS: usize = 30;
 pub const LOOP_SENTENCE_MIN_WORDS: usize = 5;
 pub const LOOP_SENTENCE_REPEATS: usize = 4;
+/// Minimum total characters a fuzzy sentence cluster must account for
+/// (`repeats * representative length`) before it can fire. Mirrors the
+/// periodic detector's `LOOP_DETECTION_MIN_COVERED` floor: without it a
+/// short cluster such as a 47-char sentence seen 5 times (235 chars, just
+/// under the 240 floor) tripped the detector on ordinary short-form
+/// planning prose that legitimately revisits the same sub-task, and the
+/// resulting banner + LOOP-RECOVERY notice were pure noise.
+pub const LOOP_SENTENCE_MIN_COVERED: usize = 240;
 /// Word-level Jaccard similarity at or above which two sentences count as the
 /// "same" sentence for repetition counting. 0.75 tolerates 1-2 changed words
 /// in a ~10-word sentence while staying far above unrelated-sentence scores.
@@ -256,6 +264,11 @@ impl ThinkingLoopDetector {
         let (rep, n) = reps
             .iter()
             .filter(|(_, c)| *c >= LOOP_SENTENCE_REPEATS)
+            // Volume gate: a cluster must account for at least
+            // LOOP_SENTENCE_MIN_COVERED chars, not just reach the repeat
+            // count. A 47-char sentence repeated 5x (235 chars) is ordinary
+            // short-form planning prose, not a trap loop.
+            .filter(|(r, c)| r.chars().count() * *c >= LOOP_SENTENCE_MIN_COVERED)
             .max_by_key(|(_, c)| *c)
             .cloned()?;
         let len = rep.chars().count();

@@ -2620,6 +2620,52 @@ fn test_thinking_loop_reset_clears_fuzzy_state_v5_6_9() {
     assert!(d.scan_final().is_none(), "reset must clear fuzzy history");
 }
 
+#[test]
+fn test_thinking_loop_sentence_volume_gate_v5_10_19() {
+    // Production false positive (2026-12-20): a short 47-char planning
+    // sentence seen 5 times (235 chars, just under the 240 floor) fired
+    // the sentence detector on a healthy turn. The volume gate must keep
+    // that cluster silent...
+    let mut d = ThinkingLoopDetector::new();
+    let short = "I should verify the container health status carefully now.";
+    // 47-char variant (the observed cycle length): same shape, below floor.
+    // 47-char near-identical variants (1 word differs per copy, so the
+    // periodic scanner's byte-exact tail check cannot fire — only the
+    // fuzzy sentence detector could). Representative length 47 x 5 = 235
+    // chars, just under the 240 floor.
+    let short47_variants = [
+        "I should verify the container health status now.",
+        "I should verify the container health status today.",
+        "I should verify the container health status again.",
+        "I should verify the container health status first.",
+        "I should verify the container health status later.",
+    ];
+    for v in &short47_variants {
+        d.feed(v);
+        d.feed(short);
+    }
+    let mut d_short = ThinkingLoopDetector::new();
+    for v in &short47_variants {
+        d_short.feed(v);
+    }
+    assert!(
+        d_short.scan_final().is_none(),
+        "5x a 47-char sentence (235 chars) must not fire the sentence detector"
+    );
+    let info = d
+        .scan_final()
+        .expect("a cluster above the volume floor must still fire");
+    assert!(info.repeats >= LOOP_SENTENCE_REPEATS, "got {info:?}");
+    // ...and a longer near-identical loop (the original matt_loop_text
+    // case) still fires, confirming the gate did not weaken real traps.
+    let mut d_long = ThinkingLoopDetector::new();
+    d_long.feed(&matt_loop_text());
+    assert!(
+        d_long.scan().is_some(),
+        "long near-identical loops must still be detected"
+    );
+}
+
 #[tokio::test]
 async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_1() {
     let _guard = common::ENV_LOCK.lock().await;
