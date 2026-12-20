@@ -16,7 +16,7 @@ use crate::backups;
 use crate::push::send_push;
 use crate::tools::{
     apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
-    extract_file_path_from_args, file_modify_op, format_ask_user_answer_result, format_plan_status,
+    file_modify_op, format_ask_user_answer_result, format_plan_status,
     format_plan_sync_reminder, is_file_modify_tool, parse_ask_user_args, parse_step_operations,
     read_text_snapshot, truncate_chars, DIFF_SNAPSHOT_MAX_BYTES,
 };
@@ -157,10 +157,22 @@ impl AgentManager {
         fn_name: &str,
         args_val: &Value,
     ) {
-        if !is_file_modify_tool(fn_name) {
+        if ctx.read_only || ctx.orchestrator_only || !is_file_modify_tool(fn_name) {
             return;
         }
-        if let Some(target_path) = extract_file_path_from_args(args_val, &ctx.workspace) {
+        let Some(raw) = crate::tools::extract_raw_path(args_val) else {
+            return;
+        };
+        let Ok(target_path) = crate::tools::resolve_workspace_path(
+            raw,
+            &ctx.workspace,
+            ctx.allow_outside_reads,
+            true,
+            Some(self.db.db_dir()),
+        ) else {
+            return;
+        };
+        {
             let key = target_path.display().to_string();
             let already = lock_unpoison(ctx.turn).file_snapshots.contains_key(&key);
             if !already {
@@ -173,7 +185,6 @@ impl AgentManager {
             }
         }
         let backup_set_dir = file_modify_op(fn_name, args_val).and_then(|op| {
-            let target_path = extract_file_path_from_args(args_val, &ctx.workspace)?;
             let pre = read_text_snapshot(&target_path, 32 * 1024 * 1024);
             let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
             let parent_cid = if ctx.subagent_run_id.is_empty() {
@@ -224,50 +235,6 @@ impl AgentManager {
             return self
                 .request_user_question(ctx.cid, ctx.turn, tc_id, args_val, track.tool_err)
                 .await;
-        }
-
-        if fn_name.eq_ignore_ascii_case("share_file") {
-            if !ctx.subagent_run_id.is_empty() {
-                let err = "Error: subagents cannot share files directly in chat; return the file path or content to the parent agent.".to_string();
-                *track.tool_err = err.clone();
-                return err;
-            }
-            let already_shared = lock_unpoison(ctx.turn).shared_files.len();
-            let args_clone = args_val.clone();
-            let ws_clone = ctx.workspace.clone();
-            let allow_outside = ctx.allow_outside_reads;
-            let db_dir_clone = self.db.db_dir().to_path_buf();
-            let res = tokio::task::spawn_blocking(move || {
-                crate::tools::execute_share_file(
-                    &args_clone,
-                    &ws_clone,
-                    allow_outside,
-                    Some(&db_dir_clone),
-                    already_shared,
-                )
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("Error: share_file panicked: {e}")));
-            return match res {
-                Ok(file_meta) => {
-                    let fname = file_meta["name"].as_str().unwrap_or("file").to_string();
-                    let size = file_meta["size"].as_u64().unwrap_or(0);
-                    let url = file_meta["url"].as_str().unwrap_or("").to_string();
-                    {
-                        let mut g = lock_unpoison(ctx.turn);
-                        g.shared_files.push(file_meta);
-                        let all = g.shared_files.clone();
-                        g.emit("shared_files", json!({"files": all}));
-                    }
-                    format!(
-                        "Shared `{fname}` ({size} bytes) directly in the chat window (download URL: {url}). The user now sees an interactive preview/download card for this file."
-                    )
-                }
-                Err(err) => {
-                    *track.tool_err = err.clone();
-                    err
-                }
-            };
         }
 
         if fn_name.eq_ignore_ascii_case("update_steps") {
@@ -364,6 +331,58 @@ impl AgentManager {
             return err;
         }
 
+        if fn_name.eq_ignore_ascii_case("share_file") {
+            if !ctx.subagent_run_id.is_empty() {
+                let err = "Error: subagents cannot share files directly in chat; return the file path or content to the parent agent.".to_string();
+                *track.tool_err = err.clone();
+                return err;
+            }
+            let already_shared = lock_unpoison(ctx.turn).shared_files.len();
+            let args_clone = args_val.clone();
+            let ws_clone = ctx.workspace.clone();
+            let allow_outside = ctx.allow_outside_reads;
+            let db_dir_clone = self.db.db_dir().to_path_buf();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::tools::execute_share_file(
+                    &args_clone,
+                    &ws_clone,
+                    allow_outside,
+                    Some(&db_dir_clone),
+                    already_shared,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Error: share_file panicked: {e}")));
+            return match res {
+                Ok(file_meta) => {
+                    let fname = file_meta["name"].as_str().unwrap_or("file").to_string();
+                    let size = file_meta["size"].as_u64().unwrap_or(0);
+                    let url = file_meta["url"].as_str().unwrap_or("").to_string();
+                    if let Some(sn) = file_meta["stored_name"].as_str() {
+                        let owner = self
+                            .db
+                            .get_conversation(ctx.cid)
+                            .and_then(|c| c["owner_username"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let _ = self.db.set_file_owner("shared", sn, &owner, ctx.cid);
+                    }
+                    {
+                        let mut g = lock_unpoison(ctx.turn);
+                        g.shared_files.push(file_meta);
+                        let all = g.shared_files.clone();
+                        g.emit("shared_files", json!({"files": all}));
+                    }
+                    format!(
+                        "Shared `{fname}` ({size} bytes) directly in the chat window (download URL: {url}). The user now sees an interactive preview/download card for this file."
+                    )
+                }
+                Err(err) => {
+                    *track.tool_err = err.clone();
+                    err
+                }
+            };
+        }
+
         // Every enabled MCP tool's full schema is advertised on every request
         // (v5.8.0: lazy/deferred loading removed), so a dispatchable MCP call
         // always resolves here by its exposed name.
@@ -393,8 +412,12 @@ impl AgentManager {
         let read_only = ctx.read_only;
         let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
         let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
-        let turn_scope = if is_run_cmd {
-            Some(crate::tools::TurnShellScope::new(&pool, &turn_id))
+        let is_shell_tool = matches!(
+            fn_name.to_ascii_lowercase().as_str(),
+            "run_command" | "command_status" | "send_command_input"
+        );
+        let turn_scope = if is_shell_tool {
+            Some(crate::tools::TurnShellScope::new(&pool, &turn_id).with_owner_scope(ctx.cid))
         } else {
             None
         };
@@ -472,6 +495,8 @@ impl AgentManager {
                     return "Subagent cancelled.".to_string();
                 }
                 if g.interrupted_for_queue {
+                    drop(g);
+                    self.cancel_subagent(rid);
                     *tool_err = "Interrupted by queued message".to_string();
                     return "Interrupted by queued message while waiting for subagent.".to_string();
                 }

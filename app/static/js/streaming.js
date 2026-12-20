@@ -224,6 +224,7 @@
     if (!cid || state.activeConvId !== cid) return;
     try {
       const data = await api(`/api/conversations/${encodeURIComponent(cid)}/approvals`);
+      if (state.activeConvId !== cid) return;
       const pendingList = data.pending || [];
       const pendingIds = new Set(pendingList.map((p) => p.approval_id));
       const pendingQuestions = data.pending_questions || [];
@@ -1084,7 +1085,7 @@
           let payload = {};
           try { payload = JSON.parse(dataStr); } catch { return; }
           if (!Array.isArray(asstMsg.tools)) asstMsg.tools = [];
-          if (firstFramePending && evName !== "idle" && evName !== "stale" && evName !== "error") {
+          if (firstFramePending && evName !== "idle" && evName !== "stale" && evName !== "resync" && evName !== "error") {
             firstFramePending = false;
             try {
               const nextRow = resetOnFirstFrame();
@@ -1094,14 +1095,17 @@
 
           if (evName === "idle") {
             terminalEvent = "idle";
+            return false;
           } else if (evName === "stale") {
             terminalEvent = "stale";
+            return false;
           } else if (evName === "resync") {
             // Server closed the stream on a lagged broadcast (9083a00): the
             // client missed deltas. Mark as a dropped connection so the caller
             // resyncs from GET /api/conversations/:id (authoritative history)
             // instead of finalizing a half-rendered row.
             terminalEvent = "resync";
+            return false;
           } else if (evName === "start") {
             if (payload.gen != null && Number.isFinite(Number(payload.gen))) {
               state.turnGen = Number(payload.gen);
@@ -1395,14 +1399,11 @@
               renderQueueBanner();
             }
             settleLiveUi("done");
-            // Sidebar metadata (title/summary) is refreshed by the `title` and
-            // `summary` SSE events during the turn. One deferred refetch is kept
-            // only to catch a summary that lands after `done` but before the
-            // live turn object is torn down; no polling timers.
             setTimeout(() => {
               if (!state.user) return;
               loadConversations($("conv-search").value).catch(() => {});
             }, 1200);
+            return false;
           } else if (evName === "error") {
             terminalEvent = "error";
             for (const t of asstMsg.tools) {
@@ -1413,6 +1414,7 @@
             asstMsg.content += errDelta;
             appendTextDelta(errDelta);
             if (isActiveConv()) showToast(payload.message || "Stream error", 4500);
+            return false;
           } else if (evName === "cancelled") {
             terminalEvent = "cancelled";
             for (const t of asstMsg.tools) {
@@ -1424,6 +1426,7 @@
             }
             settleLiveUi("cancelled");
             if (isActiveConv()) showToast("Generation stopped");
+            return false;
           }
         },
         {
@@ -1442,6 +1445,11 @@
       if (Agy.getActiveStreamReader() === reader) Agy.setActiveStreamReader(null);
       if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
       if (thoughtRenderTimer) { clearTimeout(thoughtRenderTimer); }
+      if (state.goldenPrefillBusy) {
+        state.goldenPrefillBusy = false;
+        syncSendDisabled();
+        setGoldenBanner(null);
+      }
       if (asstMsg.thoughts) flushThoughtRender(true);
       flushTextRender(true);
     }
@@ -1507,16 +1515,21 @@
           }
           return freshRow;
         };
-        const res = await fetch(`/api/conversations/${encodeURIComponent(cid)}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
-        if (state.activeConvId !== cid || ac.signal.aborted) return;
-        if (res.status === 401) { Agy.showLogin(); return; }
-        if (res.status === 404 || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
-          term = "error";
-          break;
-        }
-        if (res.ok && res.body) {
-          term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
+        try {
+          const res = await fetch(`/api/conversations/${encodeURIComponent(cid)}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
           if (state.activeConvId !== cid || ac.signal.aborted) return;
+          if (res.status === 401) { Agy.showLogin(); return; }
+          if (res.status === 404 || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
+            term = "error";
+            break;
+          }
+          if (res.ok && res.body) {
+            term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
+            if (state.activeConvId !== cid || ac.signal.aborted) return;
+          }
+        } catch (err) {
+          if (err?.name === "AbortError" || ac.signal.aborted) throw err;
+          if (attempt === 2) throw err;
         }
       }
       if ((term === "idle" || term === "stale" || term === "resync") && state.activeConvId === cid && !ac.signal.aborted) {
@@ -1530,10 +1543,18 @@
           renderMessages();
         }
         if (term === "resync" && synced?.running) {
-          handingOffToQueue = true;
-          if (_reconnectCid === cid) _reconnectCid = null;
-          reconnectLiveTurn(cid);
-          return;
+          const nextDepth = (window.__agyResyncDepth || 0) + 1;
+          if (nextDepth <= 5) {
+            window.__agyResyncDepth = nextDepth;
+            handingOffToQueue = true;
+            if (_reconnectCid === cid) _reconnectCid = null;
+            await new Promise((r) => setTimeout(r, Math.min(5000, 500 * nextDepth)));
+            if (state.activeConvId === cid && !ac.signal.aborted) reconnectLiveTurn(cid);
+            return;
+          }
+          window.__agyResyncDepth = 0;
+        } else {
+          window.__agyResyncDepth = 0;
         }
       } else {
         asstMsg.status = (term === "error" || term === null) ? "error" : (term === "cancelled" ? "cancelled" : "done");

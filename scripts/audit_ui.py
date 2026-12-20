@@ -34,9 +34,9 @@ def record(page, name, action):
 
 def install_error_collector(page):
     page.add_init_script(
-        "() => { window.__auditErrors = []; "
+        "window.__auditErrors = []; "
         "window.addEventListener('error', e => window.__auditErrors.push(e.message)); "
-        "window.addEventListener('unhandledrejection', e => window.__auditErrors.push('unhandledrejection: ' + String(e.reason))); }"
+        "window.addEventListener('unhandledrejection', e => window.__auditErrors.push('unhandledrejection: ' + String(e.reason)));"
     )
 
 
@@ -133,6 +133,8 @@ def main():
             print("  -", e)
         (OUT / "audit_results.json").write_text(json.dumps(results, indent=2))
         browser.close()
+        if errs:
+            sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -853,13 +853,16 @@ impl AgentManager {
             crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
                 .await
                 .map_err(|e| format!("Blocked LLM endpoint URL: {e}"))?;
+        let host_non_ip = validated_url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_err()
+        });
+        if host_non_ip && addrs.is_empty() {
+            return Err("Failed to resolve LLM endpoint host (refusing unpinned fallback)".to_string());
+        }
         let pinned_holder;
-        let stream_client: &reqwest::Client = if !addrs.is_empty()
-            && validated_url.host_str().is_some_and(|h| {
-                h.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_err()
-            }) {
+        let stream_client: &reqwest::Client = if !addrs.is_empty() && host_non_ip {
             pinned_holder = crate::util::build_pinned_client(
                 &validated_url,
                 &addrs,
@@ -912,7 +915,7 @@ impl AgentManager {
             }
             res = tokio::time::timeout(send_timeout, req.send()) => match res {
                 Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(format!("LLM request failed: {e}")),
+                Ok(Err(e)) => return Err(format!("LLM request failed: {}", e.without_url())),
                 Err(_) => return Err(format!("LLM request timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
             },
         };
@@ -936,7 +939,7 @@ impl AgentManager {
                 }
                 res = tokio::time::timeout(send_timeout, retry_req.send()) => match res {
                     Ok(Ok(r)) => r,
-                    Ok(Err(e)) => return Err(format!("LLM retry failed: {e}")),
+                    Ok(Err(e)) => return Err(format!("LLM retry failed: {}", e.without_url())),
                     Err(_) => return Err(format!("LLM retry timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
                 },
             };
@@ -1035,7 +1038,7 @@ impl AgentManager {
                 break;
             };
             received_any = true;
-            let bytes = item.map_err(|e| format!("Stream read error: {e}"))?;
+            let bytes = item.map_err(|e| format!("Stream read error: {}", e.without_url()))?;
             const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
             if raw_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
                 return Err("SSE stream line exceeded 16 MiB limit".to_string());
@@ -1168,9 +1171,32 @@ impl AgentManager {
             "{}/v1beta/models/{safe_model}:streamGenerateContent?alt=sse",
             crate::engines::gemini_api_base_url()
         );
-        let req = self
-            .http
-            .post(&url)
+        let (validated_url, addrs) =
+            crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
+                .await
+                .map_err(|e| format!("Blocked Gemini endpoint URL: {e}"))?;
+        let host_non_ip = validated_url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_err()
+        });
+        if host_non_ip && addrs.is_empty() {
+            return Err("Failed to resolve Gemini API host".to_string());
+        }
+        let pinned_holder;
+        let gemini_client: &reqwest::Client = if !addrs.is_empty() && host_non_ip {
+            pinned_holder = crate::util::build_pinned_client(
+                &validated_url,
+                &addrs,
+                Duration::from_secs(20),
+                None,
+            )?;
+            &pinned_holder
+        } else {
+            &self.http
+        };
+        let req = gemini_client
+            .post(validated_url.as_str())
             .header("x-goog-api-key", api_key)
             .json(&payload);
         let send_timeout = Duration::from_secs(REQUEST_SEND_TIMEOUT_SECS);
@@ -1188,7 +1214,7 @@ impl AgentManager {
             }
             res = tokio::time::timeout(send_timeout, req.send()) => match res {
                 Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(format!("Gemini request failed: {e}")),
+                Ok(Err(e)) => return Err(format!("Gemini request failed: {}", e.without_url())),
                 Err(_) => return Err(format!("Gemini request timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
             },
         };
@@ -1208,9 +1234,8 @@ impl AgentManager {
                         .map(|o| o.remove("generationConfig"));
                 }
             }
-            let retry_req = self
-                .http
-                .post(&url)
+            let retry_req = gemini_client
+                .post(validated_url.as_str())
                 .header("x-goog-api-key", api_key)
                 .json(&payload);
             resp = tokio::select! {
@@ -1227,7 +1252,7 @@ impl AgentManager {
                 }
                 res = tokio::time::timeout(send_timeout, retry_req.send()) => match res {
                     Ok(Ok(r)) => r,
-                    Ok(Err(e)) => return Err(format!("Gemini retry failed: {e}")),
+                    Ok(Err(e)) => return Err(format!("Gemini retry failed: {}", e.without_url())),
                     Err(_) => return Err(format!("Gemini retry timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
                 },
             };
@@ -1311,7 +1336,7 @@ impl AgentManager {
                 break;
             };
             received_any = true;
-            let bytes = item.map_err(|e| format!("Gemini stream error: {e}"))?;
+            let bytes = item.map_err(|e| format!("Gemini stream error: {}", e.without_url()))?;
             const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
             if raw_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
                 return Err("Gemini SSE stream line exceeded 16 MiB limit".to_string());
@@ -1437,7 +1462,8 @@ impl AgentManager {
                 tracing::warn!("one_shot_completion Gemini HTTP {}", resp.status());
                 return None;
             }
-            let v: Value = resp.json().await.ok()?;
+            let raw = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
+            let v: Value = serde_json::from_str(&raw).ok()?;
             return parse_gemini_candidate_text(&v);
         }
 
@@ -1588,9 +1614,31 @@ impl AgentManager {
                 "{}/v1beta/models/{safe_model}:generateContent",
                 crate::engines::gemini_api_base_url()
             );
-            let resp = self
-                .http
-                .post(&url)
+            let (validated_url, addrs) =
+                crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
+                    .await
+                    .ok()?;
+            let is_ip_host = validated_url
+                .host_str()
+                .map(|h| {
+                    h.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if !is_ip_host && addrs.is_empty() {
+                tracing::warn!("context_bookkeeping_completion Gemini DNS resolution failed");
+                return None;
+            }
+            let gem_client = crate::util::build_pinned_client(
+                &validated_url,
+                &addrs,
+                Duration::from_secs(10),
+                Some(Duration::from_secs(60)),
+            )
+            .ok()?;
+            let resp = gem_client
+                .post(validated_url.as_str())
                 .header("x-goog-api-key", eff_key.trim())
                 .json(&body)
                 .timeout(Duration::from_secs(60))
@@ -1604,7 +1652,8 @@ impl AgentManager {
                 );
                 return None;
             }
-            let v: Value = resp.json().await.ok()?;
+            let raw = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
+            let v: Value = serde_json::from_str(&raw).ok()?;
             return parse_gemini_candidate_text(&v);
         }
 
@@ -1621,24 +1670,25 @@ impl AgentManager {
             crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
                 .await
                 .ok()?;
-        let pinned_holder;
-        let bk_client: &reqwest::Client = if !addrs.is_empty()
-            && validated_url.host_str().is_some_and(|h| {
+        let is_ip_host = validated_url
+            .host_str()
+            .map(|h| {
                 h.trim_matches(['[', ']'])
                     .parse::<std::net::IpAddr>()
-                    .is_err()
-            }) {
-            pinned_holder = crate::util::build_pinned_client(
-                &validated_url,
-                &addrs,
-                Duration::from_secs(10),
-                Some(Duration::from_secs(120)),
-            )
-            .ok()?;
-            &pinned_holder
-        } else {
-            &self.http
-        };
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if !is_ip_host && addrs.is_empty() {
+            tracing::warn!("context_bookkeeping_completion DNS resolution failed");
+            return None;
+        }
+        let bk_client = crate::util::build_pinned_client(
+            &validated_url,
+            &addrs,
+            Duration::from_secs(10),
+            Some(Duration::from_secs(120)),
+        )
+        .ok()?;
         let mut body =
             super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
         // Keep KV-cache prefix byte-identical to stream_openai_step by forwarding the

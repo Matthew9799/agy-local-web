@@ -94,7 +94,7 @@
     if (rawUrl) {
       try {
         const u = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`);
-        const h = u.hostname.toLowerCase();
+        const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
         const isLocalHost =
           h === "localhost" ||
           h === "127.0.0.1" ||

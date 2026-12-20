@@ -83,64 +83,67 @@ fn verify_totp_code_inner(
             if constant_time_eq(expected.as_bytes(), clean.as_bytes()) {
                 if consume {
                     let key = format!("{}:{}", tag_short, cand_step);
-                    let last_lock = LAST_TOTP_STEP.get_or_init(|| Mutex::new(HashMap::new()));
-                    let mut last_map = lock_unpoison(last_lock);
-                    last_map.retain(|_, (_, ts)| *ts >= now - 300.0);
-                    if let Some(&(last_step, _)) = last_map.get(tag_short) {
-                        if cand_step <= last_step {
+                    // Read persisted monotonic last_step outside in-memory mutexes.
+                    let persisted_step = db.and_then(|database| {
+                        database
+                            .get_setting(TOTP_LAST_STEP_SETTING)
+                            .and_then(|v| v.get(tag_short).and_then(|x| x.as_i64()))
+                    });
+                    if let Some(p_step) = persisted_step {
+                        if cand_step <= p_step {
                             return false;
                         }
                     }
 
-                    // Check persisted monotonic last_step in SQLite when DB is provided.
-                    if let Some(database) = db {
-                        let persisted_map = database
-                            .get_setting(TOTP_LAST_STEP_SETTING)
-                            .and_then(|v| v.as_object().cloned());
-                        if let Some(ref obj) = persisted_map {
-                            if let Some(p_step) = obj.get(tag_short).and_then(|v| v.as_i64()) {
-                                if cand_step <= p_step {
-                                    return false;
-                                }
+                    // Check & reserve in memory under short-lived mutexes only.
+                    {
+                        let last_lock = LAST_TOTP_STEP.get_or_init(|| Mutex::new(HashMap::new()));
+                        let mut last_map = lock_unpoison(last_lock);
+                        last_map.retain(|_, (_, ts)| *ts >= now - 300.0);
+                        if let Some(&(last_step, _)) = last_map.get(tag_short) {
+                            if cand_step <= last_step {
+                                return false;
                             }
                         }
+                        if last_map.len() >= MAX_USED_TOTP_ENTRIES {
+                            if let Some(oldest_k) = last_map
+                                .iter()
+                                .min_by(|a, b| {
+                                    a.1 .1
+                                        .partial_cmp(&b.1 .1)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(k, _)| k.clone())
+                            {
+                                last_map.remove(&oldest_k);
+                            }
+                        }
+                        last_map.insert(tag_short.to_string(), (cand_step, now));
+                    }
+                    {
+                        let lock = USED_TOTP.get_or_init(|| Mutex::new(HashMap::new()));
+                        let mut map = lock_unpoison(lock);
+                        map.retain(|_, ts| *ts >= now - 120.0);
+                        if map.contains_key(&key) {
+                            return false;
+                        }
+                        while map.len() >= MAX_USED_TOTP_ENTRIES {
+                            if let Some(oldest_k) = map
+                                .iter()
+                                .min_by(|a, b| {
+                                    a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(k, _)| k.clone())
+                            {
+                                map.remove(&oldest_k);
+                            } else {
+                                break;
+                            }
+                        }
+                        map.insert(key, now);
                     }
 
-                    let lock = USED_TOTP.get_or_init(|| Mutex::new(HashMap::new()));
-                    let mut map = lock_unpoison(lock);
-                    map.retain(|_, ts| *ts >= now - 120.0);
-                    if map.contains_key(&key) {
-                        return false;
-                    }
-                    while map.len() >= MAX_USED_TOTP_ENTRIES {
-                        if let Some(oldest_k) = map
-                            .iter()
-                            .min_by(|a, b| {
-                                a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(k, _)| k.clone())
-                        {
-                            map.remove(&oldest_k);
-                        } else {
-                            break;
-                        }
-                    }
-                    map.insert(key, now);
-                    if last_map.len() >= MAX_USED_TOTP_ENTRIES {
-                        if let Some(oldest_k) = last_map
-                            .iter()
-                            .min_by(|a, b| {
-                                a.1 .1
-                                    .partial_cmp(&b.1 .1)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(k, _)| k.clone())
-                        {
-                            last_map.remove(&oldest_k);
-                        }
-                    }
-                    last_map.insert(tag_short.to_string(), (cand_step, now));
-
+                    // Persist monotonic last_step outside in-memory mutexes.
                     if let Some(database) = db {
                         let mut obj = database
                             .get_setting(TOTP_LAST_STEP_SETTING)

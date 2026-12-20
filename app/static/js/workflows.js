@@ -169,6 +169,9 @@
     errEl.classList.add("hidden");
     const steps = wfRowsToSteps();
     if (!steps.length) { errEl.textContent = "Add at least one step prompt"; errEl.classList.remove("hidden"); return; }
+    const btn = $("btn-wf-launch");
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
     try {
       const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/workflows`, {
         method: "POST",
@@ -182,12 +185,16 @@
     } catch (e) {
       errEl.textContent = e.message || "Launch failed";
       errEl.classList.remove("hidden");
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
   async function workflowListAction(ev) {
     const btn = ev.target.closest("[data-wf-toggle], [data-wf-cancel], [data-wf-delete], [data-wf-retry-step], [data-wf-steer-step], [data-wf-tpl-launch], [data-wf-tpl-del]");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
+    const isMutating = !btn.dataset.wfToggle;
+    if (isMutating) btn.disabled = true;
     try {
       if (btn.dataset.wfToggle) {
         _wfOpenWid = _wfOpenWid === btn.dataset.wfToggle ? null : btn.dataset.wfToggle;
@@ -231,6 +238,7 @@
         refreshWorkflowTemplates();
       }
     } catch (e) { showToast(`Workflow action failed: ${e.message}`); }
+    finally { if (isMutating) btn.disabled = false; }
   }
 
   async function refreshWorkflowTemplates() {
@@ -373,7 +381,15 @@
     }
   }
 
+  function clearWorkflowCache() {
+    stopWorkflowPoll();
+    _wfCache = [];
+    _wfOpenWid = null;
+    _wfTplCache = [];
+  }
+
   Object.assign(Agy, {
+    clearWorkflowCache,
     wfStatusBadge,
     renderWorkflowChip,
     renderWorkflowList,

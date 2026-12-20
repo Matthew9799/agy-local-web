@@ -2101,8 +2101,20 @@ async fn fetch_gemini_models_live(
         }
     }
     let url = format!("{}/v1beta/models?pageSize=100", gemini_api_base_url());
-    if let Err(e) = crate::util::validate_outbound_url_resolved(&url, false, false).await {
-        return (0, Vec::new(), Some(format!("Blocked outbound URL: {e}")));
+    let (validated_url, addrs) =
+        match crate::util::validate_outbound_url_resolved_addrs(&url, false, false).await {
+            Ok(v) => v,
+            Err(e) => return (0, Vec::new(), Some(format!("Blocked outbound URL: {e}"))),
+        };
+    let host_non_ip = validated_url
+        .host_str()
+        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    if host_non_ip && addrs.is_empty() {
+        return (
+            0,
+            Vec::new(),
+            Some("Failed to resolve Gemini API host".to_string()),
+        );
     }
     let mut key_hdr = match reqwest::header::HeaderValue::from_str(api_key.trim()) {
         Ok(v) => v,
@@ -2120,8 +2132,17 @@ async fn fetch_gemini_models_live(
     } else {
         5.0
     };
-    let resp = match crate::strata::no_redirect_client()
-        .get(&url)
+    let pinned = match crate::util::build_pinned_client(
+        &validated_url,
+        &addrs,
+        Duration::from_secs(5),
+        Some(Duration::from_secs_f64(clamped)),
+    ) {
+        Ok(c) => c,
+        Err(e) => return (0, Vec::new(), Some(e)),
+    };
+    let resp = match pinned
+        .get(validated_url.as_str())
         .header("x-goog-api-key", key_hdr)
         .header("Accept", "application/json")
         .timeout(Duration::from_secs_f64(clamped))

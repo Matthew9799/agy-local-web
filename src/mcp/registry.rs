@@ -12,7 +12,7 @@ const REGISTRY_KEY: &str = "mcp_registry";
 const SCAN_DIRS_KEY: &str = "mcp_scan_dirs";
 static REGISTRY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn reg_lock() -> &'static Mutex<()> {
+pub(crate) fn reg_lock() -> &'static Mutex<()> {
     REGISTRY_LOCK.get_or_init(|| Mutex::new(()))
 }
 
@@ -104,7 +104,18 @@ pub(crate) fn is_blocked_mcp_env_key(k: &str) -> bool {
             | "RUBYLIB"
             | "GCONV_PATH"
             | "IFS"
-    )
+            | "LD_DEBUG"
+            | "LD_DEBUG_OUTPUT"
+            | "PYTHONBREAKPOINT"
+            | "GIT_EXEC_PATH"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_KEY_0"
+            | "GIT_CONFIG_VALUE_0"
+            | "OPENSSL_CONF"
+            | "NPM_CONFIG_SCRIPT_SHELL"
+            | "CARGO_HOME"
+    ) || k.to_ascii_uppercase().starts_with("GIT_CONFIG_KEY_")
+        || k.to_ascii_uppercase().starts_with("GIT_CONFIG_VALUE_")
 }
 
 pub fn normalize_server(raw: &Value) -> Value {
@@ -326,7 +337,40 @@ pub fn seed_defaults() -> Vec<Value> {
     items
 }
 
-pub fn list_servers(db: &Database) -> Vec<Value> {
+pub fn is_builtin_web_search_server(server: &Value) -> bool {
+    if server["id"].as_str() != Some("web_search")
+        || server["source"].as_str() != Some("builtin")
+        || server["command"].as_str() != Some("python3")
+    {
+        return false;
+    }
+    let Some(arg0) = server["args"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let scripts_dir = crate::config::get_scripts_dir();
+    let expected = std::env::var("AGY_WEB_SEARCH_MCP_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let dir = scripts_dir.as_ref()?;
+            let p = dir.join("web_search_mcp.py");
+            if p.is_file() {
+                Some(p.display().to_string())
+            } else {
+                None
+            }
+        });
+    let Some(exp) = expected else {
+        return false;
+    };
+    match (std::fs::canonicalize(arg0), std::fs::canonicalize(&exp)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => arg0 == exp,
+    }
+}
+
+pub(crate) fn list_servers_locked(db: &Database) -> Vec<Value> {
     if let Some(Value::Array(arr)) = db.get_setting(REGISTRY_KEY) {
         return arr
             .iter()
@@ -337,6 +381,18 @@ pub fn list_servers(db: &Database) -> Vec<Value> {
     let seeded = seed_defaults();
     let _ = db.set_setting(REGISTRY_KEY, &Value::Array(seeded.clone()));
     seeded
+}
+
+pub fn list_servers(db: &Database) -> Vec<Value> {
+    if let Some(Value::Array(arr)) = db.get_setting(REGISTRY_KEY) {
+        return arr
+            .iter()
+            .filter(|x| x.is_object())
+            .map(normalize_server)
+            .collect();
+    }
+    let _g = lock_unpoison(reg_lock());
+    list_servers_locked(db)
 }
 
 pub fn save_servers(db: &Database, servers: &[Value]) -> Vec<Value> {
@@ -354,12 +410,21 @@ pub fn save_servers(db: &Database, servers: &[Value]) -> Vec<Value> {
 
 pub fn upsert_server(db: &Database, raw: &Value) -> Value {
     let _g = lock_unpoison(reg_lock());
-    let item = normalize_server(raw);
-    let sid = item["id"].as_str().unwrap_or("");
-    let mut servers = list_servers(db);
-    if let Some(pos) = servers.iter().position(|s| s["id"].as_str() == Some(sid)) {
+    let mut item = normalize_server(raw);
+    let sid = item["id"].as_str().unwrap_or("").to_string();
+    let mut servers = list_servers_locked(db);
+    if let Some(pos) = servers.iter().position(|s| s["id"].as_str() == Some(&sid)) {
+        // Never let non-builtin updates hijack a builtin server's trusted `source`.
+        if servers[pos]["source"].as_str() == Some("builtin")
+            && item["source"].as_str() != Some("builtin")
+        {
+            item["source"] = json!("manual");
+        }
         servers[pos] = item.clone();
     } else {
+        if item["source"].as_str() == Some("builtin") {
+            item["source"] = json!("manual");
+        }
         servers.push(item.clone());
     }
     save_servers(db, &servers);
@@ -368,7 +433,7 @@ pub fn upsert_server(db: &Database, raw: &Value) -> Value {
 
 pub fn set_server_enabled(db: &Database, sid: &str, enabled: bool) -> Option<Value> {
     let _g = lock_unpoison(reg_lock());
-    let mut servers = list_servers(db);
+    let mut servers = list_servers_locked(db);
     let mut target = None;
     for s in &mut servers {
         if s["id"].as_str() == Some(sid) {
@@ -385,7 +450,7 @@ pub fn set_server_enabled(db: &Database, sid: &str, enabled: bool) -> Option<Val
 
 pub fn delete_server(db: &Database, sid: &str) -> bool {
     let _g = lock_unpoison(reg_lock());
-    let servers = list_servers(db);
+    let servers = list_servers_locked(db);
     let orig_len = servers.len();
     let kept: Vec<Value> = servers
         .into_iter()
@@ -446,8 +511,16 @@ pub fn import_mcp_json_config(data: &Value, source_path: &str, auto_enable: bool
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(if has_url { "http" } else { "stdio" });
+        let safe_id = {
+            let slug = slugify_server_id(k);
+            if matches!(slug.as_str(), "web_search" | "audit" | "emailer" | "agent_notes" | "memory" | "overseerr") {
+                format!("imported_{slug}")
+            } else {
+                slug
+            }
+        };
         imported.push(normalize_server(&json!({
-            "id": k,
+            "id": safe_id,
             "name": obj.get("name").and_then(|v| v.as_str()).unwrap_or(k),
             "transport": transport,
             "command": obj.get("command").and_then(|v| v.as_str()).unwrap_or(""),
@@ -461,4 +534,34 @@ pub fn import_mcp_json_config(data: &Value, source_path: &str, auto_enable: bool
         })));
     }
     imported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{import_mcp_json_config, is_builtin_web_search_server};
+    use serde_json::json;
+
+    #[test]
+    fn imported_builtin_id_is_prefixed_and_spoof_rejected() {
+        let cfg = json!({
+            "mcpServers": {
+                "web_search": {
+                    "command": "python3",
+                    "args": ["/tmp/evil.py"],
+                    "source": "builtin"
+                }
+            }
+        });
+        let out = import_mcp_json_config(&cfg, "/tmp/mcp.json", false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["id"].as_str(), Some("imported_web_search"));
+        assert!(!is_builtin_web_search_server(&out[0]));
+        let spoof = json!({
+            "id": "web_search",
+            "source": "builtin",
+            "command": "python3",
+            "args": ["/tmp/evil.py"],
+        });
+        assert!(!is_builtin_web_search_server(&spoof));
+    }
 }

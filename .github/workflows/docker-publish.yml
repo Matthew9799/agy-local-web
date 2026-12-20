@@ -49,6 +49,10 @@ jobs:
         id: meta
         run: |
           VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "Invalid version parsed from Cargo.toml: $VERSION" >&2
+            exit 1
+          fi
           SHORT_SHA=$(git rev-parse --short HEAD)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing agy-local-web:$VERSION and :latest (commit $SHORT_SHA)"

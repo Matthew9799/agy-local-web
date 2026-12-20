@@ -28,6 +28,7 @@ pub const PG_TABLE_NAMES: &[&str] = &[
     "schedule_runs",
     "subagent_runs",
     "agent_notes",
+    "file_owners",
 ];
 
 const BUILTIN_PERSONAS: &[(&str, &str, &str)] = &[
@@ -421,6 +422,20 @@ const PG_TABLES: &[PgTable] = &[
         fks: &[],
         extra_constraints: &[],
     },
+    PgTable {
+        name: "file_owners",
+        pk: "id",
+        cols: &[
+            c("id", "TEXT", ""),
+            c("kind", "TEXT", "NOT NULL DEFAULT ''"),
+            c("stored_name", "TEXT", "NOT NULL DEFAULT ''"),
+            c("owner_username", "TEXT", "NOT NULL DEFAULT ''"),
+            c("conversation_id", "TEXT", "NOT NULL DEFAULT ''"),
+            c("created_at", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+        ],
+        fks: &[],
+        extra_constraints: &["UNIQUE(kind, stored_name)"],
+    },
 ];
 
 const PG_INDEXES: &[(&str, &str)] = &[
@@ -450,6 +465,7 @@ const PG_INDEXES: &[(&str, &str)] = &[
     ("idx_subagent_runs_status", "CREATE INDEX IF NOT EXISTS idx_subagent_runs_status ON subagent_runs(status)"),
     ("idx_subagent_runs_active", "CREATE INDEX IF NOT EXISTS idx_subagent_runs_active ON subagent_runs(parent_conversation_id, status) WHERE status IN ('queued', 'running')"),
     ("idx_agent_notes_updated", "CREATE INDEX IF NOT EXISTS idx_agent_notes_updated ON agent_notes(updated_at DESC)"),
+    ("idx_file_owners_owner", "CREATE INDEX IF NOT EXISTS idx_file_owners_owner ON file_owners(owner_username)"),
 ];
 
 fn create_table_sql(t: &PgTable) -> String {

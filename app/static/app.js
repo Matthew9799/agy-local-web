@@ -1104,7 +1104,13 @@
         if (ev.key === "Escape") { hideSlashPopover(); return; }
       }
       if (ev.key === "ArrowUp" && (!input.value || state.promptHistoryIdx >= 0) && input.selectionStart === 0) {
-        const userPrompts = state.messages.filter((m) => m.role === "user" && m.content).map((m) => m.content);
+        const userPrompts = state.messages
+          .filter((m) => m.role === "user" && m.content)
+          .map((m) => String(m.content)
+            .replace(/\n*\[Attached file:[^\]]*\]\n(`{3,})\n[\s\S]*?\n\1/g, "")
+            .replace(/\n*\[Attached binary file:[^\]]*\]/g, "")
+            .trim())
+          .filter(Boolean);
         if (userPrompts.length) {
           ev.preventDefault();
           state.promptHistoryIdx = state.promptHistoryIdx < 0 ? userPrompts.length - 1 : Math.max(0, state.promptHistoryIdx - 1);
@@ -1115,7 +1121,13 @@
         }
       }
       if (ev.key === "ArrowDown" && state.promptHistoryIdx >= 0) {
-        const userPrompts = state.messages.filter((m) => m.role === "user" && m.content).map((m) => m.content);
+        const userPrompts = state.messages
+          .filter((m) => m.role === "user" && m.content)
+          .map((m) => String(m.content)
+            .replace(/\n*\[Attached file:[^\]]*\]\n(`{3,})\n[\s\S]*?\n\1/g, "")
+            .replace(/\n*\[Attached binary file:[^\]]*\]/g, "")
+            .trim())
+          .filter(Boolean);
         ev.preventDefault();
         state.promptHistoryIdx += 1;
         if (state.promptHistoryIdx >= userPrompts.length) {
@@ -1168,7 +1180,7 @@
         if (pre && res.tool?.result != null) {
           pre.textContent = res.tool.result;
           det.dataset.truncated = "0";
-          const note = det.querySelector(".tool-body .muted.tiny");
+          const note = det.querySelector(".tool-body .muted.tiny, summary .muted.tiny");
           if (note) note.remove();
         }
       } catch {
@@ -1226,14 +1238,19 @@
     }
     settleActiveCancelledUi();
     Agy.setStreamingUi?.(false);
+    let cancelOk = true;
     if (cid) {
-      await api(`/api/conversations/${encodeURIComponent(cid)}/cancel`, { method: "POST" }).catch(() => {});
-      if (state.activeConvId === cid) {
+      try {
+        await api(`/api/conversations/${encodeURIComponent(cid)}/cancel`, { method: "POST" });
+      } catch {
+        cancelOk = false;
+      }
+      if (state.activeConvId === cid && !state.streaming) {
         state.turnGen += 1;
         refreshLiveContext(true);
       }
     }
-    showToast("Generation cancelled");
+    showToast(cancelOk ? "Generation cancelled" : "Failed to cancel on server — try stopping again", cancelOk ? 2500 : 4500);
   }
 
   async function bootApp() {

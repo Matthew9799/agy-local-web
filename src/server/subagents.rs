@@ -85,10 +85,10 @@ async fn put_subagent_settings_handler(
         }
     }
     if let Some(v) = body.get("max_parallel") {
-        let Some(n) = v.as_i64().filter(|n| (1..=32).contains(n)) else {
+        let Some(n) = v.as_i64().filter(|n| (0..=32).contains(n)) else {
             return Err(api_err(
                 StatusCode::BAD_REQUEST,
-                "max_parallel must be an integer between 1 and 32",
+                "max_parallel must be an integer between 0 and 32",
             ));
         };
         st.db
@@ -155,12 +155,16 @@ async fn create_subagent_handler(
     let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
     let ws = body["workspace"].as_str().unwrap_or("");
     if !is_root && !ws.trim().is_empty() {
-        let cand = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws.trim()))
-            .unwrap_or_else(|_| std::path::PathBuf::from(ws.trim()));
+        let Ok(cand) = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws.trim()))
+        else {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Refusing unresolvable workspace path",
+            ));
+        };
         let ok = crate::config::get_default_workspaces().iter().any(|root| {
-            let rc = crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
-                .unwrap_or_else(|_| std::path::PathBuf::from(root));
-            cand.starts_with(&rc)
+            crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
+                .is_ok_and(|rc| cand.starts_with(&rc))
         });
         if !ok {
             return Err(api_err(
@@ -173,13 +177,29 @@ async fn create_subagent_handler(
     if prompt.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Prompt is required"));
     }
+    let batch_id = body["batch_id"].as_str().unwrap_or("").trim();
+    if !batch_id.is_empty() {
+        if st.db.workflow_get(batch_id).is_some() {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Cannot attach subagent run to a workflow ID",
+            ));
+        }
+        let existing = st.db.subagent_runs_list(None, 200, batch_id);
+        for r in &existing {
+            let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
+            if !pcid.is_empty() {
+                let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+            }
+        }
+    }
     let run = st
         .manager
         .launch_subagent(
             &cid,
             prompt,
             body["title"].as_str().unwrap_or(""),
-            body["batch_id"].as_str().unwrap_or(""),
+            batch_id,
             body["role"].as_str().unwrap_or(""),
             body["model"].as_str().unwrap_or(""),
             ws,
@@ -215,12 +235,16 @@ async fn create_subagent_batch_handler(
         for it in &items {
             let ws = it["workspace"].as_str().unwrap_or("").trim();
             if !ws.is_empty() {
-                let cand = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws))
-                    .unwrap_or_else(|_| std::path::PathBuf::from(ws));
+                let Ok(cand) = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws))
+                else {
+                    return Err(api_err(
+                        StatusCode::FORBIDDEN,
+                        "Refusing unresolvable workspace path",
+                    ));
+                };
                 let ok = allowed.iter().any(|root| {
-                    let rc = crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
-                        .unwrap_or_else(|_| std::path::PathBuf::from(root));
-                    cand.starts_with(&rc)
+                    crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
+                        .is_ok_and(|rc| cand.starts_with(&rc))
                 });
                 if !ok {
                     return Err(api_err(
@@ -286,8 +310,13 @@ async fn get_batch_handler(
     if runs.is_empty() {
         return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
     }
-    let pcid = runs[0]["parent_conversation_id"].as_str().unwrap_or("");
-    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+    let mut seen_pcids = std::collections::HashSet::new();
+    for r in &runs {
+        let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
+        if seen_pcids.insert(pcid.to_string()) {
+            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+        }
+    }
     Ok(Json(json!({
         "batch_id": batch_id,
         "runs": runs,
@@ -304,8 +333,13 @@ async fn cancel_batch_handler(
     if runs.is_empty() {
         return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
     }
-    let pcid = runs[0]["parent_conversation_id"].as_str().unwrap_or("");
-    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+    let mut seen_pcids = std::collections::HashSet::new();
+    for r in &runs {
+        let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
+        if seen_pcids.insert(pcid.to_string()) {
+            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+        }
+    }
     let cancelled = st.manager.cancel_batch(&batch_id);
     Ok(Json(json!({"ok": true, "cancelled": cancelled})))
 }
@@ -319,8 +353,13 @@ async fn retry_batch_handler(
     if runs.is_empty() {
         return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
     }
-    let pcid = runs[0]["parent_conversation_id"].as_str().unwrap_or("");
-    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+    let mut seen_pcids = std::collections::HashSet::new();
+    for r in &runs {
+        let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
+        if seen_pcids.insert(pcid.to_string()) {
+            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+        }
+    }
     let runs = st.manager.retry_failed_batch(&batch_id).await;
     Ok(Json(json!({"ok": true, "runs": runs})))
 }

@@ -53,7 +53,9 @@
     $("strata-controls-row")?.classList.toggle("hidden", !isStrata && !isLocal);
   }
 
+  let _statusSeq = 0;
   async function refreshStatus(opts = {}) {
+    const mySeq = ++_statusSeq;
     try {
       // If the last observed state was not fully online (yellow standby or red
       // offline), bypass the backend's short status cache so recovery shows on
@@ -68,6 +70,7 @@
       if (convModel) params.set("model", convModel);
       const qs = params.toString() ? `?${params.toString()}` : "";
       const st = await api(`/api/status${qs}`);
+      if (mySeq !== _statusSeq) return null;
       state.geminiConfigured = Boolean(st.gemini_configured);
       if (st.model) state.liveModelName = String(st.model);
       if (Array.isArray(st.models) && st.models.length) {

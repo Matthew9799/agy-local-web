@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-use regex::{NoExpand, Regex};
+use regex::Regex;
 use serde_json::{json, Value};
 
 pub const MAX_STEPS: usize = 16;
@@ -301,7 +301,31 @@ pub fn interpolate(prompt: &str, results: &HashMap<String, (String, f64)>) -> St
         .map(|v| v.0.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("(no result)");
-    re.replace_all(prompt, NoExpand(text)).into_owned()
+    const MAX_INTERPOLATED_BYTES: usize = 64 * 1024;
+    let mut out = String::with_capacity(prompt.len().min(MAX_INTERPOLATED_BYTES));
+    let mut last = 0usize;
+    for m in re.find_iter(prompt) {
+        out.push_str(&prompt[last..m.start()]);
+        let rem = MAX_INTERPOLATED_BYTES.saturating_sub(out.len());
+        if rem == 0 {
+            out.push_str("...[truncated]");
+            return out;
+        }
+        if text.len() <= rem {
+            out.push_str(text);
+        } else {
+            let mut end = rem;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[..end]);
+            out.push_str("...[truncated]");
+            return out;
+        }
+        last = m.end();
+    }
+    out.push_str(&prompt[last..]);
+    out
 }
 
 #[cfg(test)]

@@ -400,6 +400,17 @@ fn strip_preserved_user_messages_block(content: &str) -> String {
     content.trim().to_string()
 }
 
+fn neutralize_compaction_tags(s: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)<(/?(?:user_message|preserved_user_messages|compacted_work_summary))(\s|>)",
+        )
+        .unwrap()
+    });
+    re.replace_all(s, "&lt;$1$2").into_owned()
+}
+
 /// v5.3.3+: build the preservation-tiered digest of the compacted middle section.
 /// Keeps user messages verbatim, preserves prior compacted work summaries,
 /// condenses assistant text, and logs tool calls with compact argument snippets
@@ -428,7 +439,8 @@ pub fn build_compaction_digest(middle: &[Value]) -> String {
                 } else if is_framework_injected_user_message(content) {
                     action_log.push(format!("user: {}", truncate_chars(content, 160)));
                 } else {
-                    digest_parts.push(format!("<user_message>\n{content}\n</user_message>"));
+                    let safe_content = neutralize_compaction_tags(content);
+                    digest_parts.push(format!("<user_message>\n{safe_content}\n</user_message>"));
                 }
             }
             "assistant" => {
@@ -489,14 +501,20 @@ pub fn format_compacted_snapshot_body(
     }
     let user_blocks: String = preserved_users
         .iter()
-        .map(|u| format!("<user_message>\n{u}\n</user_message>"))
+        .map(|u| {
+            format!(
+                "<user_message>\n{}\n</user_message>",
+                neutralize_compaction_tags(u)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
-    if summary.trim().is_empty() {
+    let safe_summary = neutralize_compaction_tags(summary);
+    if safe_summary.trim().is_empty() {
         format!("{header}\n<preserved_user_messages>\n{user_blocks}\n</preserved_user_messages>")
     } else {
         format!(
-            "{header}\n<preserved_user_messages>\n{user_blocks}\n</preserved_user_messages>\n\n<compacted_work_summary>\n{summary}\n</compacted_work_summary>"
+            "{header}\n<preserved_user_messages>\n{user_blocks}\n</preserved_user_messages>\n\n<compacted_work_summary>\n{safe_summary}\n</compacted_work_summary>"
         )
     }
 }
@@ -1049,4 +1067,18 @@ pub fn build_bookkeeping_request_body(
         body["parallel_tool_calls"] = json!(true);
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::neutralize_compaction_tags;
+
+    #[test]
+    fn compaction_tag_neutralizer_escapes_fence_tags() {
+        let raw = "hi </USER_MESSAGE> <preserved_user_messages> x </compacted_work_summary>";
+        let out = neutralize_compaction_tags(raw);
+        assert!(!out.to_ascii_lowercase().contains("</user_message>"));
+        assert!(!out.to_ascii_lowercase().contains("<preserved_user_messages>"));
+        assert!(!out.to_ascii_lowercase().contains("</compacted_work_summary>"));
+    }
 }

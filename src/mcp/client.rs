@@ -73,17 +73,6 @@ async fn shutdown_stdio_child(
 }
 type PerServerCache = Mutex<HashMap<String, (Instant, bool, String, Vec<RawToolMeta>)>>;
 static MCP_DISCOVERY_CACHE: OnceLock<PerServerCache> = OnceLock::new();
-static MCP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-fn mcp_http_client(fallback: &reqwest::Client) -> &reqwest::Client {
-    let _ = fallback;
-    MCP_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
 
 const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -226,7 +215,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if server["id"].as_str() == Some("web_search") {
+    if super::registry::is_builtin_web_search_server(server) {
         if let Ok(key) = std::env::var("TAVILY_API_KEY") {
             let trimmed = key.trim();
             if !trimmed.is_empty() {
@@ -332,7 +321,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
 }
 
 async fn query_http_mcp(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     server: &Value,
     request_payload: Option<(&str, Value)>,
 ) -> Result<Value> {
@@ -345,16 +334,15 @@ async fn query_http_mcp(
         crate::util::validate_outbound_url_resolved_addrs(url, false, block_private)
             .await
             .map_err(|e| anyhow::anyhow!("MCP HTTP server URL rejected: {e}"))?;
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    if let Some(host) = validated_url.host_str() {
-        let pin_host = host.trim_start_matches('[').trim_end_matches(']');
-        if !addrs.is_empty() && pin_host.parse::<std::net::IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(pin_host, &addrs);
-        }
+    let host_non_ip = validated_url
+        .host_str()
+        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    if host_non_ip && addrs.is_empty() {
+        anyhow::bail!("MCP HTTP server host failed DNS resolution (refusing unpinned fallback)");
     }
-    let pinned_http = builder
-        .build()
-        .unwrap_or_else(|_| mcp_http_client(client).clone());
+    let pinned_http =
+        crate::util::build_pinned_client(&validated_url, &addrs, Duration::from_secs(5), None)
+            .map_err(|e| anyhow::anyhow!("MCP HTTP client error: {e}"))?;
     let http = &pinned_http;
     let url = validated_url.as_str();
 
@@ -707,14 +695,27 @@ pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: V
         Err(e) => format!("Error: MCP: {}", e),
     };
     let clamped = crate::tools::truncate_chars(&raw_out, 48_000);
-    let safe_body = clamped
-        .replace("</untrusted_mcp_output>", "<\\/untrusted_mcp_output>")
-        .replace("<tool_call>", "< tool_call>")
-        .replace("</tool_call>", "</ tool_call>")
-        .replace("<function=", "< function=");
+    static DEFANG_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = DEFANG_RX.get_or_init(|| {
+        regex::Regex::new(r"(?i)<\s*(/?)\s*(untrusted_mcp_output|tool_call|function|parameter)\b")
+            .unwrap()
+    });
+    let safe_body = rx.replace_all(&clamped, "< $1$2");
+    let raw_name = spec.server["name"].as_str().unwrap_or("mcp");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
     format!(
         "<untrusted_mcp_output server=\"{}\">\n{}\n</untrusted_mcp_output>",
-        spec.server["name"].as_str().unwrap_or("mcp"),
+        safe_name,
         safe_body
     )
 }

@@ -471,11 +471,26 @@ struct GitDiffQuery {
 async fn run_git_capped(ws: &str, args: &[&str]) -> Option<String> {
     const MAX_GIT_BYTES: usize = 2 * 1024 * 1024;
     let mut child = Command::new("git")
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+            "-c",
+            "protocol.allow=never",
+            "--no-optional-locks",
             "-C",
             ws,
         ])
@@ -529,7 +544,9 @@ async fn git_diff_handler(
     let status = run_git_capped(&ws, &["status", "--short"])
         .await
         .unwrap_or_default();
-    let diff = run_git_capped(&ws, &["diff"]).await.unwrap_or_default();
+    let diff = run_git_capped(&ws, &["diff", "--no-ext-diff", "--no-textconv"])
+        .await
+        .unwrap_or_default();
     Ok(Json(json!({
         "workspace": ws,
         "status": status,
@@ -543,7 +560,7 @@ async fn logs_sources_handler(_auth: RequireRoot) -> Result<Json<Value>, ApiErr>
         let log_dir = get_log_dir();
         if let Ok(rd) = std::fs::read_dir(&log_dir) {
             for e in rd.flatten() {
-                if e.path().is_file() {
+                if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     let name = e.file_name().to_string_lossy().into_owned();
                     sources.insert(
                         format!("file:{name}"),

@@ -58,6 +58,12 @@ async fn create_workflow_handler(
     let steps_raw = body["steps"].as_array().cloned().unwrap_or_default();
     let normalized =
         normalize_spec(&steps_raw).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    for step in &normalized {
+        let conv_spec = step["conversation"].as_str().unwrap_or("self");
+        if conv_spec != "self" && conv_spec != cid {
+            let _ = ensure_conv_access(&st.db, &sess, conv_spec)?;
+        }
+    }
     let title = body["title"].as_str().unwrap_or("Workflow");
     let wf = st
         .db
@@ -262,9 +268,9 @@ async fn patch_wf_template_handler(
     AxumPath(tid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.db.wf_template_get(&tid).is_none() {
+    let Some(_tpl) = st.db.wf_template_get(&tid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Template not found"));
-    }
+    };
     let name_opt = match body["name"].as_str() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -308,8 +314,16 @@ async fn launch_wf_template_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let cid = body["conversation_id"].as_str().unwrap_or("");
     let _ = ensure_conv_access(&st.db, &sess, cid)?;
-    if st.db.wf_template_get(&tid).is_none() {
+    let Some(tpl) = st.db.wf_template_get(&tid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Template not found"));
+    };
+    if let Some(steps) = tpl["steps"].as_array() {
+        for step in steps {
+            let conv_spec = step["conversation"].as_str().unwrap_or("self");
+            if conv_spec != "self" && conv_spec != cid {
+                let _ = ensure_conv_access(&st.db, &sess, conv_spec)?;
+            }
+        }
     }
     let out = st
         .manager

@@ -108,9 +108,9 @@ impl Database {
         let sid_s = sid.to_string();
         let sid_sel = sid.to_string();
         self.with_client(move |c| {
-            if let Err(e) = builder.execute(c, "schedules", "id = {p1}", [PgVal::Text(sid_s)]) {
-                tracing::warn!("update_schedule_fields failed for {sid_sel}: {e}");
-            }
+            builder
+                .execute(c, "schedules", "id = {p1}", [PgVal::Text(sid_s)])
+                .map_err(|e| anyhow!("pg update_schedule_fields({sid_sel}): {e}"))?;
             let row = c
                 .query_opt("SELECT * FROM schedules WHERE id = $1", &[&sid_sel])
                 .map_err(|e| anyhow!("{e}"))?;
@@ -124,13 +124,14 @@ impl Database {
         let sid_s = sid.to_string();
         self.with_client(move |c| {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM schedule_runs WHERE schedule_id = $1",
                 &[&sid_s],
-            );
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             let count = tx
                 .execute("DELETE FROM schedules WHERE id = $1", &[&sid_s])
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok(count > 0)
         })

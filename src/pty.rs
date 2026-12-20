@@ -87,13 +87,14 @@ fn resolve_workdir(cwd: &str, default_ws: &str) -> String {
 
 fn is_safe_host_user(u: &str) -> bool {
     !u.is_empty()
-        && u.len() <= 64
+        && u.len() <= 32
+        && !u.starts_with('-')
+        && !u.starts_with('.')
         && u.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        && !u.starts_with('-')
 }
 
-fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
+fn build_shell_command(workdir: &str, default_ws: &str) -> std::io::Result<Command> {
     let mut c = if host_exec_available() {
         let host_user = get_host_user();
         let inner = format!(
@@ -105,7 +106,13 @@ fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
         cmd.args([
             "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--",
         ]);
-        if is_safe_host_user(&host_user) {
+        if !host_user.is_empty() {
+            if !is_safe_host_user(&host_user) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Refusing invalid AGY_HOST_USER '{host_user}'"),
+                ));
+            }
             cmd.args(["su", "-s", "/bin/bash", "-c", &inner, "--", &host_user]);
         } else {
             cmd.args(["/bin/bash", "-c", &inner]);
@@ -122,7 +129,7 @@ fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
             c.env(var, val);
         }
     }
-    c
+    Ok(c)
 }
 
 fn spawn_pty_child(
@@ -135,7 +142,7 @@ fn spawn_pty_child(
     let stdout_fd = dup_owned_fd(slave_raw)?;
     let stderr_fd = dup_owned_fd(slave_raw)?;
 
-    let mut cmd = build_shell_command(workdir, default_ws);
+    let mut cmd = build_shell_command(workdir, default_ws)?;
     if Path::new(workdir).is_dir() {
         cmd.current_dir(workdir);
     }
@@ -390,6 +397,7 @@ pub async fn handle_terminal_ws(mut ws: WebSocket, cwd: String) {
     };
     let Ok(async_master) = reg_result else {
         let _ = child.kill().await;
+        let _ = child.wait().await;
         let _ = ws
             .send(Message::Text(
                 "\r\n[Terminal error: failed to register PTY]\r\n".to_string(),
@@ -399,4 +407,21 @@ pub async fn handle_terminal_ws(mut ws: WebSocket, cwd: String) {
         return;
     };
     bridge_ws_pty(ws, Arc::new(async_master), child).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_host_user;
+
+    #[test]
+    fn host_user_validation_blocks_injection_and_flags() {
+        assert!(is_safe_host_user("matt"));
+        assert!(is_safe_host_user("svc_user-1.0"));
+        assert!(!is_safe_host_user(""));
+        assert!(!is_safe_host_user("-root"));
+        assert!(!is_safe_host_user(".hidden"));
+        assert!(!is_safe_host_user("matt;id"));
+        assert!(!is_safe_host_user("matt $(id)"));
+        assert!(!is_safe_host_user(&"a".repeat(33)));
+    }
 }

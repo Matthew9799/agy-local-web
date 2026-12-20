@@ -107,8 +107,9 @@ impl Database {
                          LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
                          WHERE c.title NOT LIKE '[Subagent] %'
                            AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
-                           AND (c.title LIKE $1 ESCAPE '\\' OR c.workspace LIKE $1 ESCAPE '\\' OR m.content LIKE $1 ESCAPE '\\')
-                         ORDER BY c.pinned DESC, c.updated_at DESC",
+                           AND (c.title ILIKE $1 ESCAPE '\\' OR c.workspace ILIKE $1 ESCAPE '\\' OR m.content ILIKE $1 ESCAPE '\\')
+                         ORDER BY c.pinned DESC, c.updated_at DESC
+                         LIMIT 500",
                         &[&like],
                     )
                 } else {
@@ -117,9 +118,10 @@ impl Database {
                          LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
                          WHERE c.title NOT LIKE '[Subagent] %'
                            AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
-                           AND (c.title LIKE $1 ESCAPE '\\' OR c.workspace LIKE $1 ESCAPE '\\' OR m.content LIKE $1 ESCAPE '\\')
+                           AND (c.title ILIKE $1 ESCAPE '\\' OR c.workspace ILIKE $1 ESCAPE '\\' OR m.content ILIKE $1 ESCAPE '\\')
                            AND lower(c.owner_username) = $2
-                         ORDER BY c.pinned DESC, c.updated_at DESC",
+                         ORDER BY c.pinned DESC, c.updated_at DESC
+                         LIMIT 500",
                         &[&like, &owner_norm],
                     )
                 }
@@ -243,24 +245,22 @@ impl Database {
         let root_cid = cid.to_string();
         self.with_client(move |c| {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
-            let mut cids_to_del = vec![root_cid.clone()];
-            let mut idx = 0;
-            while idx < cids_to_del.len() && cids_to_del.len() < 512 {
-                let cur = cids_to_del[idx].clone();
-                idx += 1;
-                if let Ok(rows) = tx.query(
-                    "SELECT DISTINCT child_conversation_id FROM subagent_runs WHERE parent_conversation_id = $1 AND child_conversation_id != ''",
-                    &[&cur],
-                ) {
-                    for r in rows {
-                        if let Ok(child) = r.try_get::<_, String>(0) {
-                            if !cids_to_del.contains(&child) {
-                                cids_to_del.push(child);
-                            }
-                        }
-                    }
-                }
-            }
+            let rows = tx
+                .query(
+                    "WITH RECURSIVE tree(id, path) AS (
+                        SELECT $1::text, ARRAY[$1::text]
+                        UNION ALL
+                        SELECT sr.child_conversation_id, t.path || sr.child_conversation_id
+                        FROM subagent_runs sr
+                        JOIN tree t ON sr.parent_conversation_id = t.id
+                        WHERE sr.child_conversation_id != ''
+                          AND NOT (sr.child_conversation_id = ANY(t.path))
+                    )
+                    SELECT DISTINCT id FROM tree",
+                    &[&root_cid],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            let cids_to_del: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
             for target in &cids_to_del {
                 tx.execute(
                     "DELETE FROM workflow_steps WHERE workflow_id IN (SELECT id FROM workflows WHERE parent_conversation_id = $1)",
@@ -318,13 +318,18 @@ impl Database {
                 .map_err(|e| anyhow!("{e}"))?;
             let msgs: Vec<Value> = msg_rows.iter().map(row_to_msg).collect();
             let mut kept = Vec::new();
+            let mut found_stop = stop_opt.is_none();
             for m in msgs {
                 if let Some(ref stop_id) = stop_opt {
                     if m["id"].as_str() == Some(stop_id.as_str()) {
+                        found_stop = true;
                         break;
                     }
                 }
                 kept.push(m);
+            }
+            if !found_stop {
+                return Ok(None);
             }
             let new_cid = hex12();
             let now = now_ts();
@@ -365,7 +370,12 @@ impl Database {
                 let uj = serde_json::to_string(&m["usage"]).unwrap_or_else(|_| "{}".to_string());
                 let sj = serde_json::to_string(&m["segments"]).unwrap_or_else(|_| "[]".to_string());
                 let hidden = (m["hidden"].as_i64().unwrap_or(0) != 0) as i64;
-                let status = m["status"].as_str().unwrap_or("done").to_string();
+                let raw_status = m["status"].as_str().unwrap_or("done");
+                let status = if raw_status == "streaming" {
+                    "error".to_string()
+                } else {
+                    raw_status.to_string()
+                };
                 tx.execute(
                     "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
                      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",

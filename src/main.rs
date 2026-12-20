@@ -321,7 +321,10 @@ async fn async_main() {
                         if let Some(upd) =
                             json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
                         {
-                            let _ = st_c.db.update_schedule_fields(sid, upd);
+                            if st_c.db.update_schedule_fields(sid, upd).is_none() {
+                                tracing::warn!(schedule_id = sid, "failed to persist next_run_at; skipping trigger");
+                                continue;
+                            }
                         }
                     }
                     if matches!(decision, ScheduleDecision::Fire { .. }) {

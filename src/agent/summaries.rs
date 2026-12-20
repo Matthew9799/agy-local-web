@@ -48,21 +48,34 @@ impl AgentManager {
         let this = self.clone();
         let cid_s = cid.to_string();
         tokio::spawn(async move {
+            struct SumInflightGuard {
+                mgr: Arc<AgentManager>,
+                key: String,
+            }
+            impl Drop for SumInflightGuard {
+                fn drop(&mut self) {
+                    lock_unpoison(&self.mgr.summary_inflight).remove(&self.key);
+                }
+            }
+            let key = format!("sum:{cid_s}");
             let mut attempts = 0u8;
             loop {
                 {
                     let mut inflight = lock_unpoison(&this.summary_inflight);
-                    if !inflight.insert(format!("sum:{cid_s}")) {
+                    if !inflight.insert(key.clone()) {
                         return;
                     }
                 }
+                let _guard = SumInflightGuard {
+                    mgr: this.clone(),
+                    key: key.clone(),
+                };
                 let has_summary = this
                     .db
                     .get_conversation(&cid_s)
                     .and_then(|c| c["summary"].as_str().map(str::to_string))
                     .unwrap_or_default();
                 if !has_summary.is_empty() && !force {
-                    lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
                     return;
                 }
                 let busy = this.is_running(&cid_s)
@@ -72,10 +85,9 @@ impl AgentManager {
                         > 0;
                 if !busy {
                     let _ = this.generate_conversation_summary(&cid_s).await;
-                    lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
                     return;
                 }
-                lock_unpoison(&this.summary_inflight).remove(&format!("sum:{cid_s}"));
+                drop(_guard);
                 attempts += 1;
                 if attempts >= 8 {
                     tracing::debug!("schedule_conversation_llm_summary: giving up after {attempts} deferrals for {cid_s}");
@@ -272,32 +284,37 @@ impl AgentManager {
         }
         let upstream = self.helper_upstream(&cfg).await;
         let prompt = format!(
-            "Generate ONE confident, succinct, grammatically clean chat title (3-5 words) in proper Title Case that directly names the user's core ask.\n\
+            "Summarize this conversation in ONE short, concrete line (8-16 words) suitable for a sidebar preview.\n\
              Rules:\n\
-             - Preserve acronyms/names (Docker, FFmpeg, GPU, SSH, API, MCP, CI).\n\
-             - No quotes inside the title, no trailing punctuation, no filler (\"Help With\", \"Discussion Of\", \"User Wants\").\n\
-             - Examples: \"Run Docker FFmpeg Version\", \"Web Server Access Troubleshooting\", \"Install Sportarr Docker Container\".\n\
-             Respond with ONLY a valid JSON object matching this exact schema (no markdown fences, no extra text):\n\
-             {{\"title\": \"<3-5 word Title-Case title>\"}}\n\n{transcript}"
+             - Capture what was asked and the main outcome or current state.\n\
+             - Preserve key identifiers (filenames, services, errors, tools).\n\
+             - No markdown fences, no filler preamble, no quotes around the whole summary.\n\
+             Respond with ONLY a valid JSON object matching this exact schema:\n\
+             {{\"summary\": \"<short one-line summary>\"}}\n\n{transcript}"
         );
         let mut summary = String::new();
         let mut llm_reachable = false;
         for attempt in 0..2 {
-            if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 64).await {
+            if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 96).await {
                 llm_reachable = true;
                 let cleaned = strip_chat_meta_tags(&raw);
-                let parsed = parse_json_or_text_title(&cleaned);
-                let cand = if !parsed.is_empty() {
-                    parsed
+                let json_summary = serde_json::from_str::<Value>(cleaned.trim())
+                    .ok()
+                    .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                let cand = if !json_summary.trim().is_empty() {
+                    json_summary
                 } else {
                     let (t, s) = parse_title_and_summary(&cleaned);
-                    if !t.is_empty() {
+                    if !s.is_empty() {
+                        s
+                    } else if !t.is_empty() {
                         t
                     } else {
-                        s
+                        parse_json_or_text_title(&cleaned)
                     }
                 };
-                let cand = clean_push_text(&cand, 80);
+                let cand = clean_push_text(&cand, 120);
                 if !cand.is_empty() {
                     summary = cand;
                     break;

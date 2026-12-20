@@ -45,7 +45,8 @@ fn extract_host_only(raw: &str) -> String {
 fn is_loopback_host(host: &str) -> bool {
     let clean = extract_host_only(host);
     clean.is_empty()
-        || clean.contains("localhost")
+        || clean == "localhost"
+        || clean.ends_with(".localhost")
         || clean == "127.0.0.1"
         || clean == "::1"
         || clean == "0.0.0.0"
@@ -321,14 +322,13 @@ fn sign_vapid_jwt(signing_key: &SigningKey, aud: &str, sub: &str) -> Result<Stri
     Ok(format!("{}.{}", signing_input, sig_b64))
 }
 
-fn endpoint_origin(endpoint: &str) -> String {
-    if let Ok(u) = reqwest::Url::parse(endpoint) {
-        let orig = u.origin().ascii_serialization();
-        if orig != "null" {
-            return orig;
-        }
+fn endpoint_origin(endpoint: &str) -> Result<String> {
+    let u = reqwest::Url::parse(endpoint).context("invalid push endpoint URL")?;
+    let orig = u.origin().ascii_serialization();
+    if orig == "null" {
+        anyhow::bail!("push endpoint has opaque origin");
     }
-    endpoint.to_string()
+    Ok(orig)
 }
 
 enum DeliveryOutcome {
@@ -365,7 +365,10 @@ async fn deliver_single_push(
         Ok(b) => b,
         Err(e) => return DeliveryOutcome::Failed(e.to_string()),
     };
-    let aud = endpoint_origin(endpoint);
+    let aud = match endpoint_origin(endpoint) {
+        Ok(a) => a,
+        Err(e) => return DeliveryOutcome::Failed(e.to_string()),
+    };
     let jwt = match sign_vapid_jwt(signing_key, &aud, sub_claim) {
         Ok(j) => j,
         Err(e) => return DeliveryOutcome::Failed(e.to_string()),
@@ -382,18 +385,19 @@ async fn deliver_single_push(
         Ok(v) => v,
         Err(e) => return DeliveryOutcome::Failed(format!("Blocked push endpoint: {e}")),
     };
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10));
-    if !addrs.is_empty() {
-        if let Some(host) = parsed_url.host_str() {
-            let bare_host = host.trim_matches(['[', ']']);
-            if bare_host.parse::<std::net::IpAddr>().is_err() {
-                builder = builder.resolve_to_addrs(bare_host, &addrs);
-            }
-        }
+    let is_ip_host = parsed_url
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok())
+        .unwrap_or(false);
+    if !is_ip_host && addrs.is_empty() {
+        return DeliveryOutcome::Failed("Blocked push endpoint: DNS resolution failed".to_string());
     }
-    let no_redirect_client = match builder.build() {
+    let no_redirect_client = match crate::util::build_pinned_client(
+        &parsed_url,
+        &addrs,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(10)),
+    ) {
         Ok(c) => c,
         Err(e) => return DeliveryOutcome::Failed(format!("Failed to build push client: {e}")),
     };
@@ -471,9 +475,11 @@ pub async fn send_push(
     });
     let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
 
-    let futs = subs
-        .iter()
-        .map(|s| deliver_single_push(&signing_key, pub_key, &sub_claim, &payload_bytes, s));
+    let sem = tokio::sync::Semaphore::new(8);
+    let futs = subs.iter().map(|s| async {
+        let _permit = sem.acquire().await.ok();
+        deliver_single_push(&signing_key, pub_key, &sub_claim, &payload_bytes, s).await
+    });
     let outcomes = futures_util::future::join_all(futs).await;
 
     let mut sent = 0u64;

@@ -29,6 +29,8 @@ const PRUNE_AFTER_SECS: f64 = 24.0 * 3600.0;
 const MAX_SETS_PER_CONV: usize = 20;
 /// Refuse to back up files larger than this (binary / build artifacts).
 const MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
+/// Global disk budget across all conversations' backup sets (oldest pruned first).
+const MAX_TOTAL_BACKUP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// SQLite settings key storing the backup set ledger.
 const LEDGER_KEY: &str = "file_backups:ledger";
 
@@ -121,21 +123,30 @@ pub fn path_component(path: &Path) -> String {
     let s = path.to_string_lossy();
     let flat: String = s
         .chars()
-        .map(|c| if c == '/' || c == '\\' { '%' } else { c })
+        .map(|c| {
+            if c == '/' || c == '\\' {
+                '%'
+            } else if c == '%' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    if flat.len() > 180 || flat.chars().count() > 160 {
+    let suffix = short_hash(&s, 8);
+    if flat.len() > 170 || flat.chars().count() > 150 {
         let mut bytes = 0usize;
         let prefix: String = flat
             .chars()
-            .take(150)
+            .take(140)
             .take_while(|c| {
                 bytes += c.len_utf8();
-                bytes <= 180
+                bytes <= 170
             })
             .collect();
-        format!("{prefix}{}", short_hash(&flat, 8))
+        format!("{prefix}_{suffix}")
     } else {
-        flat
+        format!("{flat}_{suffix}")
     }
 }
 
@@ -231,6 +242,13 @@ pub fn record_backup(
     let set_dir = turn_set_dir_for_db(db, cid, turn_id);
     if std::fs::create_dir_all(&set_dir).is_err() || !is_safe_child_dir(&root, &set_dir) {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [&root, set_dir.parent().unwrap_or(&root), &set_dir] {
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let name = path_component(target);
     let ts = now_ts();
@@ -330,9 +348,9 @@ pub struct StaleSet {
 }
 
 /// Delete a backup set directory immediately.
-pub fn purge_set(cid: &str, turn_id: &str) -> bool {
-    let root = backups_root();
-    let dir = turn_set_dir(cid, turn_id);
+pub fn purge_set(db: &Database, cid: &str, turn_id: &str) -> bool {
+    let root = backups_root_for_db(db);
+    let dir = turn_set_dir_for_db(db, cid, turn_id);
     if is_safe_child_dir(&root, &dir) {
         return std::fs::remove_dir_all(&dir).is_ok();
     }
@@ -424,7 +442,21 @@ pub fn prune_stale_sets(stale: &[StaleSet]) -> usize {
     removed
 }
 
-/// Full cleanup sweep: prune sets confirmed + expired, then enforce per-conv cap.
+fn dir_bytes_shallow(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(files) = std::fs::read_dir(dir) {
+        for f in files.flatten() {
+            if let Ok(m) = std::fs::symlink_metadata(f.path()) {
+                if m.file_type().is_file() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Full cleanup sweep: prune sets confirmed + expired, then enforce per-conv and global caps.
 pub fn sweep_backups(db: &Database) -> usize {
     let mut removed = prune_stale_sets(&collect_stale_sets(db));
     let now = now_ts();
@@ -444,6 +476,8 @@ pub fn sweep_backups(db: &Database) -> usize {
     let Ok(conv_dirs) = std::fs::read_dir(&root) else {
         return removed;
     };
+    let mut kept_global: Vec<(f64, u64, PathBuf, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
     for conv in conv_dirs.flatten() {
         let conv_path = conv.path();
         if !is_safe_child_dir(&root, &conv_path) {
@@ -480,16 +514,32 @@ pub fn sweep_backups(db: &Database) -> usize {
             let _ = std::fs::remove_dir(&conv_path);
             continue;
         }
-        if set_dirs.len() <= MAX_SETS_PER_CONV {
-            continue;
-        }
         set_dirs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, dir) in set_dirs.iter().take(set_dirs.len() - MAX_SETS_PER_CONV) {
+        let excess = set_dirs.len().saturating_sub(MAX_SETS_PER_CONV);
+        for (_, dir) in set_dirs.iter().take(excess) {
             if is_safe_child_dir(&root, dir) && std::fs::remove_dir_all(dir).is_ok() {
                 removed += 1;
             }
         }
+        for (mtime, dir) in set_dirs.into_iter().skip(excess) {
+            let sz = dir_bytes_shallow(&dir);
+            total_bytes = total_bytes.saturating_add(sz);
+            kept_global.push((mtime, sz, dir, conv_path.clone()));
+        }
         let _ = std::fs::remove_dir(&conv_path);
+    }
+    if total_bytes > MAX_TOTAL_BACKUP_BYTES {
+        kept_global.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, sz, dir, conv_path) in kept_global {
+            if total_bytes <= MAX_TOTAL_BACKUP_BYTES {
+                break;
+            }
+            if is_safe_child_dir(&root, &dir) && std::fs::remove_dir_all(&dir).is_ok() {
+                removed += 1;
+                total_bytes = total_bytes.saturating_sub(sz);
+                let _ = std::fs::remove_dir(&conv_path);
+            }
+        }
     }
     removed
 }
@@ -611,7 +661,11 @@ mod tests {
         assert!(c.starts_with('%'));
         assert!(!c.contains('/'));
         let short = path_component(Path::new("/tmp/x.rs"));
-        assert_eq!(short, "%tmp%x.rs");
+        assert!(short.starts_with("%tmp%x.rs_"), "got {short}");
+        assert_ne!(
+            path_component(Path::new("/a/b/c")),
+            path_component(Path::new("/a/b%c"))
+        );
         let unicode_long = format!("/{}", "é".repeat(190));
         let uc = path_component(Path::new(&unicode_long));
         assert!(uc.chars().count() < 170);

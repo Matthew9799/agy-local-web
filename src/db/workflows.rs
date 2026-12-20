@@ -115,7 +115,9 @@ impl Database {
         let wid_s = wid.to_string();
         let wid_sel = wid.to_string();
         self.with_client(move |c| {
-            let _ = builder.execute(c, "workflows", "id = {p1}", [PgVal::Text(wid_s)]);
+            builder
+                .execute(c, "workflows", "id = {p1}", [PgVal::Text(wid_s)])
+                .map_err(|e| anyhow!("pg workflow_update: {e}"))?;
             let row = c
                 .query_opt("SELECT * FROM workflows WHERE id = $1", &[&wid_sel])
                 .map_err(|e| anyhow!("{e}"))?;
@@ -289,13 +291,14 @@ impl Database {
         let wid_s = wid.to_string();
         self.with_client(move |c| {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM workflow_steps WHERE workflow_id = $1",
                 &[&wid_s],
-            );
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             let deleted = tx
                 .execute("DELETE FROM workflows WHERE id = $1", &[&wid_s])
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok(deleted > 0)
         })
@@ -405,7 +408,9 @@ impl Database {
         let tid_s = tid.to_string();
         let tid_sel = tid.to_string();
         self.with_client(move |c| {
-            let _ = builder.execute(c, "workflow_templates", "id = {p1}", [PgVal::Text(tid_s)]);
+            builder
+                .execute(c, "workflow_templates", "id = {p1}", [PgVal::Text(tid_s)])
+                .map_err(|e| anyhow!("pg wf_template_update: {e}"))?;
             let row = c
                 .query_opt(
                     "SELECT * FROM workflow_templates WHERE id = $1",

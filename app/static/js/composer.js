@@ -342,7 +342,9 @@
     // slot is baked/restored (banner + progress bar) so the turn never races a
     // cold KV slot. Non-llama providers and a disabled toggle skip this.
     const ls = state.llamaSlots || {};
-    const isLlama = (state.connection?.type || "") === "llama_cpp";
+    const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
+    const activeBackend = activeConv?.backend || $("backend-select")?.value || "primary";
+    const isLlama = activeBackend !== "gemini" && (state.connection?.type || "") === "llama_cpp";
     if (isLlama && ls.enabled && ls.golden_blocking && !ls.golden_ready_this_run) {
       _preSendInFlight = true;
       try {
@@ -369,6 +371,10 @@
     const prevAttachments = [...state.attachments];
     const prevContexts = [...state.contextConversations];
     const restoreComposer = () => {
+      if (state.activeConvId !== targetCidBeforeAwait) {
+        if (targetCidBeforeAwait && prevDraftRaw) Agy.saveDraft?.(targetCidBeforeAwait, prevDraftRaw);
+        return;
+      }
       if (!state.attachments.length && prevAttachments.length) state.attachments = prevAttachments;
       if (!state.contextConversations.length && prevContexts.length) state.contextConversations = prevContexts;
       renderAttachments();
@@ -381,11 +387,15 @@
 
     const contextConvIds = state.contextConversations.map((c) => c.id);
     if (state.attachments.length) {
-      const blocks = state.attachments.map((a) =>
-        (a.text && a.text.trim())
-          ? `[Attached file: ${a.name} (${a.path})]\n\`\`\`\n${a.text}\n\`\`\``
-          : `[Attached binary file: ${a.name} saved at ${a.path}]`
-      );
+      const blocks = state.attachments.map((a) => {
+        if (a.text && a.text.trim()) {
+          const runs = a.text.match(/`+/g) || [];
+          const maxTicks = runs.reduce((m, s) => Math.max(m, s.length), 2);
+          const fence = "`".repeat(maxTicks + 1);
+          return `[Attached file: ${a.name} (${a.path})]\n${fence}\n${a.text}\n${fence}`;
+        }
+        return `[Attached binary file: ${a.name} saved at ${a.path}]`;
+      });
       prompt = (prompt ? prompt + "\n\n" : "") + blocks.join("\n\n");
       state.attachments = [];
     }
@@ -453,7 +463,20 @@
         signal: ac.signal,
       });
       if (res.status === 401) { Agy.showLogin(); return; }
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok || !res.body) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const ct = res.headers?.get?.("content-type") || "";
+          if (ct.includes("application/json")) {
+            const j = await res.json();
+            detail = j.detail || j.message || detail;
+          } else {
+            const t = (await res.text()).trim();
+            if (t) detail = t.slice(0, 200);
+          }
+        } catch {}
+        throw new Error(detail);
+      }
       streamStarted = true;
 
       let term = null;

@@ -168,7 +168,7 @@ def _defang(text):
 def _clamp_int(value, default, minimum, maximum=None):
     """Safely coerce an argument to int with fallback and bounds."""
     try:
-        num = int(value or default)
+        num = default if value is None else int(value)
     except (TypeError, ValueError, OverflowError):
         num = default
     num = max(minimum, num)

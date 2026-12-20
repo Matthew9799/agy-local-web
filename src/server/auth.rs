@@ -140,6 +140,17 @@ fn check_register_rate_limit(ip: &str) -> Result<(), u64> {
                 .map(|t| now.duration_since(*t).as_secs_f64() <= WINDOW_SECS)
                 .unwrap_or(false)
         });
+        while map.len() >= MAX_IPS {
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
     }
     let q = map.entry(ip.to_string()).or_default();
     while let Some(&front) = q.front() {
@@ -1033,9 +1044,9 @@ async fn passkey_login_begin_handler(
     let user = body
         .as_ref()
         .and_then(|b| b["username"].as_str())
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(get_default_username);
+        .unwrap_or_else(|| get_default_username().to_ascii_lowercase());
     let res = begin_passkey_login(&st.db, &user, &headers)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(res))
@@ -1056,9 +1067,9 @@ async fn passkey_login_complete_handler(
     }
     let user = body["username"]
         .as_str()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(get_default_username);
+        .unwrap_or_else(|| get_default_username().to_ascii_lowercase());
     let challenge_id = body["challenge_id"].as_str().unwrap_or(&user);
     let cred = body.get("credential").unwrap_or(&body);
     let user = match complete_passkey_login(&st.db, &user, challenge_id, cred, &headers) {

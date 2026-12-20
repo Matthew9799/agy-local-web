@@ -82,7 +82,11 @@ impl AgentManager {
         if let Some(note) = self.db.agent_note_get(cid) {
             let txt = note["note"].as_str().unwrap_or("").trim();
             if !txt.is_empty() {
-                let safe = txt.replace("</resume_note>", "<\\/resume_note>");
+                static RN_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let rx = RN_RX.get_or_init(|| {
+                    regex::Regex::new(r"(?i)<\s*(/?)\s*resume_note\b[^>]*>").unwrap()
+                });
+                let safe = rx.replace_all(txt, "< $1resume_note>");
                 sections.push(format!("<resume_note>\n{safe}\n</resume_note>"));
             }
         }

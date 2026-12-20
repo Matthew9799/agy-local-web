@@ -177,8 +177,21 @@ pub(crate) fn apply_validated_extra_headers(
         let low = name.as_str();
         if matches!(
             low,
-            "host" | "content-length" | "transfer-encoding" | "connection"
-        ) || (has_api_key && low == "authorization")
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "trailers"
+                | "upgrade"
+                | "proxy-authenticate"
+        ) || (has_api_key
+            && matches!(
+                low,
+                "authorization" | "x-api-key" | "x-goog-api-key" | "proxy-authorization"
+            ))
         {
             continue;
         }
@@ -187,7 +200,13 @@ pub(crate) fn apply_validated_extra_headers(
         };
         if matches!(
             low,
-            "authorization" | "proxy-authorization" | "x-api-key" | "x-goog-api-key" | "cookie"
+            "authorization"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+                | "api-key"
+                | "x-auth-token"
+                | "cookie"
         ) {
             val.set_sensitive(true);
         }
@@ -357,13 +376,20 @@ pub async fn http_json_with_headers(
     } else {
         5.0
     };
+    let host_non_ip = validated_url.host_str().is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
+    if host_non_ip && addrs.is_empty() {
+        return (
+            0,
+            None,
+            "Failed to resolve endpoint host (refusing unpinned fallback)".to_string(),
+        );
+    }
     let pinned_holder;
-    let req_client: &reqwest::Client = if !addrs.is_empty()
-        && validated_url.host_str().is_some_and(|h| {
-            h.trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_err()
-        }) {
+    let req_client: &reqwest::Client = if !addrs.is_empty() && host_non_ip {
         pinned_holder = match crate::util::build_pinned_client(
             &validated_url,
             &addrs,
@@ -463,19 +489,7 @@ pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
         }
         return false;
     }
-    let (host, port) = extract_url_host_port(url);
-    if host.is_empty() {
-        return false;
-    }
-    let addr = format!("{}:{}", host, port);
-    matches!(
-        tokio::time::timeout(
-            Duration::from_millis(timeout_ms.max(50)),
-            tokio::net::TcpStream::connect(&addr)
-        )
-        .await,
-        Ok(Ok(_))
-    )
+    false
 }
 
 const MAX_WOL_BROADCASTS: usize = 16;

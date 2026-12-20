@@ -97,7 +97,7 @@ impl Database {
             builder.push_str("stage", s.chars().take(200).collect::<String>());
         }
         if let Some(t) = tokens {
-            builder.push_i64("tokens", t as i64);
+            builder.push_i64("tokens", t.min(i64::MAX as u64) as i64);
         }
         if builder.is_empty() {
             return self.subagent_run_get(rid);
@@ -105,7 +105,9 @@ impl Database {
         let rid_s = rid.to_string();
         let rid_sel = rid.to_string();
         self.with_client(move |c| {
-            let _ = builder.execute(c, "subagent_runs", "id = {p1}", [PgVal::Text(rid_s)]);
+            builder
+                .execute(c, "subagent_runs", "id = {p1}", [PgVal::Text(rid_s)])
+                .map_err(|e| anyhow!("pg subagent_run_update: {e}"))?;
             let row = c
                 .query_opt("SELECT * FROM subagent_runs WHERE id = $1", &[&rid_sel])
                 .map_err(|e| anyhow!("{e}"))?;
@@ -186,16 +188,16 @@ impl Database {
 
     pub fn subagent_batches_list(&self, parent_cid: Option<&str>, limit: usize) -> Vec<Value> {
         let p_opt = parent_cid.filter(|s| !s.is_empty()).map(str::to_string);
-        let lim = limit as i64;
+        let lim = limit.clamp(1, 1000) as i64;
         self.with_client(move |c| {
             let rows = match p_opt {
                 Some(p) => c.query(
-                    "SELECT batch_id, COUNT(*) AS n, SUM(tokens) AS tokens, MIN(created_at) AS started, MAX(COALESCE(finished_at, created_at)) AS ended
+                    "SELECT batch_id, COUNT(*) AS n, COALESCE(SUM(tokens), 0)::bigint AS tokens, MIN(created_at) AS started, MAX(COALESCE(finished_at, created_at)) AS ended
                      FROM subagent_runs WHERE batch_id != '' AND parent_conversation_id = $1 GROUP BY batch_id ORDER BY started DESC LIMIT $2",
                     &[&p, &lim],
                 ),
                 None => c.query(
-                    "SELECT batch_id, COUNT(*) AS n, SUM(tokens) AS tokens, MIN(created_at) AS started, MAX(COALESCE(finished_at, created_at)) AS ended
+                    "SELECT batch_id, COUNT(*) AS n, COALESCE(SUM(tokens), 0)::bigint AS tokens, MIN(created_at) AS started, MAX(COALESCE(finished_at, created_at)) AS ended
                      FROM subagent_runs WHERE batch_id != '' GROUP BY batch_id ORDER BY started DESC LIMIT $1",
                     &[&lim],
                 ),

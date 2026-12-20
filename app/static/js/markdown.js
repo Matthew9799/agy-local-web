@@ -174,7 +174,7 @@
       btn.addEventListener("click", async () => {
         const pre = btn.closest(".code-block")?.querySelector("pre");
         if (!pre) return;
-        const ok = await Agy.copyToClipboard(pre.innerText);
+        const ok = await Agy.copyToClipboard(pre.textContent ?? pre.innerText);
         if (ok) { btn.textContent = "Copied!"; setTimeout(() => (btn.textContent = "Copy"), 1500); }
         else showToast("Clipboard unavailable");
       });

@@ -5,10 +5,11 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::registry::{
-    get_scan_dirs, import_mcp_json_config, is_blocked_mcp_env_key, list_servers, normalize_server,
-    save_servers,
+    get_scan_dirs, import_mcp_json_config, is_blocked_mcp_env_key, list_servers_locked,
+    normalize_server, reg_lock, save_servers,
 };
 use crate::db::Database;
+use crate::util::lock_unpoison;
 
 fn looks_like_mcp_script(fp: &Path) -> bool {
     let Ok(f) = std::fs::File::open(fp) else {
@@ -129,8 +130,9 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
         }
     }
 
+    let _g = lock_unpoison(reg_lock());
     let mut added = Vec::new();
-    let mut existing = list_servers(db);
+    let mut existing = list_servers_locked(db);
     let mut existing_ids: HashSet<String> = existing
         .iter()
         .filter_map(|s| s["id"].as_str().map(String::from))

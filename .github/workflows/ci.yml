@@ -101,6 +101,9 @@ jobs:
           unset CARGO_BUILD_JOBS
           cargo build --profile ci --locked
 
+      - name: Verify vendored frontend asset checksums
+        run: (cd app/static/vendor && sha256sum -c VENDOR_CHECKSUMS.sha256)
+
       - name: Run Frontend JS tests
         env:
           NODE_OPTIONS: --max-old-space-size=512

@@ -48,12 +48,58 @@ fn unescape_pdf_literal(raw: &str) -> String {
     out
 }
 
+fn open_regular_nofollow(path: &Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).ok()?;
+    let md = f.metadata().ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    Some(f)
+}
+
+fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
-    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let Some(f) = open_regular_nofollow(path) else {
+        return String::new();
+    };
+    let file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
     if file_size > MAX_PDF_FILE_BYTES {
         return String::new();
     }
-    if let Ok(doc) = lopdf::Document::load(path) {
+    drop(f);
+    if let Ok(doc) = lopdf::Document::load_with_options(
+        path,
+        lopdf::LoadOptions {
+            filter: Some(|id, obj| {
+                // Skip giant raw binary/image streams that can never yield readable text.
+                match obj {
+                    lopdf::Object::Stream(ref s) if s.content.len() > MAX_PDF_FILE_BYTES as usize => {
+                        None
+                    }
+                    _ => Some((id, obj.clone())),
+                }
+            }),
+            strict: false,
+            ..Default::default()
+        },
+    ) {
         let pages = doc.get_pages();
         let mut page_nums: Vec<u32> = pages.keys().copied().collect();
         page_nums.sort();
@@ -164,11 +210,11 @@ fn collect_numbered_zip_entries(
 }
 
 fn open_capped_zip(path: &Path) -> Option<ZipArchive<std::fs::File>> {
-    let size = std::fs::metadata(path).ok()?.len();
+    let file = open_regular_nofollow(path)?;
+    let size = file.metadata().ok()?.len();
     if size > MAX_ZIP_FILE_BYTES {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
     ZipArchive::new(file).ok()
 }
 
@@ -289,24 +335,14 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
                 if cur.len() < MAX_SHARED_ENTRY_BYTES {
                     let txt = text_content(&t);
                     let rem = MAX_SHARED_ENTRY_BYTES - cur.len();
-                    if txt.len() <= rem {
-                        cur.push_str(&txt);
-                    } else {
-                        let clipped: String = txt.chars().take(rem).collect();
-                        cur.push_str(&clipped);
-                    }
+                    cur.push_str(clip_utf8_bytes(&txt, rem));
                 }
             }
             Ok(Event::CData(c)) if in_si && in_t && rph_depth == 0 => {
                 if cur.len() < MAX_SHARED_ENTRY_BYTES {
                     let txt = c.as_ref();
                     let rem = MAX_SHARED_ENTRY_BYTES - cur.len();
-                    if txt.len() <= rem {
-                        cur.push_str(txt);
-                    } else {
-                        let clipped: String = txt.chars().take(rem).collect();
-                        cur.push_str(&clipped);
-                    }
+                    cur.push_str(clip_utf8_bytes(txt, rem));
                 }
             }
             Ok(Event::Eof) | Err(_) => break,

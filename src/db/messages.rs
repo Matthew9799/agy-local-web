@@ -305,12 +305,13 @@ impl Database {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
             let rows = tx
                 .query(
-                    "SELECT id, role, content, created_at, seq FROM messages WHERE conversation_id = $1 AND hidden = 0 ORDER BY created_at ASC, seq ASC",
+                    "SELECT id, role, content, created_at, seq FROM messages WHERE conversation_id = $1 AND hidden = 0 ORDER BY created_at DESC, seq DESC LIMIT 2",
                     &[&cid_s],
                 )
                 .map_err(|e| anyhow!("{e}"))?;
             let mut msgs: Vec<(String, String, String, f64, i64)> = rows
                 .into_iter()
+                .rev()
                 .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
                 .collect();
             if msgs.is_empty() {
@@ -334,16 +335,19 @@ impl Database {
             }
             if !to_del.is_empty() {
                 for mid in &to_del {
-                    let _ = tx.execute("DELETE FROM messages WHERE id = $1", &[mid]);
+                    tx.execute("DELETE FROM messages WHERE id = $1", &[mid])
+                        .map_err(|e| anyhow!("{e}"))?;
                 }
                 if let Some((cts, seq)) = turn_start {
-                    let _ = tx.execute(
+                    tx.execute(
                         "DELETE FROM messages WHERE conversation_id = $1 AND hidden = 1 AND (created_at > $2 OR (created_at = $2 AND seq >= $3))",
                         &[&cid_s, &cts, &seq],
-                    );
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
                 }
                 let key = format!("live_transcript:{cid_s}");
-                let _ = tx.execute("DELETE FROM settings WHERE key = $1", &[&key]);
+                tx.execute("DELETE FROM settings WHERE key = $1", &[&key])
+                    .map_err(|e| anyhow!("{e}"))?;
             }
             tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok(prompt)

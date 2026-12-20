@@ -137,7 +137,7 @@
     btn.disabled = true;
     try {
       const rawMax = parseInt($("subagents-max-parallel").value, 10);
-      const maxParallel = Number.isNaN(rawMax) ? 2 : Math.max(0, Math.min(8, rawMax));
+      const maxParallel = Number.isNaN(rawMax) ? 2 : Math.max(0, Math.min(32, rawMax));
       const body = {
         enabled: $("subagents-enabled").checked,
         max_parallel: maxParallel,
@@ -503,7 +503,17 @@
     } catch { state.subagentsEnabled = false; }
   }
 
+  function clearSubagentCache() {
+    stopOrchPoll();
+    stopOrchTick();
+    stopSubagentInspectorStream();
+    _orchRunsCache = [];
+    _inspectedRunId = null;
+    _inspectedRun = null;
+  }
+
   Object.assign(Agy, {
+    clearSubagentCache,
     ORCH_STATUS_ICON,
     loadSubagentSettings,
     loadSubagentRuns,

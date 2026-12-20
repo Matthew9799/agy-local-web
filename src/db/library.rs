@@ -104,16 +104,43 @@ impl Database {
     }
 
     pub fn list_artifacts(&self, conversation_id: Option<&str>) -> Vec<Value> {
-        let cid_opt = conversation_id.map(str::to_string);
+        self.list_artifacts_for_user(conversation_id, "", true)
+    }
+
+    pub fn list_artifacts_for_user(
+        &self,
+        conversation_id: Option<&str>,
+        owner_username: &str,
+        is_root: bool,
+    ) -> Vec<Value> {
+        let cid_opt = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let owner_norm = owner_username.trim().to_ascii_lowercase();
         self.with_client(move |c| {
-            let rows = match cid_opt {
-                Some(cid) => c.query(
+            let rows = match (cid_opt, is_root) {
+                (Some(cid), true) => c.query(
                     "SELECT * FROM artifacts WHERE conversation_id = $1 ORDER BY created_at DESC LIMIT 100",
                     &[&cid],
                 ),
-                None => c.query(
+                (None, true) => c.query(
                     "SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100",
                     &[],
+                ),
+                (Some(cid), false) => c.query(
+                    "SELECT a.* FROM artifacts a
+                     JOIN conversations c ON c.id = a.conversation_id
+                     WHERE a.conversation_id = $1 AND lower(c.owner_username) = $2
+                     ORDER BY a.created_at DESC LIMIT 100",
+                    &[&cid, &owner_norm],
+                ),
+                (None, false) => c.query(
+                    "SELECT a.* FROM artifacts a
+                     JOIN conversations c ON c.id = a.conversation_id
+                     WHERE lower(c.owner_username) = $1
+                     ORDER BY a.created_at DESC LIMIT 100",
+                    &[&owner_norm],
                 ),
             }
             .map_err(|e| anyhow!("{e}"))?;
@@ -166,5 +193,66 @@ impl Database {
         })
         .unwrap_or(0)
             > 0
+    }
+
+    pub fn set_file_owner(
+        &self,
+        kind: &str,
+        stored_name: &str,
+        owner_username: &str,
+        conversation_id: &str,
+    ) -> Result<()> {
+        let id = hex12();
+        let kind_s = kind.trim().to_ascii_lowercase();
+        let sn = stored_name.trim().to_string();
+        let owner = owner_username.trim().to_ascii_lowercase();
+        let cid = conversation_id.trim().to_string();
+        let now = now_ts();
+        self.with_client(move |c| {
+            c.execute(
+                "INSERT INTO file_owners (id, kind, stored_name, owner_username, conversation_id, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (kind, stored_name) DO UPDATE SET
+                   owner_username = EXCLUDED.owner_username,
+                   conversation_id = EXCLUDED.conversation_id",
+                &[&id, &kind_s, &sn, &owner, &cid, &now],
+            )
+            .map_err(|e| anyhow!("pg set_file_owner: {e}"))?;
+            Ok(())
+        })
+    }
+
+    /// Check if `username` (or root) may access a stored upload/shared file.
+    /// Legacy files written before `file_owners` existed return `is_root` only (fail closed for non-root).
+    pub fn user_owns_file(
+        &self,
+        kind: &str,
+        stored_name: &str,
+        username: &str,
+        is_root: bool,
+    ) -> bool {
+        if is_root {
+            return true;
+        }
+        let kind_s = kind.trim().to_ascii_lowercase();
+        let sn = stored_name.trim().to_string();
+        let norm = username.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        self.with_client(move |c| {
+            let row = c
+                .query_opt(
+                    "SELECT owner_username, conversation_id FROM file_owners WHERE kind = $1 AND stored_name = $2",
+                    &[&kind_s, &sn],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            let Some(r) = row else {
+                return Ok(false);
+            };
+            let owner: String = r.try_get(0).unwrap_or_default();
+            Ok(!owner.is_empty() && owner.eq_ignore_ascii_case(&norm))
+        })
+        .unwrap_or(false)
     }
 }

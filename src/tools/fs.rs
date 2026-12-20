@@ -194,10 +194,19 @@ fn list_directory_tool(
         return format!("Error reading directory {}", rp.display());
     };
     let mut entries: Vec<(bool, String, u64)> = Vec::new();
+    const MAX_LIST_SCAN: usize = 5_000;
+    let mut scan_truncated = false;
     for entry in rd.flatten() {
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if entries.len() >= MAX_LIST_SCAN {
+            scan_truncated = true;
+            break;
+        }
+        let ft = entry.file_type().ok();
+        let is_dir = ft.as_ref().map(|t| t.is_dir()).unwrap_or(false);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = std::fs::symlink_metadata(entry.path())
+            .map(|m| m.len())
+            .unwrap_or(0);
         entries.push((!is_dir, name, size));
     }
     entries.sort();
@@ -211,7 +220,11 @@ fn list_directory_tool(
         }
     }
     let mut out = format!("{}\n{}", rp.display(), lines.join("\n"));
-    if total_entries > 400 {
+    if scan_truncated {
+        out.push_str(&format!(
+            "\n...[truncated: showing first 400 of >{MAX_LIST_SCAN} entries]"
+        ));
+    } else if total_entries > 400 {
         out.push_str(&format!(
             "\n...[truncated: showing first 400 of {total_entries} entries]"
         ));
@@ -401,16 +414,23 @@ fn edit_file_tool(
         rp.file_name().and_then(|n| n.to_str()).unwrap_or("edit"),
         uuid::Uuid::new_v4().simple()
     ));
-    let mut tmp_file = match open_nofollow_opts()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
+    let mut tmp_opts = open_nofollow_opts();
+    tmp_opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        tmp_opts.mode(0o600);
+    }
+    let mut tmp_file = match tmp_opts.open(&tmp_path) {
         Ok(tf) => tf,
         Err(e) => {
             return format!("Error writing {}: {e}", rp.display());
         }
     };
+    #[cfg(unix)]
+    {
+        let _ = std::fs::set_permissions(&tmp_path, sym_meta.permissions());
+    }
     if let Err(e) = tmp_file
         .write_all(text.as_bytes())
         .and_then(|_| tmp_file.flush())
@@ -721,7 +741,10 @@ fn execute_sync_fs_tool_inner(
                 )
             }
         }
-        "command_status" => (shell_pool.command_status(args), None),
+        "command_status" => {
+            let scope = turn_scope.as_deref().map(|s| s.owner_scope()).unwrap_or("");
+            (shell_pool.command_status_scoped(args, scope), None)
+        }
         "send_command_input" => {
             if read_only {
                 (
@@ -729,7 +752,8 @@ fn execute_sync_fs_tool_inner(
                     None,
                 )
             } else {
-                (shell_pool.send_command_input(args), None)
+                let scope = turn_scope.as_deref().map(|s| s.owner_scope()).unwrap_or("");
+                (shell_pool.send_command_input_scoped(args, scope), None)
             }
         }
         _ => (format!("Unknown tool '{name}'"), None),

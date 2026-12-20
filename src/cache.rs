@@ -7,17 +7,34 @@ use crate::util::lock_unpoison;
 
 const MAX_CACHE_ENTRIES: usize = 512;
 const TARGET_EVICT_ENTRIES: usize = 256;
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SINGLE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
-static MEM: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+static MEM: OnceLock<Mutex<HashMap<String, (Instant, usize, Value)>>> = OnceLock::new();
 
-fn map() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+fn map() -> &'static Mutex<HashMap<String, (Instant, usize, Value)>> {
     MEM.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(n) => n.to_string().len() + 8,
+        Value::String(s) => s.len() + 16,
+        Value::Array(arr) => 16 + arr.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Object(obj) => {
+            16 + obj
+                .iter()
+                .map(|(k, val)| k.len() + 16 + estimate_value_bytes(val))
+                .sum::<usize>()
+        }
+    }
 }
 
 pub fn cache_get(key: &str) -> Option<Value> {
     let now = Instant::now();
     let mut g = lock_unpoison(map());
-    if let Some((exp, val)) = g.get(key) {
+    if let Some((exp, _, val)) = g.get(key) {
         if *exp >= now {
             return Some(val.clone());
         }
@@ -27,6 +44,10 @@ pub fn cache_get(key: &str) -> Option<Value> {
 }
 
 pub fn cache_set(key: &str, value: Value, ttl_seconds: f64) {
+    let size = key.len() + estimate_value_bytes(&value);
+    if size > MAX_SINGLE_ENTRY_BYTES {
+        return;
+    }
     let now = Instant::now();
     let secs = if ttl_seconds.is_finite() {
         ttl_seconds.clamp(0.05, 86_400.0)
@@ -35,19 +56,33 @@ pub fn cache_set(key: &str, value: Value, ttl_seconds: f64) {
     };
     let ttl = Duration::from_secs_f64(secs);
     let mut g = lock_unpoison(map());
-    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(key) {
-        g.retain(|_, (exp, _)| *exp >= now);
-        if g.len() >= MAX_CACHE_ENTRIES {
-            let mut order: Vec<(Instant, String)> =
-                g.iter().map(|(k, (exp, _))| (*exp, k.clone())).collect();
-            order.sort_by_key(|(exp, _)| *exp);
-            let drop_n = g.len().saturating_sub(TARGET_EVICT_ENTRIES);
-            for (_, k) in order.into_iter().take(drop_n) {
+    let total_bytes: usize = g.values().map(|(_, b, _)| *b).sum();
+    if (g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(key))
+        || total_bytes.saturating_add(size) > MAX_CACHE_BYTES
+    {
+        g.retain(|_, (exp, _, _)| *exp >= now);
+        let mut cur_bytes: usize = g.values().map(|(_, b, _)| *b).sum();
+        if g.len() >= MAX_CACHE_ENTRIES || cur_bytes.saturating_add(size) > MAX_CACHE_BYTES {
+            let mut order: Vec<(Instant, String, usize)> = g
+                .iter()
+                .map(|(k, (exp, b, _))| (*exp, k.clone(), *b))
+                .collect();
+            order.sort_by_key(|(exp, _, _)| *exp);
+            let target_len = if g.len() >= MAX_CACHE_ENTRIES {
+                TARGET_EVICT_ENTRIES
+            } else {
+                g.len()
+            };
+            for (_, k, b) in order {
+                if g.len() <= target_len && cur_bytes.saturating_add(size) <= MAX_CACHE_BYTES {
+                    break;
+                }
                 g.remove(&k);
+                cur_bytes = cur_bytes.saturating_sub(b);
             }
         }
     }
-    g.insert(key.to_string(), (now + ttl, value));
+    g.insert(key.to_string(), (now + ttl, size, value));
 }
 
 pub fn cache_delete(prefix: &str) {

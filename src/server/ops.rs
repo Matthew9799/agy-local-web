@@ -390,6 +390,7 @@ async fn backup_export_handler(
                 "attachment; filename=\"agy_local_backup.json\"".to_string(),
             ),
             (header::CONTENT_LENGTH, len.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         axum::body::Body::from_stream(stream),
     )

@@ -160,12 +160,19 @@ impl AgentManager {
             )
             .map_err(|e| e.to_string())?;
         let child_cid = child_conv["id"].as_str().unwrap_or("").to_string();
+        let child_owner = parent["owner_username"].as_str().unwrap_or("").to_string();
+        if !child_owner.is_empty() {
+            self.db.set_conversation_owner(&child_cid, &child_owner);
+        }
         let run = self
             .db
             .subagent_run_create(
                 parent_cid, &eff_title, prompt, &child_cid, batch_id, role, model, &ws, "subagent",
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.db.delete_conversation(&child_cid);
+                e.to_string()
+            })?;
         let rid = run["id"].as_str().unwrap_or("").to_string();
         self.db.subagent_run_set_read_only(&rid, read_only);
         let run = self.db.subagent_run_get(&rid).unwrap_or(run);
@@ -618,14 +625,22 @@ impl AgentManager {
         self: &Arc<Self>,
         parent_cid: &str,
         items: &[Value],
-        _max_parallel: usize,
+        max_parallel: usize,
     ) -> Result<Value, String> {
-        if self.subagents_max_parallel() == 0
+        let configured_max = self.subagents_max_parallel();
+        if configured_max == 0
             || (!self.subagents_enabled() && !self.native_subagents_enabled())
         {
             return Err("Subagents are disabled in settings".to_string());
         }
+        let eff_max = max_parallel.max(1).min(configured_max);
         let batch_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let active_now = self.db.subagent_active_count(Some(parent_cid));
+        if active_now >= eff_max {
+            return Err(format!(
+                "Maximum of {eff_max} parallel subagent runs already active"
+            ));
+        }
         let mut runs = Vec::new();
         for item in items {
             let prompt = item["prompt"].as_str().unwrap_or("").trim();
@@ -652,6 +667,15 @@ impl AgentManager {
     }
 
     pub fn cancel_subagent(&self, rid: &str) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.cancel_subagent_visited(rid, &mut visited)
+    }
+
+    pub(super) fn cancel_subagent_visited(
+        &self,
+        rid: &str,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> bool {
         if let Some((flag, n)) = lock_unpoison(&self.subagent_cancels).get(rid).cloned() {
             flag.store(true, Ordering::SeqCst);
             n.notify_waiters();
@@ -664,9 +688,8 @@ impl AgentManager {
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            if let Some(cid) = run["child_conversation_id"].as_str() {
-                self.cancel_turn_inner(cid, false);
-            }
+            // Update status before recursing into the child turn so repeated/nested
+            // lookups never see this run as active again.
             self.db.subagent_run_update(
                 rid,
                 Some("cancelled"),
@@ -675,6 +698,9 @@ impl AgentManager {
                 Some("cancelled"),
                 None,
             );
+            if let Some(cid) = run["child_conversation_id"].as_str() {
+                self.cancel_turn_visited(cid, false, visited);
+            }
             if !parent_cid.is_empty() {
                 self.emit_subagent_update_to_parent(&parent_cid, rid);
             }

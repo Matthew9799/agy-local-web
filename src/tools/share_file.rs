@@ -110,124 +110,163 @@ pub fn execute_share_file(
         .map(|s| truncate_chars(s.trim(), 240))
         .unwrap_or_default();
 
-    let (display_name, bytes): (String, Vec<u8>) = if let Some(path_str) = raw_path {
-        let resolved =
-            resolve_workspace_path(path_str, workspace, allow_outside_reads, false, db_dir)?;
-        let sym_meta = std::fs::symlink_metadata(&resolved)
-            .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
-        if !sym_meta.is_file() {
-            return Err(format!(
-                "Error: {} is not a regular file.",
-                resolved.display()
-            ));
-        }
-        let mut open_opts = std::fs::OpenOptions::new();
-        open_opts.read(true);
+    let create_dest = |display_name: &str| -> Result<(String, String, std::path::PathBuf, std::fs::File), String> {
+        let shared_dir = get_shared_files_dir();
+        std::fs::create_dir_all(&shared_dir)
+            .map_err(|e| format!("Error: failed creating shared files directory: {e}"))?;
+        let id = Uuid::new_v4().simple().to_string();
+        let stored_name = format!("{id}_{display_name}");
+        let dest = shared_dir.join(&stored_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            open_opts.custom_flags(libc::O_NOFOLLOW);
+            opts.mode(0o600);
         }
-        let f = open_opts
-            .open(&resolved)
-            .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
-        let meta = f
-            .metadata()
-            .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
-        if !meta.is_file() {
-            return Err(format!(
-                "Error: {} is not a regular file.",
-                resolved.display()
-            ));
-        }
-        if meta.len() as usize > max_bytes {
-            return Err(format!(
-                "Error: file exceeds the {} MB sharing limit.",
-                max_bytes / (1024 * 1024)
-            ));
-        }
-        let mut data = Vec::new();
-        f.take((max_bytes + 1) as u64)
-            .read_to_end(&mut data)
-            .map_err(|e| format!("Error: failed reading {}: {e}", resolved.display()))?;
-        if data.len() > max_bytes {
-            return Err(format!(
-                "Error: file exceeds the {} MB sharing limit.",
-                max_bytes / (1024 * 1024)
-            ));
-        }
-        let fallback_name = resolved
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("shared_file");
-        let name = sanitize_shared_filename(raw_filename.unwrap_or(fallback_name))?;
-        (name, data)
-    } else if let Some(content_str) = raw_content {
-        let fname = raw_filename.ok_or_else(|| {
-            "Error: `filename` is required when creating a shared file from `content`.".to_string()
-        })?;
-        let name = sanitize_shared_filename(fname)?;
-        let data = match encoding.as_str() {
-            "base64" => {
-                let max_b64_chars = (max_bytes / 3 + 2) * 4;
-                let non_ws_count = content_str
-                    .bytes()
-                    .filter(|b| !b.is_ascii_whitespace())
-                    .count();
-                if non_ws_count > max_b64_chars {
-                    return Err(format!(
-                        "Error: base64 content exceeds the {} MB sharing limit.",
-                        max_bytes / (1024 * 1024)
-                    ));
-                }
-                let compact: String = content_str
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                base64::engine::general_purpose::STANDARD
-                    .decode(compact)
-                    .map_err(|e| format!("Error: invalid base64 content: {e}"))?
-            }
-            "" | "utf8" | "utf-8" | "text" => content_str.as_bytes().to_vec(),
-            other => {
-                return Err(format!(
-                    "Error: unsupported encoding '{other}' (expected utf8 or base64)."
-                ));
-            }
-        };
-        if data.len() > max_bytes {
-            return Err(format!(
-                "Error: content exceeds the {} MB sharing limit.",
-                max_bytes / (1024 * 1024)
-            ));
-        }
-        (name, data)
-    } else {
-        return Err(
-            "Error: provide either `path` (existing file in workspace) or `filename` + `content`."
-                .to_string(),
-        );
+        let f = opts
+            .open(&dest)
+            .map_err(|e| format!("Error: failed creating shared file: {e}"))?;
+        Ok((id, stored_name, dest, f))
     };
 
-    let shared_dir = get_shared_files_dir();
-    std::fs::create_dir_all(&shared_dir)
-        .map_err(|e| format!("Error: failed creating shared files directory: {e}"))?;
-
-    let id = Uuid::new_v4().simple().to_string()[..10].to_string();
-    let stored_name = format!("{id}_{display_name}");
-    let dest = shared_dir.join(&stored_name);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(&dest)
-        .map_err(|e| format!("Error: failed creating shared file: {e}"))?;
-    std::io::Write::write_all(&mut f, &bytes)
-        .map_err(|e| format!("Error: failed writing shared file: {e}"))?;
+    let (id, display_name, stored_name, dest, size_bytes): (
+        String,
+        String,
+        String,
+        std::path::PathBuf,
+        u64,
+    ) =
+        if let Some(path_str) = raw_path {
+            let resolved =
+                resolve_workspace_path(path_str, workspace, allow_outside_reads, false, db_dir)?;
+            if let Some(fname) = resolved.file_name().and_then(|s| s.to_str()) {
+                let low = fname.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    ".env" | ".env.local" | ".env.production" | "id_rsa" | "id_ed25519" | "id_ecdsa"
+                ) || resolved
+                    .components()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w[0].as_os_str() == ".git" && w[1].as_os_str() == "hooks")
+                {
+                    return Err(format!(
+                        "Error: sharing sensitive file '{}' is forbidden.",
+                        fname
+                    ));
+                }
+            }
+            let sym_meta = std::fs::symlink_metadata(&resolved)
+                .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
+            if !sym_meta.is_file() {
+                return Err(format!(
+                    "Error: {} is not a regular file.",
+                    resolved.display()
+                ));
+            }
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let f = open_opts
+                .open(&resolved)
+                .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
+            let meta = f
+                .metadata()
+                .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "Error: {} is not a regular file.",
+                    resolved.display()
+                ));
+            }
+            if meta.len() as usize > max_bytes {
+                return Err(format!(
+                    "Error: file exceeds the {} MB sharing limit.",
+                    max_bytes / (1024 * 1024)
+                ));
+            }
+            let fallback_name = resolved
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("shared_file");
+            let name = sanitize_shared_filename(raw_filename.unwrap_or(fallback_name))?;
+            let (id, stored_name, dest, mut out_f) = create_dest(&name)?;
+            let mut limited = f.take((max_bytes + 1) as u64);
+            let copied = match std::io::copy(&mut limited, &mut out_f) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(out_f);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(format!("Error: failed copying {}: {e}", resolved.display()));
+                }
+            };
+            if copied as usize > max_bytes {
+                drop(out_f);
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!(
+                    "Error: file exceeds the {} MB sharing limit.",
+                    max_bytes / (1024 * 1024)
+                ));
+            }
+            (id, name, stored_name, dest, copied)
+        } else if let Some(content_str) = raw_content {
+            let fname = raw_filename.ok_or_else(|| {
+                "Error: `filename` is required when creating a shared file from `content`.".to_string()
+            })?;
+            let name = sanitize_shared_filename(fname)?;
+            let data = match encoding.as_str() {
+                "base64" => {
+                    let max_b64_chars = (max_bytes / 3 + 2) * 4;
+                    let non_ws_count = content_str
+                        .bytes()
+                        .filter(|b| !b.is_ascii_whitespace())
+                        .count();
+                    if non_ws_count > max_b64_chars {
+                        return Err(format!(
+                            "Error: base64 content exceeds the {} MB sharing limit.",
+                            max_bytes / (1024 * 1024)
+                        ));
+                    }
+                    let compact: String = content_str
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    base64::engine::general_purpose::STANDARD
+                        .decode(compact)
+                        .map_err(|e| format!("Error: invalid base64 content: {e}"))?
+                }
+                "" | "utf8" | "utf-8" | "text" => content_str.as_bytes().to_vec(),
+                other => {
+                    return Err(format!(
+                        "Error: unsupported encoding '{other}' (expected utf8 or base64)."
+                    ));
+                }
+            };
+            if data.len() > max_bytes {
+                return Err(format!(
+                    "Error: content exceeds the {} MB sharing limit.",
+                    max_bytes / (1024 * 1024)
+                ));
+            }
+            let (id, stored_name, dest, mut out_f) = create_dest(&name)?;
+            if let Err(e) = std::io::Write::write_all(&mut out_f, &data) {
+                drop(out_f);
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("Error: failed writing shared file: {e}"));
+            }
+            let sz = data.len() as u64;
+            (id, name, stored_name, dest, sz)
+        } else {
+            return Err(
+                "Error: provide either `path` (existing file in workspace) or `filename` + `content`."
+                    .to_string(),
+            );
+        };
 
     let ext = dest
         .extension()
@@ -246,7 +285,7 @@ pub fn execute_share_file(
         "id": id,
         "stored_name": stored_name,
         "name": display_name,
-        "size": bytes.len(),
+        "size": size_bytes,
         "ext": ext,
         "mime": mime,
         "is_image": is_image,
@@ -255,4 +294,54 @@ pub fn execute_share_file(
         "url": format!("/api/shared/{stored_name}"),
         "preview_url": format!("/api/shared/{stored_name}/preview"),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::execute_share_file;
+    use serde_json::json;
+
+    #[test]
+    fn share_file_blocks_secrets_and_uses_32_hex_id() {
+        let base = std::env::temp_dir().join(format!("agy_sf_test_{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        let data = base.join("data");
+        let hooks = ws.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(ws.join("id_rsa"), "PRIVATE").unwrap();
+        std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\n").unwrap();
+
+        for secret in [".env", "id_rsa", ".git/hooks/pre-commit"] {
+            let err = execute_share_file(
+                &json!({"path": secret}),
+                ws.to_str().unwrap(),
+                false,
+                None,
+                0,
+            )
+            .expect_err(&format!("expected {secret} to be blocked"));
+            assert!(err.contains("forbidden"), "got {err}");
+        }
+
+        let prev_shared = std::env::var_os("AGY_WEB_SHARED_DIR");
+        std::env::set_var("AGY_WEB_SHARED_DIR", &data);
+        let ok = execute_share_file(
+            &json!({"filename": "note.txt", "content": "hello"}),
+            ws.to_str().unwrap(),
+            false,
+            None,
+            0,
+        )
+        .unwrap();
+        match prev_shared {
+            Some(v) => std::env::set_var("AGY_WEB_SHARED_DIR", v),
+            None => std::env::remove_var("AGY_WEB_SHARED_DIR"),
+        }
+        let id = ok["id"].as_str().unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

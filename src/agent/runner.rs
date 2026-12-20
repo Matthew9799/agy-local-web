@@ -174,6 +174,7 @@ impl AgentManager {
             let mut g = lock_unpoison(&t);
             if !g.done {
                 g.interrupt_for_queue = false;
+                g.interrupted_for_queue = false;
                 g.emit("queue_update", json!({"queue": []}));
             }
         }
@@ -280,7 +281,7 @@ impl AgentManager {
             let mut gens = lock_unpoison(&self.turn_gens);
             let next = gens.get(cid).copied().unwrap_or(0) + 1;
             if gens.len() >= MAX_TURN_GENS && !gens.contains_key(cid) {
-                gens.clear();
+                gens.retain(|k, _| turns_guard.contains_key(k));
             }
             gens.insert(cid.to_string(), next);
             next
@@ -288,12 +289,8 @@ impl AgentManager {
 
         let turn = Arc::new(Mutex::new(LiveTurn::new(cid, gen, &prompt, force_compact)));
         turns_guard.insert(cid.to_string(), turn.clone());
-        drop(turns_guard);
-
-        // Audit F1: a Stop click that raced turn creation left no live turn
-        // to flag, so cancel_turn recorded a tombstone instead. Consume it
-        // (only within its short TTL) and self-cancel the fresh turn so the
-        // user's Stop is honored rather than silently ignored.
+        // Hold `turns_guard` while consuming any cancel tombstone (lock order:
+        // turns -> cancel_tombstones) to eliminate TOCTOU race with cancel_turn.
         {
             let mut tombstones = lock_unpoison(&self.cancel_tombstones);
             if let Some(&ts) = tombstones.get(cid) {
@@ -305,6 +302,7 @@ impl AgentManager {
                 }
             }
         }
+        drop(turns_guard);
 
         let this = self.clone();
         let cid_s = cid.to_string();
@@ -352,36 +350,59 @@ impl AgentManager {
     }
 
     pub(super) fn cancel_turn_inner(&self, cid: &str, record_tombstone: bool) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.cancel_turn_visited(cid, record_tombstone, &mut visited)
+    }
+
+    pub(super) fn cancel_turn_visited(
+        &self,
+        cid: &str,
+        record_tombstone: bool,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        if !visited.insert(cid.to_string()) {
+            return false;
+        }
         lock_unpoison(&self.queues).remove(cid);
         let mut canceled_any = false;
-        if let Some(t) = lock_unpoison(&self.turns).get(cid).cloned() {
-            let mut g = lock_unpoison(&t);
-            if !g.done {
-                let turn_id = g.turn_id.clone();
-                g.cancelled = true;
-                g.cancel_notify.notify_waiters();
-                self.shell_pool.terminate_turn_bg(&turn_id);
-                canceled_any = true;
-            }
-        }
-        if !canceled_any && record_tombstone {
-            // Audit F1: no unfinished turn to flag yet — the Stop click raced
-            // turn creation. Record a short-lived tombstone so start_or_queue
-            // self-cancels the turn when it is inserted, instead of the
-            // cancel being silently dropped.
-            let mut tombs = lock_unpoison(&self.cancel_tombstones);
-            let now = now_ts();
-            tombs.retain(|_, ts| now - *ts <= 3.0);
-            if tombs.len() >= 512 && !tombs.contains_key(cid) {
-                if let Some(oldest_k) = tombs
-                    .iter()
-                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(k, _)| k.clone())
-                {
-                    tombs.remove(&oldest_k);
+        {
+            let turns_guard = lock_unpoison(&self.turns);
+            if let Some(t) = turns_guard.get(cid).cloned() {
+                let mut g = lock_unpoison(&t);
+                if !g.done {
+                    let turn_id = g.turn_id.clone();
+                    g.cancelled = true;
+                    g.cancel_notify.notify_waiters();
+                    self.shell_pool.terminate_turn_bg(&turn_id);
+                    canceled_any = true;
                 }
             }
-            tombs.insert(cid.to_string(), now);
+            if !canceled_any && record_tombstone {
+                // Hold `turns_guard` across tombstone insertion (lock order:
+                // turns -> cancel_tombstones) so start_or_queue cannot sneak past.
+                let mut tombs = lock_unpoison(&self.cancel_tombstones);
+                let now = now_ts();
+                tombs.retain(|_, ts| now - *ts <= 3.0);
+                if tombs.len() >= 512 && !tombs.contains_key(cid) {
+                    if let Some(oldest_k) = tombs
+                        .iter()
+                        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(k, _)| k.clone())
+                    {
+                        tombs.remove(&oldest_k);
+                    }
+                }
+                tombs.insert(cid.to_string(), now);
+            }
+        }
+        // Cancel any active subagent runs spawned from this conversation immediately.
+        // Guarded by `visited` so parent/child cycles can never recurse infinitely.
+        for sr in self.db.subagent_runs_list(Some(cid), 64, "") {
+            if matches!(sr["status"].as_str(), Some("queued" | "running")) {
+                if let Some(rid) = sr["id"].as_str() {
+                    self.cancel_subagent_visited(rid, visited);
+                }
+            }
         }
         let ids: Vec<String> = lock_unpoison(&self.approvals)
             .iter()
@@ -1370,7 +1391,7 @@ impl AgentManager {
                 }
             }
 
-            if (last_prompt_tokens as usize >= compaction_limit
+            if (last_prompt_tokens.max(0) as usize >= compaction_limit
                 || estimate_messages_tokens(&messages) >= compaction_limit)
                 && recovery.try_auto_compaction()
             {
@@ -1804,7 +1825,8 @@ impl AgentManager {
         // shrunk array becomes the new canonical prefix. `save_live_transcript`
         // also sanitizes trailing dangling tool_calls, which the hygiene path
         // relies on; doing both in one write avoids the double-persist race.
-        let final_transcript_saved = subagent_run_id.is_empty() && final_status == "done";
+        let final_transcript_saved =
+            subagent_run_id.is_empty() && final_status == "done" && !interrupted_for_queue;
         if final_transcript_saved {
             let reply_for_transcript = {
                 let raw = if !last_step_text.trim().is_empty() {
@@ -1895,8 +1917,10 @@ impl AgentManager {
             // Same fixed tool set as the last streamed step: tools render ahead
             // of the messages, so any difference invalidates the KV prefix.
             let msgs_for_push = push_messages.as_deref().unwrap_or(&messages);
-            self.send_turn_push(cid, &final_content, &upstream, msgs_for_push, &tool_schemas)
-                .await;
+            tokio::select! {
+                _ = wait_turn_cancel(turn) => {}
+                _ = self.send_turn_push(cid, &final_content, &upstream, msgs_for_push, &tool_schemas) => {}
+            }
         }
 
         let next_queued = {
@@ -2194,8 +2218,12 @@ impl AgentManager {
                     let read_only = ctx.read_only;
                     let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
                     let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
-                    let turn_scope = if is_run_cmd {
-                        Some(TurnShellScope::new(&pool, &turn_id))
+                    let is_shell_tool = matches!(
+                        fn_name.to_ascii_lowercase().as_str(),
+                        "run_command" | "command_status" | "send_command_input"
+                    );
+                    let turn_scope = if is_shell_tool {
+                        Some(TurnShellScope::new(&pool, &turn_id).with_owner_scope(ctx.cid))
                     } else {
                         None
                     };

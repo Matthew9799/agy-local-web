@@ -431,6 +431,7 @@ pub struct ShellPool {
 pub struct TurnShellScope {
     shell_pool: ShellPool,
     turn_id: String,
+    owner_scope: String,
     bg_ids: Vec<String>,
 }
 
@@ -439,8 +440,18 @@ impl TurnShellScope {
         Self {
             shell_pool: shell_pool.clone(),
             turn_id: turn_id.to_string(),
+            owner_scope: String::new(),
             bg_ids: Vec::new(),
         }
+    }
+
+    pub fn with_owner_scope(mut self, owner_scope: &str) -> Self {
+        self.owner_scope = owner_scope.to_string();
+        self
+    }
+
+    pub fn owner_scope(&self) -> &str {
+        &self.owner_scope
     }
 
     fn register_bg(&mut self, id: &str) {
@@ -459,10 +470,19 @@ impl TurnShellScope {
 
 impl Drop for TurnShellScope {
     fn drop(&mut self) {
+        // Keep still-running background commands registered in `turn_bg` so
+        // `terminate_turn_bg` kills them on turn cancel. Only drop completed IDs.
+        let bg_tasks = lock_unpoison(&self.shell_pool.bg_tasks);
         if let Ok(mut guard) = self.shell_pool.turn_bg.lock() {
             if let Some(set) = guard.get_mut(&self.turn_id) {
                 for id in &self.bg_ids {
-                    set.remove(id);
+                    let still_running = bg_tasks
+                        .get(id)
+                        .map(|s| !lock_unpoison(s).done)
+                        .unwrap_or(false);
+                    if !still_running {
+                        set.remove(id);
+                    }
                 }
                 if set.is_empty() {
                     guard.remove(&self.turn_id);
@@ -474,6 +494,7 @@ impl Drop for TurnShellScope {
 
 pub struct BgCmdState {
     pub command: String,
+    pub owner_scope: String,
     pub done: bool,
     pub exit_code: Option<i32>,
     pub output: String,
@@ -486,6 +507,8 @@ pub struct BgCmdState {
 
 /// Finished bg commands / idle persistent terminals older than this are pruned (1h window).
 const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
+/// Hard wall-clock cap for detached background commands before `sweep_bg_tasks()` terminates them (6h).
+const BG_MAX_RUNTIME: Duration = Duration::from_secs(6 * 3600);
 
 fn spawn_pipe_reader_notifying<R, F>(
     pipe: Option<R>,
@@ -589,12 +612,24 @@ fn append_bounded_tail(buf: &mut String, chunk: &str, cap: usize) {
 impl ShellPool {
     /// Prune finished bg tasks older than the grace window and exited/idle persistent terminals.
     pub fn sweep_bg_tasks(&self) {
-        let mut pool = lock_unpoison(&self.bg_tasks);
-        pool.retain(|_, s| {
-            let g = lock_unpoison(s);
-            !g.done || g.finished_at.unwrap_or(g.created_at).elapsed() < BG_TASK_GRACE
-        });
-        drop(pool);
+        let expired_running: Vec<String> = {
+            let mut pool = lock_unpoison(&self.bg_tasks);
+            let mut kill_ids = Vec::new();
+            pool.retain(|id, s| {
+                let g = lock_unpoison(s);
+                if g.done {
+                    return g.finished_at.unwrap_or(g.created_at).elapsed() < BG_TASK_GRACE;
+                }
+                if g.created_at.elapsed() >= BG_MAX_RUNTIME {
+                    kill_ids.push(id.clone());
+                }
+                true
+            });
+            kill_ids
+        };
+        for id in expired_running {
+            self.terminate_bg(&id);
+        }
 
         let mut terms_to_kill: Vec<PersistentTerm> = Vec::new();
         {
@@ -730,12 +765,21 @@ impl ShellPool {
             .unwrap_or(false)
             || req_tid.is_some();
 
+        let owner_scope = turn_scope
+            .as_deref()
+            .map(|s| s.owner_scope())
+            .unwrap_or("");
         if run_persistent {
             let tid = req_tid
                 .or(default_persistent_id)
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..10].to_string());
-            let out = self.exec_persistent(&tid, cmd, cwd, wait_ms);
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+            let scoped_tid = if owner_scope.is_empty() {
+                tid.clone()
+            } else {
+                format!("{owner_scope}\0{tid}")
+            };
+            let out = self.exec_persistent(&scoped_tid, &tid, cmd, cwd, wait_ms);
             return (out, Some(tid));
         }
 
@@ -795,13 +839,14 @@ impl ShellPool {
             Err(e) => return (format!("Error starting command: {e}"), None),
         };
 
-        let bg_id = Uuid::new_v4().simple().to_string()[..10].to_string();
+        let bg_id = Uuid::new_v4().simple().to_string();
         let pid = child.id();
         let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let state = Arc::new(Mutex::new(BgCmdState {
             command: cmd.to_string(),
+            owner_scope: owner_scope.to_string(),
             done: false,
             exit_code: None,
             output: String::new(),
@@ -902,7 +947,15 @@ impl ShellPool {
         }
     }
 
-    fn exec_persistent(&self, tid: &str, cmd: &str, cwd: &str, wait_ms: u64) -> String {
+    fn exec_persistent(
+        &self,
+        pool_key: &str,
+        display_tid: &str,
+        cmd: &str,
+        cwd: &str,
+        wait_ms: u64,
+    ) -> String {
+        let tid = pool_key;
         let mut evicted_terms: Vec<PersistentTerm> = Vec::new();
         let exec_lock = {
             let mut pool = lock_unpoison(&self.terms);
@@ -983,11 +1036,14 @@ impl ShellPool {
                                 exec_lock: lock,
                             },
                         );
+                    } else {
+                        let _ = child.kill();
+                        let _ = child.wait();
                     }
                 }
             }
             let Some(term) = pool.get(tid) else {
-                return format!("Error: failed to start persistent terminal {tid}");
+                return format!("Error: failed to start persistent terminal {display_tid}");
             };
             term.exec_lock.clone()
         };
@@ -1078,6 +1134,10 @@ impl ShellPool {
     }
 
     pub fn command_status(&self, args: &Value) -> String {
+        self.command_status_scoped(args, "")
+    }
+
+    pub fn command_status_scoped(&self, args: &Value, owner_scope: &str) -> String {
         let id = args
             .get("CommandId")
             .or_else(|| args.get("command_id"))
@@ -1087,6 +1147,12 @@ impl ShellPool {
         let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
             return format!("Error: unknown CommandId '{id}'");
         };
+        if !owner_scope.is_empty() {
+            let own = lock_unpoison(&state).owner_scope.clone();
+            if !own.is_empty() && own != owner_scope {
+                return format!("Error: unknown CommandId '{id}'");
+            }
+        }
         let wait_secs = args
             .get("WaitDurationSeconds")
             .and_then(|v| v.as_u64())
@@ -1113,6 +1179,10 @@ impl ShellPool {
     }
 
     pub fn send_command_input(&self, args: &Value) -> String {
+        self.send_command_input_scoped(args, "")
+    }
+
+    pub fn send_command_input_scoped(&self, args: &Value, owner_scope: &str) -> String {
         let id = args
             .get("CommandId")
             .or_else(|| args.get("command_id"))
@@ -1122,6 +1192,12 @@ impl ShellPool {
         let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
             return format!("Error: unknown CommandId '{id}'");
         };
+        if !owner_scope.is_empty() {
+            let own = lock_unpoison(&state).owner_scope.clone();
+            if !own.is_empty() && own != owner_scope {
+                return format!("Error: unknown CommandId '{id}'");
+            }
+        }
         let terminate = args
             .get("Terminate")
             .and_then(|v| v.as_bool())

@@ -836,8 +836,8 @@
               </label>
               <div class="field-group">
                 <label class="field-label" for="subagents-max-parallel">Max parallel slots</label>
-                <input id="subagents-max-parallel" class="input-text mono" type="number" value="4" min="0" max="8" />
-                <p class="muted tiny">Set to <code>0</code> to disable all subagent launches. Otherwise match your inference engine's concurrency slot count (e.g. 1 for single-slot Strata).</p>
+                <input id="subagents-max-parallel" class="input-text mono" type="number" value="4" min="0" max="32" />
+                <p class="muted tiny">Set to <code>0</code> to disable all subagent launches. Otherwise match your inference engine's concurrency slot count (1–32; e.g. 1 for single-slot Strata).</p>
               </div>
               <div class="inline-row">
                 <button id="btn-subagents-save" type="button" class="btn btn-primary btn-sm">Save Subagent Settings</button>

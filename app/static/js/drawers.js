@@ -676,7 +676,18 @@
   function openPalette() { $("cmd-palette").classList.remove("hidden"); $("palette-input").value = ""; renderPalette(""); $("palette-input").focus(); }
   function closePalette() { $("cmd-palette").classList.add("hidden"); }
 
+  function resetDrawersState() {
+    closePtyTerminal();
+    stopLogStream();
+    window.removeEventListener("resize", fitPty);
+    if (_ptyResizeObserver) {
+      try { _ptyResizeObserver.disconnect(); } catch {}
+      _ptyResizeObserver = null;
+    }
+  }
+
   Object.assign(Agy, {
+    resetDrawersState,
     initPtyTerminal,
     closePtyTerminal,
     fitPty,

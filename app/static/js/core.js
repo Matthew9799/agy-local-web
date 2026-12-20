@@ -259,12 +259,15 @@
       if (!dataLines.length) return;
       return onFrame(evName, dataLines.join("\n"));
     };
+    let pendingCr = false;
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       opts.onBytes?.();
-      buf += decoder.decode(value, { stream: true });
-      buf = buf.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      let chunk = (pendingCr ? "\r" : "") + decoder.decode(value, { stream: true });
+      pendingCr = chunk.endsWith("\r");
+      if (pendingCr) chunk = chunk.slice(0, -1);
+      buf += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       const parts = buf.split("\n\n");
       buf = parts.pop() || "";
       for (const frame of parts) {
@@ -274,8 +277,7 @@
         }
       }
     }
-    buf += decoder.decode();
-    buf = buf.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    buf += ((pendingCr ? "\r" : "") + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     if (buf.trim()) {
       for (const frame of buf.split("\n\n")) {
         if (frame.trim()) {
@@ -337,6 +339,15 @@
     state.previewPath = "";
     state.previewChunk = null;
     state.activeArtifact = null;
+    state.contextNative = 0;
+    state.goldenPrefillBusy = false;
+    if (typeof Agy.clearWorkflowCache === "function") Agy.clearWorkflowCache();
+    if (typeof Agy.clearSubagentCache === "function") Agy.clearSubagentCache();
+    if (typeof Agy.resetDrawersState === "function") Agy.resetDrawersState();
+    if ($("log-source-select")) $("log-source-select").innerHTML = "";
+    if ($("log-output")) $("log-output").textContent = "";
+    if ($("files-list")) $("files-list").innerHTML = "";
+    if ($("diff-view")) $("diff-view").innerHTML = "";
 
     if ($("conv-list")) $("conv-list").innerHTML = "";
     const msgBox = $("messages");
@@ -459,7 +470,7 @@
       }
       const overlay = document.createElement("div");
       overlay.className = "modal-overlay";
-      overlay.style.zIndex = "110";
+      overlay.style.zIndex = "95";
       overlay.innerHTML = `
         <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-label="${escapeHtml(titleText)}">
           <div class="modal-head"><h3>${escapeHtml(titleText)}</h3></div>
@@ -479,7 +490,7 @@
         resolve(val);
       };
       const onKey = (ev) => {
-        if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); done(null); }
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); done(null); }
       };
       overlay.querySelector(".pw-cancel").addEventListener("click", () => done(null));
       overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(null); });

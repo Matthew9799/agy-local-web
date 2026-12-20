@@ -112,14 +112,18 @@ impl AgentManager {
         wf_id: &str,
         step_no: i64,
     ) -> Result<Value, String> {
-        if self.is_workflow_running(wf_id) {
+        if !self.mark_workflow_running(wf_id) {
             return Err("Workflow is currently running".to_string());
         }
-        let st = self
-            .db
-            .workflow_step_get(wf_id, step_no)
-            .ok_or_else(|| format!("Step {step_no} not found"))?;
+        let st = match self.db.workflow_step_get(wf_id, step_no) {
+            Some(s) => s,
+            None => {
+                self.unmark_workflow_running(wf_id);
+                return Err(format!("Step {step_no} not found"));
+            }
+        };
         if st["status"].as_str() == Some("running") {
+            self.unmark_workflow_running(wf_id);
             return Err("Step is still running".to_string());
         }
         self.db.workflow_step_update(
@@ -135,11 +139,9 @@ impl AgentManager {
             None,
             None,
         );
+        let mut spawned = false;
         if let Some(wf) = self.db.workflow_get(wf_id) {
-            if !self.is_workflow_running(wf_id)
-                && matches!(wf["status"].as_str(), Some("done" | "error" | "cancelled"))
-            {
-                // Reset any downstream skipped steps so the retried branch executes cleanly.
+            if matches!(wf["status"].as_str(), Some("done" | "error" | "cancelled")) {
                 for ds in self.db.workflow_steps_list(wf_id) {
                     if ds["status"].as_str() == Some("skipped") {
                         if let Some(dno) = ds["step_no"].as_i64() {
@@ -160,6 +162,8 @@ impl AgentManager {
                     }
                 }
                 self.db.workflow_update(wf_id, Some("running"), None, None);
+                self.unmark_workflow_running(wf_id);
+                spawned = true;
                 let mgr_c = self.clone();
                 let db_c = self.db.clone();
                 let wid_c = wf_id.to_string();
@@ -167,6 +171,9 @@ impl AgentManager {
                     crate::workflows::run_workflow(mgr_c, db_c, wid_c, true).await;
                 });
             }
+        }
+        if !spawned {
+            self.unmark_workflow_running(wf_id);
         }
         Ok(self
             .db

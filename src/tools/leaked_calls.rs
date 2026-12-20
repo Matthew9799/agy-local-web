@@ -87,7 +87,13 @@ fn find_fence_end(ranges: &[(usize, usize)], pos: usize) -> Option<usize> {
 /// `<function=name><parameter=k>v</parameter>...</function>` and JSON `{"name": ..., "arguments": ...}`)
 /// when an upstream server's XML parser choked on large/nested arguments and leaked them into `text`.
 /// Returns `(cleaned_text, recovered_openai_tool_calls)`.
+const MAX_RECOVERED_CALLS: usize = 32;
+const MAX_LEAKED_SCAN_BYTES: usize = 512 * 1024;
+
 pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
+    if text.len() > MAX_LEAKED_SCAN_BYTES {
+        return (text.to_string(), Vec::new());
+    }
     let low_all = text.to_ascii_lowercase();
     let has_tc = low_all.contains("<tool_call>");
     let has_bare_fn = low_all.contains("<function=") && low_all.contains("<parameter=");
@@ -108,7 +114,7 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
     let boundary_close_rx = boundary_close_re();
 
     loop {
-        if cursor >= text.len() {
+        if cursor >= text.len() || recovered.len() >= MAX_RECOVERED_CALLS {
             break;
         }
         let rem_low = &low_all[cursor..];

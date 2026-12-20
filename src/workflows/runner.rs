@@ -502,6 +502,25 @@ async fn exec_step(
                     "error": "Parent conversation not found; cannot verify target conversation privileges"
                 });
             };
+            let p_owner = parent_conv["owner_username"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let t_owner = target_conv["owner_username"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let p_is_root = !p_owner.is_empty() && db.is_user_root(&p_owner);
+            if !p_is_root && (p_owner.is_empty() || t_owner != p_owner) {
+                return json!({
+                    "status": "error",
+                    "error": format!(
+                        "Target conversation '{conv_spec}' is not owned by the parent conversation owner"
+                    )
+                });
+            }
             let p_allow_all = parent_conv["allow_all_tools"].as_bool().unwrap_or(false);
             let p_allow_outside = parent_conv["allow_outside_reads"]
                 .as_bool()
@@ -510,8 +529,19 @@ async fn exec_step(
             let t_allow_all = target_conv["allow_all_tools"].as_bool().unwrap_or(true);
             let t_allow_outside = target_conv["allow_outside_reads"].as_bool().unwrap_or(true);
             let t_skip_review = !target_conv["review_file_edits"].as_bool().unwrap_or(false);
-            let p_ws = parent_conv["workspace"].as_str().unwrap_or("").trim();
-            let t_ws = target_conv["workspace"].as_str().unwrap_or("").trim();
+            let def_ws = crate::config::get_default_workspace();
+            let p_ws_raw = parent_conv["workspace"].as_str().unwrap_or("").trim();
+            let t_ws_raw = target_conv["workspace"].as_str().unwrap_or("").trim();
+            let p_ws = if p_ws_raw.is_empty() {
+                def_ws.as_str()
+            } else {
+                p_ws_raw
+            };
+            let t_ws = if t_ws_raw.is_empty() {
+                def_ws.as_str()
+            } else {
+                t_ws_raw
+            };
             let p_mcps: std::collections::BTreeSet<&str> = parent_conv["mcp_servers"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
@@ -525,7 +555,7 @@ async fn exec_step(
                 || (t_allow_outside && !p_allow_outside)
                 || (t_skip_review && !p_skip_review)
                 || extra_mcp
-                || (!t_ws.is_empty() && t_ws != p_ws)
+                || t_ws != p_ws
             {
                 return json!({
                     "status": "error",
@@ -589,6 +619,7 @@ async fn exec_step(
     }
 
     let msgs = db.get_messages(&cid);
+    let mut saw_assistant = false;
     let mut last_text = String::new();
     let mut last_err = String::new();
     for m in msgs.iter().rev() {
@@ -603,16 +634,22 @@ async fn exec_step(
         if m["role"].as_str() != Some("assistant") {
             continue;
         }
+        saw_assistant = true;
         if m["status"].as_str() == Some("cancelled") {
             return json!({"status": "cancelled", "error": "Conversation turn was cancelled"});
         }
         if m["status"].as_str() == Some("error") {
-            last_err = m["content"]
+            let e_txt: String = m["content"]
                 .as_str()
                 .unwrap_or("")
                 .chars()
                 .take(4000)
                 .collect();
+            last_err = if e_txt.is_empty() {
+                "Assistant turn failed with an error".to_string()
+            } else {
+                e_txt
+            };
         } else if last_text.is_empty() {
             last_text = m["content"]
                 .as_str()
@@ -627,6 +664,8 @@ async fn exec_step(
     }
     if !last_err.is_empty() && last_text.is_empty() {
         json!({"status": "error", "error": last_err})
+    } else if !saw_assistant {
+        json!({"status": "error", "error": "No assistant response produced for workflow step"})
     } else {
         json!({"status": "done", "result": if last_text.is_empty() { "(empty result)" } else { &last_text }, "tokens": 0})
     }

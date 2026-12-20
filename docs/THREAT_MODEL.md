@@ -14,7 +14,7 @@ provider, or execution mode is added.
 
 ## Asset Inventory
 
-- Session cookies (HMAC-SHA256 signed, `HttpOnly`, `SameSite=Lax`, optional `Secure`), TOTP secrets, passkey credentials, VAPID keys, push subscriptions, and provider API keys (AES-256-GCM encrypted at rest in SQLite `settings`, keyed via HKDF from `AGY_WEB_SECRET` / `.agy_web_secret`; secrets in the notes MCP are Fernet-encrypted). Protect the `/data` volume and `AGY_WEB_SECRET` accordingly.
+- Session cookies (HMAC-SHA256 signed, `HttpOnly`, `SameSite=Lax`, optional `Secure`), TOTP secrets, passkey credentials, VAPID keys, push subscriptions, and provider API keys (AES-256-GCM encrypted at rest in Postgres `settings`, keyed via HKDF from `AGY_WEB_SECRET` / `.agy_web_secret`; secrets in the notes MCP are Fernet-encrypted). Protect the `/data` volume, Postgres, and `AGY_WEB_SECRET` accordingly.
 - Workspace files (protected by pre-write backups and the approval gate).
 - The host itself in Homelab mode (see above).
 - Conversation history and live transcripts (contain whatever the LLM saw, including fetched web content).
@@ -45,13 +45,13 @@ agent into harmful tool calls. Vectors, in rough order of severity:
 
 ## Network & Web Surface
 
-- Single-user built-in auth: first-run generated password, PBKDF2 hashes (a plaintext `AGY_WEB_PASSWORD` env credential is promoted to a PBKDF2 hash in the DB on first successful login — v5.5.9), per-IP rate limiting, constant-time token comparison, WebAuthn origin pinning, TOTP.
+- Multi-user built-in auth (`root` and `user` roles): first-run generated password, PBKDF2-SHA256 hashes (600,000 iterations; plaintext `AGY_WEB_PASSWORD` promoted to hash in DB), per-IP rate limiting, constant-time token comparison, WebAuthn origin pinning, TOTP.
 - CSRF: mutating methods are gated by `Sec-Fetch-Site` + `Origin` checks (`src/server/middleware.rs`); `X-Forwarded-For` is honored only from `AGY_TRUSTED_PROXIES`.
 - CSP `script-src 'self'`; no inline scripts; SVG attachment sanitization; upload size caps; `DefaultBodyLimit` 4 MiB; bounded caches; `panic=unwind` so a panicking task cannot take the server down. Version/build metadata is only exposed via the authenticated `/api/build`; the unauthenticated `/api/health` liveness probe carries no version info (v5.5.9).
 - Session token format is bespoke (base64url JSON + HMAC). This is a deliberate zero-dependency choice; if it ever needs audit bandwidth, migrate to a maintained session crate rather than extending the format.
 
 ## Explicit Non-Goals
 
-- Multi-tenant isolation (single operator per instance).
-- Malicious-MCP-server containment (registry is user-curated; enabling a server is an act of trust).
+- Malicious-MCP-server containment (registry is root-curated; enabling a server is an act of trust).
 - Defense against a compromised host or a hostile reverse proxy in front of the app.
+- Full multi-tenant OS/kernel sandboxing (multi-user app-level ownership isolation is enforced for conversations, messages, artifacts, workflows, subagents, uploads, shared files, and ShellPool).

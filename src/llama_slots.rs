@@ -356,14 +356,25 @@ async fn send_json_capped(
     timeout: Duration,
     max_bytes: usize,
 ) -> Option<(u16, Option<Value>)> {
-    if crate::util::validate_outbound_url_resolved(url, false, false)
-        .await
-        .is_err()
-    {
+    let (validated_url, addrs) =
+        crate::util::validate_outbound_url_resolved_addrs(url, false, false)
+            .await
+            .ok()?;
+    let host_non_ip = validated_url
+        .host_str()
+        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    if host_non_ip && addrs.is_empty() {
         return None;
     }
+    let pinned = crate::util::build_pinned_client(
+        &validated_url,
+        &addrs,
+        Duration::from_secs(5),
+        Some(timeout),
+    )
+    .ok()?;
     let mut req = authed_req(
-        crate::strata::no_redirect_client().request(method, url),
+        pinned.request(method, validated_url.as_str()),
         api_key,
         extra_headers,
     )
@@ -700,12 +711,25 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     }
     let base = up["base_url"].as_str().unwrap_or("").trim_end_matches('/');
     let chat_url = format!("{base}/chat/completions");
-    if crate::util::validate_outbound_url_resolved(&chat_url, false, false)
-        .await
-        .is_err()
-    {
-        return json!({"ok": false, "error": "blocked outbound URL"});
+    let (validated_url, addrs) =
+        match crate::util::validate_outbound_url_resolved_addrs(&chat_url, false, false).await {
+            Ok(v) => v,
+            Err(_) => return json!({"ok": false, "error": "blocked outbound URL"}),
+        };
+    let host_non_ip = validated_url
+        .host_str()
+        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    if host_non_ip && addrs.is_empty() {
+        return json!({"ok": false, "error": "failed to resolve endpoint host"});
     }
+    let Ok(pinned) = crate::util::build_pinned_client(
+        &validated_url,
+        &addrs,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(300)),
+    ) else {
+        return json!({"ok": false, "error": "failed to build HTTP client"});
+    };
     let mut body = json!({
         "messages": [{"role": "system", "content": prefix}],
         "max_tokens": 1,
@@ -721,7 +745,7 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         body["model"] = json!(m);
     }
     let req = authed_req(
-        crate::strata::no_redirect_client().post(&chat_url),
+        pinned.post(validated_url.as_str()),
         &api_key,
         &extra_headers,
     )

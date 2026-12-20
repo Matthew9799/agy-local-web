@@ -400,26 +400,64 @@ fn split_shell_tokens(cmd: &str) -> Vec<String> {
     out
 }
 
-fn git_repo_root(dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
+fn safe_git_command(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.env_clear();
+    for var in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ"] {
+        if let Ok(val) = std::env::var(var) {
+            c.env(var, val);
+        }
     }
-    let out = Command::new("git")
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "diff.external=",
+            "--no-optional-locks",
             "-C",
         ])
-        .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
+        .arg(dir);
+    c
+}
+
+fn run_git_stdout_capped(dir: &Path, args: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut child = safe_git_command(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let stdout = child.stdout.take()?;
+    let mut bytes = Vec::new();
+    let read_res = stdout.take((max_bytes + 1) as u64).read_to_end(&mut bytes);
+    if read_res.is_err() || bytes.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn git_repo_root(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let stdout = run_git_stdout_capped(dir, &["rev-parse", "--show-toplevel"], 8192)?;
+    let raw = String::from_utf8_lossy(&stdout).trim().to_string();
     if raw.is_empty() {
         return None;
     }
@@ -432,25 +470,16 @@ fn git_repo_root(dir: &Path) -> Option<PathBuf> {
 }
 
 fn git_porcelain_paths(repo_root: &Path) -> Vec<(String, String)> {
-    let Ok(out) = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-C",
-        ])
-        .arg(repo_root)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        .output()
-    else {
+    const MAX_PORCELAIN_BYTES: usize = 2 * 1024 * 1024;
+    let Some(stdout) = run_git_stdout_capped(
+        repo_root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        MAX_PORCELAIN_BYTES,
+    ) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
     let mut entries = Vec::new();
-    let mut parts = out.stdout.split(|&b| b == 0);
+    let mut parts = stdout.split(|&b| b == 0);
     while let Some(raw) = parts.next() {
         if raw.len() < 4 {
             continue;
@@ -476,28 +505,11 @@ fn git_porcelain_paths(repo_root: &Path) -> Vec<(String, String)> {
 
 fn git_show_head(repo_root: &Path, rel_path: &str) -> Option<String> {
     let spec = format!("HEAD:{rel_path}");
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["show", &spec])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut bytes = Vec::new();
-    let read_res = stdout
-        .take((DIFF_SNAPSHOT_MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes);
-    if read_res.is_err() || bytes.len() > DIFF_SNAPSHOT_MAX_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
+    let bytes = run_git_stdout_capped(
+        repo_root,
+        &["show", "--no-ext-diff", "--no-textconv", &spec],
+        DIFF_SNAPSHOT_MAX_BYTES,
+    )?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -597,8 +609,10 @@ pub fn capture_pre_shell_state(
 
     let mut seen_roots = HashSet::new();
     let mut repos = Vec::new();
+    const TOTAL_SNAPSHOT_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+    let mut total_bytes: usize = 0;
     for dir in candidate_dirs {
-        if repos.len() >= 4 {
+        if repos.len() >= 4 || total_bytes >= TOTAL_SNAPSHOT_BUDGET_BYTES {
             break;
         }
         if let Some(root) = git_repo_root(&dir) {
@@ -608,15 +622,20 @@ pub fn capture_pre_shell_state(
             if seen_roots.insert(root.clone()) {
                 let mut pre_dirty = HashMap::new();
                 for (_xy, rel) in git_porcelain_paths(&root).into_iter().take(200) {
+                    if total_bytes >= TOTAL_SNAPSHOT_BUDGET_BYTES {
+                        break;
+                    }
                     let abs = canonicalize_partial_strict(&root.join(&rel))
                         .unwrap_or_else(|_| root.join(&rel));
                     if !abs.starts_with(&ws_root) {
                         continue;
                     }
-                    pre_dirty.insert(
-                        abs.clone(),
-                        read_text_snapshot(&abs, DIFF_SNAPSHOT_MAX_BYTES),
-                    );
+                    let rem = TOTAL_SNAPSHOT_BUDGET_BYTES.saturating_sub(total_bytes);
+                    let snap = read_text_snapshot(&abs, DIFF_SNAPSHOT_MAX_BYTES.min(rem));
+                    if let Some(ref s) = snap {
+                        total_bytes = total_bytes.saturating_add(s.len());
+                    }
+                    pre_dirty.insert(abs.clone(), snap);
                 }
                 repos.push(PreShellRepoState { root, pre_dirty });
             }
@@ -625,7 +644,15 @@ pub fn capture_pre_shell_state(
 
     let mut explicit_paths = HashMap::new();
     for p in explicit_candidates {
-        explicit_paths.insert(p.clone(), read_text_snapshot(&p, DIFF_SNAPSHOT_MAX_BYTES));
+        if total_bytes >= TOTAL_SNAPSHOT_BUDGET_BYTES {
+            break;
+        }
+        let rem = TOTAL_SNAPSHOT_BUDGET_BYTES.saturating_sub(total_bytes);
+        let snap = read_text_snapshot(&p, DIFF_SNAPSHOT_MAX_BYTES.min(rem));
+        if let Some(ref s) = snap {
+            total_bytes = total_bytes.saturating_add(s.len());
+        }
+        explicit_paths.insert(p.clone(), snap);
     }
 
     PreShellFileState {
@@ -691,4 +718,42 @@ pub fn collect_post_shell_changes(pre: &PreShellFileState) -> Vec<(String, Optio
     }
 
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_git_command;
+    use std::path::Path;
+
+    #[test]
+    fn safe_git_command_hardens_env_and_args() {
+        let cmd = safe_git_command(Path::new("/tmp"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "core.fsmonitor=false"));
+        assert!(args.iter().any(|a| a == "core.hooksPath=/dev/null"));
+        assert!(args.iter().any(|a| a == "protocol.allow=never"));
+        assert!(args.iter().any(|a| a == "diff.external="));
+        assert!(args.iter().any(|a| a == "--no-optional-locks"));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v.as_deref() == Some("1")));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.as_deref() == Some("/dev/null")));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v.as_deref() == Some("0")));
+    }
 }

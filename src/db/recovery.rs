@@ -3,14 +3,19 @@ use serde_json::{json, Value};
 
 use super::{now_ts, Database};
 
-fn settle_message_steps_segment(tx: &mut postgres::Transaction<'_>, mid: &str) {
-    let Ok(Some(row)) = tx.query_opt("SELECT segments_json FROM messages WHERE id = $1", &[&mid])
+fn settle_message_steps_segment(
+    tx: &mut postgres::Transaction<'_>,
+    mid: &str,
+) -> anyhow::Result<()> {
+    let Some(row) = tx
+        .query_opt("SELECT segments_json FROM messages WHERE id = $1", &[&mid])
+        .map_err(|e| anyhow!("{e}"))?
     else {
-        return;
+        return Ok(());
     };
     let raw: String = row.try_get(0).unwrap_or_default();
     let Ok(Value::Array(mut segs)) = serde_json::from_str::<Value>(&raw) else {
-        return;
+        return Ok(());
     };
     let mut changed = false;
     for seg in segs.iter_mut() {
@@ -31,11 +36,13 @@ fn settle_message_steps_segment(tx: &mut postgres::Transaction<'_>, mid: &str) {
     }
     if changed {
         let updated = serde_json::to_string(&segs).unwrap_or_else(|_| "[]".to_string());
-        let _ = tx.execute(
+        tx.execute(
             "UPDATE messages SET segments_json = $1 WHERE id = $2",
             &[&updated, &mid],
-        );
+        )
+        .map_err(|e| anyhow!("{e}"))?;
     }
+    Ok(())
 }
 
 impl Database {
@@ -58,7 +65,7 @@ impl Database {
             let mut seen = std::collections::HashSet::new();
 
             for (mid, cid, content, cts) in streaming_rows {
-                settle_message_steps_segment(&mut tx, &mid);
+                settle_message_steps_segment(&mut tx, &mid)?;
                 if !seen.insert(cid.clone()) {
                     continue;
                 }
@@ -67,16 +74,18 @@ impl Database {
                         "SELECT content FROM messages WHERE conversation_id = $1 AND role = 'user' AND created_at <= $2 ORDER BY created_at DESC, seq DESC LIMIT 1",
                         &[&cid, &cts],
                     )
-                    .ok()
-                    .flatten()
+                    .map_err(|e| anyhow!("{e}"))?
                     .and_then(|r| r.try_get(0).ok())
                     .unwrap_or_default();
                 let partial: String = content.trim().chars().take(4000).collect();
 
-                if let Ok(Some(ps_row)) = tx.query_opt(
-                    "SELECT steps_json FROM plan_steps WHERE conversation_id = $1",
-                    &[&cid],
-                ) {
+                if let Some(ps_row) = tx
+                    .query_opt(
+                        "SELECT steps_json FROM plan_steps WHERE conversation_id = $1",
+                        &[&cid],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?
+                {
                     let raw: String = ps_row.try_get(0).unwrap_or_else(|_| "[]".to_string());
                     if let Some(rows) = serde_json::from_str::<Value>(&raw)
                         .ok()
@@ -102,12 +111,13 @@ impl Database {
                                 .collect();
                             let payload =
                                 serde_json::to_string(&settled).unwrap_or_else(|_| "[]".to_string());
-                            let _ = tx.execute(
+                            tx.execute(
                                 "INSERT INTO plan_steps (conversation_id, steps_json, updated_at)
                                  VALUES ($1, $2, $3)
                                  ON CONFLICT (conversation_id) DO UPDATE SET steps_json = EXCLUDED.steps_json, updated_at = EXCLUDED.updated_at",
                                 &[&cid, &payload, &now],
-                            );
+                            )
+                            .map_err(|e| anyhow!("{e}"))?;
                             settled_plans.push(cid.clone());
                         }
                     }
@@ -125,37 +135,37 @@ impl Database {
                     "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = $1 WHERE status IN ('running', 'queued')",
                     &[&now],
                 )
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             let c_sched = tx
                 .execute(
                     "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'",
                     &[],
                 )
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             let c_sruns = tx
                 .execute(
                     "UPDATE schedule_runs SET status = 'interrupted', finished_at = $1 WHERE status = 'running'",
                     &[&now],
                 )
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             let c_msg = tx
                 .execute(
                     "UPDATE messages SET status = 'error' WHERE status = 'streaming'",
                     &[],
                 )
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             let c_wf_steps = tx
                 .execute(
                     "UPDATE workflow_steps SET status = 'error', error = 'Interrupted by server restart', finished_at = $1 WHERE status = 'running'",
                     &[&now],
                 )
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             let c_wf = tx
                 .execute(
                     "UPDATE workflows SET status = 'error', finished_at = $1 WHERE status = 'running'",
                     &[&now],
                 )
-                .unwrap_or(0);
+                .map_err(|e| anyhow!("{e}"))?;
             tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok((c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf, settled_plans, interrupted))
         });

@@ -29,13 +29,16 @@ fn validate_conv_workspace(raw: &str, is_root: bool) -> Result<String, ApiErr> {
     if is_root {
         return Ok(trimmed.to_string());
     }
-    let cand = crate::tools::canonicalize_partial_strict(std::path::Path::new(trimmed))
-        .unwrap_or_else(|_| std::path::PathBuf::from(trimmed));
+    let Ok(cand) = crate::tools::canonicalize_partial_strict(std::path::Path::new(trimmed)) else {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Refusing unresolvable workspace path",
+        ));
+    };
     let allowed = crate::config::get_default_workspaces();
     let ok = allowed.iter().any(|root| {
-        let root_c = crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
-            .unwrap_or_else(|_| std::path::PathBuf::from(root));
-        cand.starts_with(&root_c)
+        crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
+            .is_ok_and(|root_c| cand.starts_with(&root_c))
     });
     if !ok {
         return Err(api_err(

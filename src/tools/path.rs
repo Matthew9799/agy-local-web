@@ -171,6 +171,35 @@ pub fn resolve_workspace_path(
     let target = if p.is_absolute() { p } else { ws_root.join(p) };
     let resolved = canonicalize_partial_strict(&target)?;
 
+    if let Some(fname) = resolved.file_name().and_then(|s| s.to_str()) {
+        if matches!(fname, ".agy_web_secret" | "initial_password.txt") {
+            return Err(format!(
+                "Error: access to sensitive file '{}' is forbidden.",
+                fname
+            ));
+        }
+    }
+    if let Some(sk_dir) = skills_dir {
+        if let Ok(db_canon) = std::fs::canonicalize(sk_dir) {
+            let shared_sk = std::fs::canonicalize(get_shared_skills_dir(sk_dir)).ok();
+            let in_skills = !for_write
+                && shared_sk
+                    .as_ref()
+                    .is_some_and(|s| resolved.starts_with(s));
+            let in_sensitive_subdir = ["file_backups", "uploads", "shared", "sdk_sessions"]
+                .iter()
+                .any(|sub| resolved.starts_with(db_canon.join(sub)));
+            // Allow workspaces nested inside db_dir (e.g. integration test harnesses) while
+            // still blocking sensitive subdirectories and any path outside that workspace.
+            let inside_nested_ws =
+                ws_root.starts_with(&db_canon) && resolved.starts_with(&ws_root);
+            if (in_sensitive_subdir)
+                || (resolved.starts_with(&db_canon) && !in_skills && !inside_nested_ws)
+            {
+                return Err("Error: access to application data directory is forbidden.".to_string());
+            }
+        }
+    }
     if for_write || !allow_outside_reads {
         let mut allowed = vec![ws_root.clone()];
         if !for_write {

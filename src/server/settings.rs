@@ -135,6 +135,13 @@ fn redact_mcp_server(mut srv: Value) -> Value {
             }
         }
     }
+    if let Some(hdr_obj) = srv.get_mut("headers").and_then(|v| v.as_object_mut()) {
+        for (k, v) in hdr_obj.iter_mut() {
+            if is_sensitive_header_name(k) && !v.as_str().unwrap_or("").is_empty() {
+                *v = json!(MASKED_SECRET);
+            }
+        }
+    }
     srv
 }
 
@@ -254,8 +261,8 @@ fn validate_setting_value(key: &str, val: &Value) -> Result<(), String> {
             let n = val
                 .as_i64()
                 .ok_or_else(|| "subagents_max_parallel must be an integer".to_string())?;
-            if !(1..=32).contains(&n) {
-                return Err("subagents_max_parallel must be between 1 and 32".to_string());
+            if !(0..=32).contains(&n) {
+                return Err("subagents_max_parallel must be between 0 and 32".to_string());
             }
         }
         "auto_resume_enabled"
@@ -461,7 +468,7 @@ fn build_connection_view(cfg: &Value) -> Value {
 }
 
 async fn get_connection_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config(&st.db);
@@ -1283,6 +1290,23 @@ async fn patch_settings_handler(
             validate_setting_value(k, v).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         }
         for (k, v) in obj {
+            if k == "gemini_api_key"
+                && matches!(v.as_str(), Some(MASKED_SECRET | "***"))
+            {
+                continue;
+            }
+            if k == "default_workspace" {
+                let raw_ws = v.as_str().unwrap_or("").trim();
+                if !raw_ws.is_empty()
+                    && crate::tools::canonicalize_partial_strict(std::path::Path::new(raw_ws))
+                        .is_err()
+                {
+                    return Err(api_err(
+                        StatusCode::BAD_REQUEST,
+                        "default_workspace path could not be resolved",
+                    ));
+                }
+            }
             st.db.set_setting(k, v).map_err(|e| {
                 api_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1472,7 +1496,7 @@ async fn import_mcp_handler(
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let auto_enable = body["auto_enable"].as_bool().unwrap_or(true);
+    let auto_enable = body["auto_enable"].as_bool().unwrap_or(false);
     let parsed: Value = if let Some(txt) = body["json_text"].as_str() {
         serde_json::from_str::<Value>(txt)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?

@@ -361,12 +361,16 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
     let closing = "</shared_skills>";
     let budget = max_chars.saturating_sub(closing.len() + 2);
     let mut used: usize = lines.iter().map(|s| s.chars().count() + 1).sum();
+    static SKILL_FENCE_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let fence_rx = SKILL_FENCE_RX
+        .get_or_init(|| regex::Regex::new(r"(?i)<\s*(/?)\s*shared_skills\b[^>]*>").unwrap());
+    let neutralize = |s: &str| fence_rx.replace_all(s, "< $1shared_skills>").into_owned();
     for sk in skills {
-        let safe_desc = sk
-            .description
-            .replace("</shared_skills>", "<\\/shared_skills>");
-        let safe_body_src = sk.content.replace("</shared_skills>", "<\\/shared_skills>");
-        let header = format!("\n## Skill: {} — {} ({})", sk.name, safe_desc, sk.path);
+        let safe_name = neutralize(&sk.name);
+        let safe_path = neutralize(&sk.path);
+        let safe_desc = neutralize(&sk.description);
+        let safe_body_src = neutralize(&sk.content);
+        let header = format!("\n## Skill: {} — {} ({})", safe_name, safe_desc, safe_path);
         let body = if safe_body_src.chars().count() > 2500 {
             let clip: String = safe_body_src.chars().take(2500).collect();
             format!("{}\n...[truncated; read full SKILL.md if needed]...", clip)
@@ -380,7 +384,7 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
         };
         let block_chars = block.chars().count() + 1;
         if used + block_chars > budget {
-            let summary = format!("\n- {} ({}): {}", sk.name, sk.path, sk.description);
+            let summary = format!("\n- {} ({}): {}", safe_name, safe_path, safe_desc);
             let sum_chars = summary.chars().count() + 1;
             if used + sum_chars <= budget {
                 used += sum_chars;

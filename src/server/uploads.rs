@@ -57,13 +57,9 @@ async fn list_artifacts_handler(
             let _ = ensure_conv_access(&st.db, &sess, cid)?;
         }
     }
-    let mut items = st.db.list_artifacts(q.conversation_id.as_deref());
-    if !is_root {
-        items.retain(|a| {
-            let cid = a["conversation_id"].as_str().unwrap_or("");
-            !cid.is_empty() && st.db.user_owns_conversation(cid, &user, false)
-        });
-    }
+    let items = st
+        .db
+        .list_artifacts_for_user(q.conversation_id.as_deref(), &user, is_root);
     Ok(Json(json!({"artifacts": items})))
 }
 
@@ -209,11 +205,14 @@ fn sanitize_disposition_filename(raw: &str) -> String {
 }
 
 async fn upload_file_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiErr> {
+    let (owner, _is_root) = auth_is_root(&st.db, &sess);
     let upload_dir = get_upload_dir();
-    std::fs::create_dir_all(&upload_dir)
+    tokio::fs::create_dir_all(&upload_dir)
+        .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
     const MAX_TOTAL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -303,6 +302,7 @@ async fn upload_file_handler(
             ));
         }
         spool_guard.disarm();
+        let _ = st.db.set_file_owner("upload", &stored_name, &owner, "");
         let ext = dest
             .extension()
             .and_then(|s| s.to_str())
@@ -366,9 +366,14 @@ fn svg_attachment_response(fname: &str, len: u64, body: axum::body::Body) -> Res
 }
 
 async fn preview_upload_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
     AxumPath(fname): AxumPath<String>,
 ) -> Result<Response, ApiErr> {
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if !st.db.user_owns_file("upload", &fname, &user, is_root) {
+        return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
+    }
     let p = safe_upload_path(&fname)?;
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
@@ -465,9 +470,9 @@ struct SharedDownloadQuery {
 }
 
 fn display_name_from_stored(fname: &str) -> &str {
-    // Strip the `<hex10>_` UUID prefix so downloads use the clean display name.
+    // Strip the `<hex>_` UUID prefix (8, 10, or 32 hex chars) so downloads use the clean display name.
     if let Some((prefix, rest)) = fname.split_once('_') {
-        if (prefix.len() == 8 || prefix.len() == 10)
+        if matches!(prefix.len(), 8 | 10 | 32)
             && prefix.chars().all(|c| c.is_ascii_hexdigit())
             && !rest.is_empty()
         {
@@ -478,9 +483,14 @@ fn display_name_from_stored(fname: &str) -> &str {
 }
 
 async fn preview_shared_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
     AxumPath(fname): AxumPath<String>,
 ) -> Result<Response, ApiErr> {
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if !st.db.user_owns_file("shared", &fname, &user, is_root) {
+        return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
+    }
     let p = safe_shared_path(&fname)?;
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
@@ -569,10 +579,15 @@ async fn preview_shared_handler(
 }
 
 async fn download_shared_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
     AxumPath(fname): AxumPath<String>,
     Query(q): Query<SharedDownloadQuery>,
 ) -> Result<Response, ApiErr> {
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if !st.db.user_owns_file("shared", &fname, &user, is_root) {
+        return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
+    }
     let p = safe_shared_path(&fname)?;
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "Shared file not found"));
@@ -659,9 +674,14 @@ fn safe_shared_path(fname: &str) -> Result<PathBuf, ApiErr> {
 }
 
 async fn download_upload_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
     AxumPath(fname): AxumPath<String>,
 ) -> Result<Response, ApiErr> {
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if !st.db.user_owns_file("upload", &fname, &user, is_root) {
+        return Err(api_err(StatusCode::NOT_FOUND, "File not found"));
+    }
     let p = safe_upload_path(&fname)?;
     if !p.is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "File not found"));

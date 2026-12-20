@@ -590,7 +590,7 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
         sawInterp = true;
         if (!isSafeExpr(inner, src, seenVars, nearOffset)) allOk = false;
       });
-      if (sawInterp || SAFE_CALL_RE.test(expr)) return allOk;
+      if (sawInterp) return allOk;
     }
     // Direct numeric coercion / Math calls / `.length`
     if (/^Number\s*\(/.test(expr) && isBalancedWrapped(expr.slice(expr.indexOf("(")), "(", ")")) {
@@ -628,7 +628,7 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
           sawInterp = true;
           if (!isSafeExpr(inner, src, nextSeen, offset + init.length)) allOk = false;
         });
-        if (sawInterp || SAFE_CALL_RE.test(init)) return allOk;
+        if (sawInterp) return allOk;
       }
       // Handle numeric clamping pattern: `Number.isFinite(...) ? Math.max(...) : 0`
       if (/^Number\.isFinite\s*\(/.test(init)) {
