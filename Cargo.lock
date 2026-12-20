@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agy-local-web"
-version = "5.10.17"
+version = "5.10.18"
 dependencies = [
  "aes-gcm",
  "anyhow",

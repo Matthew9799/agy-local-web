@@ -84,6 +84,7 @@
     let latestSharedFiles = null;
 
     if (m.segments && m.segments.length) {
+      let hasTextSegment = false;
       let pendingSubs = [];
       const flushSubGroup = () => {
         if (!pendingSubs.length) return;
@@ -168,9 +169,23 @@
           mdDiv.innerHTML = renderMarkdown(seg.text);
           enhanceRenderedMarkdown(mdDiv);
           timeline.appendChild(mdDiv);
+          hasTextSegment = true;
         }
       }
       flushSubGroup();
+      // `build_live_segments()` (server) deliberately omits a `type: "text"`
+      // segment because `content` is exposed top-level; the segments branch
+      // above therefore only renders text when a text segment exists. Fall back
+      // to the top-level `content` when there is none (or when it differs
+      // from the rendered text), so a tool/steps-only segment list cannot hide
+      // the response body.
+      if (!hasTextSegment && (m.content || m.status !== "streaming")) {
+        const mdDiv = document.createElement("div");
+        mdDiv.className = "md-body";
+        mdDiv.innerHTML = renderMarkdown(m.content || (m.status === "streaming" ? "" : "_(empty response)_"));
+        enhanceRenderedMarkdown(mdDiv);
+        timeline.appendChild(mdDiv);
+      }
     } else {
       if (m.tools && m.tools.length) {
         for (const t of m.tools) {

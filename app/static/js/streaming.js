@@ -1051,6 +1051,12 @@
             terminalEvent = "idle";
           } else if (evName === "stale") {
             terminalEvent = "stale";
+          } else if (evName === "resync") {
+            // Server closed the stream on a lagged broadcast (9083a00): the
+            // client missed deltas. Mark as a dropped connection so the caller
+            // resyncs from GET /api/conversations/:id (authoritative history)
+            // instead of finalizing a half-rendered row.
+            terminalEvent = "resync";
           } else if (evName === "start") {
             if (userMsg) userMsg.id = payload.user_message_id || userMsg.id;
             asstMsg.id = payload.assistant_message_id || asstMsg.id;
@@ -1453,7 +1459,7 @@
           term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
         }
       }
-      if ((term === "idle" || term === "stale") && state.activeConvId === cid) {
+      if ((term === "idle" || term === "stale" || term === "resync") && state.activeConvId === cid) {
         const synced = await api(`/api/conversations/${encodeURIComponent(cid)}`).catch(() => null);
         if (synced?.messages) {
           state.messages = synced.messages;
