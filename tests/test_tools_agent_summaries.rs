@@ -2668,6 +2668,9 @@ fn test_thinking_loop_sentence_volume_gate_v5_10_19() {
 
 #[tokio::test]
 async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_1() {
+    // v5.11.0: detection is disabled by default; this integration test drives
+    // the live streaming path, so enable it for the whole run.
+    std::env::set_var("AGY_LOOP_DETECTION", "1");
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
     let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2787,6 +2790,9 @@ async fn test_thinking_loop_near_identical_stream_detection_v5_6_9() {
     // repeats 5+ times). The OLD exact-match detector never fired on this and
     // the loop ran for minutes; the fuzzy detector must catch it mid-stream and
     // arm the hidden recovery notice for the next request.
+    // v5.11.0: detection is disabled by default; this integration test drives
+    // the live streaming path, so enable it for the whole run.
+    std::env::set_var("AGY_LOOP_DETECTION", "1");
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
     let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

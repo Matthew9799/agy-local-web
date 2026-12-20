@@ -78,6 +78,28 @@ async fn async_main() {
 
     let db_path = default_db_path();
     let db = Arc::new(Database::open(&db_path).expect("failed to open SQLite database"));
+    // v5.11.0: Postgres replica sync (non-fatal). When AGY_PG_URL is set,
+    // copy the SQLite store into Postgres on boot; a failure only logs a
+    // warning — the app keeps serving from SQLite. SQLite stays primary.
+    if let Ok(pg_url) = std::env::var("AGY_PG_URL") {
+        if !pg_url.trim().is_empty() {
+            let path_c = db_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                match agy_local_web::db::pg_migrate::migrate_sqlite_to_pg(&path_c, &pg_url) {
+                    Ok(report) => tracing::info!(
+                        tables = report.tables.len(),
+                        rows = report.total_rows,
+                        ms = report.duration_ms,
+                        "postgres replica sync complete"
+                    ),
+                    Err(e) => {
+                        tracing::warn!("postgres replica sync failed (continuing on SQLite): {e}")
+                    }
+                }
+            })
+            .await;
+        }
+    }
     db.recover_orphaned_state();
     ensure_initial_credentials(&db);
     let _ = agy_local_web::mcp::seed_defaults();

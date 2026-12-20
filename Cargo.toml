@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-web"
-version = "5.10.19"
+version = "5.11.0"
 edition = "2021"
 description = "Memory-efficient Rust backend for Antigravity Local Web Console (llama.cpp, Ollama, LM Studio, OpenAI-compatible, Strata, Gemini)."
 license = "LicenseRef-Proprietary"
@@ -13,6 +13,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "agy-local-web"
 path = "src/main.rs"
+
+[[bin]]
+name = "agy-pg-migrate"
+path = "src/bin/agy-pg-migrate.rs"
 
 [dependencies]
 anyhow = "1.0"
@@ -43,6 +47,7 @@ rand_core010 = { package = "rand_core", version = "0.10" }
 getrandom = "0.3"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+postgres = "0.19"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 rust-embed = "8.5"
 serde = { version = "1.0", features = ["derive"] }

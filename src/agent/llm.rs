@@ -690,6 +690,10 @@ impl AgentManager {
         let mut g = lock_unpoison(turn);
         g.thinking.push_str(rc);
         g.emit("thought", json!({"delta": rc}));
+        // v5.11.0: detection disabled by default (see loop_detector.rs).
+        if !super::loop_detector::loop_detection_enabled() {
+            return;
+        }
         g.loop_detector.feed(rc);
         // Gate the (O(window) periodic + O(k^2) fuzzy-sentence) scan on a
         // character budget: rescanning on every tiny SSE delta dominated the
@@ -751,6 +755,10 @@ impl AgentManager {
         visible: &str,
         reported: &mut bool,
     ) -> bool {
+        // v5.11.0: detection disabled by default (see loop_detector.rs).
+        if !super::loop_detector::loop_detection_enabled() {
+            return false;
+        }
         if visible.is_empty() || *reported {
             return *reported;
         }
@@ -1061,7 +1069,7 @@ impl AgentManager {
         // Stream boundary: one last scan including the final (now-complete)
         // fragment, so a loop that only reaches its repeat count on the last
         // sentence is still caught before the step ends.
-        {
+        if super::loop_detector::loop_detection_enabled() {
             let mut g = lock_unpoison(turn);
             if !loop_reported {
                 if let Some(info) = g.loop_detector.scan_final() {
@@ -1322,7 +1330,7 @@ impl AgentManager {
 
         // Stream boundary: one last scan including the final (now-complete)
         // fragment so a loop completing its last sentence is still caught.
-        {
+        if super::loop_detector::loop_detection_enabled() {
             let mut g = lock_unpoison(turn);
             if !loop_reported {
                 if let Some(info) = g.loop_detector.scan_final() {

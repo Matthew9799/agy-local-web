@@ -52,7 +52,7 @@ pub(super) const MAX_LIVE_TRANSCRIPTS: usize = 128;
 const MAX_TURN_GENS: usize = 1024;
 const MAX_WF_CANCELLED: usize = 256;
 const MAX_RETAINED_FINISHED_TURNS: usize = 128;
-const MAX_TURN_STEPS: u32 = 100;
+const MAX_TURN_STEPS: Option<u32> = None;
 const DONE_HISTORY_CAP: usize = 64;
 
 /// RAII safety net for `execute_single_turn`: if the turn future panics or is
@@ -1313,19 +1313,24 @@ impl AgentManager {
             content_loop_reported: false,
         };
 
-        let max_turn_steps: u32 = std::env::var("AGY_MAX_TURN_STEPS")
+        // v5.11.0: no step limit by default — turns run until the model
+        // finishes (or the user cancels). Set AGY_MAX_TURN_STEPS to a
+        // positive integer only to re-impose an explicit cap.
+        let max_turn_steps: Option<u32> = std::env::var("AGY_MAX_TURN_STEPS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or(MAX_TURN_STEPS);
+            .or(MAX_TURN_STEPS);
         let mut step_iter: u32 = 0;
         loop {
             step_iter += 1;
-            if step_iter > max_turn_steps {
-                final_status = "error".to_string();
-                loop_error = format!("Turn exceeded maximum step limit ({max_turn_steps}).");
-                completed_naturally = true;
-                break;
+            if let Some(limit) = max_turn_steps {
+                if step_iter > limit {
+                    final_status = "error".to_string();
+                    loop_error = format!("Turn exceeded maximum step limit ({limit}).");
+                    completed_naturally = true;
+                    break;
+                }
             }
             {
                 let g = lock_unpoison(turn);
@@ -1362,7 +1367,11 @@ impl AgentManager {
                 }
             }
 
-            let notice_pending = lock_unpoison(turn).loop_notice_pending;
+            let notice_pending = if super::loop_detector::loop_detection_enabled() {
+                lock_unpoison(turn).loop_notice_pending
+            } else {
+                false
+            };
             if notice_pending {
                 {
                     let mut g = lock_unpoison(turn);

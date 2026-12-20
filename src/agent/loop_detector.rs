@@ -1,9 +1,32 @@
 //! v5.2.1 thinking-stream repetition-trap detector (v5.6.9: fuzzy sentence-level
 //! repetition for near-identical reworded loops).
+//!
+//! v5.11.0: detection is DISABLED by default at the streaming call sites
+//! (`llm.rs` / `runner.rs` gate on `loop_detection_enabled()`). The detector
+//! itself is unchanged and remains fully unit-tested as a pure library; only
+//! the feed/scan/report wiring is gated. Set `AGY_LOOP_DETECTION=1` to
+//! re-enable the historical behaviour.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::sanitize::floor_char_boundary;
+
+/// v5.11.0: master switch for the whole detector. Defaults to DISABLED
+/// (false); `AGY_LOOP_DETECTION=1|true|yes` (case-insensitive) re-enables it.
+/// Cached after first read so the hot streaming path does not re-read the
+/// environment on every delta. A mid-process env change therefore only
+/// takes effect on restart — acceptable for a kill-switch of this kind.
+pub fn loop_detection_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("AGY_LOOP_DETECTION") {
+        Ok(v) => matches!(
+            v.trim(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "on"
+        ),
+        Err(_) => false,
+    })
+}
 
 /// v5.2.1: anti-loop detection constants for streaming thinking output.
 pub const LOOP_DETECTION_WINDOW: usize = 2400;

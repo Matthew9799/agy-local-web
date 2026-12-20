@@ -6,6 +6,7 @@ mod backup;
 mod conversations;
 mod library;
 mod messages;
+pub mod pg_migrate;
 mod recovery;
 mod row_map;
 mod schedules;

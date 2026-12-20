@@ -1,0 +1,50 @@
+# Postgres Migration (v5.11.0)
+
+## What shipped
+
+- **Postgres replica sync** (`src/db/pg_migrate.rs`): `migrate_sqlite_to_pg`
+  creates the Postgres schema (idempotently), copies all 16 app tables
+  from the SQLite file (read-only) with `ON CONFLICT (pk) DO UPDATE`, and
+  verifies PG row counts match the source before returning. Safe to run
+  repeatedly; a failed table aborts with an error and leaves Postgres at
+  its previous state.
+- **Boot sync** (`src/main.rs`): when `AGY_PG_URL` is set, the sync runs
+  after `Database::open` on every boot. It is **non-fatal**: a failure
+  only logs `postgres replica sync failed (continuing on SQLite)` and
+  the app keeps serving from SQLite.
+- **CLI** (`agy-pg-migrate`): `agy-pg-migrate <sqlite-path> <postgres-url>`
+  for manual / one-off syncs; exits non-zero on any failure.
+- **Compose**: an optional, commented-out `postgres:16-alpine` service
+  in `docker-compose.yml` (healthcheck via `pg_isready`).
+
+## Design decision: SQLite stays primary
+
+SQLite remains the live store. The `Database` layer and all domain
+modules are unchanged — no driver-level rewrite, no dual-write, no
+risk of serving from a half-migrated schema. Postgres is a **verified
+replica** that can be cut over to later (a separate step) once the
+replica has been exercised against real traffic.
+
+Why not cut over in this release? The app's DB layer is synchronous
+(`rusqlite::Connection` behind a `Mutex`) and called from ~40 sync
+methods across 12 modules. Rewriting it to serve from Postgres would
+require either an async rewrite of the whole layer or a sync Postgres
+driver behind a pool — both are large, risky changes with no way to
+validate them without a live database. The replica-first approach
+proves the Postgres schema and data path against the real database
+while keeping the live app 100% on the proven SQLite path.
+
+## Rollback
+
+Unset `AGY_PG_URL` (or remove it from the environment) and restart —
+the app behaves exactly as before. No data is ever deleted from
+SQLite by this feature; the source is always opened read-only.
+
+## Cutover (future work)
+
+1. Keep the replica sync running until Postgres matches SQLite on
+   every boot for several days.
+2. Add a `Database::open_pg` path behind `AGY_PG_URL` serving reads
+   from Postgres, with SQLite kept as the write fallback.
+3. Only after a soak period, flip writes to Postgres and keep the
+   SQLite file as a cold backup.

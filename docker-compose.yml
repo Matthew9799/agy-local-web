@@ -3,6 +3,28 @@
 # For the privileged homelab deployment (host PID namespace, nsenter host exec),
 # use `docker compose -f docker-compose.homelab.yml up -d` instead.
 services:
+  # Postgres replica (v5.11.0): optional, off by default. When enabled, the
+  # app syncs the SQLite store into Postgres on boot (non-fatal) and SQLite
+  # stays primary. Uncomment to enable; then set AGY_PG_URL on the app.
+  # postgres:
+  #   image: postgres:16-alpine
+  #   container_name: agy-postgres
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: agy
+  #     POSTGRES_PASSWORD: ${AGY_PG_PASSWORD:-agy}
+  #     POSTGRES_DB: agy
+  #   volumes:
+  #     - pg-data:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U agy -d agy"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+  #   ports:
+  #     - "127.0.0.1:5432:5432"
+  # volumes:
+  #   pg-data:
   agy-local-web:
     build:
       context: .
