@@ -10,9 +10,17 @@ const TARGET_EVICT_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SINGLE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
-static MEM: OnceLock<Mutex<HashMap<String, (Instant, usize, Value)>>> = OnceLock::new();
+struct CacheEntry {
+    expiry: Instant,
+    bytes: usize,
+    value: Value,
+}
 
-fn map() -> &'static Mutex<HashMap<String, (Instant, usize, Value)>> {
+type CacheMap = HashMap<String, CacheEntry>;
+
+static MEM: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+
+fn map() -> &'static Mutex<CacheMap> {
     MEM.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
 }
 
@@ -34,12 +42,12 @@ fn estimate_value_bytes(v: &Value) -> usize {
 pub fn cache_get(key: &str) -> Option<Value> {
     let now = Instant::now();
     let mut g = lock_unpoison(map());
-    if let Some((exp, _, val)) = g.get(key) {
-        if *exp >= now {
-            return Some(val.clone());
+    if let Some(entry) = g.get(key) {
+        if entry.expiry >= now {
+            return Some(entry.value.clone());
         }
-        g.remove(key);
     }
+    g.remove(key);
     None
 }
 
@@ -56,16 +64,16 @@ pub fn cache_set(key: &str, value: Value, ttl_seconds: f64) {
     };
     let ttl = Duration::from_secs_f64(secs);
     let mut g = lock_unpoison(map());
-    let total_bytes: usize = g.values().map(|(_, b, _)| *b).sum();
+    let total_bytes: usize = g.values().map(|e| e.bytes).sum();
     if (g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(key))
         || total_bytes.saturating_add(size) > MAX_CACHE_BYTES
     {
-        g.retain(|_, (exp, _, _)| *exp >= now);
-        let mut cur_bytes: usize = g.values().map(|(_, b, _)| *b).sum();
+        g.retain(|_, e| e.expiry >= now);
+        let mut cur_bytes: usize = g.values().map(|e| e.bytes).sum();
         if g.len() >= MAX_CACHE_ENTRIES || cur_bytes.saturating_add(size) > MAX_CACHE_BYTES {
             let mut order: Vec<(Instant, String, usize)> = g
                 .iter()
-                .map(|(k, (exp, b, _))| (*exp, k.clone(), *b))
+                .map(|(k, e)| (e.expiry, k.clone(), e.bytes))
                 .collect();
             order.sort_by_key(|(exp, _, _)| *exp);
             let target_len = if g.len() >= MAX_CACHE_ENTRIES {
@@ -82,7 +90,14 @@ pub fn cache_set(key: &str, value: Value, ttl_seconds: f64) {
             }
         }
     }
-    g.insert(key.to_string(), (now + ttl, size, value));
+    g.insert(
+        key.to_string(),
+        CacheEntry {
+            expiry: now + ttl,
+            bytes: size,
+            value,
+        },
+    );
 }
 
 pub fn cache_delete(prefix: &str) {
