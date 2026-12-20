@@ -47,7 +47,7 @@ FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.description="Memory-efficient Rust self-hosted Antigravity agentic web console for llama.cpp, Ollama, LM Studio, OpenAI-compatible APIs, Strata, and Gemini." \
-      org.opencontainers.image.version="5.5.9"
+      org.opencontainers.image.version="5.10.17"
 
 ENV IN_DOCKER=1 \
     HOST=0.0.0.0 \

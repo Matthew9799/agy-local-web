@@ -169,7 +169,22 @@ impl AgentManager {
         }
         let transcript = conversation_summary_transcript(&msgs, 8, 700);
         let mut cfg = load_config_cached(&self.db);
-        if let Some(m) = conv["model"].as_str().filter(|s| !s.is_empty()) {
+        if conv["backend"].as_str() == Some("gemini")
+            && cfg["provider"]["type"].as_str() != Some("gemini")
+        {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("type".to_string(), json!("gemini"));
+                p.insert("api_key".to_string(), json!(get_gemini_api_key(&self.db)));
+                let gm = conv["model"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    .unwrap_or("gemini-2.5-flash");
+                p.insert("model".to_string(), json!(gm));
+            }
+        } else if let Some(m) = conv["model"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
             if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
                 p.insert("model".to_string(), json!(m));
             }
@@ -235,7 +250,22 @@ impl AgentManager {
         }
         let transcript = conversation_summary_transcript(&msgs, 10, 800);
         let mut cfg = load_config_cached(&self.db);
-        if let Some(m) = conv["model"].as_str().filter(|s| !s.is_empty()) {
+        if conv["backend"].as_str() == Some("gemini")
+            && cfg["provider"]["type"].as_str() != Some("gemini")
+        {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("type".to_string(), json!("gemini"));
+                p.insert("api_key".to_string(), json!(get_gemini_api_key(&self.db)));
+                let gm = conv["model"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    .unwrap_or("gemini-2.5-flash");
+                p.insert("model".to_string(), json!(gm));
+            }
+        } else if let Some(m) = conv["model"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
             if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
                 p.insert("model".to_string(), json!(m));
             }
@@ -448,13 +478,49 @@ impl AgentManager {
     }
 
     pub async fn context_usage(&self, cid: &str) -> Value {
-        let cfg = load_config_cached(&self.db);
+        let mut cfg = load_config_cached(&self.db);
         let conv = self.db.get_conversation(cid);
+        let conv_backend = conv
+            .as_ref()
+            .and_then(|c| c["backend"].as_str())
+            .unwrap_or("primary");
+        let conv_model = conv
+            .as_ref()
+            .and_then(|c| c["model"].as_str())
+            .unwrap_or("")
+            .trim();
         let saved_ctx_used = conv
             .as_ref()
             .and_then(|c| c["context_used"].as_i64())
             .unwrap_or(0);
         let gkey = get_gemini_api_key(&self.db);
+        if conv_backend == "gemini" && cfg["provider"]["type"].as_str() != Some("gemini") {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("type".to_string(), json!("gemini"));
+                if p.get("api_key")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    p.insert("api_key".to_string(), json!(gkey));
+                }
+                let gm = if !conv_model.is_empty() && !conv_model.eq_ignore_ascii_case("auto") {
+                    conv_model
+                } else {
+                    "gemini-2.5-flash"
+                };
+                p.insert("model".to_string(), json!(gm));
+            }
+        } else if !conv_model.is_empty() && !conv_model.eq_ignore_ascii_case("auto") {
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("model".to_string(), json!(conv_model));
+            }
+            if cfg["provider"]["type"].as_str() == Some("strata") {
+                if let Some(s) = cfg.get_mut("strata").and_then(|v| v.as_object_mut()) {
+                    s.insert("model".to_string(), json!(conv_model));
+                }
+            }
+        }
         let status = get_unified_status(&self.http, &cfg, &gkey).await;
         let native_max = status["context_native"]
             .as_i64()
@@ -462,29 +528,74 @@ impl AgentManager {
             .or_else(|| status["strata"]["context_size"].as_i64())
             .unwrap_or(131072);
 
-        let mut tokens_used = saved_ctx_used;
+        let is_running = self.get_live_turn(cid).is_some();
         let live_ctx = get_live_context(&self.http, &cfg).await;
-        if let Some(used) = live_ctx
-            .get("context_used")
-            .or_else(|| live_ctx.get("tokens_used"))
-            .and_then(|v| v.as_i64())
-        {
-            if used > 0 {
+        let slot_matches_cid = live_ctx["slot_chat_id"].as_str() == Some(cid);
+        let is_last_active = *lock_unpoison(&self.last_active_cid) == cid && saved_ctx_used > 0;
+        let use_engine_slot = is_running || slot_matches_cid || is_last_active;
+
+        let mut tokens_used = 0i64;
+        let mut msg_cache_n = 0i64;
+        let mut source = "none";
+        if use_engine_slot {
+            if let Some(used) = live_ctx
+                .get("context_used")
+                .or_else(|| live_ctx.get("tokens_used"))
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n > 0)
+            {
                 tokens_used = used;
-            }
-        } else if let Some((_, row)) = read_last_usage() {
-            let pn = row["prompt_n"].as_i64().unwrap_or(0);
-            let pred = row["predicted_n"].as_i64().unwrap_or(0);
-            if pn + pred > tokens_used {
-                tokens_used = pn + pred;
+                source = "engine";
             }
         }
+        if tokens_used == 0 && saved_ctx_used > 0 {
+            tokens_used = saved_ctx_used;
+            source = "message";
+        }
+        if saved_ctx_used == 0 {
+            let msgs = self.db.get_messages(cid);
+            if let Some(last_usage) = msgs.iter().rev().find_map(|m| {
+                if m["role"].as_str() != Some("assistant") {
+                    return None;
+                }
+                let u = &m["usage"];
+                let pt = u["prompt_tokens"].as_i64().filter(|&n| n > 0)?;
+                Some((pt, u["cache_n"].as_i64().unwrap_or(0)))
+            }) {
+                if tokens_used == 0 {
+                    tokens_used = last_usage.0;
+                    source = "message";
+                }
+                msg_cache_n = last_usage.1;
+            }
+        }
+        if tokens_used == 0 && use_engine_slot {
+            if let Some((_, row)) = read_last_usage() {
+                let pn = row["prompt_n"].as_i64().unwrap_or(0);
+                let pred = row["predicted_n"].as_i64().unwrap_or(0);
+                if pn + pred > 0 {
+                    tokens_used = pn + pred;
+                    source = "usage_log";
+                }
+            }
+        }
+        let completion_tokens = live_ctx["completion_tokens"].as_i64().unwrap_or(0);
+        let cache_n = live_ctx["cache_n"].as_i64().unwrap_or(msg_cache_n);
         let max_ctx = native_max.max(4096);
         let pct = ((tokens_used as f64 / max_ctx as f64) * 100.0).min(100.0);
+        let rounded_pct = (pct * 10.0).round() / 10.0;
         json!({
+            "prompt_tokens": tokens_used,
+            "completion_tokens": completion_tokens,
+            "cache_n": cache_n,
+            "context_native": max_ctx,
+            "source": source,
+            "running": is_running,
+            "kv_cache_usage_pct": live_ctx["kv_cache_usage_pct"],
+            "vram_used_mib": live_ctx["vram_used_mib"],
             "tokens_used": tokens_used,
             "context_size": max_ctx,
-            "percent": (pct * 10.0).round() / 10.0,
+            "percent": rounded_pct,
             "live": live_ctx,
         })
     }

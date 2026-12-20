@@ -558,9 +558,9 @@
   function buildPaletteItems() {
     const items = [
       { label: "New conversation", cat: "Action", run: () => createNewConversation() },
-      { label: "Wake Strata desktop (WoL)", cat: "Strata", run: async () => { try { await api("/api/strata/wake", { method: "POST" }); showToast("Wake-on-LAN sent"); } catch (e) { showToast(e.message); } } },
-      { label: "Load Strata model", cat: "Strata", run: async () => { showToast("Loading Strata…"); try { await api("/api/strata/load", { method: "POST" }); await refreshStatus(); showToast("Strata loaded"); } catch (e) { showToast(e.message, 4500); } } },
-      { label: "Unload Strata model", cat: "Strata", run: async () => { try { await api("/api/strata/unload", { method: "POST" }); await refreshStatus(); showToast("Strata unloaded"); } catch (e) { showToast(e.message); } } },
+      { label: "Wake engine host (WoL)", cat: "Engine", run: async () => { try { const r = await api("/api/strata/wake", { method: "POST" }); showToast(r.ok ? `Wake-on-LAN sent (${r.mac || ""})` : (r.errors || ["Failed"]).join(", ")); } catch (e) { showToast(e.message); } } },
+      { label: "Load / wake model", cat: "Engine", run: async () => { showToast("Loading / waking model…"); try { const r = await api("/api/strata/load", { method: "POST", body: JSON.stringify({}) }); await refreshStatus({ force: true }); showToast(r.ok === false ? (r.error || "Load failed") : (r.note || (r.already_loaded ? `Already loaded: ${r.model || "ready"}` : `Loaded: ${r.model || "ready"}`)), 4500); } catch (e) { showToast(e.message, 4500); } } },
+      { label: "Unload / sleep model", cat: "Engine", run: async () => { try { const r = await api("/api/strata/unload", { method: "POST", body: JSON.stringify({}) }); await refreshStatus({ force: true }); showToast(r.ok === false ? (r.error || "Unload failed") : (r.unsupported ? (r.note || "Unload unsupported") : (r.sleeping ? "Engine sleeping" : "Model unloaded")), 4500); } catch (e) { showToast(e.message); } } },
       { label: "Open PTY Terminal", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("terminal"); } },
       { label: "Open Docker Containers", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("docker"); } },
       { label: "Open Homelab Ops, Fail2Ban & Schedules", cat: "Tools", run: () => { $("tools-drawer").classList.remove("hidden"); selectDrawerTab("ops"); } },

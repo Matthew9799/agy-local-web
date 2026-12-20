@@ -20,7 +20,6 @@ use agy_local_web::db::Database;
 use agy_local_web::providers::get_provider_upstream;
 use agy_local_web::scheduler::{schedule_due, ScheduleDecision};
 use agy_local_web::server::{build_router, execute_schedule_trigger};
-use agy_local_web::strata::{get_full_status_cached, unload_model};
 use agy_local_web::workflows::resume_workflows;
 use agy_local_web::AppState;
 
@@ -191,7 +190,7 @@ async fn async_main() {
         }));
     }
 
-    // Background 2: Strata/llama.cpp idle unload monitor (every 60s)
+    // Background 2: Multi-engine idle unload monitor (every 60s, strictly read-only probe)
     {
         let db_c = db.clone();
         let mgr_c = manager.clone();
@@ -226,26 +225,30 @@ async fn async_main() {
                 let cfg = load_config_cached(&db_c);
                 let up = get_provider_upstream(&cfg);
                 let ptype = up["type"].as_str().unwrap_or("");
-                if ptype != "strata" && ptype != "llama_cpp" {
+                if !matches!(
+                    ptype,
+                    "strata" | "llama_cpp" | "ollama" | "lm_studio" | "vllm"
+                ) {
                     continue;
                 }
-                let st = if ptype == "llama_cpp" {
-                    agy_local_web::strata::llama_cpp_ensure_loaded(&http_c, &cfg).await
-                } else {
-                    get_full_status_cached(&http_c, &cfg).await
-                };
+                let st = agy_local_web::engines::is_engine_loaded_readonly(&http_c, &cfg).await;
                 let has_loaded = st["loaded"].as_bool().unwrap_or(false)
                     || st["loaded_models"]
                         .as_array()
                         .map(|a| !a.is_empty())
                         .unwrap_or(false);
-                if has_loaded && mgr_c.active_turns_count() == 0 {
-                    let res = if ptype == "llama_cpp" {
-                        agy_local_web::strata::llama_cpp_unload(&http_c, &cfg).await
-                    } else {
-                        unload_model(&http_c, &cfg).await
-                    };
-                    if res["ok"].as_bool() == Some(true) {
+                let supports_unload = st["supports_unload"].as_bool().unwrap_or(false);
+                if has_loaded && supports_unload && mgr_c.active_turns_count() == 0 {
+                    let res = agy_local_web::engines::unload_engine_model(
+                        &http_c,
+                        &cfg,
+                        None,
+                        &json!({}),
+                    )
+                    .await;
+                    if res["ok"].as_bool() == Some(true)
+                        || res["unsupported"].as_bool() == Some(true)
+                    {
                         mgr_c.touch_activity();
                         agy_local_web::strata::probe_clear();
                     }

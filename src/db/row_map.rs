@@ -3,11 +3,7 @@ use serde_json::{json, Value};
 
 pub(super) fn sanitize_reasoning_level(val: Option<&str>) -> String {
     let raw = val.unwrap_or("medium").trim().to_lowercase();
-    let norm = if raw == "minimal" {
-        "low"
-    } else {
-        raw.as_str()
-    };
+    let norm = raw.as_str();
     if norm.is_empty()
         || norm.len() > 24
         || !norm

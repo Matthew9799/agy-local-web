@@ -20,7 +20,10 @@
       fill.style.width = "0%";
       fill.classList.remove("ctx-green", "ctx-yellow", "ctx-red");
     }
-    if (label) label.textContent = "0 / 256k (0%)";
+    if (label) {
+      const defCtx = Number(state.contextNative) || 262144;
+      label.textContent = `0 / ${Math.round(defCtx / 1024)}k (0%)`;
+    }
     if (meter) meter.title = "Context window usage";
     Agy.syncUsageRings?.(0, "");
   }
@@ -34,14 +37,45 @@
     return { source: src, rank, estimated };
   }
 
+  function buildTelemetryParts(usage, used) {
+    const parts = [];
+    if (usage.cache_n && used > 0) {
+      parts.push(`${Math.round((usage.cache_n / used) * 100)}% KV cache`);
+    }
+    if (usage.kv_cache_usage_pct != null) {
+      parts.push(`Engine KV: ${usage.kv_cache_usage_pct}%`);
+    }
+    if (Number(usage.vram_used_mib) > 0) {
+      parts.push(`${Math.round(Number(usage.vram_used_mib))} MiB VRAM`);
+    }
+    return parts.join(" · ");
+  }
+
   function renderContextPill(usage) {
     const fill = $("context-bar-fill");
     const label = $("context-label");
     const meter = $("context-meter");
     if (!fill || !label || !meter || !usage) return;
-    const used = Number(usage.prompt_tokens || 0);
-    const ctx = Number(usage.context_native) || 262144;
-    if (!(used > 0)) return;
+    const used = Number(usage.prompt_tokens ?? usage.tokens_used ?? 0);
+    const rawCtx = Number(usage.context_native || usage.context_size || 0);
+    const ctx = rawCtx || Number(state.contextNative) || 262144;
+    const telemetryStr = buildTelemetryParts(usage, used);
+    if (!(used > 0)) {
+      if (rawCtx > 0) state.contextNative = rawCtx;
+      if (_ctxPill.used === 0 || label.textContent.startsWith("0 / ")) {
+        label.textContent = `0 / ${Math.round(ctx / 1024)}k (0%)`;
+        if (telemetryStr) {
+          meter.title = `Context: 0 / ${ctx.toLocaleString()} tokens (0.0%) · ${telemetryStr}`;
+        }
+        Agy.syncUsageRings?.(0, telemetryStr);
+      } else if (telemetryStr) {
+        Agy.syncUsageRings?.(
+          _ctxPill.ctx > 0 ? Math.max(0, Math.min(100, (_ctxPill.used / _ctxPill.ctx) * 100)) : 0,
+          telemetryStr
+        );
+      }
+      return;
+    }
 
     const { source, rank, estimated } = ctxSourceOf(usage);
     const sameConv = _ctxPill.cid === state.activeConvId;
@@ -101,10 +135,10 @@
     const pctStr = pctRaw < 10 ? pctRaw.toFixed(1) : String(Math.round(pctRaw));
     const estPrefix = estimated ? "~" : "";
     label.textContent = `${estPrefix}${usedStr} / ${ctxStr} (${pctStr}%)`;
-    const cacheInfo = usage.cache_n && used ? ` · ${Math.round((usage.cache_n / used) * 100)}% KV cache` : "";
+    const telSuffix = telemetryStr ? ` · ${telemetryStr}` : "";
     const srcNote = source && source !== "message" ? ` · live: ${source}${estimated ? " (est)" : ""}` : "";
-    meter.title = `Context: ${shownUsed.toLocaleString()} / ${shownCtx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${cacheInfo}${srcNote}`;
-    Agy.syncUsageRings?.(pctClamped, cacheInfo || (srcNote ? srcNote.replace(/^\s*·\s*/, "") : ""));
+    meter.title = `Context: ${shownUsed.toLocaleString()} / ${shownCtx.toLocaleString()} tokens (${pctRaw.toFixed(1)}%)${telSuffix}${srcNote}`;
+    Agy.syncUsageRings?.(pctClamped, telemetryStr || (srcNote ? srcNote.replace(/^\s*·\s*/, "") : ""));
   }
 
   function updateContextPillFromMessages() {

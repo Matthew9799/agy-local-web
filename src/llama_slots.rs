@@ -282,8 +282,8 @@ fn authed_req(
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> reqwest::RequestBuilder {
     let mut req = req;
-    if !api_key.trim().is_empty() && api_key.trim() != "none" {
-        req = req.bearer_auth(api_key.trim());
+    if let Some(k) = crate::strata::effective_api_key(api_key) {
+        req = req.bearer_auth(k);
     }
     for (k, v) in extra_headers {
         if !k.trim().is_empty() {
@@ -318,6 +318,23 @@ async fn probe_slot_support(
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> SlotProbe {
+    // Check sleep-safe /props first so status polling never wakes a sleeping
+    // llama-server or hits /slots when slots are disabled.
+    if let Ok(pr) = authed_req(client.get(format!("{root}/props")), api_key, extra_headers)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    {
+        if pr.status().is_success() {
+            if let Ok(props) = pr.json::<Value>().await {
+                if props["is_sleeping"].as_bool() == Some(true)
+                    || props["endpoint_slots"].as_bool() == Some(false)
+                {
+                    return SlotProbe::NoRoute;
+                }
+            }
+        }
+    }
     let resp = match authed_req(client.get(format!("{root}/slots")), api_key, extra_headers)
         .timeout(Duration::from_secs(2))
         .send()
@@ -395,6 +412,12 @@ async fn probe_slot_save_action(
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<bool> {
+    let ckey = format!("llama_slot_save_cap|{root}");
+    if let Some(hit) = crate::cache::cache_get(&ckey) {
+        if let Some(b) = hit["supported"].as_bool() {
+            return Some(b);
+        }
+    }
     let url = format!("{root}/slots/0?action=restore");
     let resp = authed_req(client.post(&url), api_key, extra_headers)
         .timeout(Duration::from_secs(5))
@@ -411,7 +434,9 @@ async fn probe_slot_save_action(
     // Any other status (400 invalid-file for the probe name, or 200) means the
     // action exists => slot saving is supported.
     let code = status.as_u16();
-    Some(code != 501 && code != 404 && code != 405)
+    let supported = code != 501 && code != 404 && code != 405;
+    crate::cache::cache_set(&ckey, json!({"supported": supported}), 300.0);
+    Some(supported)
 }
 
 /// Find the slot that actually holds warmed KV state. llama-server assigns a
@@ -593,8 +618,13 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     }
     let mut req = client.post(format!("{base}/chat/completions")).json(&body);
     let ak = up["api_key"].as_str().unwrap_or("");
-    if !ak.is_empty() && ak != "none" {
-        req = req.bearer_auth(ak);
+    if let Some(k) = crate::strata::effective_api_key(ak) {
+        req = req.bearer_auth(k);
+    }
+    for (hk, hv) in &extra_headers {
+        if !hk.trim().is_empty() {
+            req = req.header(hk.as_str(), hv.as_str());
+        }
     }
     let warmed = tokio::time::timeout(Duration::from_secs(300), req.send()).await;
     let Ok(Ok(resp)) = warmed else {

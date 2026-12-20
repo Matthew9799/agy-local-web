@@ -6,6 +6,7 @@ pub mod backups;
 pub mod cache;
 pub mod config;
 pub mod db;
+pub mod engines;
 pub mod extract;
 pub mod llama_slots;
 pub mod mcp;

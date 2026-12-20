@@ -56,11 +56,143 @@ impl Drop for HelperLlmGuard<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReasoningRequestOpts {
+    pub reasoning_effort: Option<String>,
+    pub enable_thinking: Option<bool>,
+}
+
+pub(super) fn resolve_reasoning_opts(
+    conv_level: &str,
+    caps: &Value,
+) -> Option<ReasoningRequestOpts> {
+    let level = conv_level.trim().to_ascii_lowercase();
+    if level.is_empty() {
+        return None;
+    }
+    let levels: Vec<String> = caps["reasoning_levels"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let rejected: Vec<String> = caps["reasoning_effort_rejected"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let supports_toggle = caps["supports_thinking_toggle"].as_bool() == Some(true);
+    let native_effort = caps["native_reasoning_effort"].as_bool().unwrap_or(true);
+
+    if !native_effort && supports_toggle {
+        return Some(ReasoningRequestOpts {
+            reasoning_effort: None,
+            enable_thinking: Some(level != "off" && level != "none"),
+        });
+    }
+
+    if !levels.is_empty() {
+        if level == "off" || level == "none" {
+            if levels.iter().any(|l| l == "none") && !rejected.iter().any(|r| r == "none") {
+                return Some(ReasoningRequestOpts {
+                    reasoning_effort: Some("none".to_string()),
+                    enable_thinking: if supports_toggle { Some(false) } else { None },
+                });
+            }
+            if levels.iter().any(|l| l == "off") && !rejected.iter().any(|r| r == "off") {
+                return Some(ReasoningRequestOpts {
+                    reasoning_effort: Some("off".to_string()),
+                    enable_thinking: if supports_toggle { Some(false) } else { None },
+                });
+            }
+            if supports_toggle {
+                return Some(ReasoningRequestOpts {
+                    reasoning_effort: None,
+                    enable_thinking: Some(false),
+                });
+            }
+            return None;
+        }
+        if levels.iter().any(|l| l == &level) && !rejected.iter().any(|r| r == &level) {
+            return Some(ReasoningRequestOpts {
+                reasoning_effort: Some(level),
+                enable_thinking: if supports_toggle { Some(true) } else { None },
+            });
+        }
+        return None;
+    }
+    if supports_toggle {
+        return Some(ReasoningRequestOpts {
+            reasoning_effort: None,
+            enable_thinking: Some(level != "off" && level != "none"),
+        });
+    }
+    None
+}
+
+pub(super) fn apply_reasoning_opts(body: &mut Value, opts: &ReasoningRequestOpts) {
+    if let Some(ref eff) = opts.reasoning_effort {
+        body["reasoning_effort"] = json!(eff);
+    }
+    if let Some(et) = opts.enable_thinking {
+        body["chat_template_kwargs"] = json!({"enable_thinking": et});
+    }
+}
+
+pub(super) fn build_gemini_thinking_config(model: &str, reasoning_level: &str) -> Option<Value> {
+    let m = model.trim().to_ascii_lowercase();
+    let lvl = reasoning_level.trim().to_ascii_lowercase();
+    if lvl.is_empty() {
+        return None;
+    }
+    if m.starts_with("gemini-3") {
+        let level_str = match lvl.as_str() {
+            "off" | "none" | "minimal" => "MINIMAL",
+            "low" => "LOW",
+            "high" | "xhigh" | "max" => "HIGH",
+            _ => "MEDIUM",
+        };
+        return Some(json!({
+            "thinkingLevel": level_str,
+            "includeThoughts": level_str != "MINIMAL",
+        }));
+    }
+    if m.starts_with("gemini-2.5") {
+        let is_flash = m.contains("flash");
+        let budget = match lvl.as_str() {
+            "off" | "none" => {
+                if is_flash {
+                    0
+                } else {
+                    128
+                }
+            }
+            "low" | "minimal" => 1024,
+            "high" | "xhigh" | "max" => 24576,
+            _ => 8192,
+        };
+        return Some(json!({
+            "thinkingBudget": budget,
+            "includeThoughts": budget > 0,
+        }));
+    }
+    None
+}
+
 pub(super) struct StepOutcome {
     pub text: String,
     pub tool_calls: Vec<Value>,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    pub cache_n: i64,
+    pub predicted_per_second: Option<f64>,
     pub finish_reason: String,
 }
 
@@ -333,50 +465,79 @@ impl AgentManager {
         tools: &[Value],
         turn: &Arc<Mutex<LiveTurn>>,
         meta_ctx: &mut StreamStepMetaCtx,
+        reasoning_opts: Option<&ReasoningRequestOpts>,
     ) -> Result<StepOutcome, String> {
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-        let mut body = json!({
-            "model": model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        });
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-            body["tool_choice"] = json!("auto");
-            body["parallel_tool_calls"] = json!(true);
-        }
-
-        let mut req = self.http.post(&url).json(&body);
-        if !api_key.is_empty()
-            && api_key != "none"
-            && !crate::strata::is_placeholder_api_key(api_key)
-        {
-            req = req.bearer_auth(api_key);
-        }
-        if let Some(hdrs) = extra_headers.as_object() {
-            for (k, v) in hdrs {
-                if !k.trim().is_empty() {
-                    if let Some(vs) = v.as_str() {
-                        req = req.header(k.as_str(), vs);
+        let build_req = |with_reasoning: bool| {
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+                body["tool_choice"] = json!("auto");
+                body["parallel_tool_calls"] = json!(true);
+            }
+            if with_reasoning {
+                if let Some(opts) = reasoning_opts {
+                    apply_reasoning_opts(&mut body, opts);
+                }
+            }
+            let mut req = self.http.post(&url).json(&body);
+            if let Some(k) = crate::strata::effective_api_key(api_key) {
+                req = req.bearer_auth(k);
+            }
+            if let Some(hdrs) = extra_headers.as_object() {
+                for (k, v) in hdrs {
+                    if !k.trim().is_empty() {
+                        if let Some(vs) = v.as_str() {
+                            req = req.header(k.as_str(), vs);
+                        }
                     }
                 }
             }
-        }
+            req
+        };
 
         let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
-        let resp = tokio::select! {
+        let req = build_req(reasoning_opts.is_some());
+        let mut resp = tokio::select! {
             _ = cancel_notify.notified() => {
                 return Ok(StepOutcome {
                     text: String::new(),
                     tool_calls: Vec::new(),
                     prompt_tokens: 0,
                     completion_tokens: 0,
+                    cache_n: 0,
+                    predicted_per_second: None,
                     finish_reason: "cancelled".to_string(),
                 });
             }
             res = req.send() => res.map_err(|e| format!("LLM request failed: {e}"))?,
         };
+        if reasoning_opts.is_some() && matches!(resp.status().as_u16(), 400 | 422) {
+            tracing::warn!(
+                status = resp.status().as_u16(),
+                "LLM rejected reasoning options; retrying without reasoning_effort/chat_template_kwargs"
+            );
+            let retry_req = build_req(false);
+            resp = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    return Ok(StepOutcome {
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cache_n: 0,
+                        predicted_per_second: None,
+                        finish_reason: "cancelled".to_string(),
+                    });
+                }
+                res = retry_req.send() => res.map_err(|e| format!("LLM retry failed: {e}"))?,
+            };
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().await.unwrap_or_default();
@@ -391,6 +552,8 @@ impl AgentManager {
         let mut text = String::new();
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
+        let mut cache_n = 0i64;
+        let mut predicted_per_second: Option<f64> = None;
         let mut finish_reason = String::new();
         let mut saw_done = false;
         let mut received_any = false;
@@ -412,6 +575,8 @@ impl AgentManager {
                         tool_calls: Vec::new(),
                         prompt_tokens,
                         completion_tokens,
+                        cache_n,
+                        predicted_per_second,
                         finish_reason: "cancelled".to_string(),
                     });
                 }
@@ -440,6 +605,19 @@ impl AgentManager {
                             completion_tokens = usage["completion_tokens"]
                                 .as_i64()
                                 .unwrap_or(completion_tokens);
+                            if let Some(cached) =
+                                usage["prompt_tokens_details"]["cached_tokens"].as_i64()
+                            {
+                                cache_n = cached;
+                            }
+                        }
+                        if let Some(timings) = v.get("timings") {
+                            if let Some(cn) = timings["cache_n"].as_i64() {
+                                cache_n = cn;
+                            }
+                            if let Some(pps) = timings["predicted_per_second"].as_f64() {
+                                predicted_per_second = Some(pps);
+                            }
                         }
                         if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
                             if !fr.is_empty() {
@@ -478,6 +656,17 @@ impl AgentManager {
                     completion_tokens = usage["completion_tokens"]
                         .as_i64()
                         .unwrap_or(completion_tokens);
+                    if let Some(cached) = usage["prompt_tokens_details"]["cached_tokens"].as_i64() {
+                        cache_n = cached;
+                    }
+                }
+                if let Some(timings) = v.get("timings") {
+                    if let Some(cn) = timings["cache_n"].as_i64() {
+                        cache_n = cn;
+                    }
+                    if let Some(pps) = timings["predicted_per_second"].as_f64() {
+                        predicted_per_second = Some(pps);
+                    }
                 }
                 let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
                     continue;
@@ -582,6 +771,8 @@ impl AgentManager {
             tool_calls,
             prompt_tokens,
             completion_tokens,
+            cache_n,
+            predicted_per_second,
             finish_reason,
         })
     }
@@ -596,10 +787,26 @@ impl AgentManager {
         tools: &[Value],
         turn: &Arc<Mutex<LiveTurn>>,
         meta_ctx: &mut StreamStepMetaCtx,
+        reasoning_level: &str,
     ) -> Result<StepOutcome, String> {
-        let payload = build_gemini_payload(messages, tools);
+        let mut payload = build_gemini_payload(messages, tools);
+        let has_thinking_cfg =
+            if let Some(tc) = build_gemini_thinking_config(model, reasoning_level) {
+                if !payload
+                    .get("generationConfig")
+                    .map(|v| v.is_object())
+                    .unwrap_or(false)
+                {
+                    payload["generationConfig"] = json!({});
+                }
+                payload["generationConfig"]["thinkingConfig"] = tc;
+                true
+            } else {
+                false
+            };
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
+            "{}/v1beta/models/{model}:streamGenerateContent?alt=sse",
+            crate::engines::gemini_api_base_url()
         );
         let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
         let req = self
@@ -607,18 +814,56 @@ impl AgentManager {
             .post(&url)
             .header("x-goog-api-key", api_key)
             .json(&payload);
-        let resp = tokio::select! {
+        let mut resp = tokio::select! {
             _ = cancel_notify.notified() => {
                 return Ok(StepOutcome {
                     text: String::new(),
                     tool_calls: Vec::new(),
                     prompt_tokens: 0,
                     completion_tokens: 0,
+                    cache_n: 0,
+                    predicted_per_second: None,
                     finish_reason: "cancelled".to_string(),
                 });
             }
             res = req.send() => res.map_err(|e| format!("Gemini request failed: {e}"))?,
         };
+        if has_thinking_cfg && resp.status().as_u16() == 400 {
+            tracing::warn!(
+                model = model,
+                "Gemini rejected thinkingConfig (HTTP 400); retrying without thinkingConfig"
+            );
+            if let Some(gc) = payload
+                .get_mut("generationConfig")
+                .and_then(|v| v.as_object_mut())
+            {
+                gc.remove("thinkingConfig");
+                if gc.is_empty() {
+                    payload
+                        .as_object_mut()
+                        .map(|o| o.remove("generationConfig"));
+                }
+            }
+            let retry_req = self
+                .http
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(&payload);
+            resp = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    return Ok(StepOutcome {
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cache_n: 0,
+                        predicted_per_second: None,
+                        finish_reason: "cancelled".to_string(),
+                    });
+                }
+                res = retry_req.send() => res.map_err(|e| format!("Gemini retry failed: {e}"))?,
+            };
+        }
         if !resp.status().is_success() {
             let st = resp.status();
             let err = resp.text().await.unwrap_or_default();
@@ -631,6 +876,7 @@ impl AgentManager {
         let mut tool_calls = Vec::new();
         let mut prompt_tokens = 0i64;
         let mut completion_tokens = 0i64;
+        let mut cache_n = 0i64;
         let mut finish_reason = String::new();
         let mut received_any = false;
         let mut loop_reported = false;
@@ -650,6 +896,8 @@ impl AgentManager {
                         tool_calls: Vec::new(),
                         prompt_tokens,
                         completion_tokens,
+                        cache_n,
+                        predicted_per_second: None,
                         finish_reason: "cancelled".to_string(),
                     });
                 }
@@ -670,6 +918,7 @@ impl AgentManager {
                                 completion_tokens = um["candidatesTokenCount"]
                                     .as_i64()
                                     .unwrap_or(completion_tokens);
+                                cache_n = um["cachedContentTokenCount"].as_i64().unwrap_or(cache_n);
                             }
                             if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
                                 if fr.eq_ignore_ascii_case("MAX_TOKENS") {
@@ -702,6 +951,7 @@ impl AgentManager {
                     completion_tokens = um["candidatesTokenCount"]
                         .as_i64()
                         .unwrap_or(completion_tokens);
+                    cache_n = um["cachedContentTokenCount"].as_i64().unwrap_or(cache_n);
                 }
                 if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
                     if fr.eq_ignore_ascii_case("MAX_TOKENS") {
@@ -778,6 +1028,8 @@ impl AgentManager {
             tool_calls,
             prompt_tokens,
             completion_tokens,
+            cache_n,
+            predicted_per_second: None,
             finish_reason,
         })
     }
@@ -812,7 +1064,8 @@ impl AgentManager {
                 return None;
             }
             let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                "{}/v1beta/models/{model}:generateContent",
+                crate::engines::gemini_api_base_url()
             );
             let resp = self
                 .http
@@ -842,6 +1095,22 @@ impl AgentManager {
             tracing::warn!("one_shot_completion skipped: empty base_url");
             return None;
         }
+        let root = crate::engines::root_url_from_base(base_url);
+        let cached_caps = crate::cache::cache_get(&format!(
+            "reasoning_caps|{root}|{}",
+            crate::strata::effective_api_key(api_key).unwrap_or("")
+        ));
+        let none_rejected = cached_caps
+            .as_ref()
+            .and_then(|c| c["reasoning_effort_rejected"].as_array())
+            .map(|a| {
+                a.iter().any(|x| {
+                    x.as_str()
+                        .map(|s| s.eq_ignore_ascii_case("none"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
         let extra_headers = upstream["extra_headers"].clone();
         let url = format!("{base_url}/chat/completions");
         let messages = json!([{"role": "user", "content": prompt}]);
@@ -854,15 +1123,14 @@ impl AgentManager {
                 "stream": false,
             });
             if with_no_think {
-                body["reasoning_effort"] = json!("none");
+                if !none_rejected {
+                    body["reasoning_effort"] = json!("none");
+                }
                 body["chat_template_kwargs"] = json!({"enable_thinking": false});
             }
             let mut req = self.http.post(&url).json(&body);
-            if !api_key.is_empty()
-                && api_key != "none"
-                && !crate::strata::is_placeholder_api_key(api_key)
-            {
-                req = req.bearer_auth(api_key);
+            if let Some(k) = crate::strata::effective_api_key(api_key) {
+                req = req.bearer_auth(k);
             }
             if let Some(hdrs) = extra_headers.as_object() {
                 for (k, v) in hdrs {
@@ -942,7 +1210,8 @@ impl AgentManager {
             let mut body = build_gemini_payload(messages, tools);
             body["generationConfig"] = json!({"maxOutputTokens": budget, "temperature": 0.2});
             let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                "{}/v1beta/models/{model}:generateContent",
+                crate::engines::gemini_api_base_url()
             );
             let resp = self
                 .http
@@ -973,14 +1242,25 @@ impl AgentManager {
             return None;
         }
         let url = format!("{base_url}/chat/completions");
-        let body =
+        let mut body =
             super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
+        // Keep KV-cache prefix byte-identical to stream_openai_step by forwarding the
+        // conversation's resolved reasoning options when cached caps report native support.
+        if let Some(conv) = self.db.get_conversation(cid) {
+            let rlevel = conv["reasoning_level"].as_str().unwrap_or("medium");
+            let root = crate::engines::root_url_from_base(base_url);
+            if let Some(caps) = crate::cache::cache_get(&format!(
+                "reasoning_caps|{root}|{}",
+                crate::strata::effective_api_key(api_key).unwrap_or("")
+            )) {
+                if let Some(ropts) = resolve_reasoning_opts(rlevel, &caps) {
+                    apply_reasoning_opts(&mut body, &ropts);
+                }
+            }
+        }
         let mut req = self.http.post(&url).json(&body);
-        if !api_key.is_empty()
-            && api_key != "none"
-            && !crate::strata::is_placeholder_api_key(api_key)
-        {
-            req = req.bearer_auth(api_key);
+        if let Some(k) = crate::strata::effective_api_key(api_key) {
+            req = req.bearer_auth(k);
         }
         if let Some(hdrs) = upstream["extra_headers"].as_object() {
             for (k, v) in hdrs {

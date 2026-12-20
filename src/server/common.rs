@@ -1,7 +1,5 @@
 //! Shared Axum extractors, error helpers, SSE response formatting, and header utilities.
 
-use std::collections::BTreeMap;
-
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -11,7 +9,6 @@ use futures_util::Stream;
 use serde_json::{json, Value};
 
 use crate::auth::require_session;
-use crate::util::json_string_map;
 use crate::AppState;
 
 pub(super) type ApiErr = (StatusCode, Json<Value>);
@@ -57,10 +54,6 @@ pub(super) fn sess_sid(sess: &Value) -> &str {
         .as_str()
         .or_else(|| sess["session_id"].as_str())
         .unwrap_or("")
-}
-
-pub(super) fn json_extra_headers(v: &Value) -> BTreeMap<String, String> {
-    json_string_map(v)
 }
 
 pub(super) fn origin_host_from_headers(headers: &HeaderMap) -> String {

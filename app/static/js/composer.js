@@ -117,49 +117,66 @@
     }
 
     if (cmd === "/status") {
-      const st = await refreshStatus();
+      const st = await refreshStatus({ force: true });
       if (!st) { appendTerminalOutput("/status", "Failed to query status.", "error"); return true; }
       const ptype = st.provider_type || "strata";
+      const engineState = !st.desktop_reachable ? (st.auth_error ? "AUTH ERROR" : "OFFLINE") : st.loading ? "LOADING" : st.sleeping ? "SLEEPING" : st.loaded ? "LOADED" : "STANDBY";
       const lines = [
-        `Provider:  ${st.provider_label || st.engine || ptype} (${st.desktop_reachable ? "ONLINE" : "OFFLINE"})`,
+        `Provider:  ${st.provider_label || st.engine || ptype} (${engineState})`,
+        `Mode:      ${st.engine_mode || "unknown"}${st.latency_ms ? ` · ${st.latency_ms}ms` : ""}`,
         `Endpoint:  ${st.base_url || `${st.host}:${st.port}`}`,
-        `Model:     ${st.model || "n/a"}${ptype === "strata" ? ` (${st.loaded ? "loaded" : "unloaded"})` : ""}`,
+        `Model:     ${st.model || "n/a"}${Array.isArray(st.loaded_models) && st.loaded_models.length ? ` (loaded: ${st.loaded_models.join(", ")})` : ""}`,
         `Context:   ${st.context_native ? st.context_native.toLocaleString() + " tokens" : "n/a"}`,
         `Host Exec: ${st.host_exec ? "enabled (nsenter)" : "container-only"}`,
+        `Idle Auto: ${st.idle_unload_minutes ? st.idle_unload_minutes + " min" : "off"}`,
       ];
+      if (st.vram_used_mib) lines.push(`VRAM:      ${Math.round(st.vram_used_mib)} MiB`);
+      if (st.kv_cache_usage_pct != null) lines.push(`KV Cache:  ${st.kv_cache_usage_pct}% used`);
       if (st.gpu) {
         lines.push(`GPU:       ${st.gpu.name} (${Math.round(st.gpu.used_mib)}/${Math.round(st.gpu.total_mib)} MiB, ${st.gpu.temp_c}°C, ${st.gpu.util_pct}% util)`);
       }
+      if (Array.isArray(st.reasoning_levels) && st.reasoning_levels.length) {
+        lines.push(`Reasoning: ${st.reasoning_levels.join(", ")}${st.default_reasoning_level ? ` (default: ${st.default_reasoning_level})` : ""}`);
+      }
+      const capKeys = st.capabilities && typeof st.capabilities === "object"
+        ? Object.entries(st.capabilities).filter(([, v]) => v === true).map(([k]) => k)
+        : [];
+      if (capKeys.length) lines.push(`Caps:      ${capKeys.join(", ")}`);
       if (ptype === "strata") {
-        lines.push(
-          `Proxies:   lms2-proxy=${st.proxies?.["lms2-proxy"]?.reachable ? "up" : "down"} | lms-proxy=${st.proxies?.["lms-proxy"]?.reachable ? "up" : "down"}`,
-          `Idle Auto: ${st.idle_unload_minutes ? st.idle_unload_minutes + " min" : "off"}`,
-        );
+        lines.push(`Proxies:   lms2-proxy=${st.proxies?.["lms2-proxy"]?.reachable ? "up" : "down"} | lms-proxy=${st.proxies?.["lms-proxy"]?.reachable ? "up" : "down"}`);
       } else if (st.models?.length) {
         lines.push(`Models:    ${st.models.slice(0, 8).join(", ")}${st.models.length > 8 ? "…" : ""}`);
       }
-      appendTerminalOutput("/status", lines.join("\n"), st.desktop_reachable ? "online" : "offline");
+      if (st.error) lines.push(`Error:     ${st.error}`);
+      appendTerminalOutput("/status", lines.join("\n"), st.desktop_reachable ? (st.loaded ? "online" : "standby") : "offline");
       return true;
     }
 
     if (cmd === "/context") {
+      let live = null;
+      if (state.activeConvId) {
+        try { live = await api(`/api/conversations/${state.activeConvId}/context`); } catch {}
+      }
       const last = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
-      const used = last ? Number(last.usage.prompt_tokens || 0) : 0;
-      const ctx = (last && last.usage.context_native) || 262144;
+      const used = live ? Number(live.prompt_tokens ?? live.tokens_used ?? 0) : (last ? Number(last.usage.prompt_tokens || 0) : 0);
+      const ctx = Number(live?.context_native || live?.context_size || last?.usage?.context_native || state.contextNative || 262144);
       const pct = ((used / ctx) * 100).toFixed(2);
-      const cache = last && last.usage.cache_n && used ? `${last.usage.cache_n.toLocaleString()} (${Math.round((last.usage.cache_n / used) * 100)}%)` : "n/a";
+      const cacheVal = live?.cache_n || last?.usage?.cache_n || 0;
+      const cache = cacheVal && used ? `${Number(cacheVal).toLocaleString()} (${Math.round((cacheVal / used) * 100)}%)` : "n/a";
       const speed = last && last.usage.predicted_per_second ? `${Number(last.usage.predicted_per_second).toFixed(1)} tok/s` : "n/a";
       const barFill = Math.round((Math.min(100, Number(pct)) / 100) * 30);
       const bar = "[" + "█".repeat(barFill) + "░".repeat(30 - barFill) + `] ${pct}%`;
       const thresh = Number(state.compactionThreshold || state.connection?.compaction_token_threshold || 96000);
       const lines = [
         `Usage:      ${bar}`,
-        `Prompt:     ${used.toLocaleString()} / ${ctx.toLocaleString()} tokens`,
+        `Prompt:     ${used.toLocaleString()} / ${ctx.toLocaleString()} tokens${live?.source ? ` (source: ${live.source})` : ""}`,
         `KV Cache:   ${cache}`,
         `Speed:      ${speed}`,
         `Messages:   ${state.messages.length} in current conversation`,
         `Compaction: auto at ${thresh.toLocaleString()} tokens`,
       ];
+      if (live?.kv_cache_usage_pct != null) lines.push(`Engine KV:  ${live.kv_cache_usage_pct}% used`);
+      if (live?.vram_used_mib) lines.push(`Engine VRAM:${Math.round(live.vram_used_mib)} MiB`);
       appendTerminalOutput("/context", lines.join("\n"), `${pct}%`);
       return true;
     }
@@ -223,14 +240,26 @@
     }
 
     if (cmd === "/load") {
-      appendTerminalOutput("/load", "Loading Strata model into VRAM…", "loading");
+      appendTerminalOutput("/load", arg ? `Loading model "${arg}"…` : "Loading/waking model…", "loading");
       const lastPre = $("messages").lastElementChild?.querySelector(".slash-output-body");
       const lastTag = $("messages").lastElementChild?.querySelector(".slash-output-head span:last-child");
       try {
-        const res = await api("/api/strata/load", { method: "POST" });
-        await refreshStatus();
-        if (lastPre) lastPre.textContent = `Loaded model: ${res.status?.model || "ready"}`;
-        if (lastTag) lastTag.textContent = "loaded";
+        const res = await api("/api/strata/load", {
+          method: "POST",
+          body: JSON.stringify(arg ? { model: arg } : {}),
+        });
+        await refreshStatus({ force: true });
+        if (res.ok === false) {
+          if (lastPre) lastPre.textContent = `Load failed: ${res.error || "Unknown error"}`;
+          if (lastTag) lastTag.textContent = "error";
+        } else if (res.unsupported) {
+          if (lastPre) lastPre.textContent = res.note || "Engine manages loading automatically.";
+          if (lastTag) lastTag.textContent = "info";
+        } else {
+          const mdl = res.model || res.status?.model || "ready";
+          if (lastPre) lastPre.textContent = res.already_loaded ? `Model already loaded: ${mdl}` : `Loaded model: ${mdl}`;
+          if (lastTag) lastTag.textContent = "loaded";
+        }
       } catch (e) {
         if (lastPre) lastPre.textContent = `Load failed: ${e.message}`;
         if (lastTag) lastTag.textContent = "error";
@@ -239,9 +268,25 @@
     }
 
     if (cmd === "/unload") {
-      await api("/api/strata/unload", { method: "POST" });
-      await refreshStatus();
-      appendTerminalOutput("/unload", "Strata model unloaded from GPU VRAM.", "unloaded");
+      try {
+        const res = await api("/api/strata/unload", {
+          method: "POST",
+          body: JSON.stringify(arg ? { model: arg } : {}),
+        });
+        await refreshStatus({ force: true });
+        if (res.ok === false) {
+          appendTerminalOutput("/unload", `Unload failed: ${res.error || "Unknown error"}`, "error");
+        } else if (res.unsupported) {
+          appendTerminalOutput("/unload", res.note || "This engine does not support unloading.", "info");
+        } else if (res.sleeping) {
+          appendTerminalOutput("/unload", `Engine entered sleep mode${res.level ? ` (level ${res.level})` : ""}.`, "sleeping");
+        } else {
+          const list = Array.isArray(res.unloaded) && res.unloaded.length ? `Unloaded: ${res.unloaded.join(", ")}` : (res.note || "Model unloaded.");
+          appendTerminalOutput("/unload", list, "unloaded");
+        }
+      } catch (e) {
+        appendTerminalOutput("/unload", `Unload failed: ${e.message}`, "error");
+      }
       return true;
     }
 

@@ -90,7 +90,10 @@
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
     const backend = activeConv?.backend || $("backend-select")?.value || "primary";
     if (backend === "gemini") {
-      return { name: "Gemini Cloud", backend: "gemini" };
+      const gm = (activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "")
+        || (state.connection?.type === "gemini" ? state.liveModelName : "")
+        || "Gemini Cloud";
+      return { name: gm, backend: "gemini" };
     }
     const convModel = activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "";
     const connModel = state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "";
@@ -345,15 +348,17 @@
       active: activeIsPrimary,
     });
 
-    for (const mid of (state.availableModels || []).slice(0, 10)) {
+    const loadedSet = new Set((state.loadedModels || []).map((x) => String(x).toLowerCase()));
+    for (const mid of (state.availableModels || []).slice(0, 50)) {
       if (!mid || mid === primaryName) continue;
+      const isLoaded = loadedSet.has(String(mid).toLowerCase());
       entries.push({
         key: `primary:${mid}`,
         name: String(mid).split("/").pop().replace(/\.gguf$/i, ""),
         backend: "primary",
         model: mid,
         brandHint: state.connection?.type || "",
-        badge: "",
+        badge: isLoaded ? "Loaded" : "",
         active: activeBackend !== "gemini" && activeModel === mid,
       });
     }
@@ -416,6 +421,8 @@
               const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
               if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
             }
+            await Agy.refreshStatus?.({ force: true });
+            await Agy.refreshLiveContext?.(true);
             showToast(`Model set to ${item.name}`);
           }
           syncComposerModelChip();

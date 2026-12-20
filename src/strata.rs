@@ -35,10 +35,19 @@ fn probe_key(cfg: &Value, kind: &str) -> String {
 }
 
 pub fn probe_clear() {
-    cache_delete("strata_probe:");
-    cache_delete("strata_live_ctx|");
-    cache_delete("reasoning_caps|");
-    cache_delete("prov_status:strata|");
+    for prefix in [
+        "strata_probe:",
+        "strata_live_ctx|",
+        "engine_live_ctx|",
+        "reasoning_caps|",
+        "prov_status:",
+        "ollama_show|",
+        "gemini_models|",
+        "vllm_metrics|",
+        "llama_slot_save_cap|",
+    ] {
+        cache_delete(prefix);
+    }
 }
 
 pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>, String) {
@@ -46,6 +55,7 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
         return (Vec::new(), String::new());
     }
     static RE_IN: OnceLock<Regex> = OnceLock::new();
+    static RE_MAP: OnceLock<Regex> = OnceLock::new();
     static RE_TOK: OnceLock<Regex> = OnceLock::new();
     static RE_SUP: OnceLock<Regex> = OnceLock::new();
     static RE_DEF1: OnceLock<Regex> = OnceLock::new();
@@ -53,6 +63,9 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
 
     let re_in = RE_IN.get_or_init(|| {
         Regex::new(r"(?i)reasoning_effort\s+(?:not\s+)?in\s*[\(\[]\s*([^\)\]]+)[\)\]]").unwrap()
+    });
+    let re_map = RE_MAP.get_or_init(|| {
+        Regex::new(r"(?i)reasoning_effort(?:_map|_budget|_levels)?\s*=\s*\{([^}]+)\}").unwrap()
     });
     let re_tok = RE_TOK.get_or_init(|| Regex::new(r#"['"]([a-zA-Z0-9_-]+)['"]"#).unwrap());
     let re_sup = RE_SUP.get_or_init(|| {
@@ -72,6 +85,16 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
             let low = tok[1].trim().to_lowercase();
             if !low.is_empty() && !found.contains(&low) {
                 found.push(low);
+            }
+        }
+    }
+    if found.is_empty() {
+        for cap in re_map.captures_iter(chat_template) {
+            for tok in re_tok.captures_iter(&cap[1]) {
+                let low = tok[1].trim().to_lowercase();
+                if REASONING_ORDER.contains(&low.as_str()) && !found.contains(&low) {
+                    found.push(low);
+                }
             }
         }
     }
@@ -116,24 +139,34 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
     (ordered, default_lvl)
 }
 
-pub fn is_placeholder_api_key(key: &str) -> bool {
+pub fn template_supports_thinking_toggle(chat_template: &str) -> bool {
+    let low = chat_template.to_ascii_lowercase();
+    low.contains("enable_thinking")
+}
+
+pub fn effective_api_key(key: &str) -> Option<&str> {
     let t = key.trim();
-    t.eq_ignore_ascii_case("CHANGE_ME")
-        || t.eq_ignore_ascii_case("none")
-        || t.is_empty()
-        || t.eq_ignore_ascii_case("your-api-key")
-        || t.eq_ignore_ascii_case("sk-xxx")
+    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+pub fn is_placeholder_api_key(key: &str) -> bool {
+    effective_api_key(key).is_none()
 }
 
 pub fn key_is_usable(key: &str) -> bool {
-    !is_placeholder_api_key(key)
+    effective_api_key(key).is_some()
 }
 
-pub async fn http_json(
+pub async fn http_json_with_headers(
     client: &reqwest::Client,
     url: &str,
     method: reqwest::Method,
     api_key: Option<&str>,
+    extra_headers: &std::collections::BTreeMap<String, String>,
     payload: Option<&Value>,
     timeout_secs: f64,
 ) -> (u16, Option<Value>, String) {
@@ -146,11 +179,13 @@ pub async fn http_json(
         .request(method, url)
         .timeout(Duration::from_secs_f64(clamped))
         .header("Accept", "application/json");
-    if let Some(k) = api_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_placeholder_api_key(s))
-    {
+    if let Some(k) = api_key.and_then(effective_api_key) {
         req = req.bearer_auth(k);
+    }
+    for (hk, hv) in extra_headers {
+        if !hk.trim().is_empty() {
+            req = req.header(hk.as_str(), hv.as_str());
+        }
     }
     if let Some(body) = payload {
         req = req.json(body);
@@ -159,11 +194,35 @@ pub async fn http_json(
         Ok(resp) => {
             let status = resp.status().as_u16();
             let raw = resp.text().await.unwrap_or_default();
-            let parsed = serde_json::from_str::<Value>(&raw).ok();
+            let parsed = if raw.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(&raw).ok()
+            };
             (status, parsed, raw)
         }
         Err(e) => (0, None, e.to_string()),
     }
+}
+
+pub async fn http_json(
+    client: &reqwest::Client,
+    url: &str,
+    method: reqwest::Method,
+    api_key: Option<&str>,
+    payload: Option<&Value>,
+    timeout_secs: f64,
+) -> (u16, Option<Value>, String) {
+    http_json_with_headers(
+        client,
+        url,
+        method,
+        api_key,
+        &std::collections::BTreeMap::new(),
+        payload,
+        timeout_secs,
+    )
+    .await
 }
 
 pub(crate) fn extract_url_host_port(url: &str) -> (String, u16) {
@@ -309,38 +368,15 @@ pub async fn probe_reasoning_capabilities(
         2.5,
     )
     .await;
-    let mut levels: Vec<String> = Vec::new();
-    let mut default_lvl = String::new();
-    if code == 200 {
+    let res = if code == 200 {
         if let Some(props) = props_opt.as_ref() {
-            if let Some(arr) = props
-                .get("reasoning_levels")
-                .or_else(|| props.get("reasoning_efforts"))
-                .and_then(|v| v.as_array())
-            {
-                levels = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                default_lvl = props["default_reasoning_level"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim()
-                    .to_lowercase();
-            } else {
-                let tmpl = props["chat_template"].as_str().unwrap_or("");
-                let (lvls, dl) = parse_reasoning_levels_from_template(tmpl);
-                levels = lvls;
-                default_lvl = dl;
-            }
+            crate::engines::parse_reasoning_caps_from_props(props)
+        } else {
+            empty_reasoning_caps()
         }
-    }
-    let res = json!({
-        "reasoning_levels": levels,
-        "default_reasoning_level": default_lvl,
-        "native_reasoning_effort": !levels.is_empty(),
-    });
+    } else {
+        empty_reasoning_caps()
+    };
     // Only cache successes: a 401/403 (wrong key) or a transient failure must
     // be re-probed so fixing the key is visible immediately.
     if code == 200 {
@@ -355,18 +391,23 @@ pub async fn get_full_status(
     skip_proxy_probes: bool,
 ) -> Value {
     let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"].as_str();
+    let api_key = cfg["strata"]["api_key"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg["provider"]["api_key"].as_str());
+    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
     let lms2_url = cfg["proxy"]["lms2_proxy_url"].as_str().unwrap_or("");
     let lms_url = cfg["proxy"]["lms_proxy_url"].as_str().unwrap_or("");
 
     let status_url = format!("{}/v1/status", base);
     let ((code, st_opt, raw), lms2_ok, lms_ok) = if skip_proxy_probes {
         (
-            http_json(
+            http_json_with_headers(
                 client,
                 &status_url,
                 reqwest::Method::GET,
                 api_key,
+                &extra_headers,
                 None,
                 3.0,
             )
@@ -376,11 +417,12 @@ pub async fn get_full_status(
         )
     } else {
         tokio::join!(
-            http_json(
+            http_json_with_headers(
                 client,
                 &status_url,
                 reqwest::Method::GET,
                 api_key,
+                &extra_headers,
                 None,
                 3.0
             ),
@@ -389,42 +431,35 @@ pub async fn get_full_status(
         )
     };
 
-    let mut reachable = code == 200 && st_opt.as_ref().map(|v| v.is_object()).unwrap_or(false);
-    let mut fallback_auth = false;
+    let reachable = code == 200 && st_opt.as_ref().map(|v| v.is_object()).unwrap_or(false);
     // Strata's custom /v1/status does not exist on a plain llama-server
-    // (404 "File Not Found"). Fall back to the OpenAI-compatible surface
-    // (/v1/models + /props) so a llama.cpp engine configured as `strata`
-    // still reports reachable/model/context instead of a hard offline.
-    let mut fallback_model: Option<Value> = None;
-    let mut fallback_ctx: Option<Value> = None;
-    let mut fallback_ok = false;
+    // (404 "File Not Found"). Delegate to the llama.cpp adapter so
+    // reachable/loaded/sleeping/context_native/chat_template_caps are accurate.
     if !reachable && code == 404 {
-        let (fcode, mdata, _) = http_json(
+        let mut fb = crate::engines::probe_llama_cpp(
             client,
-            &format!("{base}/v1/models"),
-            reqwest::Method::GET,
-            api_key,
-            None,
+            "Strata Engine",
+            &format!("{base}/v1"),
+            cfg["strata"]["model"].as_str().unwrap_or("auto"),
+            api_key.unwrap_or(""),
+            &extra_headers,
             3.0,
+            cfg["desktop"]["mac"].as_str().unwrap_or(""),
+            true,
         )
         .await;
-        if fcode == 401 || fcode == 403 {
-            fallback_auth = true;
-        }
-        if fcode == 200 {
-            if let Some(first) = mdata
-                .as_ref()
-                .and_then(|m| m["data"].as_array())
-                .and_then(|a| a.first())
-            {
-                fallback_model = first.get("id").cloned();
-                fallback_ctx = first
-                    .get("meta")
-                    .and_then(|m| m.get("n_ctx_train"))
-                    .cloned();
-            }
-            fallback_ok = true;
-            reachable = true;
+        if fb["desktop_reachable"].as_bool() == Some(true)
+            || fb["auth_error"].as_bool() == Some(true)
+        {
+            fb["proxies"] = json!({
+                "lms2-proxy": {"url": lms2_url, "reachable": lms2_ok},
+                "lms-proxy": {"url": lms_url, "reachable": lms_ok},
+            });
+            fb["host"] = cfg["desktop"]["host"].clone();
+            fb["port"] = cfg["desktop"]["port"].clone();
+            fb["mac"] = cfg["desktop"]["mac"].clone();
+            fb["supports_wol"] = json!(true);
+            return fb;
         }
     }
     let caps = if reachable {
@@ -439,39 +474,59 @@ pub async fn get_full_status(
         .cloned()
         .unwrap_or(Value::Null);
     let model = if reachable {
-        st.get("model")
-            .cloned()
-            .filter(|v| !v.is_null())
-            .or(fallback_model)
-            .unwrap_or(Value::Null)
+        match st.get("model") {
+            Some(Value::String(s)) if !s.trim().is_empty() => json!(s),
+            Some(Value::Object(m)) => m
+                .get("id")
+                .or_else(|| m.get("name"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
     } else {
         cfg["strata"]["fallback_model"].clone()
+    };
+    let loaded = reachable && st["loaded"].as_bool().unwrap_or(false);
+    let model_name = model.as_str().unwrap_or("");
+    let loaded_models = if loaded && !model_name.is_empty() {
+        json!([crate::providers::clean_model_display_name(model_name)])
+    } else {
+        json!([])
+    };
+    let models = if !model_name.is_empty() {
+        json!([crate::providers::clean_model_display_name(model_name)])
+    } else {
+        json!([])
     };
 
     json!({
         "desktop_reachable": reachable,
-        "auth_error": if fallback_ok { false } else { code == 401 || code == 403 || fallback_auth },
-        "http_status": if fallback_ok { 200 } else { code },
+        "auth_error": code == 401 || code == 403,
+        "http_status": code,
         "error": if reachable { Value::Null } else { json!(raw.chars().take(200).collect::<String>()) },
         "host": cfg["desktop"]["host"],
         "port": cfg["desktop"]["port"],
         "mac": cfg["desktop"]["mac"],
         "engine": if reachable { st["engine"].clone() } else { Value::Null },
+        "engine_mode": "strata",
         "model": model,
-        "loaded": if reachable { st["loaded"].as_bool().unwrap_or(false) } else { false },
-        "context_native": if reachable {
-            match st["context"]["native"].clone() {
-                v if !v.is_null() => v,
-                _ => fallback_ctx.unwrap_or(Value::Null),
-            }
-        } else {
-            Value::Null
-        },
+        "models": models,
+        "loaded_models": loaded_models,
+        "loaded": loaded,
+        "sleeping": false,
+        "loading": false,
+        "context_native": if reachable { st["context"]["native"].clone() } else { Value::Null },
         "concurrency_serving": if reachable { st["concurrency"]["serving"].as_u64().unwrap_or(1) } else { 1 },
         "gpu": gpu,
         "reasoning_levels": caps["reasoning_levels"],
         "default_reasoning_level": caps["default_reasoning_level"],
         "native_reasoning_effort": caps["native_reasoning_effort"],
+        "reasoning_effort_rejected": caps.get("reasoning_effort_rejected").cloned().unwrap_or(json!([])),
+        "supports_thinking_toggle": caps.get("supports_thinking_toggle").cloned().unwrap_or(json!(false)),
+        "capabilities": caps.get("capabilities").cloned().unwrap_or(json!({})),
+        "supports_wol": true,
+        "supports_load": true,
+        "supports_unload": true,
         "proxies": {
             "lms2-proxy": {"url": lms2_url, "reachable": lms2_ok},
             "lms-proxy": {"url": lms_url, "reachable": lms_ok},
@@ -492,6 +547,10 @@ pub async fn get_full_status_cached(client: &reqwest::Client, cfg: &Value) -> Va
 }
 
 pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
+    crate::engines::get_engine_live_context(client, cfg).await
+}
+
+pub(crate) async fn get_strata_live_context_direct(client: &reqwest::Client, cfg: &Value) -> Value {
     let key = format!(
         "strata_live_ctx|{}:{}",
         cfg["desktop"]["host"].as_str().unwrap_or(""),
@@ -501,19 +560,32 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
         return hit;
     }
     let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"].as_str();
+    let api_key = cfg["strata"]["api_key"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg["provider"]["api_key"].as_str());
+    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
     let status_url = format!("{}/v1/status", base);
     let slots_url = format!("{}/slots", base);
     let ((c_st, st_opt, _), (c_sl, sl_opt, _)) = tokio::join!(
-        http_json(
+        http_json_with_headers(
             client,
             &status_url,
             reqwest::Method::GET,
             api_key,
+            &extra_headers,
             None,
             3.0
         ),
-        http_json(client, &slots_url, reqwest::Method::GET, api_key, None, 3.0)
+        http_json_with_headers(
+            client,
+            &slots_url,
+            reqwest::Method::GET,
+            api_key,
+            &extra_headers,
+            None,
+            3.0
+        )
     );
 
     let mut ctx_native: Option<u64> = None;
@@ -521,6 +593,8 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
     let mut cache_n: Option<u64> = None;
     let mut prompt_n: Option<u64> = None;
     let mut completion_tokens: Option<u64> = None;
+    let mut is_processing = false;
+    let mut slot_chat_id: Option<String> = None;
 
     if c_st == 200 {
         if let Some(st) = st_opt.as_ref() {
@@ -541,13 +615,25 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
                 .find(|s| s["is_processing"].as_bool().unwrap_or(false))
                 .or_else(|| slots.first());
             for slot in slots {
+                if slot["is_processing"].as_bool() == Some(true) {
+                    is_processing = true;
+                }
                 let np = slot["n_prompt_tokens"]
                     .as_u64()
                     .filter(|&n| n > 0)
                     .or_else(|| slot["next_token"]["n_past"].as_u64().filter(|&n| n > 0))
                     .or_else(|| slot["n_past"].as_u64().filter(|&n| n > 0));
                 if let Some(val) = np {
-                    ctx_used = Some(ctx_used.map(|prev| prev.max(val)).unwrap_or(val));
+                    if ctx_used.map(|prev| val > prev).unwrap_or(true) {
+                        ctx_used = Some(val);
+                        if cache_n.is_none() {
+                            cache_n = slot["n_prompt_tokens_cache"].as_u64();
+                        }
+                        slot_chat_id = slot["chat_history"]["chat_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                    }
                 }
             }
             if ctx_native.is_none() {
@@ -561,6 +647,8 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
         "cache_n": cache_n,
         "prompt_n": prompt_n,
         "completion_tokens": completion_tokens,
+        "is_processing": is_processing,
+        "slot_chat_id": slot_chat_id,
     });
     if ctx_native.is_some() {
         cache_set(&key, out.clone(), 2.0);
@@ -569,67 +657,11 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
 }
 
 pub async fn llama_cpp_ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Value {
-    let up = crate::providers::get_provider_upstream(cfg);
-    let base = up["base_url"].as_str().unwrap_or("");
-    let api_key = up["api_key"]
-        .as_str()
-        .filter(|k| !is_placeholder_api_key(k));
-    let root = base.trim_end_matches('/').trim_end_matches("/v1");
-    let (code, props, _) = http_json(
-        client,
-        &format!("{root}/props"),
-        reqwest::Method::GET,
-        api_key,
-        None,
-        5.0,
-    )
-    .await;
-    if code == 401 || code == 403 {
-        return json!({"ok": false, "http_status": code, "error": "llama-server rejected the API key; set a real key in Settings"});
-    }
-    if code != 200 {
-        return json!({"ok": false, "http_status": code, "error": format!("llama-server unreachable at {base}")});
-    }
-    let sleeping = props
-        .as_ref()
-        .and_then(|p| p["is_sleeping"].as_bool())
-        .unwrap_or(false);
-    if sleeping {
-        // Wake by hitting a real inference endpoint (probe-exempt endpoints
-        // do not wake the server). /slots is not exempt and forces reload.
-        let _ = http_json(
-            client,
-            &format!("{root}/slots"),
-            reqwest::Method::GET,
-            api_key,
-            None,
-            5.0,
-        )
-        .await;
-    }
-    json!({"ok": true, "loaded": true, "was_sleeping": sleeping, "model": props.as_ref().and_then(|p| p["model_alias"].as_str()).unwrap_or("")})
+    crate::engines::load_engine_model(client, cfg, None, &json!({})).await
 }
 
 pub async fn llama_cpp_unload(client: &reqwest::Client, cfg: &Value) -> Value {
-    let up = crate::providers::get_provider_upstream(cfg);
-    let base = up["base_url"].as_str().unwrap_or("");
-    let api_key = up["api_key"]
-        .as_str()
-        .filter(|k| !is_placeholder_api_key(k));
-    let root = base.trim_end_matches('/').trim_end_matches("/v1");
-    let (code, _, _) = http_json(
-        client,
-        &format!("{root}/models/unload"),
-        reqwest::Method::POST,
-        api_key,
-        Some(&json!({"model": up["model"].as_str().unwrap_or("")})),
-        5.0,
-    )
-    .await;
-    if code == 200 {
-        return json!({"ok": true, "http_status": 200, "router": true});
-    }
-    json!({"ok": true, "http_status": code, "unsupported": true, "note": "single-model llama-server has no unload endpoint; model stays resident (set --sleep-idle-seconds on the engine to free RAM on idle)"})
+    crate::engines::unload_engine_model(client, cfg, None, &json!({})).await
 }
 
 pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Value> {
@@ -724,16 +756,30 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
 
 pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
     let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"].as_str();
-    let (code, obj, raw) = http_json(
+    let api_key = cfg["strata"]["api_key"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg["provider"]["api_key"].as_str());
+    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
+    let (code, obj, raw) = http_json_with_headers(
         client,
         &format!("{}/v1/unload", base),
         reqwest::Method::POST,
         api_key,
+        &extra_headers,
         Some(&json!({})),
         30.0,
     )
     .await;
+    if code == 409 {
+        return json!({
+            "ok": false,
+            "busy": true,
+            "http_status": 409,
+            "error": "Engine is currently busy processing a request (HTTP 409)",
+            "response": obj.unwrap_or_else(|| json!(raw.chars().take(200).collect::<String>())),
+        });
+    }
     json!({
         "ok": code == 200 || code == 404,
         "http_status": code,

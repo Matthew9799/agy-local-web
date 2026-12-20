@@ -136,11 +136,14 @@ impl AgentManager {
             }),
         );
         self.invalidate_live_transcript(cid);
+        let mut cu = serde_json::Map::new();
+        cu.insert("context_used".to_string(), json!(0));
+        let _ = self.db.update_conversation_fields(cid, &cu);
     }
 
     pub(super) async fn compact_turn_messages(
         &self,
-        _cid: &str,
+        cid: &str,
         turn: &Arc<Mutex<LiveTurn>>,
         upstream: &Value,
         messages: &mut Vec<Value>,
@@ -211,6 +214,9 @@ impl AgentManager {
             &tail,
         );
         let new_tokens = estimate_messages_tokens(messages);
+        let mut cu = serde_json::Map::new();
+        cu.insert("context_used".to_string(), json!(new_tokens as i64));
+        let _ = self.db.update_conversation_fields(cid, &cu);
         {
             let mut g = lock_unpoison(turn);
             g.emit(

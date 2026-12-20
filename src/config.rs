@@ -35,6 +35,13 @@ pub fn provider_presets() -> Value {
             "requires_api_key": false,
             "supports_wol": false
         },
+        "vllm": {
+            "label": "vLLM / SGLang",
+            "default_base_url": "http://host.docker.internal:8000/v1",
+            "default_model": "auto",
+            "requires_api_key": false,
+            "supports_wol": false
+        },
         "openai_compat": {
             "label": "OpenAI-Compatible (Local / Remote)",
             "default_base_url": "https://api.openai.com/v1",

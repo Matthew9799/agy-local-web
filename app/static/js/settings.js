@@ -155,6 +155,15 @@
       showStrata: false,
       showHeaders: false,
     },
+    vllm: {
+      urlPlaceholder: "http://host.docker.internal:8000/v1",
+      urlHint: "vLLM or SGLang OpenAI-compatible server (default port 8000). Enable VLLM_SERVER_DEV_MODE=1 for /sleep & /wake_up.",
+      keyLabel: "API Key (optional)",
+      keyReq: false,
+      showUrl: true,
+      showStrata: false,
+      showHeaders: true,
+    },
     openai_compat: {
       urlPlaceholder: "https://openrouter.ai/api/v1  or  https://api.openai.com/v1  or  http://host:8000/v1",
       urlHint: "Works with OpenAI, OpenRouter, vLLM, SGLang, Groq, DeepSeek, Together, LiteLLM, or any /v1 server.",
@@ -290,11 +299,18 @@
       if (res.ok) {
         const ctxNote = res.context_native ? ` · Context: ${res.context_native.toLocaleString()} tok` : "";
         const latNote = res.latency_ms ? ` (${res.latency_ms}ms)` : "";
-        const modelsNote = (res.models && res.models.length)
-          ? `Models (${res.models.length}): ${res.models.slice(0, 6).join(", ")}${res.models.length > 6 ? "…" : ""}`
-          : "Connected (no models listed on /v1/models)";
+        const modeNote = res.engine_mode && res.engine_mode !== "unknown" ? ` · ${res.engine_mode}` : "";
+        const loadedCount = Array.isArray(res.loaded_models) ? res.loaded_models.length : 0;
+        const totalCount = Array.isArray(res.models) ? res.models.length : 0;
+        const countLabel = loadedCount > 0 ? `${loadedCount}/${totalCount} loaded` : `${totalCount}`;
+        const modelsNote = totalCount
+          ? `Models (${countLabel}): ${res.models.slice(0, 6).join(", ")}${totalCount > 6 ? "…" : ""}`
+          : (res.sleeping ? "Engine sleeping (wakes on request)" : "Connected (no models listed)");
+        const reasNote = Array.isArray(res.reasoning_levels) && res.reasoning_levels.length
+          ? ` · Reasoning: ${res.reasoning_levels.join("/")}`
+          : "";
         box.className = "conn-test-result ok";
-        box.textContent = `✓ Connected${latNote}${ctxNote} — ${modelsNote}`;
+        box.textContent = `✓ Connected${latNote}${modeNote}${ctxNote}${reasNote} — ${modelsNote}`;
         if (populateOnly && res.models?.length && (!$("conn-model").value.trim() || $("conn-model").value.trim() === "auto")) {
           $("conn-model").value = res.models[0];
         }
@@ -315,7 +331,18 @@
       const res = await api("/api/settings/connection", { method: "PUT", body: JSON.stringify(payload) });
       state.connection = res.connection;
       populateConnectionForm(res.connection);
-      await refreshStatus();
+      const dl = $("conn-model-datalist");
+      if (dl && Array.isArray(res.models?.models)) {
+        dl.innerHTML = "";
+        for (const m of res.models.models) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          dl.appendChild(opt);
+        }
+      }
+      await refreshStatus({ force: true });
+      Agy.renderModelSheetList?.();
+      Agy.refreshLiveContext?.(true);
       showToast(`Saved ${res.connection.label} connection`);
     } catch (e) {
       showToast(e.message, 4500);
@@ -343,6 +370,14 @@
       state.providerPresets = connData.presets || state.providerPresets;
       state.connection = connData.connection;
       populateConnectionForm(connData.connection);
+      const dl = $("conn-model-datalist");
+      if (dl && !dl.children.length && Array.isArray(state.availableModels) && state.availableModels.length) {
+        for (const m of state.availableModels) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          dl.appendChild(opt);
+        }
+      }
     }
     updateSecurityBadges();
     await Promise.all([loadSessions(), loadPasskeys(), loadMcpSettings(defaultTab === "mcp"), syncPushUiState()]);

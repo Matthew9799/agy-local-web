@@ -20,7 +20,6 @@ use crate::config::{get_default_workspace, load_config_cached};
 use crate::providers::{
     clean_model_display_name, get_internal_proxy_base_url, get_provider_upstream,
 };
-use crate::strata::ensure_loaded;
 use crate::tools::{
     builtin_tool_schemas, detect_leaked_tool_call, extract_leaked_tool_calls, finalize_steps,
     format_plan_status, is_complete_step_status, is_file_modify_tool, needs_approval,
@@ -427,7 +426,7 @@ impl AgentManager {
         }
     }
 
-    async fn ensure_strata_model_loaded(
+    async fn ensure_engine_model_loaded(
         &self,
         turn: &Arc<Mutex<LiveTurn>>,
         cfg: &Value,
@@ -440,40 +439,92 @@ impl AgentManager {
             tokio::time::sleep(Duration::from_millis(250)).await;
             waited += 1;
         }
-        if self.helper_llm_inflight.load(Ordering::SeqCst) == 0 {
-            let up = get_provider_upstream(cfg);
-            let ptype = up["type"].as_str().unwrap_or("");
-            if ptype == "llama_cpp" {
-                let res = crate::strata::llama_cpp_ensure_loaded(&self.http, cfg).await;
-                if res["ok"].as_bool() != Some(true) {
-                    let mut g = lock_unpoison(turn);
-                    g.emit("status", json!({"stage": "warn", "detail": format!("llama.cpp notice: {}", res["error"].as_str().unwrap_or("engine check failed"))}));
-                }
+        if self.helper_llm_inflight.load(Ordering::SeqCst) != 0 {
+            tracing::info!("turn start: helper LLM call still in flight; skipping engine load probe to protect KV slot");
+            return;
+        }
+        let up = get_provider_upstream(cfg);
+        let ptype = up["type"].as_str().unwrap_or("");
+        let provider_label = up["label"].as_str().unwrap_or(ptype);
+        let target_opt =
+            if !selected_model.is_empty() && !selected_model.eq_ignore_ascii_case("auto") {
+                Some(selected_model)
+            } else {
+                None
+            };
+        let ro = crate::engines::is_engine_loaded_readonly(&self.http, cfg).await;
+        let is_loaded = ro["loaded"].as_bool().unwrap_or(false);
+        let is_sleeping = ro["sleeping"].as_bool().unwrap_or(false);
+        if is_loaded && !is_sleeping {
+            let mode = ro["engine_mode"].as_str().unwrap_or("");
+            let needs_specific = matches!(mode, "router" | "v1" | "native") && target_opt.is_some();
+            if !needs_specific {
                 return;
             }
-            let mut load_cfg = cfg.clone();
-            if !selected_model.is_empty()
-                && load_cfg.get("strata").and_then(|v| v.as_object()).is_some()
-            {
-                load_cfg["strata"]["model"] = json!(selected_model);
+            if let Some(t) = target_opt {
+                let target_clean = clean_model_display_name(t);
+                let already = ro["loaded_models"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter().any(|x| {
+                            x.as_str()
+                                .map(|s| {
+                                    s.eq_ignore_ascii_case(t)
+                                        || clean_model_display_name(s)
+                                            .eq_ignore_ascii_case(&target_clean)
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                if already {
+                    return;
+                }
             }
-            {
-                let mut g = lock_unpoison(turn);
-                let phase = json!({"stage": "loading", "detail": format!("Loading {display_model} on Strata…")});
-                g.status_phase = Some(phase.clone());
-                g.emit("status", phase);
+        }
+        let mut load_cfg = cfg.clone();
+        if let Some(m) = target_opt {
+            if load_cfg.get("strata").and_then(|v| v.as_object()).is_some() {
+                load_cfg["strata"]["model"] = json!(m);
             }
-            if let Err(e) = ensure_loaded(&self.http, &load_cfg).await {
-                let mut g = lock_unpoison(turn);
-                g.emit(
-                    "status",
-                    json!({"stage": "warn", "detail": format!("Strata notice: {e}")}),
-                );
-            } else {
-                *upstream = get_provider_upstream(&load_cfg);
-            }
+        }
+        let detail = if is_sleeping {
+            format!("Waking {display_model} on {provider_label}…")
         } else {
-            tracing::info!("turn start: helper LLM call still in flight; skipping Strata load probe to protect KV slot");
+            format!("Loading {display_model} on {provider_label}…")
+        };
+        {
+            let mut g = lock_unpoison(turn);
+            let phase = json!({"stage": "loading", "detail": detail});
+            g.status_phase = Some(phase.clone());
+            g.emit("status", phase);
+        }
+        let idle_mins = self
+            .db
+            .get_setting("idle_unload_minutes")
+            .unwrap_or(json!(30));
+        let res = crate::engines::load_engine_model(
+            &self.http,
+            &load_cfg,
+            target_opt,
+            &json!({"idle_unload_minutes": idle_mins}),
+        )
+        .await;
+        crate::strata::probe_clear();
+        if res["ok"].as_bool() != Some(true) {
+            let mut g = lock_unpoison(turn);
+            g.emit(
+                "status",
+                json!({
+                    "stage": "warn",
+                    "detail": format!(
+                        "{provider_label} notice: {}",
+                        res["error"].as_str().unwrap_or("engine check failed")
+                    )
+                }),
+            );
+        } else {
+            *upstream = get_provider_upstream(&load_cfg);
         }
     }
 
@@ -598,10 +649,29 @@ impl AgentManager {
             .filter(|s| !s.is_empty())
             .or_else(|| conv["model"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or("");
+        let conv_backend = conv["backend"].as_str().unwrap_or("primary");
         let mut cfg = load_config_cached(&self.db);
-        if !selected_model.is_empty() {
+        if conv_backend == "gemini" && cfg["provider"]["type"].as_str() != Some("gemini") {
+            let gk = super::llm::get_gemini_api_key(&self.db);
+            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                p.insert("type".to_string(), json!("gemini"));
+                p.insert("api_key".to_string(), json!(gk));
+                let gm =
+                    if !selected_model.is_empty() && !selected_model.eq_ignore_ascii_case("auto") {
+                        selected_model
+                    } else {
+                        "gemini-2.5-flash"
+                    };
+                p.insert("model".to_string(), json!(gm));
+            }
+        } else if !selected_model.is_empty() && !selected_model.eq_ignore_ascii_case("auto") {
             if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
                 p.insert("model".to_string(), json!(selected_model));
+            }
+            if cfg["provider"]["type"].as_str() == Some("strata") {
+                if let Some(s) = cfg.get_mut("strata").and_then(|v| v.as_object_mut()) {
+                    s.insert("model".to_string(), json!(selected_model));
+                }
             }
         }
         let mut upstream = get_provider_upstream(&cfg);
@@ -621,8 +691,11 @@ impl AgentManager {
         // produce a sidebar summary, even if a stale one exists).
         let mut is_first_user_msg = false;
 
-        if conn_type == "strata" {
-            self.ensure_strata_model_loaded(
+        if matches!(
+            conn_type.as_str(),
+            "strata" | "llama_cpp" | "ollama" | "lm_studio" | "vllm"
+        ) {
+            self.ensure_engine_model_loaded(
                 turn,
                 &cfg,
                 &mut upstream,
@@ -888,11 +961,138 @@ impl AgentManager {
             api_key = "none".to_string();
         }
         let extra_headers = upstream["extra_headers"].clone();
-        let model_id = upstream["model"].as_str().unwrap_or("default").to_string();
+        let mut model_id = upstream["model"].as_str().unwrap_or("default").to_string();
+        let reasoning_level = conv["reasoning_level"]
+            .as_str()
+            .unwrap_or("medium")
+            .to_string();
+        let gkey_for_status = super::llm::get_gemini_api_key(&self.db);
+        let turn_status =
+            crate::providers::get_unified_status(&self.http, &cfg, &gkey_for_status).await;
+        // Resolve "auto"/"default" and map display names to exact wire raw_id from models_detail.
+        let details = turn_status["models_detail"].as_array();
+        let is_chat_detail = |d: &Value| {
+            let t = d["type"].as_str().unwrap_or("llm").to_ascii_lowercase();
+            t != "embedding" && t != "embeddings"
+        };
+        if model_id.is_empty()
+            || model_id.eq_ignore_ascii_case("auto")
+            || model_id.eq_ignore_ascii_case("default")
+        {
+            let loaded_set: Vec<String> = turn_status["loaded_models"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let resolved = details
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter(|d| is_chat_detail(d))
+                        .find(|d| {
+                            let id = d["id"].as_str().unwrap_or("");
+                            let raw = d["raw_id"].as_str().unwrap_or("");
+                            loaded_set.iter().any(|lm| {
+                                lm.eq_ignore_ascii_case(id) || lm.eq_ignore_ascii_case(raw)
+                            })
+                        })
+                        .and_then(|d| {
+                            d["raw_id"]
+                                .as_str()
+                                .or_else(|| d["id"].as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                })
+                .or_else(|| {
+                    turn_status["model"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
+                        .map(|s| {
+                            details
+                                .and_then(|arr| {
+                                    arr.iter().find(|d| {
+                                        d["id"]
+                                            .as_str()
+                                            .map(|x| x.eq_ignore_ascii_case(s))
+                                            .unwrap_or(false)
+                                            || d["raw_id"]
+                                                .as_str()
+                                                .map(|x| x.eq_ignore_ascii_case(s))
+                                                .unwrap_or(false)
+                                    })
+                                })
+                                .and_then(|d| d["raw_id"].as_str())
+                                .unwrap_or(s)
+                                .to_string()
+                        })
+                })
+                .or_else(|| {
+                    details.and_then(|arr| {
+                        arr.iter().filter(|d| is_chat_detail(d)).find_map(|d| {
+                            d["raw_id"]
+                                .as_str()
+                                .or_else(|| d["id"].as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                    })
+                });
+            model_id = resolved.unwrap_or_else(|| {
+                if is_gemini {
+                    "gemini-2.5-flash".to_string()
+                } else {
+                    "default".to_string()
+                }
+            });
+        } else if let Some(raw_match) = details.and_then(|arr| {
+            arr.iter().find_map(|d| {
+                let id = d["id"].as_str().unwrap_or("");
+                let raw = d["raw_id"].as_str().unwrap_or("");
+                if (raw.eq_ignore_ascii_case(&model_id) || id.eq_ignore_ascii_case(&model_id))
+                    && !raw.is_empty()
+                {
+                    Some(raw.to_string())
+                } else {
+                    None
+                }
+            })
+        }) {
+            model_id = raw_match;
+        }
+        upstream["model"] = json!(model_id);
+        let turn_context_native = turn_status["context_native"].as_i64().unwrap_or(0);
+        let turn_reasoning_opts =
+            super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
+        // Cache resolved caps under the key `context_bookkeeping_completion` checks so
+        // bookkeeping matches stream_openai_step byte-for-byte.
+        if !is_gemini {
+            let root = crate::engines::root_url_from_base(&base_url);
+            let ckey = format!(
+                "reasoning_caps|{root}|{}",
+                crate::strata::effective_api_key(&api_key).unwrap_or("")
+            );
+            crate::cache::cache_set(
+                &ckey,
+                json!({
+                    "reasoning_levels": turn_status["reasoning_levels"],
+                    "default_reasoning_level": turn_status["default_reasoning_level"],
+                    "native_reasoning_effort": turn_status["native_reasoning_effort"],
+                    "reasoning_effort_rejected": turn_status["reasoning_effort_rejected"],
+                    "supports_thinking_toggle": turn_status["supports_thinking_toggle"],
+                }),
+                60.0,
+            );
+        }
 
         let mut total_prompt_tokens = 0i64;
         let mut total_completion_tokens = 0i64;
         let mut last_prompt_tokens = 0i64;
+        let mut last_completion_tokens = 0i64;
+        let mut last_cache_n = 0i64;
+        let mut last_pps: Option<f64> = None;
         let mut final_status = "done".to_string();
         let mut loop_error = String::new();
         let mut recovery = TurnLoopState::new();
@@ -965,6 +1165,7 @@ impl AgentManager {
             // The advertised tool set is FIXED for the whole turn (all enabled
             // MCP schemas up front), so every step sends byte-identical tools —
             // the KV cache prefix stays valid across steps and turns.
+            *lock_unpoison(&self.last_active_cid) = cid.to_string();
             let step_out = if is_gemini {
                 self.stream_gemini_step(
                     cid,
@@ -974,6 +1175,7 @@ impl AgentManager {
                     &tool_schemas,
                     turn,
                     &mut meta_ctx,
+                    &reasoning_level,
                 )
                 .await
             } else {
@@ -987,6 +1189,7 @@ impl AgentManager {
                     &tool_schemas,
                     turn,
                     &mut meta_ctx,
+                    turn_reasoning_opts.as_ref(),
                 )
                 .await
             };
@@ -1030,6 +1233,13 @@ impl AgentManager {
             total_completion_tokens += step.completion_tokens;
             if step.prompt_tokens > 0 {
                 last_prompt_tokens = step.prompt_tokens;
+                last_completion_tokens = step.completion_tokens;
+            }
+            if step.cache_n > 0 {
+                last_cache_n = step.cache_n;
+            }
+            if step.predicted_per_second.is_some() {
+                last_pps = step.predicted_per_second;
             }
             if step.prompt_tokens > 0 || step.completion_tokens > 0 {
                 let mut cu = serde_json::Map::new();
@@ -1040,14 +1250,41 @@ impl AgentManager {
                 let _ = self.db.update_conversation_fields(cid, &cu);
                 let mut g = lock_unpoison(turn);
                 g.total_tokens = (total_prompt_tokens + total_completion_tokens).max(0) as u64;
-                g.emit(
-                    "usage",
-                    json!({
-                        "prompt_tokens": step.prompt_tokens,
-                        "completion_tokens": step.completion_tokens,
-                        "total_tokens": step.prompt_tokens + step.completion_tokens,
-                    }),
-                );
+                let mut usage_ev = json!({
+                    "prompt_tokens": step.prompt_tokens,
+                    "completion_tokens": step.completion_tokens,
+                    "total_tokens": step.prompt_tokens + step.completion_tokens,
+                    "cache_n": step.cache_n,
+                    "source": "usage_log",
+                });
+                if turn_context_native > 0 {
+                    usage_ev["context_native"] = json!(turn_context_native);
+                }
+                if let Some(pps) = step.predicted_per_second {
+                    usage_ev["predicted_per_second"] = json!(pps);
+                }
+                g.emit("usage", usage_ev);
+            } else {
+                let est_prompt = estimate_messages_tokens(&messages) as i64;
+                let est_comp = step.text.len().div_ceil(4) as i64;
+                if est_prompt > 0 {
+                    let mut cu = serde_json::Map::new();
+                    cu.insert("context_used".to_string(), json!(est_prompt + est_comp));
+                    let _ = self.db.update_conversation_fields(cid, &cu);
+                    let mut g = lock_unpoison(turn);
+                    let mut usage_ev = json!({
+                        "prompt_tokens": est_prompt,
+                        "completion_tokens": est_comp,
+                        "total_tokens": est_prompt + est_comp,
+                        "cache_n": step.cache_n,
+                        "estimated": true,
+                        "source": "estimate",
+                    });
+                    if turn_context_native > 0 {
+                        usage_ev["context_native"] = json!(turn_context_native);
+                    }
+                    g.emit("usage", usage_ev);
+                }
             }
 
             if step.tool_calls.is_empty() && !step.text.is_empty() {
@@ -1266,16 +1503,40 @@ impl AgentManager {
             )
         };
 
+        let final_prompt_occ = if last_prompt_tokens > 0 {
+            last_prompt_tokens
+        } else {
+            estimate_messages_tokens(&messages) as i64
+        };
+        let final_comp_occ = if last_completion_tokens > 0 {
+            last_completion_tokens
+        } else {
+            total_completion_tokens
+        };
+        let mut persisted_usage = json!({
+            "prompt_tokens": final_prompt_occ,
+            "completion_tokens": final_comp_occ,
+            "cumulative_prompt_tokens": total_prompt_tokens,
+            "cumulative_completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
+            "cache_n": last_cache_n,
+            "source": if last_prompt_tokens > 0 { "message" } else { "estimate" },
+        });
+        if last_prompt_tokens == 0 && final_prompt_occ > 0 {
+            persisted_usage["estimated"] = json!(true);
+        }
+        if turn_context_native > 0 {
+            persisted_usage["context_native"] = json!(turn_context_native);
+        }
+        if let Some(pps) = last_pps {
+            persisted_usage["predicted_per_second"] = json!(pps);
+        }
         let _ = self.db.update_message(
             &run_ctx.assistant_msg_id,
             Some(&final_content),
             Some(&final_thinking),
             Some(&json!(final_tools)),
-            Some(&json!({
-                "prompt_tokens": total_prompt_tokens,
-                "completion_tokens": total_completion_tokens,
-                "total_tokens": total_prompt_tokens + total_completion_tokens,
-            })),
+            Some(&persisted_usage),
             Some(&json!(final_steps)),
             Some(&final_status),
         );

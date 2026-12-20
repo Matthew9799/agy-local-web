@@ -96,6 +96,7 @@ pub struct AgentManager {
     /// message sent after the user already moved on.
     pub(super) cancel_tombstones: Mutex<HashMap<String, f64>>,
     pub(super) last_activity_ts: Mutex<f64>,
+    pub(super) last_active_cid: Mutex<String>,
     pub(super) active_turns: Mutex<usize>,
     /// v5.1.3: counts in-flight one-shot / bookkeeping LLM helpers so Strata
     /// ensure_loaded skips slot-resetting probes while helpers run.
@@ -138,6 +139,7 @@ impl AgentManager {
             turn_done_since: Mutex::new(HashMap::new()),
             cancel_tombstones: Mutex::new(HashMap::new()),
             last_activity_ts: Mutex::new(now_ts()),
+            last_active_cid: Mutex::new(String::new()),
             active_turns: Mutex::new(0),
             helper_llm_inflight: AtomicUsize::new(0),
             live_transcripts: Mutex::new(HashMap::new()),

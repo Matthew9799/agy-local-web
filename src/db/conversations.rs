@@ -127,6 +127,11 @@ impl Database {
                         builder.push_str("reasoning_level", sanitize_reasoning_level(Some(s)));
                     }
                 }
+                "context_used" => {
+                    if let Some(n) = v.as_i64() {
+                        builder.push_i64("context_used", n.max(0));
+                    }
+                }
                 "lightweight"
                 | "allow_all_tools"
                 | "allow_outside_reads"

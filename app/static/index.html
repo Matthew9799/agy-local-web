@@ -12,16 +12,16 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/css/tokens.css?v=87" />
-  <link rel="stylesheet" href="/static/css/primitives.css?v=87" />
-  <link rel="stylesheet" href="/static/css/layout.css?v=87" />
-  <link rel="stylesheet" href="/static/css/chat.css?v=87" />
-  <link rel="stylesheet" href="/static/css/markdown.css?v=87" />
-  <link rel="stylesheet" href="/static/css/activity.css?v=87" />
-  <link rel="stylesheet" href="/static/css/composer.css?v=87" />
-  <link rel="stylesheet" href="/static/css/drawer.css?v=87" />
-  <link rel="stylesheet" href="/static/css/modals.css?v=87" />
-  <link rel="stylesheet" href="/static/css/responsive.css?v=87" />
+  <link rel="stylesheet" href="/static/css/tokens.css?v=89" />
+  <link rel="stylesheet" href="/static/css/primitives.css?v=89" />
+  <link rel="stylesheet" href="/static/css/layout.css?v=89" />
+  <link rel="stylesheet" href="/static/css/chat.css?v=89" />
+  <link rel="stylesheet" href="/static/css/markdown.css?v=89" />
+  <link rel="stylesheet" href="/static/css/activity.css?v=89" />
+  <link rel="stylesheet" href="/static/css/composer.css?v=89" />
+  <link rel="stylesheet" href="/static/css/drawer.css?v=89" />
+  <link rel="stylesheet" href="/static/css/modals.css?v=89" />
+  <link rel="stylesheet" href="/static/css/responsive.css?v=89" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -121,7 +121,7 @@
             </div>
           </div>
           <div id="strata-controls-row" class="two-col">
-            <div>
+            <div id="proxy-select-wrap">
               <label class="field-label" for="proxy-select">Proxy</label>
               <select id="proxy-select" class="input-select">
                 <option value="direct">Direct</option>
@@ -129,9 +129,9 @@
                 <option value="lms-proxy">lms (:1235)</option>
               </select>
             </div>
-            <div>
+            <div id="idle-unload-wrap">
               <label class="field-label" for="idle-unload-select">Idle Unload</label>
-              <select id="idle-unload-select" class="input-select" title="Auto-unload Strata VRAM after inactivity">
+              <select id="idle-unload-select" class="input-select" title="Auto-unload or sleep local model VRAM after inactivity">
                 <option value="0">Off</option>
                 <option value="15">15 min</option>
                 <option value="30" selected>30 min</option>
@@ -583,6 +583,7 @@
                   <option value="llama_cpp">llama.cpp (llama-server)</option>
                   <option value="ollama">Ollama</option>
                   <option value="lm_studio">LM Studio</option>
+                  <option value="vllm">vLLM / SGLang</option>
                   <option value="openai_compat">OpenAI-Compatible (vLLM / OpenAI / OpenRouter / Custom)</option>
                   <option value="strata">Strata Engine (Desktop / Proxy / WoL)</option>
                   <option value="gemini">Google Gemini Cloud</option>
@@ -1195,21 +1196,21 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/js/core.js?v=87" defer></script>
-  <script src="/static/js/markdown.js?v=87" defer></script>
-  <script src="/static/js/auth.js?v=87" defer></script>
-  <script src="/static/js/context-pill.js?v=87" defer></script>
-  <script src="/static/js/models.js?v=87" defer></script>
-  <script src="/static/js/conversations.js?v=87" defer></script>
-  <script src="/static/js/attachments.js?v=87" defer></script>
-  <script src="/static/js/tools-ui.js?v=87" defer></script>
-  <script src="/static/js/messages.js?v=87" defer></script>
-  <script src="/static/js/streaming.js?v=87" defer></script>
-  <script src="/static/js/composer.js?v=87" defer></script>
-  <script src="/static/js/drawers.js?v=87" defer></script>
-  <script src="/static/js/subagents.js?v=87" defer></script>
-  <script src="/static/js/workflows.js?v=87" defer></script>
-  <script src="/static/js/settings.js?v=87" defer></script>
-  <script src="/static/app.js?v=87" defer></script>
+  <script src="/static/js/core.js?v=89" defer></script>
+  <script src="/static/js/markdown.js?v=89" defer></script>
+  <script src="/static/js/auth.js?v=89" defer></script>
+  <script src="/static/js/context-pill.js?v=89" defer></script>
+  <script src="/static/js/models.js?v=89" defer></script>
+  <script src="/static/js/conversations.js?v=89" defer></script>
+  <script src="/static/js/attachments.js?v=89" defer></script>
+  <script src="/static/js/tools-ui.js?v=89" defer></script>
+  <script src="/static/js/messages.js?v=89" defer></script>
+  <script src="/static/js/streaming.js?v=89" defer></script>
+  <script src="/static/js/composer.js?v=89" defer></script>
+  <script src="/static/js/drawers.js?v=89" defer></script>
+  <script src="/static/js/subagents.js?v=89" defer></script>
+  <script src="/static/js/workflows.js?v=89" defer></script>
+  <script src="/static/js/settings.js?v=89" defer></script>
+  <script src="/static/app.js?v=89" defer></script>
 </body>
 </html>

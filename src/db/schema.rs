@@ -373,6 +373,12 @@ impl Database {
             "reasoning_level",
             "TEXT NOT NULL DEFAULT 'medium'",
         );
+        ensure_column(
+            &conn,
+            "conversations",
+            "context_used",
+            "INTEGER NOT NULL DEFAULT 0",
+        );
 
         ensure_column(
             &conn,

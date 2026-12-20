@@ -19,13 +19,13 @@ use crate::mcp::{
     delete_server, get_scan_dirs, import_mcp_json_config, invalidate_mcp_discovery_cache,
     list_servers, save_servers, scan_directories, set_scan_dirs, upsert_server,
 };
-use crate::providers::{get_provider_upstream, list_provider_models};
+use crate::providers::get_provider_upstream;
 use crate::push::{add_subscription, get_public_key, remove_subscription, send_push};
 use crate::strata::{resolve_proxy_url, strata_base_url};
 use crate::util::env_truthy;
 use crate::AppState;
 
-use super::common::{api_err, json_extra_headers, origin_host_from_headers, ApiErr, AuthSession};
+use super::common::{api_err, origin_host_from_headers, ApiErr, AuthSession};
 
 const MASKED_SECRET: &str = "••••";
 
@@ -313,7 +313,7 @@ fn build_connection_view(cfg: &Value) -> Value {
         "type": up["type"],
         "label": up["label"],
         "base_url": up["base_url"],
-        "has_api_key": !up["api_key"].as_str().unwrap_or("").is_empty() && !crate::strata::is_placeholder_api_key(up["api_key"].as_str().unwrap_or("")),
+        "has_api_key": crate::strata::effective_api_key(up["api_key"].as_str().unwrap_or("")).is_some(),
         "model": up["model"],
         "extra_headers": redact_extra_headers(&up["extra_headers"]),
         "compaction_token_threshold": cfg["agent"]["compaction_token_threshold"].as_i64().unwrap_or(96000),
@@ -434,18 +434,10 @@ async fn put_connection_handler(
         }
     }
     invalidate_config_cache();
+    crate::strata::probe_clear();
     let cfg = load_config(&st.db);
-    let up = get_provider_upstream(&cfg);
-    let extra_hdrs = json_extra_headers(&up["extra_headers"]);
-    let models = list_provider_models(
-        &st.http,
-        up["type"].as_str().unwrap_or(""),
-        up["base_url"].as_str().unwrap_or(""),
-        up["api_key"].as_str().unwrap_or(""),
-        &extra_hdrs,
-        5.0,
-    )
-    .await;
+    let gkey = get_gemini_api_key(&st.db);
+    let models = crate::engines::test_engine_connection(&st.http, &cfg, &gkey, 5.0).await;
     Ok(Json(json!({
         "ok": true,
         "connection": build_connection_view(&cfg),
@@ -502,24 +494,51 @@ async fn test_connection_handler(
                 restore_masked_headers(eh, &prev_up["extra_headers"], same_origin);
             }
         }
+        if let Some(sh) = obj
+            .get("strata_host")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(d) = cfg.get_mut("desktop").and_then(|v| v.as_object_mut()) {
+                d.insert("host".to_string(), json!(sh.trim()));
+            }
+        }
+        if let Some(sp) = obj
+            .get("strata_port")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            if let Some(d) = cfg.get_mut("desktop").and_then(|v| v.as_object_mut()) {
+                d.insert("port".to_string(), json!(sp));
+            }
+        }
+        if let Some(pm) = obj
+            .get("proxy_mode")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(p) = cfg.get_mut("proxy").and_then(|v| v.as_object_mut()) {
+                p.insert("mode".to_string(), json!(pm.trim()));
+            }
+        }
+        if let Some(u) = obj.get("lms2_proxy_url").and_then(|v| v.as_str()) {
+            if let Some(p) = cfg.get_mut("proxy").and_then(|v| v.as_object_mut()) {
+                p.insert("lms2_proxy_url".to_string(), json!(u.trim()));
+            }
+        }
+        if let Some(u) = obj.get("lms_proxy_url").and_then(|v| v.as_str()) {
+            if let Some(p) = cfg.get_mut("proxy").and_then(|v| v.as_object_mut()) {
+                p.insert("lms_proxy_url".to_string(), json!(u.trim()));
+            }
+        }
     }
-    let up = get_provider_upstream(&cfg);
-    let extra_hdrs = json_extra_headers(&up["extra_headers"]);
-    let raw_key = up["api_key"].as_str().unwrap_or("");
-    let eff_key = if raw_key == MASKED_SECRET {
-        ""
-    } else {
-        raw_key
-    };
-    let res = list_provider_models(
-        &st.http,
-        up["type"].as_str().unwrap_or(""),
-        up["base_url"].as_str().unwrap_or(""),
-        eff_key,
-        &extra_hdrs,
-        5.0,
-    )
-    .await;
+    if let Some(prov) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+        if prov.get("api_key").and_then(|v| v.as_str()) == Some(MASKED_SECRET) {
+            prov.insert("api_key".to_string(), json!(""));
+        }
+    }
+    let gkey = get_gemini_api_key(&st.db);
+    let res = crate::engines::test_engine_connection(&st.http, &cfg, &gkey, 5.0).await;
     Ok(Json(res))
 }
 
@@ -696,6 +715,7 @@ async fn activate_profile_handler(
         ));
     }
     invalidate_config_cache();
+    crate::strata::probe_clear();
     let cfg = load_config(&st.db);
     Ok(Json(
         json!({"ok": true, "connection": build_connection_view(&cfg)}),

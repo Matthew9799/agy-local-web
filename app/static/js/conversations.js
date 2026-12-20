@@ -34,10 +34,12 @@
 
   function applyProviderChrome(ptype, label) {
     const isStrata = ptype === "strata";
+    const isLocal = ["strata", "llama_cpp", "ollama", "lm_studio", "vllm"].includes(ptype);
     const shortLabels = {
       llama_cpp: "llama.cpp",
       ollama: "Ollama",
       lm_studio: "LM Studio",
+      vllm: "vLLM",
       openai_compat: "OpenAI-API",
       strata: "Strata",
       gemini: "Gemini",
@@ -46,7 +48,9 @@
     if (badge) badge.textContent = shortLabels[ptype] || label || "LLM";
     const primaryOpt = $("backend-select")?.querySelector('option[value="primary"]');
     if (primaryOpt) primaryOpt.textContent = `${shortLabels[ptype] || "Primary"} (Active)`;
-    $("strata-controls-row")?.classList.toggle("hidden", !isStrata);
+    $("proxy-select-wrap")?.classList.toggle("hidden", !isStrata);
+    $("idle-unload-wrap")?.classList.toggle("hidden", !isLocal);
+    $("strata-controls-row")?.classList.toggle("hidden", !isStrata && !isLocal);
   }
 
   async function refreshStatus(opts = {}) {
@@ -55,8 +59,15 @@
       // offline), bypass the backend's short status cache so recovery shows on
       // the very next poll instead of lingering until the cache TTL expires.
       const prevOnline = $("status-dot")?.classList.contains("online");
-      const force = (opts.force || !prevOnline) ? "?force=1" : "";
-      const st = await api(`/api/status${force}`);
+      const params = new URLSearchParams();
+      if (opts.force || !prevOnline) params.set("force", "1");
+      const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
+      const activeBackend = activeConv?.backend || $("backend-select")?.value || "primary";
+      if (activeBackend === "gemini") params.set("backend", "gemini");
+      const convModel = activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "";
+      if (convModel) params.set("model", convModel);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const st = await api(`/api/status${qs}`);
       state.geminiConfigured = Boolean(st.gemini_configured);
       if (st.model) state.liveModelName = String(st.model);
       if (Array.isArray(st.models) && st.models.length) {
@@ -73,10 +84,19 @@
         state.reasoningLevels = [];
       }
       state.defaultReasoningLevel = st.default_reasoning_level ? String(st.default_reasoning_level).toLowerCase() : "";
+      state.contextNative = Number(st.context_native) || 0;
+      state.loadedModels = Array.isArray(st.loaded_models) ? st.loaded_models.map(String) : [];
+      state.engineCapabilities = (st.capabilities && typeof st.capabilities === "object") ? st.capabilities : {};
+      state.supportsLoad = Boolean(st.supports_load);
+      state.supportsUnload = Boolean(st.supports_unload);
+      state.supportsWol = Boolean(st.supports_wol);
+      state.engineSleeping = Boolean(st.sleeping);
+      state.engineLoading = Boolean(st.loading);
       const ptype = st.provider_type || "strata";
       const plabel = st.provider_label || st.engine || "LLM";
       applyProviderChrome(ptype, plabel);
       Agy.syncComposerModelChip();
+      Agy.renderModelSheetList?.();
 
       const dot = $("status-dot");
       const dotCls = "status-dot " + (st.desktop_reachable ? (st.loaded ? "online" : "standby") : "offline");
@@ -84,20 +104,40 @@
       const sideDot = $("sidebar-status-dot");
       if (sideDot) sideDot.className = dotCls;
       if (st.desktop_reachable) {
+        const stateLbl = st.loading ? "Loading…" : st.sleeping ? "Sleeping" : st.loaded ? (ptype === "strata" ? "Loaded" : "Ready") : "Standby";
+        const ctxTxt = st.context_native ? ` · ${Math.round(st.context_native / 1024)}k ctx` : "";
+        const vramTxt = st.vram_used_mib ? ` · ${Math.round(st.vram_used_mib)} MiB VRAM` : "";
+        const kvTxt = st.kv_cache_usage_pct != null ? ` · ${st.kv_cache_usage_pct}% KV` : "";
         if (ptype === "strata") {
-          $("status-primary").textContent = `${st.model || "Strata"} · ${st.loaded ? "Loaded" : "Standby"}`;
+          $("status-primary").textContent = `${st.model || "Strata"} · ${stateLbl}`;
           const gpu = st.gpu ? `${st.gpu.name} (${Math.round(st.gpu.used_mib)}/${Math.round(st.gpu.total_mib)} MiB · ${Math.round(st.gpu.temp_c)}°C)` : `${st.host}:${st.port}`;
-          $("status-secondary").textContent = `Strata ${st.engine || ""} · ${gpu}`;
+          $("status-secondary").textContent = `Strata ${st.engine || ""} · ${gpu}${ctxTxt}`;
         } else {
-          const ctxTxt = st.context_native ? ` · ${Math.round(st.context_native / 1024)}k ctx` : "";
-          $("status-primary").textContent = `${st.model || plabel} · Ready`;
-          $("status-secondary").textContent = `${plabel} · ${st.host || st.base_url || ""}${ctxTxt}`;
+          $("status-primary").textContent = `${st.model || plabel} · ${stateLbl}`;
+          const modeTxt = st.engine_mode && st.engine_mode !== "unknown" ? ` (${st.engine_mode})` : "";
+          $("status-secondary").textContent = `${plabel}${modeTxt} · ${st.host || st.base_url || ""}${ctxTxt}${vramTxt}${kvTxt}`;
+        }
+        if (state.contextNative > 0) {
+          if ($("context-label")?.textContent?.startsWith("0 / ")) {
+            $("context-label").textContent = `0 / ${Math.round(state.contextNative / 1024)}k (0%)`;
+          }
+          Agy.renderContextPill?.({
+            prompt_tokens: 0,
+            context_native: st.context_native,
+            kv_cache_usage_pct: st.kv_cache_usage_pct,
+            vram_used_mib: st.vram_used_mib,
+            source: "none",
+          });
         }
       } else {
         $("status-primary").textContent = st.auth_error ? `${plabel} Auth Error` : `${plabel} Offline`;
-        $("status-secondary").textContent = ptype === "strata"
-          ? `${st.host}:${st.port} · Click Wake or open Settings`
-          : `${st.base_url || st.host || "Unconfigured"} · Open Settings to configure`;
+        if (st.auth_error && st.error) {
+          $("status-secondary").textContent = String(st.error);
+        } else {
+          $("status-secondary").textContent = ptype === "strata"
+            ? `${st.host}:${st.port} · Click Wake or open Settings`
+            : `${st.base_url || st.host || "Unconfigured"} · Open Settings to configure`;
+        }
       }
       return st;
     } catch (e) {
@@ -558,6 +598,7 @@
     renderQueueBanner();
     Agy.updateContextPillFromMessages();
     Agy.startContextPolling();
+    refreshStatus();
     Agy.refreshOrchBoard?.();
     Agy.refreshWorkflowPanel?.();
     $("btn-workflow-new")?.classList.toggle("hidden", !conv.id);
@@ -624,6 +665,7 @@
           }
         );
       }
+      refreshStatus();
     } catch (e) { showToast(e.message); }
   }
 

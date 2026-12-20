@@ -19,7 +19,7 @@ use crate::config::{load_config, load_config_cached};
 use crate::providers::{
     get_provider_upstream, get_unified_status, get_unified_status_fresh, internal_proxy_token,
 };
-use crate::strata::{ensure_loaded, send_wol, unload_model};
+use crate::strata::send_wol;
 use crate::util::json_string_map;
 use crate::AppState;
 
@@ -35,6 +35,9 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/strata/wake", post(strata_wake_handler))
         .route("/api/strata/load", post(strata_load_handler))
         .route("/api/strata/unload", post(strata_unload_handler))
+        .route("/api/engine/wake", post(strata_wake_handler))
+        .route("/api/engine/load", post(strata_load_handler))
+        .route("/api/engine/unload", post(strata_unload_handler))
 }
 
 async fn internal_llm_proxy_handler(
@@ -79,7 +82,11 @@ async fn internal_llm_proxy_handler(
     }
     let ak = upstream["api_key"].as_str().unwrap_or("");
     let extra_hdrs = json_string_map(&upstream["extra_headers"]);
-    let is_strata = upstream["type"].as_str() == Some("strata");
+    let ptype = upstream["type"].as_str().unwrap_or("");
+    let can_auto_load = matches!(
+        ptype,
+        "strata" | "llama_cpp" | "ollama" | "lm_studio" | "vllm"
+    );
 
     let mut last_err = String::from("Upstream unavailable");
     let mut last_status = 0u16;
@@ -92,8 +99,8 @@ async fn internal_llm_proxy_handler(
         if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
             req = req.header("content-type", ct);
         }
-        if !ak.is_empty() && ak != "none" {
-            req = req.bearer_auth(ak);
+        if let Some(k) = crate::strata::effective_api_key(ak) {
+            req = req.bearer_auth(k);
         }
         for (hk, hv) in &extra_hdrs {
             if !hk.is_empty() && !hv.is_empty() {
@@ -136,8 +143,8 @@ async fn internal_llm_proxy_handler(
                 last_err = e.to_string();
             }
         }
-        if is_strata {
-            let _ = ensure_loaded(&st.http, &cfg).await;
+        if can_auto_load && attempt == 0 {
+            let _ = crate::engines::load_engine_model(&st.http, &cfg, None, &json!({})).await;
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
@@ -155,14 +162,56 @@ async fn status_handler(
     State(st): State<AppState>,
     Query(q): Query<StatusQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    let cfg = load_config_cached(&st.db);
+    let mut cfg = load_config_cached(&st.db);
     let gkey = get_gemini_api_key(&st.db);
+    if q.backend.as_deref() == Some("gemini") && cfg["provider"]["type"].as_str() != Some("gemini")
+    {
+        if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+            p.insert("type".to_string(), json!("gemini"));
+            p.insert("api_key".to_string(), json!(gkey));
+            p.insert("model".to_string(), json!("auto"));
+        }
+    }
+    if let Some(m) = q
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
+            p.insert("model".to_string(), json!(m));
+        }
+        if cfg["provider"]["type"].as_str() == Some("strata") {
+            if let Some(s) = cfg.get_mut("strata").and_then(|v| v.as_object_mut()) {
+                s.insert("model".to_string(), json!(m));
+            }
+        }
+    }
     let fresh = q.force.is_some();
-    let unified = if fresh {
+    let mut unified = if fresh {
         get_unified_status_fresh(&st.http, &cfg, &gkey).await
     } else {
         get_unified_status(&st.http, &cfg, &gkey).await
     };
+    if let Some(obj) = unified.as_object_mut() {
+        obj.insert("gemini_configured".to_string(), json!(!gkey.is_empty()));
+        obj.insert(
+            "host_exec".to_string(),
+            json!(crate::config::host_exec_available()),
+        );
+        obj.insert(
+            "idle_unload_minutes".to_string(),
+            st.db
+                .get_setting("idle_unload_minutes")
+                .unwrap_or(json!(30)),
+        );
+        obj.insert(
+            "compaction_token_threshold".to_string(),
+            json!(cfg["agent"]["compaction_token_threshold"]
+                .as_i64()
+                .unwrap_or(96000)),
+        );
+    }
     Ok(Json(unified))
 }
 
@@ -172,6 +221,10 @@ struct StatusQuery {
     /// the short status cache so offline/standby recovery shows immediately.
     #[serde(default)]
     force: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    backend: Option<String>,
 }
 
 async fn strata_wake_handler(
@@ -190,35 +243,36 @@ async fn strata_load_handler(
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
-    let mut cfg = load_config(&st.db);
-    let up = get_provider_upstream(&cfg);
-    if up["type"].as_str() == Some("llama_cpp") {
-        let res = crate::strata::llama_cpp_ensure_loaded(&st.http, &cfg).await;
-        crate::strata::probe_clear();
-        return Ok(Json(res));
+    let cfg = load_config(&st.db);
+    let b = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let req_model = b["model"].as_str().filter(|s| !s.trim().is_empty());
+    let mut opts = b.as_object().cloned().unwrap_or_default();
+    opts.entry("idle_unload_minutes".to_string())
+        .or_insert_with(|| {
+            st.db
+                .get_setting("idle_unload_minutes")
+                .unwrap_or(json!(30))
+        });
+    let mut res =
+        crate::engines::load_engine_model(&st.http, &cfg, req_model, &Value::Object(opts)).await;
+    crate::strata::probe_clear();
+    if let Some(obj) = res.as_object_mut() {
+        let model_val = obj.get("model").cloned().unwrap_or_else(|| json!("ready"));
+        obj.entry("status".to_string())
+            .or_insert_with(|| json!({"model": model_val}));
     }
-    if let Some(Json(b)) = body {
-        if let Some(m) = b["model"].as_str() {
-            if cfg.get("strata").and_then(|v| v.as_object()).is_some() {
-                cfg["strata"]["model"] = json!(m);
-            }
-        }
-    }
-    let res = ensure_loaded(&st.http, &cfg)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({"ok": true, "result": res})))
+    Ok(Json(res))
 }
 
 async fn strata_unload_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
+    body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config(&st.db);
-    let up = get_provider_upstream(&cfg);
-    if up["type"].as_str() == Some("llama_cpp") {
-        return Ok(Json(crate::strata::llama_cpp_unload(&st.http, &cfg).await));
-    }
-    let res = unload_model(&st.http, &cfg).await;
+    let b = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let req_model = b["model"].as_str().filter(|s| !s.trim().is_empty());
+    let res = crate::engines::unload_engine_model(&st.http, &cfg, req_model, &b).await;
+    crate::strata::probe_clear();
     Ok(Json(res))
 }

@@ -1111,7 +1111,8 @@
       Agy.runGoldenPrefillEnsure?.({ silent: true });
     }
     setInterval(() => {
-      if (state.streaming) return;
+      if (state.streaming || document.visibilityState !== "visible") return;
+      if ((state.connection?.type || "") !== "llama_cpp") return;
       api("/api/llama-slots/status")
         .then((ls) => { state.llamaSlots = ls; Agy.refreshGoldenPrefillPanel?.(); })
         .catch(() => {});
