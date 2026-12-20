@@ -1,4 +1,4 @@
-//! Postgres read-serving and best-effort write-through pool (v5.14.0).
+//! Postgres read-serving and best-effort write-through pool (v5.14.1).
 //!
 //! When `AGY_PG_READ=1` and `AGY_PG_URL` is set, read-only `Database`
 //! methods (personas, templates, artifacts, users) are served from
@@ -7,10 +7,14 @@
 //! (connect, query, decode) falls back to the SQLite read path — serving
 //! never depends on Postgres being up.
 //!
-//! The pool transparently reconnects broken/closed clients (e.g. after a
-//! Postgres container restart) with a bounded connect timeout.
+//! IMPORTANT: `postgres::Client` (v0.19) embeds a Tokio runtime and calls
+//! `block_on`, which PANICS if invoked directly on a Tokio worker thread
+//! (e.g., `async_main`, Axum handlers). `PgReadPool` therefore runs all
+//! `postgres::Client` operations on a dedicated OS thread communicating
+//! over `std::sync::mpsc` channels, making it safe to call from BOTH sync
+//! and async contexts, and transparently reconnects after PG restarts.
 
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -149,8 +153,6 @@ pub fn pg_to_sql_pub(v: &DbValue) -> Box<dyn ToSql + Sync> {
 
 fn pg_to_sql(v: &DbValue) -> Box<dyn ToSql + Sync> {
     match v {
-        // Untyped NULLs sent via `None::<Option<String>>` work for TEXT; for
-        // non-TEXT nullable columns use `pg_typed_null` or SQL `NULL`.
         DbValue::Null => Box::new(Option::<f64>::None) as Box<dyn ToSql + Sync>,
         DbValue::Bool(b) => Box::new(*b) as Box<dyn ToSql + Sync>,
         DbValue::Int(i) => Box::new(*i) as Box<dyn ToSql + Sync>,
@@ -224,93 +226,160 @@ fn connect_one(url: &str) -> Result<postgres::Client> {
     Ok(c)
 }
 
-/// Small Postgres client pool: a `Vec<Mutex<Option<Client>>>` with lazy
-/// reconnect on closed/errored sockets so a Postgres restart never leaves
-/// the app stuck on dead connections.
+type QueryReply = Result<Vec<serde_json::Map<String, serde_json::Value>>>;
+type ExecReply = Result<u64>;
+
+enum PgCmd {
+    Query {
+        sql: String,
+        params: Vec<DbValue>,
+        reply: mpsc::Sender<QueryReply>,
+    },
+    Exec {
+        sql: String,
+        params: Vec<DbValue>,
+        reply: mpsc::Sender<ExecReply>,
+    },
+}
+
+fn run_pg_worker(url: String, init_tx: mpsc::Sender<Result<()>>, rx: mpsc::Receiver<PgCmd>) {
+    let mut client = match connect_one(&url) {
+        Ok(c) => {
+            let _ = init_tx.send(Ok(()));
+            Some(c)
+        }
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+
+    let ensure_conn = |slot: &mut Option<postgres::Client>| -> Result<()> {
+        if slot.as_ref().is_none_or(|c| c.is_closed()) {
+            *slot = Some(connect_one(&url)?);
+        }
+        Ok(())
+    };
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            PgCmd::Query { sql, params, reply } => {
+                let res = (|| -> QueryReply {
+                    ensure_conn(&mut client)?;
+                    let owned: Vec<Box<dyn ToSql + Sync>> = params.iter().map(pg_to_sql).collect();
+                    let refs: Vec<&(dyn ToSql + Sync)> =
+                        owned.iter().map(|b| &**b as &(dyn ToSql + Sync)).collect();
+                    let first = client
+                        .as_mut()
+                        .unwrap()
+                        .query(&sql, &refs)
+                        .map_err(|e| anyhow!("pg query: {e}"));
+                    let rows = match first {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if client.as_ref().is_none_or(|c| c.is_closed()) {
+                                let mut fresh = connect_one(&url)?;
+                                let retry = fresh
+                                    .query(&sql, &refs)
+                                    .map_err(|re| anyhow!("pg query (retry): {re}"))?;
+                                client = Some(fresh);
+                                retry
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    };
+                    Ok(rows.iter().map(pg_row_to_map).collect())
+                })();
+                let _ = reply.send(res);
+            }
+            PgCmd::Exec { sql, params, reply } => {
+                let res = (|| -> ExecReply {
+                    ensure_conn(&mut client)?;
+                    let owned: Vec<Box<dyn ToSql + Sync>> = params.iter().map(pg_to_sql).collect();
+                    let refs: Vec<&(dyn ToSql + Sync)> =
+                        owned.iter().map(|b| &**b as &(dyn ToSql + Sync)).collect();
+                    let first = client
+                        .as_mut()
+                        .unwrap()
+                        .execute(&sql, &refs)
+                        .map_err(|e| anyhow!("pg exec: {e}"));
+                    match first {
+                        Ok(n) => Ok(n),
+                        Err(e) => {
+                            if client.as_ref().is_none_or(|c| c.is_closed()) {
+                                let mut fresh = connect_one(&url)?;
+                                let retry = fresh
+                                    .execute(&sql, &refs)
+                                    .map_err(|re| anyhow!("pg exec (retry): {re}"))?;
+                                client = Some(fresh);
+                                Ok(retry)
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    }
+                })();
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+/// Thread-safe Postgres pool backed by a dedicated OS worker thread so
+/// `postgres::Client`'s internal Tokio runtime never collides with Axum's
+/// runtime. Reconnects lazily if Postgres restarts.
 pub struct PgReadPool {
-    url: String,
-    clients: Vec<Mutex<Option<postgres::Client>>>,
+    tx: Mutex<mpsc::Sender<PgCmd>>,
 }
 
 impl PgReadPool {
     pub fn connect(url: &str) -> Result<Self> {
-        let mut clients = Vec::with_capacity(4);
-        // Fail fast on the first slot so unreachable PG disables the pool immediately.
-        clients.push(Mutex::new(Some(connect_one(url)?)));
-        for _ in 1..4 {
-            // Connect remaining slots eagerly when healthy, or lazily on demand.
-            clients.push(Mutex::new(connect_one(url).ok()));
-        }
+        let (init_tx, init_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let url_owned = url.to_string();
+        std::thread::Builder::new()
+            .name("agy-pg-pool".to_string())
+            .spawn(move || run_pg_worker(url_owned, init_tx, cmd_rx))
+            .map_err(|e| anyhow!("spawn pg worker thread: {e}"))?;
+        init_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| anyhow!("pg connect timed out"))??;
         Ok(Self {
-            url: url.to_string(),
-            clients,
+            tx: Mutex::new(cmd_tx),
         })
     }
 
-    fn acquire_idx(&self) -> usize {
-        self.clients
-            .iter()
-            .position(|c| c.try_lock().is_ok())
-            .unwrap_or(0)
+    pub fn query_maps(&self, sql: &str, params: &[DbValue]) -> QueryReply {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            tx.send(PgCmd::Query {
+                sql: sql.to_string(),
+                params: params.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("pg worker thread stopped"))?;
+        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| anyhow!("pg query timed out"))?
     }
 
-    pub fn query_with_reconnect(
-        &self,
-        sql: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<postgres::Row>> {
-        let idx = self.acquire_idx();
-        let mut guard = self.clients[idx].lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_none_or(|c| c.is_closed()) {
-            *guard = Some(connect_one(&self.url)?);
+    pub fn exec_params(&self, sql: &str, params: &[DbValue]) -> ExecReply {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            tx.send(PgCmd::Exec {
+                sql: sql.to_string(),
+                params: params.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("pg worker thread stopped"))?;
         }
-        let res = guard
-            .as_mut()
-            .unwrap()
-            .query(sql, params)
-            .map_err(|e| anyhow!("pg query: {e}"));
-        match res {
-            Ok(rows) => Ok(rows),
-            Err(first_err) => {
-                // Retry once on a fresh connection if the socket died mid-flight.
-                if guard.as_ref().is_none_or(|c| c.is_closed()) {
-                    let mut fresh = connect_one(&self.url)?;
-                    let rows = fresh
-                        .query(sql, params)
-                        .map_err(|e| anyhow!("pg query (retry): {e}"))?;
-                    *guard = Some(fresh);
-                    return Ok(rows);
-                }
-                Err(first_err)
-            }
-        }
-    }
-
-    pub fn exec_with_reconnect(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
-        let idx = self.acquire_idx();
-        let mut guard = self.clients[idx].lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_none_or(|c| c.is_closed()) {
-            *guard = Some(connect_one(&self.url)?);
-        }
-        let res = guard
-            .as_mut()
-            .unwrap()
-            .execute(sql, params)
-            .map_err(|e| anyhow!("pg exec: {e}"));
-        match res {
-            Ok(n) => Ok(n),
-            Err(first_err) => {
-                if guard.as_ref().is_none_or(|c| c.is_closed()) {
-                    let mut fresh = connect_one(&self.url)?;
-                    let n = fresh
-                        .execute(sql, params)
-                        .map_err(|e| anyhow!("pg exec (retry): {e}"))?;
-                    *guard = Some(fresh);
-                    return Ok(n);
-                }
-                Err(first_err)
-            }
-        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| anyhow!("pg exec timed out"))?
     }
 }
 

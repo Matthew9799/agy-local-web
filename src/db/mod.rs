@@ -175,15 +175,7 @@ impl Database {
         let Some(pool) = &self.pg_read else {
             return Err(anyhow::anyhow!("pg read-serving not enabled"));
         };
-        let pg_sql = pg_translate(sql);
-        let owned: Vec<Box<dyn postgres::types::ToSql + Sync>> =
-            params.iter().map(pg_read::pg_to_sql_pub).collect();
-        let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = owned
-            .iter()
-            .map(|b| &**b as &(dyn postgres::types::ToSql + Sync))
-            .collect();
-        let rows = pool.query_with_reconnect(&pg_sql, &refs)?;
-        Ok(rows.iter().map(pg_read::pg_row_to_map).collect())
+        pool.query_maps(&pg_translate(sql), params)
     }
 
     /// Best-effort write-through execution against Postgres (used when
@@ -193,14 +185,7 @@ impl Database {
         let Some(pool) = &self.pg_read else {
             return;
         };
-        let pg_sql = pg_translate(sql);
-        let owned: Vec<Box<dyn postgres::types::ToSql + Sync>> =
-            params.iter().map(pg_read::pg_to_sql_pub).collect();
-        let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = owned
-            .iter()
-            .map(|b| &**b as &(dyn postgres::types::ToSql + Sync))
-            .collect();
-        if let Err(e) = pool.exec_with_reconnect(&pg_sql, &refs) {
+        if let Err(e) = pool.exec_params(&pg_translate(sql), params) {
             tracing::warn!("pg write-through failed (periodic sync will reconcile): {e}");
         }
     }
@@ -212,7 +197,7 @@ impl Database {
             .unwrap_or(false);
         let pg_read_enabled = self.pg_read_enabled();
         let pg_reachable = if let Some(pool) = &self.pg_read {
-            pool.query_with_reconnect("SELECT 1", &[]).is_ok()
+            pool.query_maps("SELECT 1", &[]).is_ok()
         } else {
             false
         };

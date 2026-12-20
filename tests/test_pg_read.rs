@@ -127,3 +127,26 @@ fn pg_read_disabled_by_default() {
     let db = Database::open(&db_path).unwrap();
     assert!(!db.pg_read_enabled());
 }
+
+#[tokio::test]
+async fn pg_read_and_write_through_safe_inside_tokio_runtime() {
+    let Ok(url) = std::env::var("AGY_PG_TEST_URL") else {
+        eprintln!("skipping: AGY_PG_TEST_URL not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("async_pg.db");
+    std::env::set_var("AGY_PG_URL", &url);
+    std::env::set_var("AGY_PG_READ", "1");
+    let db = Database::open(&db_path).expect("Database::open must not panic inside Tokio");
+    assert!(db.pg_read_enabled());
+    let created = db
+        .create_persona("Async Tokio Probe", "write-through inside runtime")
+        .expect("create_persona must not panic inside Tokio");
+    let pid = created["id"].as_str().unwrap().to_string();
+    assert!(db.get_persona(&pid).is_some());
+    assert!(db.delete_persona(&pid));
+    let st = db.db_status();
+    assert_eq!(st["pg_read_enabled"], serde_json::json!(true));
+    assert_eq!(st["pg_reachable"], serde_json::json!(true));
+}
