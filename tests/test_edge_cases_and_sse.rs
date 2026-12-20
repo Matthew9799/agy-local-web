@@ -113,6 +113,7 @@ async fn test_totp_2fa_login_change_password_and_http_crud() {
     // recorded login failures for this IP, which rate-limits the TOTP verify;
     // clear the counter first (test-only helper).
     agy_local_web::auth::reset_rate_limits_and_caches();
+    let _ = env.db.delete_setting("totp_last_step");
     let code = current_totp(&sec);
     let (st, dis, _) = env
         .request(
