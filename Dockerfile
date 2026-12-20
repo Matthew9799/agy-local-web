@@ -25,10 +25,9 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target-cache \
-    sh -c 'unset CARGO_BUILD_JOBS; mkdir -p src/bin app/static \
+    sh -c 'unset CARGO_BUILD_JOBS; mkdir -p src app/static \
     && printf "pub fn _stub() {}\n" > src/lib.rs \
     && printf "fn main() {}\n" > src/main.rs \
-    && printf "fn main() {}\n" > src/bin/agy-pg-migrate.rs \
     && CARGO_TARGET_DIR=/target-cache cargo build --release --locked \
     && rm -rf src'
 
@@ -37,7 +36,7 @@ COPY src ./src
 COPY app/static ./app/static
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target-cache \
-    sh -c 'unset CARGO_BUILD_JOBS; touch src/lib.rs src/main.rs src/bin/agy-pg-migrate.rs \
+    sh -c 'unset CARGO_BUILD_JOBS; touch src/lib.rs src/main.rs \
     && CARGO_TARGET_DIR=/target-cache cargo build --release --locked \
     && strip /target-cache/release/agy-local-web \
     && mkdir -p /build/target/release \

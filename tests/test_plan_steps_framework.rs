@@ -13,7 +13,11 @@ use serde_json::{json, Value};
 
 fn open_db() -> (tempfile::TempDir, std::sync::Arc<Database>) {
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let db = std::sync::Arc::new(Database::open(&dir.path().join("plan.db")).expect("open db"));
+    let pg_url = common::test_pg_url();
+    let sc = common::new_test_schema_name("plan");
+    let db = std::sync::Arc::new(
+        Database::open_pg(&pg_url, Some(&sc), &dir.path().join("plan")).expect("open db"),
+    );
     (dir, db)
 }
 
@@ -75,10 +79,12 @@ fn test_plan_steps_persist_round_trip() {
 #[test]
 fn test_plan_steps_survive_database_reopen() {
     let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("reopen.db");
+    let path = dir.path().join("reopen");
+    let pg_url = common::test_pg_url();
+    let sc = common::new_test_schema_name("plan_reopen");
     let cid;
     {
-        let db = Database::open(&path).unwrap();
+        let db = Database::open_pg(&pg_url, Some(&sc), &path).unwrap();
         cid = conv_id(&db);
         db.plan_steps_set(
             &cid,
@@ -90,8 +96,8 @@ fn test_plan_steps_survive_database_reopen() {
         )
         .unwrap();
     }
-    // Fresh handle = process restart
-    let db = Database::open(&path).unwrap();
+    // Fresh handle = process restart against the same Postgres schema.
+    let db = Database::open_pg(&pg_url, Some(&sc), &path).unwrap();
     let got = db.plan_steps_get(&cid);
     assert_eq!(got.len(), 3);
     assert_eq!(got[1]["title"], json!("Stage Two"));
@@ -625,8 +631,10 @@ async fn test_plan_persists_through_turn_and_survives_restart() {
         "get_steps result must name the plan rows: {tools_blob}"
     );
 
-    // Restart simulation: reopen the SAME database file with a fresh handle.
-    let db2 = Database::open(env.db.db_path()).unwrap();
+    // Restart simulation: reopen the SAME Postgres schema with a fresh handle.
+    let pg_url = common::test_pg_url();
+    let sc = env.db.db_schema().to_string();
+    let db2 = Database::open_pg(&pg_url, Some(&sc), env.db.db_path()).unwrap();
     let rehydrated = db2.plan_steps_get(&cid);
     assert_eq!(
         rehydrated.len(),

@@ -323,22 +323,11 @@ async fn backup_export_handler(
     let tmp = st
         .db
         .db_dir()
-        .join(format!(".agy_backup_{}.db", Uuid::new_v4().simple()));
+        .join(format!(".agy_backup_{}.json", Uuid::new_v4().simple()));
     let db_c = st.db.clone();
     let tmp_for_backup = tmp.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_for_backup)
-                .map_err(|e| e.to_string())?;
-        }
-        db_c.backup_sqlite_to_file(&tmp_for_backup)
+        db_c.backup_pg_to_file(&tmp_for_backup)
             .map_err(|e| e.to_string())
     })
     .await
@@ -350,7 +339,7 @@ async fn backup_export_handler(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    // Stream from disk so large SQLite backups never buffer whole in RAM; clean up temp file on stream drop.
+    // Stream from disk so large Postgres snapshot backups never buffer whole in RAM.
     let reader = tokio_util::io::ReaderStream::new(file);
     let stream = async_stream::stream! {
         let _cleanup = cleanup;
@@ -361,10 +350,10 @@ async fn backup_export_handler(
     };
     Ok((
         [
-            (header::CONTENT_TYPE, "application/x-sqlite3".to_string()),
+            (header::CONTENT_TYPE, "application/json".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"agy_local_backup.db\"".to_string(),
+                "attachment; filename=\"agy_local_backup.json\"".to_string(),
             ),
             (header::CONTENT_LENGTH, len.to_string()),
         ],

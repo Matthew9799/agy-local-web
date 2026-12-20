@@ -1,53 +1,87 @@
-use rusqlite::{params, Connection};
+use anyhow::anyhow;
 use serde_json::{json, Value};
 
 use super::{now_ts, Database};
 
+fn settle_message_steps_segment(tx: &mut postgres::Transaction<'_>, mid: &str) {
+    let Ok(Some(row)) = tx.query_opt("SELECT segments_json FROM messages WHERE id = $1", &[&mid])
+    else {
+        return;
+    };
+    let raw: String = row.try_get(0).unwrap_or_default();
+    let Ok(Value::Array(mut segs)) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let mut changed = false;
+    for seg in segs.iter_mut() {
+        if seg.get("type").and_then(|v| v.as_str()) == Some("steps") {
+            if let Some(rows) = seg.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                for row in rows.iter_mut() {
+                    let st = row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    if !crate::tools::is_complete_step_status(st) {
+                        row["status"] = json!("failed");
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        let updated = serde_json::to_string(&segs).unwrap_or_else(|_| "[]".to_string());
+        let _ = tx.execute(
+            "UPDATE messages SET segments_json = $1 WHERE id = $2",
+            &[&updated, &mid],
+        );
+    }
+}
+
 impl Database {
     pub fn recover_orphaned_state(&self) -> Value {
         let now = now_ts();
-        let mut interrupted: Vec<Value> = Vec::new();
-        let mut settled_plans: Vec<String> = Vec::new();
-        let (c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf);
-        let committed;
-        {
-            let mut conn = self.conn();
-            let tx_res = conn.transaction();
-            if let Ok(tx) = tx_res {
-                let mut streaming_rows = Vec::new();
-                if let Ok(mut stmt) = tx.prepare(
-                    "SELECT id, conversation_id, content, created_at FROM messages WHERE status = 'streaming' ORDER BY created_at DESC, rowid DESC",
-                ) {
-                    if let Ok(iter) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, f64>(3)?,
-                        ))
-                    }) {
-                        for row in iter.flatten() {
-                            streaming_rows.push(row);
-                        }
-                    }
+        let outcome = self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let streaming_rows: Vec<(String, String, String, f64)> = tx
+                .query(
+                    "SELECT id, conversation_id, content, created_at FROM messages WHERE status = 'streaming' ORDER BY created_at DESC, seq DESC",
+                    &[],
+                )
+                .map_err(|e| anyhow!("{e}"))?
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+                .collect();
+
+            let mut interrupted: Vec<Value> = Vec::new();
+            let mut settled_plans: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+
+            for (mid, cid, content, cts) in streaming_rows {
+                settle_message_steps_segment(&mut tx, &mid);
+                if !seen.insert(cid.clone()) {
+                    continue;
                 }
-                let mut seen = std::collections::HashSet::new();
-                for (mid, cid, content, cts) in streaming_rows {
-                    if let Err(e) = self.settle_message_steps_segment(&tx, &mid) {
-                        tracing::warn!("failed settling message steps segment {mid}: {e}");
-                    }
-                    if !seen.insert(cid.clone()) {
-                        continue;
-                    }
-                    let user_prompt: String = tx
-                        .query_row(
-                            "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' AND created_at <= ?2 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                            params![cid, cts],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or_default();
-                    let partial = content.trim().chars().take(4000).collect::<String>();
-                    if let Ok(rows) = self.plan_steps_get_inner(&tx, &cid) {
+                let user_prompt: String = tx
+                    .query_opt(
+                        "SELECT content FROM messages WHERE conversation_id = $1 AND role = 'user' AND created_at <= $2 ORDER BY created_at DESC, seq DESC LIMIT 1",
+                        &[&cid, &cts],
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.try_get(0).ok())
+                    .unwrap_or_default();
+                let partial: String = content.trim().chars().take(4000).collect();
+
+                if let Ok(Some(ps_row)) = tx.query_opt(
+                    "SELECT steps_json FROM plan_steps WHERE conversation_id = $1",
+                    &[&cid],
+                ) {
+                    let raw: String = ps_row.try_get(0).unwrap_or_else(|_| "[]".to_string());
+                    if let Some(rows) = serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                    {
                         if !rows.is_empty()
                             && rows.iter().any(|s| {
                                 !crate::tools::is_complete_step_status(
@@ -66,79 +100,69 @@ impl Database {
                                     }
                                 })
                                 .collect();
+                            let payload =
+                                serde_json::to_string(&settled).unwrap_or_else(|_| "[]".to_string());
                             let _ = tx.execute(
-                                "INSERT INTO plan_steps (conversation_id, steps_json, updated_at) VALUES (?1, ?2, ?3)
-                                 ON CONFLICT(conversation_id) DO UPDATE SET steps_json = excluded.steps_json, updated_at = excluded.updated_at",
-                                params![
-                                    cid,
-                                    serde_json::to_string(&settled).unwrap_or_else(|_| "[]".to_string()),
-                                    now
-                                ],
+                                "INSERT INTO plan_steps (conversation_id, steps_json, updated_at)
+                                 VALUES ($1, $2, $3)
+                                 ON CONFLICT (conversation_id) DO UPDATE SET steps_json = EXCLUDED.steps_json, updated_at = EXCLUDED.updated_at",
+                                &[&cid, &payload, &now],
                             );
                             settled_plans.push(cid.clone());
                         }
                     }
-                    interrupted.push(json!({
-                        "conversation_id": cid,
-                        "message_id": mid,
-                        "user_prompt": user_prompt.chars().take(4000).collect::<String>(),
-                        "partial_content": partial,
-                    }));
                 }
-                c_sub = tx
-                    .execute(
-                        "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status IN ('running', 'queued')",
-                        params![now],
-                    )
-                    .unwrap_or(0);
-                c_sched = tx
-                    .execute(
-                        "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'",
-                        [],
-                    )
-                    .unwrap_or(0);
-                c_sruns = tx
-                    .execute(
-                        "UPDATE schedule_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
-                        params![now],
-                    )
-                    .unwrap_or(0);
-                c_msg = tx
-                    .execute(
-                        "UPDATE messages SET status = 'error' WHERE status = 'streaming'",
-                        [],
-                    )
-                    .unwrap_or(0);
-                c_wf_steps = tx
-                    .execute(
-                        "UPDATE workflow_steps SET status = 'error', error = 'Interrupted by server restart', finished_at = ?1 WHERE status = 'running'",
-                        params![now],
-                    )
-                    .unwrap_or(0);
-                c_wf = tx
-                    .execute(
-                        "UPDATE workflows SET status = 'error', finished_at = ?1 WHERE status = 'running'",
-                        params![now],
-                    )
-                    .unwrap_or(0);
-                committed = match tx.commit() {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to commit orphaned state recovery transaction");
-                        false
-                    }
-                };
-            } else {
-                c_sub = 0;
-                c_sched = 0;
-                c_sruns = 0;
-                c_msg = 0;
-                c_wf_steps = 0;
-                c_wf = 0;
-                committed = false;
+                interrupted.push(json!({
+                    "conversation_id": cid,
+                    "message_id": mid,
+                    "user_prompt": user_prompt.chars().take(4000).collect::<String>(),
+                    "partial_content": partial,
+                }));
             }
-        }
-        if !committed {
+
+            let c_sub = tx
+                .execute(
+                    "UPDATE subagent_runs SET status = 'error', error = 'Interrupted by server restart', finished_at = $1 WHERE status IN ('running', 'queued')",
+                    &[&now],
+                )
+                .unwrap_or(0);
+            let c_sched = tx
+                .execute(
+                    "UPDATE schedules SET last_status = 'interrupted' WHERE last_status = 'running'",
+                    &[],
+                )
+                .unwrap_or(0);
+            let c_sruns = tx
+                .execute(
+                    "UPDATE schedule_runs SET status = 'interrupted', finished_at = $1 WHERE status = 'running'",
+                    &[&now],
+                )
+                .unwrap_or(0);
+            let c_msg = tx
+                .execute(
+                    "UPDATE messages SET status = 'error' WHERE status = 'streaming'",
+                    &[],
+                )
+                .unwrap_or(0);
+            let c_wf_steps = tx
+                .execute(
+                    "UPDATE workflow_steps SET status = 'error', error = 'Interrupted by server restart', finished_at = $1 WHERE status = 'running'",
+                    &[&now],
+                )
+                .unwrap_or(0);
+            let c_wf = tx
+                .execute(
+                    "UPDATE workflows SET status = 'error', finished_at = $1 WHERE status = 'running'",
+                    &[&now],
+                )
+                .unwrap_or(0);
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok((c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf, settled_plans, interrupted))
+        });
+
+        let Ok((c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf, settled_plans, interrupted)) =
+            outcome
+        else {
             return json!({
                 "subagent_runs": 0,
                 "schedules": 0,
@@ -149,7 +173,8 @@ impl Database {
                 "settled_plans": [],
                 "interrupted_conversations": [],
             });
-        }
+        };
+
         for item in &interrupted {
             if let Some(cid) = item["conversation_id"].as_str() {
                 let up: String = item["user_prompt"]
@@ -191,6 +216,7 @@ impl Database {
                 let _ = self.agent_note_set(cid, &merged);
             }
         }
+
         json!({
             "subagent_runs": c_sub,
             "schedules": c_sched,
@@ -201,55 +227,5 @@ impl Database {
             "settled_plans": settled_plans,
             "interrupted_conversations": interrupted,
         })
-    }
-
-    fn plan_steps_get_inner(&self, conn: &Connection, cid: &str) -> rusqlite::Result<Vec<Value>> {
-        let mut stmt =
-            conn.prepare("SELECT steps_json FROM plan_steps WHERE conversation_id = ?1")?;
-        let raw: String = stmt
-            .query_row(params![cid], |r| r.get::<_, String>(0))
-            .unwrap_or_else(|_| "[]".to_string());
-        Ok(serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default())
-    }
-
-    fn settle_message_steps_segment(&self, conn: &Connection, mid: &str) -> rusqlite::Result<()> {
-        let raw: String = conn.query_row(
-            "SELECT segments_json FROM messages WHERE id = ?1",
-            params![mid],
-            |r| r.get::<_, String>(0),
-        )?;
-        let Ok(Value::Array(mut segs)) = serde_json::from_str::<Value>(&raw) else {
-            return Ok(());
-        };
-        let mut changed = false;
-        for seg in segs.iter_mut() {
-            if seg.get("type").and_then(|v| v.as_str()) == Some("steps") {
-                if let Some(rows) = seg.get_mut("steps").and_then(|v| v.as_array_mut()) {
-                    for row in rows.iter_mut() {
-                        let st = row
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("pending");
-                        if !crate::tools::is_complete_step_status(st) {
-                            row["status"] = json!("failed");
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if changed {
-            conn.execute(
-                "UPDATE messages SET segments_json = ?1 WHERE id = ?2",
-                params![
-                    serde_json::to_string(&segs).unwrap_or_else(|_| "[]".to_string()),
-                    mid
-                ],
-            )?;
-        }
-        Ok(())
     }
 }

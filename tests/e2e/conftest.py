@@ -170,11 +170,21 @@ def e2e_env(tmp_path_factory):
     fake_llm_port = _free_port()
     fake_llm = _start_fake_llm(fake_llm_port)
 
+    import uuid as _uuid
+
+    pg_url = (
+        os.environ.get("AGY_PG_TEST_URL")
+        or os.environ.get("AGY_PG_URL")
+        or "postgres://agy:agytest@127.0.0.1:54329/agy"
+    )
+    pg_schema = f"e2e_{_uuid.uuid4().hex[:12]}"
+
     env_updates = {
         "HOST": "127.0.0.1",
         "PORT": str(port),
         "AGY_DATA_DIR": str(e2e_tmp),
-        "AGY_WEB_DB_PATH": str(db_path),
+        "AGY_PG_URL": pg_url,
+        "AGY_PG_SCHEMA": pg_schema,
         "AGY_WEB_UPLOAD_DIR": str(e2e_tmp / "uploads"),
         "AGY_WEB_SDK_DIR": str(e2e_tmp / "sdk_sessions"),
         "AGY_USAGE_LOG": str(e2e_tmp / "usage.jsonl"),
@@ -203,7 +213,9 @@ def e2e_env(tmp_path_factory):
 
     from tests.e2e import db_helpers as db_mod
 
-    db_mod.DB_PATH = db_path
+    db_mod.PG_URL = pg_url
+    db_mod.PG_SCHEMA = pg_schema
+    db_mod.DB_PATH = e2e_tmp
     db_mod.init_settings_table()
     db_mod.set_setting("password_hash", db_mod.hash_password("E2E-Password-123!"))
     db_mod.set_setting(
@@ -252,7 +264,14 @@ def e2e_env(tmp_path_factory):
         proc.kill()
         raise RuntimeError("Rust E2E server never became healthy")
 
-    yield {"base_url": base, "db_path": db_path, "tmp_root": tmp_root, "e2e_tmp": e2e_tmp}
+    yield {
+        "base_url": base,
+        "db_path": e2e_tmp,
+        "pg_url": pg_url,
+        "pg_schema": pg_schema,
+        "tmp_root": tmp_root,
+        "e2e_tmp": e2e_tmp,
+    }
 
     proc.terminate()
     try:
@@ -261,14 +280,14 @@ def e2e_env(tmp_path_factory):
         proc.kill()
     fake_llm.shutdown()
     shutil.rmtree(e2e_tmp, ignore_errors=True)
-    # Restore the test-side `db_helpers` DB pointer + env so any later
-    # pytest session in the same process sees pristine state. (The old Python
-    # unit suite this used to hand a snapshot DB back to was removed in the
-    # v5.0.0 Rust rewrite; only the e2e suite remains. Review fix v5.5.9 P3-8:
-    # this comment used to reference deleted `app/*` Python helper modules.)
     from tests.e2e import db_helpers as _db
 
-    _db.DB_PATH = Path(orig_env.get("AGY_WEB_DB_PATH") or "/data/agy_local.db")
+    try:
+        _db.drop_schema(pg_schema)
+    except Exception:
+        pass
+    _db.DB_PATH = Path(orig_env.get("AGY_DATA_DIR") or "/data")
+    _db.PG_SCHEMA = orig_env.get("AGY_PG_SCHEMA") or "public"
     for k, v in orig_env.items():
         if v is None:
             os.environ.pop(k, None)

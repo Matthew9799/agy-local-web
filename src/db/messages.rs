@@ -1,8 +1,7 @@
-use anyhow::Result;
-use rusqlite::params;
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use super::row_map::{row_to_msg, SqlUpdateBuilder};
+use super::row_map::{row_to_msg, PgUpdateBuilder, PgVal};
 use super::{hex12, now_ts, Database};
 
 impl Database {
@@ -41,24 +40,42 @@ impl Database {
         let tj = serde_json::to_string(tools)?;
         let uj = serde_json::to_string(usage)?;
         let sj = serde_json::to_string(segments)?;
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![mid, cid, role, content, thoughts, tj, uj, sj, hidden as i64, status, now],
-        )?;
-        tx.execute(
-            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
-            params![now, cid],
-        )?;
-        let row = tx.query_row(
-            "SELECT * FROM messages WHERE id = ?1",
-            params![mid],
-            row_to_msg,
-        )?;
-        tx.commit()?;
-        Ok(row)
+        let cid_s = cid.to_string();
+        let role_s = role.to_string();
+        let content_s = content.to_string();
+        let thoughts_s = thoughts.to_string();
+        let status_s = status.to_string();
+        let hid = hidden as i64;
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let row = tx
+                .query_one(
+                    "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                     RETURNING *",
+                    &[
+                        &mid,
+                        &cid_s,
+                        &role_s,
+                        &content_s,
+                        &thoughts_s,
+                        &tj,
+                        &uj,
+                        &sj,
+                        &hid,
+                        &status_s,
+                        &now,
+                    ],
+                )
+                .map_err(|e| anyhow!("pg add_message: {e}"))?;
+            tx.execute(
+                "UPDATE conversations SET updated_at = $1 WHERE id = $2",
+                &[&now, &cid_s],
+            )
+            .map_err(|e| anyhow!("pg touch conversation: {e}"))?;
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(row_to_msg(&row))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -72,7 +89,7 @@ impl Database {
         segments: Option<&Value>,
         status: Option<&str>,
     ) -> Result<()> {
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         if let Some(c) = content {
             builder.push_str("content", c);
         }
@@ -94,160 +111,171 @@ impl Database {
         if builder.is_empty() {
             return Ok(());
         }
-        let conn = self.conn();
-        builder.execute(
-            &conn,
-            "messages",
-            "id = ?",
-            [rusqlite::types::Value::Text(mid.to_string())],
-        )?;
-        Ok(())
+        let mid_s = mid.to_string();
+        self.with_client(move |c| {
+            builder.execute(c, "messages", "id = {p1}", [PgVal::Text(mid_s)])?;
+            Ok(())
+        })
     }
 
     pub fn get_messages(&self, cid: &str) -> Vec<Value> {
-        let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map(params![cid], row_to_msg)
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let rows = c
+                .query(
+                    "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC, seq ASC",
+                    &[&cid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_msg).collect())
+        })
+        .unwrap_or_default()
     }
 
     pub fn count_messages(&self, cid: &str) -> i64 {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND hidden = 0",
-            params![cid],
-            |r| r.get(0),
-        )
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let cnt: i64 = c
+                .query_one(
+                    "SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND hidden = 0",
+                    &[&cid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?
+                .get(0);
+            Ok(cnt)
+        })
         .unwrap_or(0)
     }
 
     pub fn count_messages_since(&self, cid: &str, since_ts: f64) -> i64 {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND created_at > ?2",
-            params![cid, since_ts],
-            |r| r.get(0),
-        )
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let cnt: i64 = c
+                .query_one(
+                    "SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND created_at > $2",
+                    &[&cid_s, &since_ts],
+                )
+                .map_err(|e| anyhow!("{e}"))?
+                .get(0);
+            Ok(cnt)
+        })
         .unwrap_or(0)
     }
 
     pub fn last_user_message_ts(&self, cid: &str) -> Option<f64> {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT MAX(created_at) FROM messages WHERE conversation_id = ?1 AND role = 'user'",
-            params![cid],
-            |r| r.get::<_, Option<f64>>(0),
-        )
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let ts: Option<f64> = c
+                .query_one(
+                    "SELECT MAX(created_at) FROM messages WHERE conversation_id = $1 AND role = 'user'",
+                    &[&cid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?
+                .get(0);
+            Ok(ts)
+        })
         .ok()
         .flatten()
     }
 
     pub fn get_messages_for_summary(&self, cid: &str, limit: usize) -> Vec<Value> {
-        let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, conversation_id, role, content, '' AS thoughts, '[]' AS tools_json, '{}' AS usage_json, '[]' AS segments_json, status, created_at
-             FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
-        ) else {
-            return Vec::new();
-        };
-        let mut rows: Vec<Value> = stmt
-            .query_map(params![cid, limit as i64], row_to_msg)
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default();
-        rows.reverse();
-        rows
+        let cid_s = cid.to_string();
+        let lim = limit as i64;
+        self.with_client(move |c| {
+            let rows = c
+                .query(
+                    "SELECT id, conversation_id, role, content, '' AS thoughts, '[]' AS tools_json, '{}' AS usage_json, '[]' AS segments_json, status, created_at
+                     FROM messages WHERE conversation_id = $1 AND hidden = 0
+                     ORDER BY created_at DESC, seq DESC LIMIT $2",
+                    &[&cid_s, &lim],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            let mut out: Vec<Value> = rows.iter().map(row_to_msg).collect();
+            out.reverse();
+            Ok(out)
+        })
+        .unwrap_or_default()
     }
 
     pub fn get_messages_page(&self, cid: &str, limit: usize, before_id: Option<&str>) -> Value {
-        let conn = self.conn();
-        let total: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND hidden = 0",
-                params![cid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if limit == 0 {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at ASC, rowid ASC",
-            ) else {
-                return json!({"messages": [], "total_messages": 0, "has_more": false, "oldest_id": Value::Null});
+        let cid_s = cid.to_string();
+        let bid_opt = before_id.filter(|s| !s.is_empty()).map(str::to_string);
+        self.with_client(move |c| {
+            let total: i64 = c
+                .query_one(
+                    "SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND hidden = 0",
+                    &[&cid_s],
+                )
+                .map(|r| r.get(0))
+                .unwrap_or(0);
+            if limit == 0 {
+                let rows = c
+                    .query(
+                        "SELECT * FROM messages WHERE conversation_id = $1 AND hidden = 0 ORDER BY created_at ASC, seq ASC",
+                        &[&cid_s],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
+                let msgs: Vec<Value> = rows.iter().map(row_to_msg).collect();
+                let oldest = msgs
+                    .first()
+                    .and_then(|m| m["id"].as_str())
+                    .map(String::from);
+                return Ok(json!({"messages": msgs, "total_messages": total, "has_more": false, "oldest_id": oldest}));
+            }
+            let lim_usize = limit.min(500);
+            let lim_plus = (lim_usize as i64) + 1;
+            let rows = if let Some(bid) = bid_opt {
+                let cutoff: Option<(f64, i64)> = c
+                    .query_opt(
+                        "SELECT created_at, seq FROM messages WHERE id = $1 AND conversation_id = $2",
+                        &[&bid, &cid_s],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?
+                    .map(|r| (r.get(0), r.get(1)));
+                let Some((cts, seq)) = cutoff else {
+                    return Ok(json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null}));
+                };
+                c.query(
+                    "SELECT * FROM messages WHERE conversation_id = $1 AND hidden = 0 AND (created_at < $2 OR (created_at = $2 AND seq < $3))
+                     ORDER BY created_at DESC, seq DESC LIMIT $4",
+                    &[&cid_s, &cts, &seq, &lim_plus],
+                )
+                .map_err(|e| anyhow!("{e}"))?
+            } else {
+                c.query(
+                    "SELECT * FROM messages WHERE conversation_id = $1 AND hidden = 0
+                     ORDER BY created_at DESC, seq DESC LIMIT $2",
+                    &[&cid_s, &lim_plus],
+                )
+                .map_err(|e| anyhow!("{e}"))?
             };
-            let msgs: Vec<Value> = stmt
-                .query_map(params![cid], row_to_msg)
-                .ok()
-                .map(|r| r.flatten().collect())
-                .unwrap_or_default();
-            let oldest = msgs
+            let has_more = rows.len() > lim_usize;
+            let mut sliced: Vec<Value> = rows.iter().take(lim_usize).map(row_to_msg).collect();
+            sliced.reverse();
+            let oldest = sliced
                 .first()
                 .and_then(|m| m["id"].as_str())
                 .map(String::from);
-            return json!({"messages": msgs, "total_messages": total, "has_more": false, "oldest_id": oldest});
-        }
-        let lim_usize = limit.min(500);
-        let lim = lim_usize as i64;
-        let rows: Vec<Value> = if let Some(bid) = before_id.filter(|s| !s.is_empty()) {
-            let cutoff: Option<(f64, i64)> = conn
-                .query_row(
-                    "SELECT created_at, rowid FROM messages WHERE id = ?1 AND conversation_id = ?2",
-                    params![bid, cid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok();
-            if let Some((cts, rid)) = cutoff {
-                let Ok(mut stmt) = conn.prepare(
-                    "SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3)) ORDER BY created_at DESC, rowid DESC LIMIT ?4",
-                ) else {
-                    return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
-                };
-                stmt.query_map(params![cid, cts, rid, lim + 1], row_to_msg)
-                    .ok()
-                    .map(|r| r.flatten().collect())
-                    .unwrap_or_default()
-            } else {
-                return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
-            }
-        } else {
-            let Ok(mut stmt) = conn.prepare("SELECT * FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?2") else {
-                return json!({"messages": [], "total_messages": total, "has_more": false, "oldest_id": Value::Null});
-            };
-            stmt.query_map(params![cid, lim + 1], row_to_msg)
-                .ok()
-                .map(|r| r.flatten().collect())
-                .unwrap_or_default()
-        };
-
-        let has_more = rows.len() > lim_usize;
-        let mut sliced: Vec<Value> = rows.into_iter().take(lim_usize).collect();
-        sliced.reverse();
-        let oldest = sliced
-            .first()
-            .and_then(|m| m["id"].as_str())
-            .map(String::from);
-        json!({
-            "messages": sliced,
-            "total_messages": total,
-            "has_more": has_more,
-            "oldest_id": oldest,
+            Ok(json!({
+                "messages": sliced,
+                "total_messages": total,
+                "has_more": has_more,
+                "oldest_id": oldest,
+            }))
         })
+        .unwrap_or_else(|_| json!({"messages": [], "total_messages": 0, "has_more": false, "oldest_id": Value::Null}))
     }
 
     pub fn get_tool_output(&self, mid: &str, tool_id: &str) -> Option<Value> {
-        let conn = self.conn();
-        let raw: String = conn
-            .query_row(
-                "SELECT tools_json FROM messages WHERE id = ?1",
-                params![mid],
-                |r| r.get(0),
-            )
-            .ok()?;
+        let mid_s = mid.to_string();
+        let raw: String = self
+            .with_client(move |c| {
+                let row = c
+                    .query_opt("SELECT tools_json FROM messages WHERE id = $1", &[&mid_s])
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok(row.and_then(|r| r.try_get::<_, String>(0).ok()))
+            })
+            .ok()??;
         let arr = serde_json::from_str::<Value>(&raw)
             .ok()?
             .as_array()?
@@ -256,62 +284,55 @@ impl Database {
     }
 
     pub fn delete_last_turn(&self, cid: &str) -> Option<String> {
-        let mut conn = self.conn();
-        let tx = conn.transaction().ok()?;
-        let mut msgs: Vec<(String, String, String, f64, i64)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id, role, content, created_at, rowid FROM messages WHERE conversation_id = ?1 AND hidden = 0 ORDER BY created_at ASC, rowid ASC",
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let rows = tx
+                .query(
+                    "SELECT id, role, content, created_at, seq FROM messages WHERE conversation_id = $1 AND hidden = 0 ORDER BY created_at ASC, seq ASC",
+                    &[&cid_s],
                 )
-                .ok()?;
-            let rows = stmt
-                .query_map(params![cid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, f64>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })
-                .ok()?;
-            rows.flatten().collect()
-        };
-        if msgs.is_empty() {
-            return None;
-        }
-        let mut to_del = Vec::new();
-        let mut prompt = None;
-        let mut turn_start: Option<(f64, i64)> = None;
-        if msgs.last().map(|m| m.1.as_str()) == Some("assistant") {
-            let (id, _role, _content, ts, rid) = msgs.pop()?;
-            to_del.push(id);
-            turn_start = Some((ts, rid));
-        }
-        if msgs.last().map(|m| m.1.as_str()) == Some("user") {
-            let (id, _role, content, ts, rid) = msgs.pop()?;
-            prompt = Some(content);
-            to_del.push(id);
-            turn_start = Some((ts, rid));
-        }
-        if !to_del.is_empty() {
-            for mid in &to_del {
-                let _ = tx.execute("DELETE FROM messages WHERE id = ?1", params![mid]);
+                .map_err(|e| anyhow!("{e}"))?;
+            let mut msgs: Vec<(String, String, String, f64, i64)> = rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+                .collect();
+            if msgs.is_empty() {
+                return Ok(None);
             }
-            if let Some((cts, rid)) = turn_start {
-                let _ = tx.execute(
-                    "DELETE FROM messages WHERE conversation_id = ?1 AND hidden = 1 AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))",
-                    params![cid, cts, rid],
-                );
+            let mut to_del = Vec::new();
+            let mut prompt = None;
+            let mut turn_start: Option<(f64, i64)> = None;
+            if msgs.last().map(|m| m.1.as_str()) == Some("assistant") {
+                if let Some((id, _role, _content, ts, seq)) = msgs.pop() {
+                    to_del.push(id);
+                    turn_start = Some((ts, seq));
+                }
             }
-            let _ = tx.execute(
-                "DELETE FROM settings WHERE key = ?1",
-                params![format!("live_transcript:{}", cid)],
-            );
-        }
-        if tx.commit().is_err() {
-            return None;
-        }
-        prompt
+            if msgs.last().map(|m| m.1.as_str()) == Some("user") {
+                if let Some((id, _role, content, ts, seq)) = msgs.pop() {
+                    prompt = Some(content);
+                    to_del.push(id);
+                    turn_start = Some((ts, seq));
+                }
+            }
+            if !to_del.is_empty() {
+                for mid in &to_del {
+                    let _ = tx.execute("DELETE FROM messages WHERE id = $1", &[mid]);
+                }
+                if let Some((cts, seq)) = turn_start {
+                    let _ = tx.execute(
+                        "DELETE FROM messages WHERE conversation_id = $1 AND hidden = 1 AND (created_at > $2 OR (created_at = $2 AND seq >= $3))",
+                        &[&cid_s, &cts, &seq],
+                    );
+                }
+                let key = format!("live_transcript:{cid_s}");
+                let _ = tx.execute("DELETE FROM settings WHERE key = $1", &[&key]);
+            }
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(prompt)
+        })
+        .ok()
+        .flatten()
     }
 }

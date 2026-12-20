@@ -1,8 +1,7 @@
-use anyhow::Result;
-use rusqlite::params;
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use super::row_map::{row_to_conv, row_to_msg, sanitize_reasoning_level, SqlUpdateBuilder};
+use super::row_map::{row_to_conv, row_to_msg, sanitize_reasoning_level, PgUpdateBuilder, PgVal};
 use super::{hex12, now_ts, Database};
 
 impl Database {
@@ -26,44 +25,42 @@ impl Database {
         let now = now_ts();
         let mcp_json = serde_json::to_string(mcp_servers)?;
         let clean_rl = sanitize_reasoning_level(Some(reasoning_level));
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO conversations (id, title, workspace, proxy_mode, backend, model, persona_id, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, mcp_servers_json, reasoning_level, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                cid,
-                title,
-                workspace,
-                proxy_mode,
-                backend,
-                model,
-                persona_id,
-                lightweight as i64,
-                allow_all_tools as i64,
-                allow_outside_reads as i64,
-                review_file_edits as i64,
-                mcp_json,
-                clean_rl,
-                now,
-                now
-            ],
-        )?;
-        conn.query_row(
-            "SELECT * FROM conversations WHERE id = ?1",
-            params![cid],
-            row_to_conv,
-        )
-        .map_err(Into::into)
+        let title_s = title.to_string();
+        let ws_s = workspace.to_string();
+        let pm_s = proxy_mode.to_string();
+        let be_s = backend.to_string();
+        let mod_s = model.to_string();
+        let pid_s = persona_id.to_string();
+        let lw = lightweight as i64;
+        let aat = allow_all_tools as i64;
+        let aor = allow_outside_reads as i64;
+        let rfe = review_file_edits as i64;
+        self.with_client(move |c| {
+            let row = c
+                .query_one(
+                    "INSERT INTO conversations (id, title, workspace, proxy_mode, backend, model, persona_id, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, mcp_servers_json, reasoning_level, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                     RETURNING *",
+                    &[
+                        &cid, &title_s, &ws_s, &pm_s, &be_s, &mod_s, &pid_s, &lw, &aat, &aor, &rfe,
+                        &mcp_json, &clean_rl, &now, &now,
+                    ],
+                )
+                .map_err(|e| anyhow!("pg create_conversation: {e}"))?;
+            Ok(row_to_conv(&row))
+        })
     }
 
     pub fn get_conversation(&self, cid: &str) -> Option<Value> {
-        let conn = self.read_conn();
-        conn.query_row(
-            "SELECT * FROM conversations WHERE id = ?1",
-            params![cid],
-            row_to_conv,
-        )
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt("SELECT * FROM conversations WHERE id = $1", &[&cid_s])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_conv(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn list_conversations(&self, query: &str) -> Vec<Value> {
@@ -76,69 +73,74 @@ impl Database {
         owner_username: &str,
         is_root: bool,
     ) -> Vec<Value> {
-        let conn = self.read_conn();
-        let q = query.trim();
+        let q = query.trim().to_string();
         let owner_norm = owner_username.trim().to_ascii_lowercase();
-        let owner_filter = if is_root {
-            ""
-        } else {
-            " AND lower(c.owner_username) = ?2"
-        };
-        let owner_filter_no_alias = if is_root {
-            ""
-        } else {
-            " AND lower(owner_username) = ?1"
-        };
-        let sql = if q.is_empty() {
-            format!(
-                "SELECT * FROM conversations
-                 WHERE title NOT LIKE '[Subagent] %'
-                   AND id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != ''){}
-                 ORDER BY pinned DESC, updated_at DESC",
-                owner_filter_no_alias
-            )
-        } else {
-            format!(
-                "SELECT DISTINCT c.* FROM conversations c
-                 LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
-                 WHERE c.title NOT LIKE '[Subagent] %'
-                   AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
-                   AND (c.title LIKE ?1 ESCAPE '\\' OR c.workspace LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'){}
-                 ORDER BY c.pinned DESC, c.updated_at DESC",
-                owner_filter
-            )
-        };
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
-        };
-        let rows = if q.is_empty() {
-            if is_root {
-                stmt.query_map([], row_to_conv)
+        self.with_client(move |c| {
+            let rows = if q.is_empty() {
+                if is_root {
+                    c.query(
+                        "SELECT * FROM conversations
+                         WHERE title NOT LIKE '[Subagent] %'
+                           AND id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+                         ORDER BY pinned DESC, updated_at DESC",
+                        &[],
+                    )
+                } else {
+                    c.query(
+                        "SELECT * FROM conversations
+                         WHERE title NOT LIKE '[Subagent] %'
+                           AND id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+                           AND lower(owner_username) = $1
+                         ORDER BY pinned DESC, updated_at DESC",
+                        &[&owner_norm],
+                    )
+                }
             } else {
-                stmt.query_map(params![owner_norm], row_to_conv)
+                let escaped = q
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let like = format!("%{}%", escaped);
+                if is_root {
+                    c.query(
+                        "SELECT DISTINCT c.* FROM conversations c
+                         LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
+                         WHERE c.title NOT LIKE '[Subagent] %'
+                           AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+                           AND (c.title LIKE $1 ESCAPE '\\' OR c.workspace LIKE $1 ESCAPE '\\' OR m.content LIKE $1 ESCAPE '\\')
+                         ORDER BY c.pinned DESC, c.updated_at DESC",
+                        &[&like],
+                    )
+                } else {
+                    c.query(
+                        "SELECT DISTINCT c.* FROM conversations c
+                         LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
+                         WHERE c.title NOT LIKE '[Subagent] %'
+                           AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+                           AND (c.title LIKE $1 ESCAPE '\\' OR c.workspace LIKE $1 ESCAPE '\\' OR m.content LIKE $1 ESCAPE '\\')
+                           AND lower(c.owner_username) = $2
+                         ORDER BY c.pinned DESC, c.updated_at DESC",
+                        &[&like, &owner_norm],
+                    )
+                }
             }
-        } else {
-            let escaped = q
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let like = format!("%{}%", escaped);
-            if is_root {
-                stmt.query_map(params![like], row_to_conv)
-            } else {
-                stmt.query_map(params![like, owner_norm], row_to_conv)
-            }
-        };
-        rows.ok().map(|r| r.flatten().collect()).unwrap_or_default()
+            .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_conv).collect())
+        })
+        .unwrap_or_default()
     }
 
     pub fn set_conversation_owner(&self, cid: &str, owner_username: &str) {
         let owner = owner_username.trim().to_ascii_lowercase();
-        let conn = self.conn();
-        let _ = conn.execute(
-            "UPDATE conversations SET owner_username = ?1 WHERE id = ?2",
-            params![owner, cid],
-        );
+        let cid_s = cid.to_string();
+        let _ = self.with_client(move |c| {
+            c.execute(
+                "UPDATE conversations SET owner_username = $1 WHERE id = $2",
+                &[&owner, &cid_s],
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+            Ok(())
+        });
     }
 
     pub fn user_owns_conversation(&self, cid: &str, username: &str, is_root: bool) -> bool {
@@ -146,13 +148,19 @@ impl Database {
             return self.get_conversation(cid).is_some();
         }
         let norm = username.trim().to_ascii_lowercase();
-        let conn = self.read_conn();
-        conn.query_row(
-            "SELECT owner_username FROM conversations WHERE id = ?1",
-            params![cid],
-            |r| r.get::<_, String>(0),
-        )
-        .map(|owner| owner.trim().eq_ignore_ascii_case(&norm))
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt(
+                    "SELECT owner_username FROM conversations WHERE id = $1",
+                    &[&cid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row
+                .and_then(|r| r.try_get::<_, String>(0).ok())
+                .map(|o| o.trim().eq_ignore_ascii_case(&norm))
+                .unwrap_or(false))
+        })
         .unwrap_or(false)
     }
 
@@ -161,7 +169,7 @@ impl Database {
         cid: &str,
         updates: &serde_json::Map<String, Value>,
     ) -> Option<Value> {
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         let summary_only = updates.len() == 1 && updates.contains_key("summary");
 
         for (k, v) in updates {
@@ -213,181 +221,161 @@ impl Database {
         } else {
             builder.push_real("updated_at", now);
         }
-        let conn = self.conn();
-        if let Err(e) = builder.execute(
-            &conn,
-            "conversations",
-            "id = ?",
-            [rusqlite::types::Value::Text(cid.to_string())],
-        ) {
-            tracing::error!(cid, error = %e, "failed to update conversation fields");
-        }
-        conn.query_row(
-            "SELECT * FROM conversations WHERE id = ?1",
-            params![cid],
-            row_to_conv,
-        )
+        let cid_s = cid.to_string();
+        let cid_sel = cid.to_string();
+        self.with_client(move |c| {
+            if let Err(e) = builder.execute(c, "conversations", "id = {p1}", [PgVal::Text(cid_s)]) {
+                tracing::error!(cid = %cid_sel, error = %e, "failed to update conversation fields");
+            }
+            let row = c
+                .query_opt("SELECT * FROM conversations WHERE id = $1", &[&cid_sel])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_conv(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn delete_conversation(&self, cid: &str) -> bool {
-        let mut conn = self.conn();
-        let Ok(tx) = conn.transaction() else {
-            return false;
-        };
-        let mut cids_to_del = vec![cid.to_string()];
-        let mut idx = 0;
-        while idx < cids_to_del.len() && cids_to_del.len() < 512 {
-            let cur = cids_to_del[idx].clone();
-            idx += 1;
-            if let Ok(mut stmt) = tx.prepare(
-                "SELECT DISTINCT child_conversation_id FROM subagent_runs WHERE parent_conversation_id = ?1 AND child_conversation_id != ''",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![cur], |r| r.get::<_, String>(0)) {
-                    for child in rows.flatten() {
-                        if !cids_to_del.contains(&child) {
-                            cids_to_del.push(child);
+        let root_cid = cid.to_string();
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let mut cids_to_del = vec![root_cid.clone()];
+            let mut idx = 0;
+            while idx < cids_to_del.len() && cids_to_del.len() < 512 {
+                let cur = cids_to_del[idx].clone();
+                idx += 1;
+                if let Ok(rows) = tx.query(
+                    "SELECT DISTINCT child_conversation_id FROM subagent_runs WHERE parent_conversation_id = $1 AND child_conversation_id != ''",
+                    &[&cur],
+                ) {
+                    for r in rows {
+                        if let Ok(child) = r.try_get::<_, String>(0) {
+                            if !cids_to_del.contains(&child) {
+                                cids_to_del.push(child);
+                            }
                         }
                     }
                 }
             }
-        }
-        for target in &cids_to_del {
-            let _ = tx.execute(
-                "DELETE FROM workflow_steps WHERE workflow_id IN (SELECT id FROM workflows WHERE parent_conversation_id = ?1)",
-                params![target],
-            );
-            let _ = tx.execute(
-                "DELETE FROM agent_resume_notes WHERE conversation_id = ?1",
-                params![target],
-            );
-            let _ = tx.execute(
-                "DELETE FROM plan_steps WHERE conversation_id = ?1",
-                params![target],
-            );
-            let _ = tx.execute(
-                "DELETE FROM settings WHERE key IN (?1, ?2)",
-                params![
-                    format!("compaction_anchor:{}", target),
-                    format!("live_transcript:{}", target)
-                ],
-            );
-        }
-        let mut count = 0usize;
-        for target in cids_to_del.iter().rev() {
-            let c = tx
-                .execute("DELETE FROM conversations WHERE id = ?1", params![target])
-                .unwrap_or(0);
-            if target == cid {
-                count = c;
+            for target in &cids_to_del {
+                let _ = tx.execute(
+                    "DELETE FROM workflow_steps WHERE workflow_id IN (SELECT id FROM workflows WHERE parent_conversation_id = $1)",
+                    &[target],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM agent_resume_notes WHERE conversation_id = $1",
+                    &[target],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM plan_steps WHERE conversation_id = $1",
+                    &[target],
+                );
+                let k1 = format!("compaction_anchor:{target}");
+                let k2 = format!("live_transcript:{target}");
+                let _ = tx.execute("DELETE FROM settings WHERE key IN ($1, $2)", &[&k1, &k2]);
             }
-        }
-        tx.commit().is_ok() && count > 0
+            let mut count = 0u64;
+            for target in cids_to_del.iter().rev() {
+                let n = tx
+                    .execute("DELETE FROM conversations WHERE id = $1", &[target])
+                    .unwrap_or(0);
+                if target == &root_cid {
+                    count = n;
+                }
+            }
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(count > 0)
+        })
+        .unwrap_or(false)
     }
 
     pub fn fork_conversation(&self, cid: &str, up_to_message_id: Option<&str>) -> Option<Value> {
-        let mut conn = self.conn();
-        let orig = conn
-            .query_row(
-                "SELECT * FROM conversations WHERE id = ?1",
-                params![cid],
-                row_to_conv,
-            )
-            .ok()?;
-        let msgs: Vec<Value> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        let cid_s = cid.to_string();
+        let stop_opt = up_to_message_id.map(str::to_string);
+        self.with_client(move |c| {
+            let Some(orig_row) = c
+                .query_opt("SELECT * FROM conversations WHERE id = $1", &[&cid_s])
+                .map_err(|e| anyhow!("{e}"))?
+            else {
+                return Ok(None);
+            };
+            let orig = row_to_conv(&orig_row);
+            let msg_rows = c
+                .query(
+                    "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC, seq ASC",
+                    &[&cid_s],
                 )
-                .ok()?;
-            let rows: Vec<Value> = stmt
-                .query_map(params![cid], row_to_msg)
-                .ok()?
-                .flatten()
-                .collect();
-            rows
-        };
-
-        let mut kept = Vec::new();
-        for m in msgs {
-            if let Some(stop_id) = up_to_message_id {
-                if m["id"].as_str() == Some(stop_id) {
-                    break;
+                .map_err(|e| anyhow!("{e}"))?;
+            let msgs: Vec<Value> = msg_rows.iter().map(row_to_msg).collect();
+            let mut kept = Vec::new();
+            for m in msgs {
+                if let Some(ref stop_id) = stop_opt {
+                    if m["id"].as_str() == Some(stop_id.as_str()) {
+                        break;
+                    }
                 }
+                kept.push(m);
             }
-            kept.push(m);
-        }
+            let new_cid = hex12();
+            let now = now_ts();
+            let mcps: Vec<String> = orig["mcp_servers"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let mcp_json = serde_json::to_string(&mcps).unwrap_or_else(|_| "[]".to_string());
+            let clean_rl = sanitize_reasoning_level(orig["reasoning_level"].as_str());
+            let title = format!("{} (fork)", orig["title"].as_str().unwrap_or("Chat"));
+            let ws = orig["workspace"].as_str().unwrap_or("/workspace").to_string();
+            let pm = orig["proxy_mode"].as_str().unwrap_or("direct").to_string();
+            let be = orig["backend"].as_str().unwrap_or("strata").to_string();
+            let mo = orig["model"].as_str().unwrap_or("auto").to_string();
+            let pid = orig["persona_id"].as_str().unwrap_or("default").to_string();
+            let lw = orig["lightweight"].as_bool().unwrap_or(true) as i64;
+            let aat = orig["allow_all_tools"].as_bool().unwrap_or(false) as i64;
+            let aor = orig["allow_outside_reads"].as_bool().unwrap_or(true) as i64;
+            let rfe = orig["review_file_edits"].as_bool().unwrap_or(true) as i64;
 
-        let new_cid = hex12();
-        let now = now_ts();
-        let mcps: Vec<String> = orig["mcp_servers"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mcp_json = serde_json::to_string(&mcps).unwrap_or_else(|_| "[]".to_string());
-        let clean_rl = sanitize_reasoning_level(orig["reasoning_level"].as_str());
-
-        let tx = conn.transaction().ok()?;
-        tx.execute(
-            "INSERT INTO conversations (id, title, workspace, proxy_mode, backend, model, persona_id, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, mcp_servers_json, reasoning_level, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                new_cid,
-                format!("{} (fork)", orig["title"].as_str().unwrap_or("Chat")),
-                orig["workspace"].as_str().unwrap_or("/workspace"),
-                orig["proxy_mode"].as_str().unwrap_or("direct"),
-                orig["backend"].as_str().unwrap_or("strata"),
-                orig["model"].as_str().unwrap_or("auto"),
-                orig["persona_id"].as_str().unwrap_or("default"),
-                orig["lightweight"].as_bool().unwrap_or(true) as i64,
-                orig["allow_all_tools"].as_bool().unwrap_or(false) as i64,
-                orig["allow_outside_reads"].as_bool().unwrap_or(true) as i64,
-                orig["review_file_edits"].as_bool().unwrap_or(true) as i64,
-                mcp_json,
-                clean_rl,
-                now,
-                now,
-            ],
-        )
-        .ok()?;
-
-        for (idx, m) in kept.iter().enumerate() {
-            let mid = hex12();
-            let mts = now + (idx as f64) * 1e-6;
-            let hidden = m["hidden"].as_i64().unwrap_or(0) != 0;
-            let tj = serde_json::to_string(&m["tools"]).unwrap_or_else(|_| "[]".to_string());
-            let uj = serde_json::to_string(&m["usage"]).unwrap_or_else(|_| "{}".to_string());
-            let sj = serde_json::to_string(&m["segments"]).unwrap_or_else(|_| "[]".to_string());
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
             tx.execute(
-                "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    mid,
-                    new_cid,
-                    m["role"].as_str().unwrap_or("user"),
-                    m["content"].as_str().unwrap_or(""),
-                    m["thoughts"].as_str().unwrap_or(""),
-                    tj,
-                    uj,
-                    sj,
-                    hidden as i64,
-                    m["status"].as_str().unwrap_or("done"),
-                    mts,
+                "INSERT INTO conversations (id, title, workspace, proxy_mode, backend, model, persona_id, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, mcp_servers_json, reasoning_level, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                &[
+                    &new_cid, &title, &ws, &pm, &be, &mo, &pid, &lw, &aat, &aor, &rfe, &mcp_json,
+                    &clean_rl, &now, &now,
                 ],
             )
-            .ok()?;
-        }
-        tx.commit().ok()?;
-        conn.query_row(
-            "SELECT * FROM conversations WHERE id = ?1",
-            params![new_cid],
-            row_to_conv,
-        )
+            .map_err(|e| anyhow!("{e}"))?;
+
+            for (idx, m) in kept.iter().enumerate() {
+                let mid = hex12();
+                let mts = now + (idx as f64) * 1e-6;
+                let role = m["role"].as_str().unwrap_or("user").to_string();
+                let content = m["content"].as_str().unwrap_or("").to_string();
+                let thoughts = m["thoughts"].as_str().unwrap_or("").to_string();
+                let tj = serde_json::to_string(&m["tools"]).unwrap_or_else(|_| "[]".to_string());
+                let uj = serde_json::to_string(&m["usage"]).unwrap_or_else(|_| "{}".to_string());
+                let sj = serde_json::to_string(&m["segments"]).unwrap_or_else(|_| "[]".to_string());
+                let hidden = (m["hidden"].as_i64().unwrap_or(0) != 0) as i64;
+                let status = m["status"].as_str().unwrap_or("done").to_string();
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, usage_json, segments_json, hidden, status, created_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                    &[
+                        &mid, &new_cid, &role, &content, &thoughts, &tj, &uj, &sj, &hidden, &status,
+                        &mts,
+                    ],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            }
+            let out_row = tx
+                .query_one("SELECT * FROM conversations WHERE id = $1", &[&new_cid])
+                .map_err(|e| anyhow!("{e}"))?;
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(Some(row_to_conv(&out_row)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn build_conversation_context_snippet(&self, cid: &str, max_chars: usize) -> Option<Value> {
@@ -412,20 +400,21 @@ impl Database {
         }
         let header = parts.join("\n");
         let msg_budget = max_chars.saturating_sub(header.chars().count() + 5);
-        let msgs: Vec<(String, String)> = {
-            let conn = self.conn();
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT role, content FROM messages WHERE conversation_id = ?1 AND hidden = 0 AND role IN ('user', 'assistant') ORDER BY created_at DESC, rowid DESC",
-            ) else {
-                return None;
-            };
-            stmt.query_map(params![cid], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        let cid_s = cid.to_string();
+        let msgs: Vec<(String, String)> = self
+            .with_client(move |c| {
+                let rows = c
+                    .query(
+                        "SELECT role, content FROM messages WHERE conversation_id = $1 AND hidden = 0 AND role IN ('user', 'assistant') ORDER BY created_at DESC, seq DESC",
+                        &[&cid_s],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                    .collect())
             })
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
-        };
+            .unwrap_or_default();
         let mut blocks = Vec::new();
         let mut used = 0usize;
         for (role, content) in msgs {

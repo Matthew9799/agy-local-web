@@ -1,8 +1,10 @@
-use anyhow::Result;
-use rusqlite::params;
+use anyhow::{anyhow, Result};
+use postgres::types::ToSql;
 use serde_json::{json, Value};
 
-use super::row_map::{row_to_object, row_to_wf_template, row_to_workflow_step, SqlUpdateBuilder};
+use super::row_map::{
+    row_to_object, row_to_wf_template, row_to_workflow_step, PgUpdateBuilder, PgVal,
+};
 use super::{hex10, hex12, now_ts, Database};
 
 impl Database {
@@ -10,106 +12,84 @@ impl Database {
         let wid = hex10();
         let now = now_ts();
         let spec_json = serde_json::to_string(steps)?;
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO workflows (id, parent_conversation_id, title, spec_json, status, created_at) VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
-            params![
-                wid,
-                parent_cid,
-                title.trim().chars().take(120).collect::<String>(),
-                spec_json,
-                now
-            ],
-        )?;
-        for (i, s) in steps.iter().enumerate() {
-            let sid = hex12();
-            let stitle: String = s["title"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(120)
-                .collect();
-            let sprompt = s["prompt"].as_str().unwrap_or("");
-            let level = s["level"].as_i64().unwrap_or(0);
-            let deps_json = if s["depends_on"].is_array() {
-                serde_json::to_string(&s["depends_on"]).unwrap_or_else(|_| "[]".to_string())
-            } else {
-                "[]".to_string()
-            };
-            let use_sub = s["use_subagent"]
-                .as_bool()
-                .or_else(|| s["use_subagent"].as_i64().map(|n| n != 0))
-                .unwrap_or(false) as i64;
-            let exec_mode = s["exec"]
-                .as_str()
-                .or_else(|| s["exec_mode"].as_str())
-                .unwrap_or("auto");
-            let on_err = s["on_error"].as_str().unwrap_or("stop");
-            let max_retries = s["max_retries"].as_i64().unwrap_or(0);
-            let role: String = s["role"].as_str().unwrap_or("").chars().take(60).collect();
-            let model: String = s["model"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(120)
-                .collect();
-            let workspace: String = s["workspace"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(300)
-                .collect();
-            let read_only = s["read_only"]
-                .as_bool()
-                .or_else(|| s["read_only"].as_i64().map(|n| n != 0))
-                .unwrap_or(false) as i64;
-            let conversation: String = s["conversation"]
-                .as_str()
-                .unwrap_or("self")
-                .chars()
-                .take(40)
-                .collect();
-            tx.execute(
-                "INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, status, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries, role, model, workspace, read_only, conversation)
-                 VALUES (?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                params![
-                    sid,
-                    wid,
-                    (i + 1) as i64,
-                    stitle,
-                    sprompt,
-                    level,
-                    deps_json,
-                    use_sub,
-                    exec_mode,
-                    on_err,
-                    max_retries,
-                    role,
-                    model,
-                    workspace,
-                    read_only,
-                    conversation
-                ],
-            )?;
-        }
-        tx.commit()?;
-        conn.query_row(
-            "SELECT * FROM workflows WHERE id = ?1",
-            params![wid],
-            row_to_object,
-        )
-        .map_err(Into::into)
+        let p_cid = parent_cid.to_string();
+        let title_s: String = title.trim().chars().take(120).collect();
+        let steps_owned = steps.to_vec();
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let wf_row = tx
+                .query_one(
+                    "INSERT INTO workflows (id, parent_conversation_id, title, spec_json, status, created_at)
+                     VALUES ($1, $2, $3, $4, 'running', $5) RETURNING *",
+                    &[&wid, &p_cid, &title_s, &spec_json, &now],
+                )
+                .map_err(|e| anyhow!("pg workflow_create: {e}"))?;
+            for (i, s) in steps_owned.iter().enumerate() {
+                let sid = hex12();
+                let step_no = (i + 1) as i64;
+                let stitle: String = s["title"].as_str().unwrap_or("").chars().take(120).collect();
+                let sprompt = s["prompt"].as_str().unwrap_or("").to_string();
+                let level = s["level"].as_i64().unwrap_or(0);
+                let deps_json = if s["depends_on"].is_array() {
+                    serde_json::to_string(&s["depends_on"]).unwrap_or_else(|_| "[]".to_string())
+                } else {
+                    "[]".to_string()
+                };
+                let use_sub = s["use_subagent"]
+                    .as_bool()
+                    .or_else(|| s["use_subagent"].as_i64().map(|n| n != 0))
+                    .unwrap_or(false) as i64;
+                let exec_mode = s["exec"]
+                    .as_str()
+                    .or_else(|| s["exec_mode"].as_str())
+                    .unwrap_or("auto")
+                    .to_string();
+                let on_err = s["on_error"].as_str().unwrap_or("stop").to_string();
+                let max_retries = s["max_retries"].as_i64().unwrap_or(0);
+                let role: String = s["role"].as_str().unwrap_or("").chars().take(60).collect();
+                let model: String = s["model"].as_str().unwrap_or("").chars().take(120).collect();
+                let workspace: String = s["workspace"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(300)
+                    .collect();
+                let read_only = s["read_only"]
+                    .as_bool()
+                    .or_else(|| s["read_only"].as_i64().map(|n| n != 0))
+                    .unwrap_or(false) as i64;
+                let conversation: String = s["conversation"]
+                    .as_str()
+                    .unwrap_or("self")
+                    .chars()
+                    .take(40)
+                    .collect();
+                tx.execute(
+                    "INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, status, level, depends_on_json, use_subagent, exec_mode, on_error, max_retries, role, model, workspace, read_only, conversation)
+                     VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                    &[
+                        &sid, &wid, &step_no, &stitle, &sprompt, &level, &deps_json, &use_sub,
+                        &exec_mode, &on_err, &max_retries, &role, &model, &workspace, &read_only,
+                        &conversation,
+                    ],
+                )
+                .map_err(|e| anyhow!("pg workflow_step insert: {e}"))?;
+            }
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(row_to_object(&wf_row))
+        })
     }
 
     pub fn workflow_get(&self, wid: &str) -> Option<Value> {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT * FROM workflows WHERE id = ?1",
-            params![wid],
-            row_to_object,
-        )
+        let wid_s = wid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt("SELECT * FROM workflows WHERE id = $1", &[&wid_s])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_object(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn workflow_update(
@@ -119,7 +99,7 @@ impl Database {
         title: Option<&str>,
         finished_at: Option<f64>,
     ) -> Option<Value> {
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         if let Some(s) = status {
             builder.push_str("status", s);
         }
@@ -132,19 +112,17 @@ impl Database {
         if builder.is_empty() {
             return self.workflow_get(wid);
         }
-        let conn = self.conn();
-        let _ = builder.execute(
-            &conn,
-            "workflows",
-            "id = ?",
-            [rusqlite::types::Value::Text(wid.to_string())],
-        );
-        conn.query_row(
-            "SELECT * FROM workflows WHERE id = ?1",
-            params![wid],
-            row_to_object,
-        )
+        let wid_s = wid.to_string();
+        let wid_sel = wid.to_string();
+        self.with_client(move |c| {
+            let _ = builder.execute(c, "workflows", "id = {p1}", [PgVal::Text(wid_s)]);
+            let row = c
+                .query_opt("SELECT * FROM workflows WHERE id = $1", &[&wid_sel])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_object(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn workflows_list(
@@ -153,57 +131,66 @@ impl Database {
         limit: usize,
         status: &str,
     ) -> Vec<Value> {
-        let conn = self.conn();
-        let mut clauses = Vec::new();
-        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(p) = parent_cid.filter(|s| !s.is_empty()) {
-            clauses.push("parent_conversation_id = ?");
-            vals.push(rusqlite::types::Value::Text(p.to_string()));
-        }
-        if !status.is_empty() {
-            clauses.push("status = ?");
-            vals.push(rusqlite::types::Value::Text(status.to_string()));
-        }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
-        vals.push(rusqlite::types::Value::Integer(limit as i64));
-        let sql = format!(
-            "SELECT * FROM workflows{} ORDER BY created_at DESC LIMIT ?",
-            where_sql
-        );
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
-        };
-        stmt.query_map(rusqlite::params_from_iter(vals), row_to_object)
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
+        let p_opt = parent_cid.filter(|s| !s.is_empty()).map(str::to_string);
+        let st_s = status.to_string();
+        let lim = limit as i64;
+        self.with_client(move |c| {
+            let mut clauses = Vec::new();
+            let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+            if let Some(ref p) = p_opt {
+                vals.push(Box::new(p.clone()));
+                clauses.push(format!("parent_conversation_id = ${}", vals.len()));
+            }
+            if !st_s.is_empty() {
+                vals.push(Box::new(st_s.clone()));
+                clauses.push(format!("status = ${}", vals.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            vals.push(Box::new(lim));
+            let sql = format!(
+                "SELECT * FROM workflows{} ORDER BY created_at DESC LIMIT ${}",
+                where_sql,
+                vals.len()
+            );
+            let refs: Vec<&(dyn ToSql + Sync)> =
+                vals.iter().map(|v| &**v as &(dyn ToSql + Sync)).collect();
+            let rows = c.query(&sql, &refs).map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_object).collect())
+        })
+        .unwrap_or_default()
     }
 
     pub fn workflow_steps_list(&self, wid: &str) -> Vec<Value> {
-        let conn = self.conn();
-        let Ok(mut stmt) = conn
-            .prepare("SELECT * FROM workflow_steps WHERE workflow_id = ?1 ORDER BY step_no ASC")
-        else {
-            return Vec::new();
-        };
-        stmt.query_map(params![wid], row_to_workflow_step)
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
+        let wid_s = wid.to_string();
+        self.with_client(move |c| {
+            let rows = c
+                .query(
+                    "SELECT * FROM workflow_steps WHERE workflow_id = $1 ORDER BY step_no ASC",
+                    &[&wid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_workflow_step).collect())
+        })
+        .unwrap_or_default()
     }
 
     pub fn workflow_step_get(&self, wid: &str, step_no: i64) -> Option<Value> {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT * FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
-            params![wid, step_no],
-            row_to_workflow_step,
-        )
+        let wid_s = wid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt(
+                    "SELECT * FROM workflow_steps WHERE workflow_id = $1 AND step_no = $2",
+                    &[&wid_s, &step_no],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_workflow_step(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -221,19 +208,15 @@ impl Database {
         steer_text: Option<&str>,
         log_append: Option<&str>,
     ) -> Option<Value> {
-        let conn = self.conn();
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         let now = now_ts();
         if let Some(st) = status {
             builder.push_str("status", st);
             if st == "running" {
-                builder.push_raw(
-                    "started_at = COALESCE(started_at, ?)",
-                    rusqlite::types::Value::Real(now),
-                );
-                builder.push_raw("finished_at = ?", rusqlite::types::Value::Null);
+                builder.push_coalesce_real("started_at", now);
+                builder.push_null_real("finished_at");
             } else if st == "pending" {
-                builder.push_raw("finished_at = ?", rusqlite::types::Value::Null);
+                builder.push_null_real("finished_at");
             }
             if matches!(st, "done" | "error" | "cancelled" | "skipped") {
                 builder.push_real("finished_at", now);
@@ -260,51 +243,60 @@ impl Database {
         if let Some(s) = steer_text {
             builder.push_str("steer_text", s.chars().take(2000).collect::<String>());
         }
-        if let Some(la) = log_append {
-            let old: String = conn
-                .query_row(
-                    "SELECT log FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
-                    params![wid, step_no],
-                    |r| r.get(0),
+        let log_opt = log_append.map(str::to_string);
+        let wid_s = wid.to_string();
+        let wid_sel = wid.to_string();
+        self.with_client(move |c| {
+            if let Some(la) = log_opt {
+                let old: String = c
+                    .query_opt(
+                        "SELECT log FROM workflow_steps WHERE workflow_id = $1 AND step_no = $2",
+                        &[&wid_s, &step_no],
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.try_get(0).ok())
+                    .unwrap_or_default();
+                let merged = format!("{old}\n{la}").trim_matches('\n').to_string();
+                let lines: Vec<&str> = merged.lines().collect();
+                let tail = &lines[lines.len().saturating_sub(40)..];
+                builder.push_str("log", tail.join("\n"));
+            }
+            if !builder.is_empty() {
+                let _ = builder.execute(
+                    c,
+                    "workflow_steps",
+                    "workflow_id = {p1} AND step_no = {p2}",
+                    [PgVal::Text(wid_s), PgVal::I64(step_no)],
+                );
+            }
+            let row = c
+                .query_opt(
+                    "SELECT * FROM workflow_steps WHERE workflow_id = $1 AND step_no = $2",
+                    &[&wid_sel, &step_no],
                 )
-                .unwrap_or_default();
-            let merged = format!("{}\n{}", old, la).trim_matches('\n').to_string();
-            let lines: Vec<&str> = merged.lines().collect();
-            let tail = &lines[lines.len().saturating_sub(40)..];
-            builder.push_str("log", tail.join("\n"));
-        }
-        if !builder.is_empty() {
-            let _ = builder.execute(
-                &conn,
-                "workflow_steps",
-                "workflow_id = ? AND step_no = ?",
-                [
-                    rusqlite::types::Value::Text(wid.to_string()),
-                    rusqlite::types::Value::Integer(step_no),
-                ],
-            );
-        }
-        conn.query_row(
-            "SELECT * FROM workflow_steps WHERE workflow_id = ?1 AND step_no = ?2",
-            params![wid, step_no],
-            row_to_workflow_step,
-        )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_workflow_step(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn workflow_delete(&self, wid: &str) -> bool {
-        let mut conn = self.conn();
-        let Ok(tx) = conn.transaction() else {
-            return false;
-        };
-        let _ = tx.execute(
-            "DELETE FROM workflow_steps WHERE workflow_id = ?1",
-            params![wid],
-        );
-        let deleted = tx
-            .execute("DELETE FROM workflows WHERE id = ?1", params![wid])
-            .unwrap_or(0);
-        tx.commit().is_ok() && deleted > 0
+        let wid_s = wid.to_string();
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let _ = tx.execute(
+                "DELETE FROM workflow_steps WHERE workflow_id = $1",
+                &[&wid_s],
+            );
+            let deleted = tx
+                .execute("DELETE FROM workflows WHERE id = $1", &[&wid_s])
+                .unwrap_or(0);
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(deleted > 0)
+        })
+        .unwrap_or(false)
     }
 
     pub fn workflow_stats(&self, wid: &str) -> Value {
@@ -348,40 +340,43 @@ impl Database {
         let tid = hex10();
         let now = now_ts();
         let sj = serde_json::to_string(steps)?;
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO workflow_templates (id, name, steps_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![tid, name.trim().chars().take(120).collect::<String>(), sj, now, now],
-        )?;
-        conn.query_row(
-            "SELECT * FROM workflow_templates WHERE id = ?1",
-            params![tid],
-            row_to_wf_template,
-        )
-        .map_err(Into::into)
+        let cname: String = name.trim().chars().take(120).collect();
+        self.with_client(move |c| {
+            let row = c
+                .query_one(
+                    "INSERT INTO workflow_templates (id, name, steps_json, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5) RETURNING *",
+                    &[&tid, &cname, &sj, &now, &now],
+                )
+                .map_err(|e| anyhow!("pg wf_template_create: {e}"))?;
+            Ok(row_to_wf_template(&row))
+        })
     }
 
     pub fn wf_template_get(&self, tid: &str) -> Option<Value> {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT * FROM workflow_templates WHERE id = ?1",
-            params![tid],
-            row_to_wf_template,
-        )
+        let tid_s = tid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt("SELECT * FROM workflow_templates WHERE id = $1", &[&tid_s])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_wf_template(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn wf_templates_list(&self, limit: usize) -> Vec<Value> {
-        let conn = self.conn();
-        let Ok(mut stmt) =
-            conn.prepare("SELECT * FROM workflow_templates ORDER BY updated_at DESC LIMIT ?1")
-        else {
-            return Vec::new();
-        };
-        stmt.query_map(params![limit as i64], row_to_wf_template)
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
+        let lim = limit as i64;
+        self.with_client(move |c| {
+            let rows = c
+                .query(
+                    "SELECT * FROM workflow_templates ORDER BY updated_at DESC LIMIT $1",
+                    &[&lim],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_wf_template).collect())
+        })
+        .unwrap_or_default()
     }
 
     pub fn wf_template_update(
@@ -393,7 +388,7 @@ impl Database {
         if name.is_none() && steps.is_none() {
             return self.wf_template_get(tid);
         }
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         builder.push_real("updated_at", now_ts());
         if let Some(n) = name {
             builder.push_str("name", n.trim().chars().take(120).collect::<String>());
@@ -404,25 +399,29 @@ impl Database {
                 serde_json::to_string(st).unwrap_or_else(|_| "[]".to_string()),
             );
         }
-        let conn = self.conn();
-        let _ = builder.execute(
-            &conn,
-            "workflow_templates",
-            "id = ?",
-            [rusqlite::types::Value::Text(tid.to_string())],
-        );
-        conn.query_row(
-            "SELECT * FROM workflow_templates WHERE id = ?1",
-            params![tid],
-            row_to_wf_template,
-        )
+        let tid_s = tid.to_string();
+        let tid_sel = tid.to_string();
+        self.with_client(move |c| {
+            let _ = builder.execute(c, "workflow_templates", "id = {p1}", [PgVal::Text(tid_s)]);
+            let row = c
+                .query_opt(
+                    "SELECT * FROM workflow_templates WHERE id = $1",
+                    &[&tid_sel],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_wf_template(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn wf_template_delete(&self, tid: &str) -> bool {
-        let conn = self.conn();
-        conn.execute("DELETE FROM workflow_templates WHERE id = ?1", params![tid])
-            .unwrap_or(0)
+        let tid_s = tid.to_string();
+        self.with_client(move |c| {
+            c.execute("DELETE FROM workflow_templates WHERE id = $1", &[&tid_s])
+                .map_err(|e| anyhow!("{e}"))
+        })
+        .unwrap_or(0)
             > 0
     }
 }

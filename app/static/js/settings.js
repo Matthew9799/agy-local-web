@@ -496,17 +496,16 @@
     if (!badge || !detail) return;
     try {
       const s = await api("/api/admin/db-status");
-      if (s.pg_read_enabled && s.pg_reachable) {
-        badge.textContent = "SQLite + PG Reads";
+      if (s.pg_reachable) {
+        badge.textContent = "Postgres";
         badge.className = "badge badge-green";
-      } else if (s.pg_url_configured) {
-        badge.textContent = "SQLite + PG Replica";
-        badge.className = "badge badge-indigo";
       } else {
-        badge.textContent = "SQLite Only";
-        badge.className = "badge";
+        badge.textContent = "Postgres (Unreachable)";
+        badge.className = "badge badge-danger";
       }
-      detail.textContent = `primary=${s.primary} · pg_read=${Boolean(s.pg_read_enabled)} · pg_reachable=${Boolean(s.pg_reachable)} · sync_interval=${s.pg_sync_secs}s`;
+      const counts = s.table_counts || {};
+      const totalRows = Object.values(counts).reduce((a, b) => a + (Number(b) || 0), 0);
+      detail.textContent = `engine=postgres · schema=${s.schema || "public"} · reachable=${Boolean(s.pg_reachable)} · rows=${totalRows}`;
     } catch {
       detail.textContent = "";
     }

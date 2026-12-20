@@ -612,7 +612,33 @@ mod tests {
         let _db_path = EnvVarGuard::remove("AGY_WEB_DB_PATH");
         let _data_dir = EnvVarGuard::set("AGY_DATA_DIR", &tmp.display().to_string());
 
-        let db = Database::open(&tmp.join("test.db")).expect("open db");
+        let pg_url = std::env::var("AGY_PG_TEST_URL")
+            .or_else(|_| std::env::var("AGY_PG_URL"))
+            .unwrap_or_else(|_| "postgres://agy:agytest@127.0.0.1:54329/agy".to_string());
+        let schema = format!("bk_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        struct SchemaGuard {
+            url: String,
+            schema: String,
+        }
+        impl Drop for SchemaGuard {
+            fn drop(&mut self) {
+                let url = self.url.clone();
+                let sc = self.schema.clone();
+                let _ = std::thread::spawn(move || {
+                    if let Ok(mut c) = postgres::Client::connect(&url, postgres::NoTls) {
+                        let _ =
+                            c.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{sc}\" CASCADE;"));
+                    }
+                })
+                .join();
+            }
+        }
+        let _schema_guard = SchemaGuard {
+            url: pg_url.clone(),
+            schema: schema.clone(),
+        };
+
+        let db = Database::open_pg(&pg_url, Some(&schema), &tmp).expect("open db");
         let conv = db
             .create_conversation(
                 "Backup Test",

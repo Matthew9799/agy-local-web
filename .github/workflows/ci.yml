@@ -60,6 +60,28 @@ jobs:
           fi
           cargo audit --deny yanked
 
+      - name: Start ephemeral Postgres 16 for tests
+        run: |
+          docker rm -f agy-ci-pg >/dev/null 2>&1 || true
+          docker run -d --name agy-ci-pg \
+            -e POSTGRES_USER=agy \
+            -e POSTGRES_PASSWORD=agytest \
+            -e POSTGRES_DB=agy \
+            --tmpfs /var/lib/postgresql/data \
+            -p 127.0.0.1:54330:5432 \
+            postgres:16-alpine \
+            postgres -c max_connections=300
+          for i in $(seq 1 30); do
+            if docker exec agy-ci-pg pg_isready -U agy -d agy >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec agy-ci-pg pg_isready -U agy -d agy
+          echo "AGY_PG_URL=postgres://agy:agytest@127.0.0.1:54330/agy" >> "$GITHUB_ENV"
+          echo "AGY_PG_TEST_URL=postgres://agy:agytest@127.0.0.1:54330/agy" >> "$GITHUB_ENV"
+          echo "AGY_PG_POOL_SIZE=2" >> "$GITHUB_ENV"
+
       - name: Run Rust tests (nextest, parallel process-per-test)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -118,6 +140,10 @@ jobs:
           # -n 8: 24-core runner; each worker runs its own session server+DB
           # (conftest picks a free port per worker), cutting wall time ~7x.
           .venv/bin/pytest tests/test_ui.py tests/e2e -v --tb=short -n 8 --junitxml=reports/junit-e2e.xml
+
+      - name: Stop ephemeral Postgres 16
+        if: always()
+        run: docker rm -f agy-ci-pg >/dev/null 2>&1 || true
 
       - name: Publish E2E test results
         uses: dorny/test-reporter@v1

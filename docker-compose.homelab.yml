@@ -81,13 +81,9 @@ services:
       - MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1
       - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
       - TZ=America/New_York
-      # Postgres replica + read-serving (v5.14.0): syncs SQLite -> Postgres
-      # on boot and every AGY_PG_SYNC_SECS (default 300), and serves
-      # personas/templates/artifacts/users reads from Postgres with
-      # write-through & SQLite fallback.
+      # Postgres primary database (v5.15.0: SQLite removed completely).
+      - AGY_DATA_DIR=/data
       - AGY_PG_URL=postgres://agy:${AGY_PG_PASSWORD:-agy}@agy-postgres:5432/agy
-      - AGY_PG_SYNC_SECS=${AGY_PG_SYNC_SECS:-300}
-      - AGY_PG_READ=${AGY_PG_READ:-1}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

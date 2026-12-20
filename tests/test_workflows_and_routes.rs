@@ -227,7 +227,12 @@ async fn test_full_http_router_and_workflows_and_performance() {
         .request_raw(Method::GET, "/api/backup/export", None, true)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(bak_bytes.starts_with(b"SQLite format 3"));
+    let bak_json: serde_json::Value =
+        serde_json::from_slice(&bak_bytes).expect("backup export is valid JSON");
+    assert_eq!(bak_json["format"], json!("agy-pg-backup-v1"));
+    assert!(bak_json["tables"].is_object());
+    assert!(bak_json["tables"]["conversations"].is_array());
+    assert!(bak_json["tables"]["messages"].is_array());
 
     // Performance regression guard: 100 consecutive health + conv reads complete quickly (<1.0s)
     let t0 = Instant::now();

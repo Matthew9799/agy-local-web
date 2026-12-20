@@ -23,13 +23,18 @@ use agy_local_web::server::{build_router, execute_schedule_trigger};
 use agy_local_web::workflows::resume_workflows;
 use agy_local_web::AppState;
 
-fn default_db_path() -> PathBuf {
+fn default_data_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("AGY_DATA_DIR") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     if let Ok(p) = std::env::var("AGY_WEB_DB_PATH") {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
     }
-    PathBuf::from("/data/agy_local.db")
+    PathBuf::from("/data")
 }
 
 fn default_static_dir() -> PathBuf {
@@ -76,32 +81,33 @@ async fn async_main() {
         .unwrap_or_else(|_| EnvFilter::new("info,hyper_util=warn,reqwest=warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let db_path = default_db_path();
-    let db = Arc::new(Database::open(&db_path).expect("failed to open SQLite database"));
-    // v5.12.0: Postgres replica sync (non-fatal). When AGY_PG_URL is set,
-    // copy the SQLite store into Postgres on boot; a failure only logs a
-    // warning — the app keeps serving from SQLite. SQLite stays primary.
-    // The same sync re-runs periodically in a background task below, so
-    // the replica tracks post-boot writes (not just the boot snapshot).
-    if let Ok(pg_url) = std::env::var("AGY_PG_URL") {
-        if !pg_url.trim().is_empty() {
-            let path_c = db_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                match agy_local_web::db::pg_migrate::migrate_sqlite_to_pg(&path_c, &pg_url) {
-                    Ok(report) => tracing::info!(
-                        tables = report.tables.len(),
-                        rows = report.total_rows,
-                        ms = report.duration_ms,
-                        "postgres replica sync complete"
-                    ),
-                    Err(e) => {
-                        tracing::warn!("postgres replica sync failed (continuing on SQLite): {e}")
+    let data_dir = default_data_dir();
+    let db = {
+        let mut last_err = None;
+        let mut opened = None;
+        for attempt in 1..=15 {
+            match Database::open(&data_dir) {
+                Ok(d) => {
+                    opened = Some(d);
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "waiting for Postgres database");
+                    last_err = Some(e);
+                    if attempt < 15 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
-            })
-            .await;
+            }
         }
-    }
+        Arc::new(opened.unwrap_or_else(|| {
+            panic!(
+                "failed to connect to Postgres database: {}",
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            )
+        }))
+    };
+    tracing::info!(schema = db.db_schema(), "connected to Postgres database");
     db.recover_orphaned_state();
     ensure_initial_credentials(&db);
     let _ = agy_local_web::mcp::seed_defaults();
@@ -154,54 +160,7 @@ async fn async_main() {
         });
     }
 
-    // Background 2: Periodic Postgres replica sync (v5.12.0). When
-    // AGY_PG_URL is set, re-run the SQLite->Postgres copy every 5m so
-    // the replica tracks post-boot writes; failures only log a warning
-    // and never affect serving (SQLite stays primary). Interval is
-    // AGY_PG_SYNC_SECS (default 300, min 60).
-    if let Ok(pg_url) = std::env::var("AGY_PG_URL") {
-        if !pg_url.trim().is_empty() {
-            let pg_path = db_path.clone();
-            let mut s_rx = shutdown_rx.clone();
-            let sync_secs = std::env::var("AGY_PG_SYNC_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|&n| n >= 60)
-                .unwrap_or(300);
-            bg_handles.push(tokio::spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_secs(sync_secs));
-                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                iv.tick().await; // skip the immediate tick; boot sync already ran
-                loop {
-                    tokio::select! {
-                        _ = iv.tick() => {}
-                        _ = s_rx.changed() => break,
-                    }
-                    let pg_url_c = pg_url.clone();
-                    let pg_path_c = pg_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        match agy_local_web::db::pg_migrate::migrate_sqlite_to_pg(
-                            &pg_path_c, &pg_url_c,
-                        ) {
-                            Ok(report) => tracing::info!(
-                                tables = report.tables.len(),
-                                rows = report.total_rows,
-                                ms = report.duration_ms,
-                                "postgres replica sync complete"
-                            ),
-                            Err(e) => tracing::warn!(
-                                "postgres replica sync failed (continuing on SQLite): {e}"
-                            ),
-                        }
-                    })
-                    .await;
-                }
-            }));
-        }
-    }
-
-    // Background 1: Periodic SQLite WAL checkpoint, expired session prune, and
-    // memory sweeps (every 5m).
+    // Background 1: Expired session prune and memory/backup sweeps (every 5m).
     {
         let db_c = db.clone();
         let mgr_c = manager.clone();

@@ -98,7 +98,7 @@ async fn multiuser_registration_isolation_and_admin_lifecycle() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(dbs["primary"], json!("sqlite"));
+    assert_eq!(dbs["primary"], json!("postgres"));
 
     // 4. Root creates a legacy conversation before Alice registers.
     let (st, root_conv_resp, _) = send_json(

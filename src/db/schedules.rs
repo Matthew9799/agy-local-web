@@ -1,30 +1,30 @@
-use anyhow::Result;
-use rusqlite::params;
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 
-use super::row_map::{row_to_object, row_to_schedule, SqlUpdateBuilder};
+use super::row_map::{row_to_object, row_to_schedule, PgUpdateBuilder, PgVal};
 use super::{hex10, hex12, now_ts, Database};
 
 impl Database {
     pub fn list_schedules(&self) -> Vec<Value> {
-        let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare("SELECT * FROM schedules ORDER BY created_at ASC") else {
-            return Vec::new();
-        };
-        stmt.query_map([], row_to_schedule)
-            .ok()
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
+        self.with_client(|c| {
+            let rows = c
+                .query("SELECT * FROM schedules ORDER BY created_at ASC", &[])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_schedule).collect())
+        })
+        .unwrap_or_default()
     }
 
     pub fn get_schedule(&self, sid: &str) -> Option<Value> {
-        let conn = self.conn();
-        conn.query_row(
-            "SELECT * FROM schedules WHERE id = ?1",
-            params![sid],
-            row_to_schedule,
-        )
+        let sid_s = sid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt("SELECT * FROM schedules WHERE id = $1", &[&sid_s])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_schedule(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -43,30 +43,27 @@ impl Database {
         let sid = hex10();
         let now = now_ts();
         let steps_json = serde_json::to_string(steps)?;
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO schedules (id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at, steps_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                sid,
-                name.trim(),
-                cron_expr.trim(),
-                prompt,
-                workspace,
-                backend,
-                persona_id,
-                enabled as i64,
-                next_run_at,
-                now,
-                steps_json
-            ],
-        )?;
-        conn.query_row(
-            "SELECT * FROM schedules WHERE id = ?1",
-            params![sid],
-            row_to_schedule,
-        )
-        .map_err(Into::into)
+        let name_s = name.trim().to_string();
+        let cron_s = cron_expr.trim().to_string();
+        let prompt_s = prompt.to_string();
+        let ws_s = workspace.to_string();
+        let be_s = backend.to_string();
+        let pid_s = persona_id.to_string();
+        let en = enabled as i64;
+        self.with_client(move |c| {
+            let row = c
+                .query_one(
+                    "INSERT INTO schedules (id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, created_at, steps_json)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                     RETURNING *",
+                    &[
+                        &sid, &name_s, &cron_s, &prompt_s, &ws_s, &be_s, &pid_s, &en, &next_run_at,
+                        &now, &steps_json,
+                    ],
+                )
+                .map_err(|e| anyhow!("pg create_schedule: {e}"))?;
+            Ok(row_to_schedule(&row))
+        })
     }
 
     pub fn update_schedule_fields(
@@ -74,7 +71,7 @@ impl Database {
         sid: &str,
         updates: &serde_json::Map<String, Value>,
     ) -> Option<Value> {
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         for (k, v) in updates {
             match k.as_str() {
                 "name"
@@ -108,36 +105,36 @@ impl Database {
         if builder.is_empty() {
             return self.get_schedule(sid);
         }
-        let conn = self.conn();
-        if let Err(e) = builder.execute(
-            &conn,
-            "schedules",
-            "id = ?",
-            [rusqlite::types::Value::Text(sid.to_string())],
-        ) {
-            tracing::warn!("update_schedule_fields failed for {sid}: {e}");
-        }
-        conn.query_row(
-            "SELECT * FROM schedules WHERE id = ?1",
-            params![sid],
-            row_to_schedule,
-        )
+        let sid_s = sid.to_string();
+        let sid_sel = sid.to_string();
+        self.with_client(move |c| {
+            if let Err(e) = builder.execute(c, "schedules", "id = {p1}", [PgVal::Text(sid_s)]) {
+                tracing::warn!("update_schedule_fields failed for {sid_sel}: {e}");
+            }
+            let row = c
+                .query_opt("SELECT * FROM schedules WHERE id = $1", &[&sid_sel])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.map(|r| row_to_schedule(&r)))
+        })
         .ok()
+        .flatten()
     }
 
     pub fn delete_schedule(&self, sid: &str) -> bool {
-        let mut conn = self.conn();
-        let Ok(tx) = conn.transaction() else {
-            return false;
-        };
-        let _ = tx.execute(
-            "DELETE FROM schedule_runs WHERE schedule_id = ?1",
-            params![sid],
-        );
-        let count = tx
-            .execute("DELETE FROM schedules WHERE id = ?1", params![sid])
-            .unwrap_or(0);
-        tx.commit().is_ok() && count > 0
+        let sid_s = sid.to_string();
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let _ = tx.execute(
+                "DELETE FROM schedule_runs WHERE schedule_id = $1",
+                &[&sid_s],
+            );
+            let count = tx
+                .execute("DELETE FROM schedules WHERE id = $1", &[&sid_s])
+                .unwrap_or(0);
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
+            Ok(count > 0)
+        })
+        .unwrap_or(false)
     }
 
     pub fn create_schedule_run(
@@ -148,22 +145,24 @@ impl Database {
     ) -> Result<Value> {
         let rid = hex12();
         let now = now_ts();
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO schedule_runs (id, schedule_id, schedule_name, conversation_id, status, started_at, summary, output)
-             VALUES (?1,?2,?3,'',?4,?5,'','')",
-            params![rid, schedule_id, schedule_name, status, now],
-        )?;
-        conn.query_row(
-            "SELECT * FROM schedule_runs WHERE id = ?1",
-            params![rid],
-            row_to_object,
-        )
-        .map_err(Into::into)
+        let sid_s = schedule_id.to_string();
+        let sname = schedule_name.to_string();
+        let st = status.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_one(
+                    "INSERT INTO schedule_runs (id, schedule_id, schedule_name, conversation_id, status, started_at, summary, output)
+                     VALUES ($1,$2,$3,'',$4,$5,'','')
+                     RETURNING *",
+                    &[&rid, &sid_s, &sname, &st, &now],
+                )
+                .map_err(|e| anyhow!("pg create_schedule_run: {e}"))?;
+            Ok(row_to_object(&row))
+        })
     }
 
     pub fn update_schedule_run(&self, run_id: &str, updates: &serde_json::Map<String, Value>) {
-        let mut builder = SqlUpdateBuilder::new();
+        let mut builder = PgUpdateBuilder::new();
         for (k, v) in updates {
             match k.as_str() {
                 "conversation_id" | "status" => {
@@ -192,39 +191,33 @@ impl Database {
         if builder.is_empty() {
             return;
         }
-        let conn = self.conn();
-        if let Err(e) = builder.execute(
-            &conn,
-            "schedule_runs",
-            "id = ?",
-            [rusqlite::types::Value::Text(run_id.to_string())],
-        ) {
-            tracing::warn!("update_schedule_run failed for {run_id}: {e}");
-        }
+        let rid_s = run_id.to_string();
+        let rid_log = run_id.to_string();
+        let _ = self.with_client(move |c| {
+            if let Err(e) = builder.execute(c, "schedule_runs", "id = {p1}", [PgVal::Text(rid_s)]) {
+                tracing::warn!("update_schedule_run failed for {rid_log}: {e}");
+            }
+            Ok(())
+        });
     }
 
     pub fn list_schedule_runs(&self, schedule_id: Option<&str>, limit: usize) -> Vec<Value> {
-        let conn = self.conn();
-        if let Some(sid) = schedule_id.filter(|s| !s.is_empty()) {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT * FROM schedule_runs WHERE schedule_id = ?1 ORDER BY started_at DESC LIMIT ?2",
-            ) else {
-                return Vec::new();
-            };
-            stmt.query_map(params![sid, limit as i64], row_to_object)
-                .ok()
-                .map(|r| r.flatten().collect())
-                .unwrap_or_default()
-        } else {
-            let Ok(mut stmt) =
-                conn.prepare("SELECT * FROM schedule_runs ORDER BY started_at DESC LIMIT ?1")
-            else {
-                return Vec::new();
-            };
-            stmt.query_map(params![limit as i64], row_to_object)
-                .ok()
-                .map(|r| r.flatten().collect())
-                .unwrap_or_default()
-        }
+        let sid_opt = schedule_id.filter(|s| !s.is_empty()).map(str::to_string);
+        let lim = limit as i64;
+        self.with_client(move |c| {
+            let rows = match sid_opt {
+                Some(sid) => c.query(
+                    "SELECT * FROM schedule_runs WHERE schedule_id = $1 ORDER BY started_at DESC LIMIT $2",
+                    &[&sid, &lim],
+                ),
+                None => c.query(
+                    "SELECT * FROM schedule_runs ORDER BY started_at DESC LIMIT $1",
+                    &[&lim],
+                ),
+            }
+            .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_object).collect())
+        })
+        .unwrap_or_default()
     }
 }

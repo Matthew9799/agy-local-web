@@ -356,8 +356,8 @@ async fn test_db_conversations_messages_pagination_fork_and_backup() {
         .build_conversation_context_snippet(cid, 4000)
         .unwrap();
     assert!(snip["snippet"].as_str().unwrap().contains("msg 34"));
-    let bak = env.dir.path().join("backup.db");
-    env.db.backup_sqlite_to_file(&bak).unwrap();
+    let bak = env.dir.path().join("backup.json");
+    env.db.backup_pg_to_file(&bak).unwrap();
     assert!(bak.is_file() && std::fs::metadata(&bak).unwrap().len() > 0);
 }
 

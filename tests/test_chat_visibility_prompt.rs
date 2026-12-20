@@ -21,7 +21,11 @@ fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
     // tests/common/mod.rs for the lock-ordering contract).
     let _guard = common::ENV_TEST_LOCK.blocking_lock();
     std::env::set_var("AGY_SHARED_SKILLS_DIR", dir.path().join("shared_skills"));
-    let db = Arc::new(Database::open(&dir.path().join("prompt.db")).expect("open db"));
+    let pg_url = common::test_pg_url();
+    let sc = common::new_test_schema_name("chat_vis");
+    let db = Arc::new(
+        Database::open_pg(&pg_url, Some(&sc), &dir.path().join("prompt")).expect("open db"),
+    );
     let mgr = Arc::new(AgentManager::new(db.clone()));
     (dir, mgr)
 }

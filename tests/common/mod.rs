@@ -50,6 +50,45 @@ pub struct TestEnv {
     pub username: String,
     pub password: String,
     pub cookie: Mutex<Option<String>>,
+    pg_url: String,
+    pg_schema: String,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = drop_pg_schema(&self.pg_url, &self.pg_schema);
+    }
+}
+
+pub fn test_pg_url() -> String {
+    for k in ["AGY_PG_TEST_URL", "AGY_PG_URL"] {
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    "postgres://agy:agytest@127.0.0.1:54329/agy".to_string()
+}
+
+pub fn drop_pg_schema(url: &str, schema: &str) -> anyhow::Result<()> {
+    let url = url.to_string();
+    let schema = agy_local_web::db::sanitize_schema_name(schema)?;
+    std::thread::spawn(move || -> anyhow::Result<()> {
+        let mut c = postgres::Client::connect(&url, postgres::NoTls)?;
+        c.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE;"))?;
+        Ok(())
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("drop schema thread panicked"))?
+}
+
+pub fn new_test_schema_name(prefix: &str) -> String {
+    format!(
+        "{prefix}_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    )
 }
 
 impl TestEnv {
@@ -128,7 +167,13 @@ impl TestEnv {
         agy_local_web::config::invalidate_config_cache();
         agy_local_web::auth::reset_rate_limits_and_caches();
 
-        let db = Arc::new(Database::open(&db_path).expect("open db"));
+        let pg_url = test_pg_url();
+        let pg_schema = new_test_schema_name("test");
+        std::env::set_var("AGY_PG_URL", &pg_url);
+        std::env::set_var("AGY_PG_SCHEMA", &pg_schema);
+
+        let db =
+            Arc::new(Database::open_pg(&pg_url, Some(&pg_schema), &db_path).expect("open pg db"));
         db.recover_orphaned_state();
         ensure_initial_credentials(&db);
 
@@ -151,6 +196,8 @@ impl TestEnv {
             username: "testuser".to_string(),
             password: "testpass-12345".to_string(),
             cookie: Mutex::new(None),
+            pg_url,
+            pg_schema,
         }
     }
 

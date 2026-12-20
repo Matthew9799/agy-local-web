@@ -16,42 +16,17 @@ fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let _guard = common::ENV_TEST_LOCK.blocking_lock();
     std::env::set_var("AGY_SHARED_SKILLS_DIR", dir.path().join("shared_skills"));
-    let db = Arc::new(Database::open(&dir.path().join("prompt.db")).expect("open db"));
-    // The app schema does not own `agent_notes` — the agent_notes MCP creates it
-    // in this same SQLite file (agent_notes_mcp.py _SCHEMA). Seed the exact
-    // table/trigger DDL so these tests exercise the real read path.
-    db.conn_ref()
-        .execute_batch(MCP_NOTES_SCHEMA)
-        .expect("seed notes schema");
+    let pg_url = common::test_pg_url();
+    let sc = common::new_test_schema_name("mnotes");
+    let db = Arc::new(
+        Database::open_pg(&pg_url, Some(&sc), &dir.path().join("prompt")).expect("open db"),
+    );
     let mgr = Arc::new(AgentManager::new(db.clone()));
     (dir, mgr)
 }
 
-/// DDL mirrored from agent_notes_mcp.py `_SCHEMA` (content table only — the
-/// FTS virtual table/triggers are irrelevant to the app's read path and would
-/// require the fts5 extension in this harness). A schema drift fails loudly.
-const MCP_NOTES_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS agent_notes (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    content TEXT NOT NULL DEFAULT '',
-    topic TEXT NOT NULL DEFAULT 'general',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-"#;
-
-/// Insert an `agent_notes` row with the exact shape the MCP writer uses
-/// (tags_json column, REAL timestamps; the FTS side table is not needed —
-/// the app only ever reads `agent_notes`).
 fn insert_note(db: &Database, id: &str, title: &str, content: &str, tags: &serde_json::Value) {
-    db.conn_ref()
-        .execute(
-            "INSERT INTO agent_notes (id, title, content, topic, tags_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'general', ?4, 1.0, 2.0)",
-            rusqlite::params![id, title, content, tags.to_string()],
-        )
+    db.agent_note_memory_upsert(id, title, content, "general", &tags.to_string())
         .unwrap_or_else(|e| panic!("insert note {id} failed: {e}"));
 }
 
@@ -200,8 +175,12 @@ fn test_block_budget_is_bounded() {
         block.chars().count()
     );
     assert!(
-        block.contains("Bulk Rule 0"),
+        block.contains("Bulk Rule 29"),
         "newest-first ordering expected"
+    );
+    assert!(
+        !block.contains("Bulk Rule 0"),
+        "oldest note should be evicted once budget is full"
     );
 }
 
@@ -211,7 +190,9 @@ fn test_missing_table_is_silent_no_panic() {
     // the query path must degrade to "no mandatory notes", never panic.
     let dir = tempfile::TempDir::new().expect("tempdir");
     let _guard = common::ENV_TEST_LOCK.blocking_lock();
-    let db = Database::open(&dir.path().join("bare.db")).expect("open db");
+    let pg_url = common::test_pg_url();
+    let sc = common::new_test_schema_name("mnotes_bare");
+    let db = Database::open_pg(&pg_url, Some(&sc), &dir.path().join("bare")).expect("open db");
     // Fresh Database::open does NOT create agent_notes (the MCP owns it).
     assert!(db.agent_notes_list().is_empty());
     assert!(db.agent_notes_mandatory(10).is_empty());

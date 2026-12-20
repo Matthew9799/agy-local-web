@@ -1,4 +1,8 @@
-use rusqlite::{types::ValueRef, Connection, Row};
+//! Postgres row decoding and parameterized UPDATE builder (v5.15.0).
+
+use anyhow::{anyhow, Result};
+use postgres::types::{ToSql, Type};
+use postgres::{GenericClient, Row};
 use serde_json::{json, Value};
 
 pub(super) fn sanitize_reasoning_level(val: Option<&str>) -> String {
@@ -15,39 +19,63 @@ pub(super) fn sanitize_reasoning_level(val: Option<&str>) -> String {
     norm.to_string()
 }
 
-pub(super) fn col_to_json(row: &Row<'_>, idx: usize) -> Value {
-    match row.get_ref(idx) {
-        Ok(ValueRef::Null) => Value::Null,
-        Ok(ValueRef::Integer(i)) => json!(i),
-        Ok(ValueRef::Real(f)) => json!(f),
-        Ok(ValueRef::Text(b)) => json!(String::from_utf8_lossy(b).to_string()),
-        Ok(ValueRef::Blob(b)) => json!(base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            b
-        )),
-        Err(_) => Value::Null,
-    }
-}
-
-pub(super) fn row_to_map(row: &Row<'_>) -> rusqlite::Result<serde_json::Map<String, Value>> {
+pub(super) fn row_to_map(row: &Row) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
-    let count = row.as_ref().column_count();
-    for i in 0..count {
-        if let Ok(name) = row.as_ref().column_name(i) {
-            map.insert(name.to_string(), col_to_json(row, i));
-        }
+    for (i, col) in row.columns().iter().enumerate() {
+        let ty = col.type_();
+        let v = if *ty == Type::INT8 {
+            row.try_get::<_, Option<i64>>(i)
+                .ok()
+                .flatten()
+                .map(Value::from)
+                .unwrap_or(Value::Null)
+        } else if *ty == Type::INT4 {
+            row.try_get::<_, Option<i32>>(i)
+                .ok()
+                .flatten()
+                .map(|n| Value::from(n as i64))
+                .unwrap_or(Value::Null)
+        } else if *ty == Type::FLOAT8 {
+            row.try_get::<_, Option<f64>>(i)
+                .ok()
+                .flatten()
+                .map(Value::from)
+                .unwrap_or(Value::Null)
+        } else if *ty == Type::FLOAT4 {
+            row.try_get::<_, Option<f32>>(i)
+                .ok()
+                .flatten()
+                .map(|n| Value::from(n as f64))
+                .unwrap_or(Value::Null)
+        } else if *ty == Type::BOOL {
+            row.try_get::<_, Option<bool>>(i)
+                .ok()
+                .flatten()
+                .map(Value::from)
+                .unwrap_or(Value::Null)
+        } else if *ty == Type::BYTEA {
+            match row.try_get::<_, Option<Vec<u8>>>(i) {
+                Ok(Some(b)) => json!(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b
+                )),
+                _ => Value::Null,
+            }
+        } else {
+            match row.try_get::<_, Option<String>>(i) {
+                Ok(Some(s)) => json!(s),
+                _ => Value::Null,
+            }
+        };
+        map.insert(col.name().to_string(), v);
     }
-    Ok(map)
+    map
 }
 
-pub(super) fn row_to_object(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(Value::Object(row_to_map(row)?))
+pub(super) fn row_to_object(row: &Row) -> Value {
+    Value::Object(row_to_map(row))
 }
 
-/// Map-based row shaping shared by the SQLite (`Row`) and Postgres
-/// (`pg_row_to_map`) read paths. `row_to_*` wrappers below delegate
-/// here so both engines produce identical JSON.
-#[allow(clippy::needless_pass_by_value)]
 pub(super) fn map_to_conv(mut map: serde_json::Map<String, Value>) -> Value {
     let as_bool = |m: &serde_json::Map<String, Value>, k: &str, def: bool| -> bool {
         m.get(k)
@@ -95,8 +123,8 @@ pub(super) fn map_to_conv(mut map: serde_json::Map<String, Value>) -> Value {
     Value::Object(map)
 }
 
-pub(super) fn row_to_conv(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_conv(row_to_map(row)?))
+pub(super) fn row_to_conv(row: &Row) -> Value {
+    map_to_conv(row_to_map(row))
 }
 
 pub(super) fn map_to_msg(mut map: serde_json::Map<String, Value>) -> Value {
@@ -127,12 +155,8 @@ pub(super) fn map_to_msg(mut map: serde_json::Map<String, Value>) -> Value {
     Value::Object(map)
 }
 
-pub(super) fn row_to_msg(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_msg(row_to_map(row)?))
-}
-
-pub(super) fn row_to_passkey(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_passkey(row_to_map(row)?))
+pub(super) fn row_to_msg(row: &Row) -> Value {
+    map_to_msg(row_to_map(row))
 }
 
 pub(super) fn map_to_passkey(mut map: serde_json::Map<String, Value>) -> Value {
@@ -147,8 +171,8 @@ pub(super) fn map_to_passkey(mut map: serde_json::Map<String, Value>) -> Value {
     Value::Object(map)
 }
 
-pub(super) fn row_to_wf_template(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_wf_template(row_to_map(row)?))
+pub(super) fn row_to_passkey(row: &Row) -> Value {
+    map_to_passkey(row_to_map(row))
 }
 
 pub(super) fn map_to_wf_template(mut map: serde_json::Map<String, Value>) -> Value {
@@ -163,6 +187,10 @@ pub(super) fn map_to_wf_template(mut map: serde_json::Map<String, Value>) -> Val
     Value::Object(map)
 }
 
+pub(super) fn row_to_wf_template(row: &Row) -> Value {
+    map_to_wf_template(row_to_map(row))
+}
+
 fn normalize_bool_field(map: &mut serde_json::Map<String, Value>, key: &str, default: bool) {
     if let Some(v) = map.get(key) {
         let b = v
@@ -171,10 +199,6 @@ fn normalize_bool_field(map: &mut serde_json::Map<String, Value>, key: &str, def
             .unwrap_or(default);
         map.insert(key.to_string(), json!(b));
     }
-}
-
-pub(super) fn row_to_schedule(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_schedule(row_to_map(row)?))
 }
 
 pub(super) fn map_to_schedule(mut map: serde_json::Map<String, Value>) -> Value {
@@ -191,8 +215,8 @@ pub(super) fn map_to_schedule(mut map: serde_json::Map<String, Value>) -> Value 
     Value::Object(map)
 }
 
-pub(super) fn row_to_workflow_step(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_workflow_step(row_to_map(row)?))
+pub(super) fn row_to_schedule(row: &Row) -> Value {
+    map_to_schedule(row_to_map(row))
 }
 
 pub(super) fn map_to_workflow_step(mut map: serde_json::Map<String, Value>) -> Value {
@@ -210,8 +234,8 @@ pub(super) fn map_to_workflow_step(mut map: serde_json::Map<String, Value>) -> V
     Value::Object(map)
 }
 
-pub(super) fn row_to_subagent_run(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(map_to_subagent_run(row_to_map(row)?))
+pub(super) fn row_to_workflow_step(row: &Row) -> Value {
+    map_to_workflow_step(row_to_map(row))
 }
 
 pub(super) fn map_to_subagent_run(mut map: serde_json::Map<String, Value>) -> Value {
@@ -219,12 +243,35 @@ pub(super) fn map_to_subagent_run(mut map: serde_json::Map<String, Value>) -> Va
     Value::Object(map)
 }
 
-pub(super) struct SqlUpdateBuilder {
-    fields: Vec<String>,
-    vals: Vec<rusqlite::types::Value>,
+pub(super) fn row_to_subagent_run(row: &Row) -> Value {
+    map_to_subagent_run(row_to_map(row))
 }
 
-impl SqlUpdateBuilder {
+/// Typed parameter value for Postgres queries inside `PgUpdateBuilder`.
+pub(super) enum PgVal {
+    Text(String),
+    I64(i64),
+    F64(f64),
+    NullF64,
+}
+
+impl PgVal {
+    fn as_to_sql(&self) -> &(dyn ToSql + Sync) {
+        match self {
+            PgVal::Text(s) => s,
+            PgVal::I64(i) => i,
+            PgVal::F64(f) => f,
+            PgVal::NullF64 => &Option::<f64>::None,
+        }
+    }
+}
+
+pub(super) struct PgUpdateBuilder {
+    fields: Vec<String>,
+    vals: Vec<PgVal>,
+}
+
+impl PgUpdateBuilder {
     pub(super) fn new() -> Self {
         Self {
             fields: Vec::new(),
@@ -237,37 +284,57 @@ impl SqlUpdateBuilder {
     }
 
     pub(super) fn push_str(&mut self, col: &str, s: impl Into<String>) {
-        self.fields.push(format!("{col} = ?"));
-        self.vals.push(rusqlite::types::Value::Text(s.into()));
+        let idx = self.vals.len() + 1;
+        self.fields.push(format!("{col} = ${idx}"));
+        self.vals.push(PgVal::Text(s.into()));
     }
 
     pub(super) fn push_i64(&mut self, col: &str, n: i64) {
-        self.fields.push(format!("{col} = ?"));
-        self.vals.push(rusqlite::types::Value::Integer(n));
+        let idx = self.vals.len() + 1;
+        self.fields.push(format!("{col} = ${idx}"));
+        self.vals.push(PgVal::I64(n));
     }
 
     pub(super) fn push_real(&mut self, col: &str, f: f64) {
-        self.fields.push(format!("{col} = ?"));
-        self.vals.push(rusqlite::types::Value::Real(f));
+        let idx = self.vals.len() + 1;
+        self.fields.push(format!("{col} = ${idx}"));
+        self.vals.push(PgVal::F64(f));
     }
 
-    pub(super) fn push_raw(&mut self, expr: &str, val: rusqlite::types::Value) {
-        self.fields.push(expr.to_string());
-        self.vals.push(val);
+    pub(super) fn push_null_real(&mut self, col: &str) {
+        let idx = self.vals.len() + 1;
+        self.fields.push(format!("{col} = ${idx}"));
+        self.vals.push(PgVal::NullF64);
     }
 
-    pub(super) fn execute(
+    pub(super) fn push_coalesce_real(&mut self, col: &str, f: f64) {
+        let idx = self.vals.len() + 1;
+        self.fields.push(format!("{col} = COALESCE({col}, ${idx})"));
+        self.vals.push(PgVal::F64(f));
+    }
+
+    /// Execute `UPDATE <table> SET ... WHERE <where_template>` replacing
+    /// `{p1}`, `{p2}`, ... in `where_template` with actual `$N` positions.
+    pub(super) fn execute<C: GenericClient>(
         mut self,
-        conn: &Connection,
+        client: &mut C,
         table: &str,
-        where_clause: &str,
-        where_vals: impl IntoIterator<Item = rusqlite::types::Value>,
-    ) -> rusqlite::Result<usize> {
-        self.vals.extend(where_vals);
+        where_template: &str,
+        where_vals: impl IntoIterator<Item = PgVal>,
+    ) -> Result<u64> {
+        let mut where_sql = where_template.to_string();
+        for (i, wv) in where_vals.into_iter().enumerate() {
+            let idx = self.vals.len() + 1;
+            where_sql = where_sql.replace(&format!("{{p{}}}", i + 1), &format!("${idx}"));
+            self.vals.push(wv);
+        }
         let sql = format!(
-            "UPDATE {table} SET {} WHERE {where_clause}",
+            "UPDATE {table} SET {} WHERE {where_sql}",
             self.fields.join(", ")
         );
-        conn.execute(&sql, rusqlite::params_from_iter(self.vals))
+        let refs: Vec<&(dyn ToSql + Sync)> = self.vals.iter().map(PgVal::as_to_sql).collect();
+        client
+            .execute(&sql, &refs)
+            .map_err(|e| anyhow!("pg update {table}: {e}"))
     }
 }

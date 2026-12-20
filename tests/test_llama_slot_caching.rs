@@ -47,7 +47,9 @@ fn open_mgr() -> (tempfile::TempDir, Arc<AgentManager>) {
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).expect("data dir");
     std::env::set_var("AGY_WEB_DATA_DIR", data.to_str().unwrap());
-    let db = Arc::new(Database::open(&data.join("slots.db")).expect("open db"));
+    let pg_url = common::test_pg_url();
+    let sc = common::new_test_schema_name("slots");
+    let db = Arc::new(Database::open_pg(&pg_url, Some(&sc), &data).expect("open db"));
     agy_local_web::config::invalidate_config_cache();
     let mgr = Arc::new(AgentManager::new(db.clone()));
     (dir, mgr)
@@ -197,25 +199,12 @@ fn test_mandatory_notes_toggle_removes_block_from_prompt() {
     // Seed the MCP notes table + one mandatory note (same DDL as
     // tests/test_mandatory_notes_prompt.rs).
     mgr.db
-        .conn_ref()
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS agent_notes (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                content TEXT NOT NULL DEFAULT '',
-                topic TEXT NOT NULL DEFAULT 'general',
-                tags_json TEXT NOT NULL DEFAULT '[]',
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            );",
-        )
-        .expect("seed notes schema");
-    mgr.db
-        .conn_ref()
-        .execute(
-            "INSERT INTO agent_notes (id, title, content, topic, tags_json, created_at, updated_at)
-             VALUES ('n1', 'Rule One', 'Always verify deploys.', 'general', '[\"mandatory\"]', 1.0, 2.0)",
-            [],
+        .agent_note_memory_upsert(
+            "n1",
+            "Rule One",
+            "Always verify deploys.",
+            "general",
+            "[\"mandatory\"]",
         )
         .expect("insert note");
     let conv = conv_json(&mgr.db);
