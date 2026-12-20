@@ -1,21 +1,25 @@
-# Postgres Migration (v5.11.0)
+# Postgres Migration (v5.12.0)
 
 ## What shipped
 
 - **Postgres replica sync** (`src/db/pg_migrate.rs`): `migrate_sqlite_to_pg`
   creates the Postgres schema (idempotently), copies all 16 app tables
   from the SQLite file (read-only) with `ON CONFLICT (pk) DO UPDATE`, and
-  verifies PG row counts match the source before returning. Safe to run
-  repeatedly; a failed table aborts with an error and leaves Postgres at
-  its previous state.
-- **Boot sync** (`src/main.rs`): when `AGY_PG_URL` is set, the sync runs
-  after `Database::open` on every boot. It is **non-fatal**: a failure
-  only logs `postgres replica sync failed (continuing on SQLite)` and
-  the app keeps serving from SQLite.
+  verifies every source primary key is present in Postgres before
+  returning. Safe to run repeatedly; a failed table aborts with an error
+  and leaves Postgres at its previous state.
+- **Boot + periodic sync** (`src/main.rs`): when `AGY_PG_URL` is set, the
+  sync runs after `Database::open` and then every 5 minutes
+  (`AGY_PG_SYNC_SECS`, min 60) in a background task. Both are
+  **non-fatal**: a failure only logs `postgres replica sync failed
+  (continuing on SQLite)` and the app keeps serving from SQLite.
 - **CLI** (`agy-pg-migrate`): `agy-pg-migrate <sqlite-path> <postgres-url>`
   for manual / one-off syncs; exits non-zero on any failure.
-- **Compose**: an optional, commented-out `postgres:16-alpine` service
-  in `docker-compose.yml` (healthcheck via `pg_isready`).
+- **Compose** (`docker-compose.yml`): a `postgres:16-alpine` service with
+  a `pg_isready` healthcheck; the app sets `AGY_PG_URL` to it and waits
+  with `depends_on: condition: service_healthy`. Data persists in the
+  `pg-data` volume. To disable, remove the service, `depends_on`,
+  `AGY_PG_URL`, and the volume.
 
 ## Design decision: SQLite stays primary
 

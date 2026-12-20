@@ -3,29 +3,33 @@
 # For the privileged homelab deployment (host PID namespace, nsenter host exec),
 # use `docker compose -f docker-compose.homelab.yml up -d` instead.
 services:
-  # Postgres replica (v5.11.0): optional, off by default. When enabled, the
-  # app syncs the SQLite store into Postgres on boot (non-fatal) and SQLite
-  # stays primary. Uncomment to enable; then set AGY_PG_URL on the app.
-  # postgres:
-  #   image: postgres:16-alpine
-  #   container_name: agy-postgres
-  #   restart: unless-stopped
-  #   environment:
-  #     POSTGRES_USER: agy
-  #     POSTGRES_PASSWORD: ${AGY_PG_PASSWORD:-agy}
-  #     POSTGRES_DB: agy
-  #   volumes:
-  #     - pg-data:/var/lib/postgresql/data
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "pg_isready -U agy -d agy"]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 5
-  #   ports:
-  #     - "127.0.0.1:5432:5432"
-  # volumes:
-  #   pg-data:
+  # Postgres replica (v5.12.0): enabled by default in this compose file.
+  # The app syncs the SQLite store into Postgres on boot and every 5m
+  # (AGY_PG_SYNC_SECS, min 60) — non-fatal, SQLite stays primary.
+  # To disable: remove the postgres service, its depends_on, the
+  # AGY_PG_URL line, and the pg-data volume.
+  postgres:
+    image: postgres:16-alpine
+    container_name: agy-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agy
+      POSTGRES_PASSWORD: ${AGY_PG_PASSWORD:-agy}
+      POSTGRES_DB: agy
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agy -d agy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:${AGY_PG_PORT:-5432}:5432"
+
   agy-local-web:
+    depends_on:
+      postgres:
+        condition: service_healthy
     build:
       context: .
       dockerfile: Dockerfile
@@ -73,6 +77,10 @@ services:
       - MALLOC_ARENA_MAX=2
       - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
       - TZ=${TZ:-UTC}
+      # Postgres replica (v5.12.0): syncs SQLite -> Postgres on boot and
+      # every AGY_PG_SYNC_SECS (default 300). Non-fatal; SQLite primary.
+      - AGY_PG_URL=postgres://agy:${AGY_PG_PASSWORD:-agy}@postgres:5432/agy
+      - AGY_PG_SYNC_SECS=${AGY_PG_SYNC_SECS:-300}
     volumes:
       - ./data:/data
       - ${WORKSPACE_DIR:-./workspace}:/workspace
@@ -84,3 +92,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+volumes:
+  pg-data:
