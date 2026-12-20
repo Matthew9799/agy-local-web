@@ -490,7 +490,6 @@
 
       if (!term && state.activeConvId === cid && !ac.signal.aborted) {
         for (let attempt = 1; attempt <= 3 && !term && !ac.signal.aborted; attempt++) {
-          $("stream-banner-text").textContent = `Connection dropped — reconnecting (${attempt}/3)…`;
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
           try {

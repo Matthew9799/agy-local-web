@@ -52,7 +52,7 @@ def test_first_chat_streams_mock_response(page, client):
             cid = convs[0]["id"]
             msgs = client.get(f"/api/conversations/{cid}").json().get("messages", [])
             last = str(msgs[-1])[:300] if msgs else ""
-        banner = page.evaluate("document.getElementById('stream-banner-text')?.textContent")
+        banner = page.evaluate("document.getElementById('messages')?.textContent")
         raise RuntimeError(f"no mock response. last_db_msg={last} banner={banner}")
     # conversation title should update from the prompt (server-side title event)
     try:

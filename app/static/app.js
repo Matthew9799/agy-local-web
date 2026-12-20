@@ -1215,18 +1215,6 @@
       try { if (state.user) saveBootCache(); } catch {}
       teardownApp();
     });
-    $("btn-toggle-live-thought")?.addEventListener("click", () => {
-      const peek = $("stream-thought-peek");
-      const btn = $("btn-toggle-live-thought");
-      if (!peek || !btn) return;
-      const opening = peek.classList.contains("hidden");
-      peek.classList.toggle("hidden", !opening);
-      btn.textContent = opening ? "Hide" : "Thoughts";
-      if (opening) {
-        if (peek.dataset.latest) peek.textContent = peek.dataset.latest;
-        peek.scrollTop = peek.scrollHeight;
-      }
-    });
   }
 
   async function cancelActiveTurn() {

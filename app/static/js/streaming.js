@@ -36,42 +36,11 @@
     refreshLiveContext,
   } = Agy;
 
-  function stopStartupProgress() {
-    if (state.progressTimer) { clearInterval(state.progressTimer); state.progressTimer = null; }
-    $("stream-progress-track")?.classList.add("hidden");
-    $("stream-eta")?.classList.add("hidden");
-  }
+  function stopStartupProgress() {}
 
-  function setStartupProgress(basePct, etaSecs) {
-    const track = $("stream-progress-track");
-    const fill = $("stream-progress-fill");
-    const etaEl = $("stream-eta");
-    if (!track || !fill || !etaEl) return;
-    if (state.progressTimer) { clearInterval(state.progressTimer); state.progressTimer = null; }
-    const startPct = Math.max(5, Math.min(95, Number(basePct || 10)));
-    const targetPct = Math.min(96, startPct + Math.max(18, (96 - startPct) * 0.85));
-    const eta = Math.max(1, Number(etaSecs || 5));
-    const startedAt = Date.now();
-    track.classList.remove("hidden");
-    etaEl.classList.remove("hidden");
-    fill.style.width = `${startPct.toFixed(0)}%`;
-    etaEl.textContent = `0s / ~${eta}s`;
+  function setStartupProgress() {}
 
-    state.progressTimer = setInterval(() => {
-      const elapsed = (Date.now() - startedAt) / 1000;
-      const frac = 1 - Math.exp(-elapsed / Math.max(1.5, eta * 0.65));
-      const pct = startPct + (targetPct - startPct) * frac;
-      fill.style.width = `${Math.min(96, pct).toFixed(1)}%`;
-      const rem = Math.max(0, Math.ceil(eta - elapsed));
-      etaEl.textContent = rem > 0 ? `${Math.floor(elapsed)}s · ~${rem}s left` : `${Math.floor(elapsed)}s elapsed`;
-    }, 250);
-  }
-
-  function setLiveActivity(phaseText, staticHint = "") {
-    if (!phaseText) return;
-    const cleanHint = (staticHint || "").replace(/\s+/g, " ").trim();
-    $("stream-banner-text").textContent = cleanHint ? `${phaseText} — ${cleanHint.slice(0, 80)}` : phaseText;
-  }
+  function setLiveActivity() {}
 
   // v5.10.0: golden-prefill banner controller. The backend emits `golden_prefill`
   // SSE events while a blocking bake/restore runs (app startup, MCP-list or
@@ -175,31 +144,7 @@
     return p;
   }
 
-  let _lastThoughtPeekUpdate = 0;
-  function updateLiveThoughtPeek(thoughts) {
-    const btn = $("btn-toggle-live-thought");
-    const peek = $("stream-thought-peek");
-    if (!btn || !peek) return;
-    if (!thoughts) {
-      btn.classList.add("hidden");
-      btn.textContent = "Thoughts";
-      peek.classList.add("hidden");
-      peek.textContent = "";
-      delete peek.dataset.latest;
-      return;
-    }
-    btn.classList.remove("hidden");
-    const tail = thoughts.slice(-2400);
-    peek.dataset.latest = tail;
-    if (!peek.classList.contains("hidden")) {
-      const now = Date.now();
-      if (now - _lastThoughtPeekUpdate < 400) return;
-      _lastThoughtPeekUpdate = now;
-      const wasAtBottom = peek.scrollHeight - peek.scrollTop - peek.clientHeight < 30;
-      peek.textContent = tail;
-      if (wasAtBottom) peek.scrollTop = peek.scrollHeight;
-    }
-  }
+  function updateLiveThoughtPeek() {}
 
   let _approvalPollTimer = null;
   function syncApprovalDockState(dock) {
@@ -271,7 +216,6 @@
     if (_compactionHideTimer) { clearTimeout(_compactionHideTimer); _compactionHideTimer = null; }
     _compactionMode = null;
     const banner = $("compaction-banner");
-    const streamBanner = $("stream-banner");
     const fill = $("compaction-progress-fill");
     const etaEl = $("compaction-eta");
     const txt = $("compaction-banner-text");
@@ -283,11 +227,9 @@
       _compactionHideTimer = setTimeout(() => {
         _compactionHideTimer = null;
         banner.classList.add("hidden");
-        if (state.streaming && streamBanner) streamBanner.classList.remove("hidden");
       }, 1500);
     } else {
       banner.classList.add("hidden");
-      if (state.streaming && streamBanner) streamBanner.classList.remove("hidden");
     }
   }
 
@@ -296,13 +238,10 @@
     if (_compactionHideTimer) { clearTimeout(_compactionHideTimer); _compactionHideTimer = null; }
     _compactionMode = mode;
     const banner = $("compaction-banner");
-    const streamBanner = $("stream-banner");
     const txt = $("compaction-banner-text");
     const fill = $("compaction-progress-fill");
     const etaEl = $("compaction-eta");
     if (!banner) return;
-    if (streamBanner) streamBanner.classList.add("hidden");
-    stopStartupProgress();
     if (txt) txt.textContent = detail || "Compacting conversation context…";
     banner.classList.remove("hidden");
     const eta = Math.max(4, Number(etaSecs || 20));
@@ -452,18 +391,13 @@
       sendBtn.title = "Send message";
       sendBtn.setAttribute("aria-label", "Send message");
     }
-    $("stream-banner").classList.toggle("hidden", !active);
     if (active) {
       startApprovalHeartbeat(state.activeConvId);
     } else {
       stopApprovalHeartbeat();
       clearApprovalDock();
       stopCompactionProgress(false);
-      stopStartupProgress();
-      setLiveActivity("", "");
-      updateLiveThoughtPeek("");
     }
-    if (bannerText) $("stream-banner-text").textContent = bannerText;
     syncSendDisabled();
     syncFloatingPill(bannerText);
   }
@@ -1134,10 +1068,7 @@
           } else if (evName === "golden_prefill") {
             handleGoldenPrefillEvent(payload);
           } else if (evName === "status") {
-            if (isActiveConv()) {
-              $("stream-banner-text").textContent = payload.detail || payload.stage || "Working…";
-              if (payload.progress != null) setStartupProgress(payload.progress, payload.eta_secs || 5);
-            }
+            if (isActiveConv() && payload.progress != null) setStartupProgress(payload.progress, payload.eta_secs || 5);
           } else if (evName === "subagent_update") {
             if (isActiveConv() && payload.run) {
               Agy.upsertOrchRun?.(payload.run);
@@ -1495,7 +1426,6 @@
     try {
       for (let attempt = 0; attempt < 3 && !term && !ac.signal.aborted; attempt++) {
         if (attempt > 0) {
-          $("stream-banner-text").textContent = `Reconnecting to live turn (${attempt}/2)…`;
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
         }

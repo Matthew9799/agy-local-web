@@ -163,17 +163,9 @@ test("SSE stream: status progress, compaction, approval dock sync, tool fallback
     doc.getElementById("btn-stop").click();
     await ctx.flush(8);
 
-    // Thought peek toggle
-    const peek = doc.getElementById("stream-thought-peek");
-    const peekBtn = doc.getElementById("btn-toggle-live-thought");
-    if (peek && peekBtn) {
-      peek.dataset.latest = "latest thought";
-      peek.classList.remove("hidden");
-      peekBtn.click();
-      assert.equal(peek.classList.contains("hidden"), true, "expected peek hidden after toggle");
-      peekBtn.click();
-      assert.equal(peek.textContent, "latest thought", "expected peek text restored");
-    }
+    // Thought peek toggle (removed with the persistent stream banner) —
+    // the inline Thought card in the message timeline is the only surface now.
+    assert.equal(doc.getElementById("stream-thought-peek"), null, "stream banner peek removed");
 
     // Approval dock: trigger sync via visibilitychange handler by dispatching the event
     Object.defineProperty(doc, "visibilityState", { value: "visible", configurable: true });

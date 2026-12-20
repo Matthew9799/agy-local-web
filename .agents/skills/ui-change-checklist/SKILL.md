@@ -14,15 +14,15 @@ Follow these steps whenever you modify frontend assets under `app/static/`.
 
 1. **Keep JS zero-build:** Write `app/static/js/*.js` as `"use strict"` IIFEs attaching onto `window.Agy`. Never use ES module `import`/`export` syntax or bundlers.
 2. **Respect strict CSP (`script-src 'self'`):** Never add inline `<script>` tags or `on*=` attributes in `app/static/index.html` or HTML template strings. Always bind listeners via `addEventListener`.
-3. **Preserve banner & scrollbar contracts:** Keep `.stream-banner` and `.compaction-banner` aligned to `860px` and mutually exclusive (`startCompactionProgress`/`stopCompactionProgress`), and use `Agy.iconSvg(...)` instead of UI emojis.
+3. **Preserve banner & scrollbar contracts:** The persistent `#stream-banner` above the composer was removed — do not reintroduce it. Keep `.compaction-banner` aligned to `860px`, and use `Agy.iconSvg(...)` instead of UI emojis.
 
 ## 2. Sync Asset Lists & Cache Version (If Adding/Renaming Files or Bumping `?v=`)
 
-If you add, rename, or remove a JS/CSS file, or bump the cache version (`?v=82` / `agy-local-v82`):
+If you add, rename, or remove a JS/CSS file, or bump the cache version (`?v=92` / `agy-local-v92`):
 
 1. Update `<link rel="stylesheet">` / `<script src="..." defer>` entries in `app/static/index.html` (maintaining dependency order: `core.js` first, `app.js` last).
 2. Update `CACHE` and `SHELL` in `app/static/sw.js` to match identically.
-3. Update `CSS_MODULES`, `JS_MODULES`, and `test_ui_assets_cache_version_bumped_to_82` in `tests/test_ui.py` to match.
+3. Update `CSS_MODULES`, `JS_MODULES`, and `test_ui_assets_cache_version_bumped_to_92` in `tests/test_ui.py` to match.
 
 ## 3. Satisfy the Static E2E Coverage Gate
 

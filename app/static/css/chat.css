@@ -272,41 +272,6 @@
 }
 
 /* Notifications, queue & anti-loop banners aligned to chat column (860px) */
-.stream-banner {
-  max-width: 860px;
-  width: min(860px, calc(100% - 28px));
-  margin: 0 auto 6px;
-  padding: 6px 12px;
-  border-radius: 12px;
-  background: rgba(17, 24, 39, 0.78);
-  border: 1px solid var(--border);
-  font-size: 12.5px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.stream-banner-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.stream-banner-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.stream-banner-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.stream-eta { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
-.stream-progress-track { width: 100%; height: 5px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
-.stream-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-strong), var(--indigo), #38bdf8); transition: width 0.25s ease; }
-.stream-activity-preview { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: 16px; font-family: var(--mono); opacity: 0.9; }
-.stream-thought-peek {
-  margin: 4px 0 0;
-  padding: 8px 10px;
-  max-height: 160px;
-  overflow-y: auto;
-  border-radius: 6px;
-  background: rgba(8, 11, 16, 0.65);
-  border: 1px solid var(--border);
-  color: var(--text-dim);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 
 .compaction-banner {
   max-width: 860px;
@@ -327,6 +292,9 @@
 }
 .compaction-banner .stream-banner-top { width: 100%; min-width: 0; }
 .compaction-banner .stream-banner-left { flex: 1; min-width: 0; overflow: hidden; }
+.stream-progress-track { width: 100%; height: 5px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
+.stream-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-strong), var(--indigo), #38bdf8); transition: width 0.25s ease; }
+.stream-eta { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
 .compaction-progress-track { background: rgba(251, 191, 36, 0.16); }
 .compaction-progress-fill { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
 .compaction-divider {

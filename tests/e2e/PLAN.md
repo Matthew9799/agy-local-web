@@ -50,8 +50,7 @@ context actions), `#btn-security`, `#btn-logout`.
 `#btn-wake`, `#btn-load`, `#btn-unload`, `#btn-notify`, `#btn-terminal`,
 `#btn-refresh-status`.
 
-**Chat**: quick `.chip`s (4), `#btn-jump-bottom`, `#btn-clear-queue`,
-`#btn-toggle-live-thought`, `#btn-attach`, `#file-upload-input`, `#btn-templates`,
+**Chat**: quick `.chip`s (4), `#btn-jump-bottom`, `#btn-clear-queue`, `#btn-attach`, `#file-upload-input`, `#btn-templates`,
 `#prompt-input` (Enter/Shift+Enter/ArrowUp history/slash popover), `#btn-stop`,
 `#btn-send`, approval dock `.btn-allow`/`.btn-deny`, message action buttons
 (copy/regenerate), tool-card `<details>` lazy-load toggle.

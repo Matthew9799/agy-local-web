@@ -56,11 +56,6 @@ def test_ui_html_has_required_auth_chat_and_banner_elements():
         'id="login-view"',
         'id="login-form"',
         'id="messages"',
-        'id="stream-banner"',
-        'id="compaction-banner"',
-        'id="compaction-progress-fill"',
-        'id="compaction-eta"',
-        'id="compaction-banner-text"',
         'id="composer"',
     ):
         assert elem_id in html, f"Missing {elem_id} in index.html"
@@ -68,20 +63,21 @@ def test_ui_html_has_required_auth_chat_and_banner_elements():
 
 def test_ui_css_aligns_banner_widths_and_prevents_text_overflow():
     css = _read_all_css()
-    assert ".stream-banner" in css
     assert ".compaction-banner" in css
-    # Banner width matches chat column (860px) and compaction text wraps cleanly
-    assert re.search(r"\.stream-banner\s*\{[^}]*860px", css, re.DOTALL)
+    # Compaction banner width matches chat column (860px) and compaction text wraps cleanly
     assert re.search(r"\.compaction-banner\s*\{[^}]*860px", css, re.DOTALL)
+    # The persistent stream/thinking banner above the composer was removed.
+    assert ".stream-banner {" not in css
+    assert ".stream-thought-peek" not in css
 
 
 def test_ui_js_prevents_banner_collision_on_compaction():
     js = _read_all_js()
     assert "function startCompactionProgress(" in js
     assert "function stopCompactionProgress(" in js
-    # Compaction banner hides stream-banner while active so they never collide
-    assert 'streamBanner.classList.add("hidden")' in js
-    assert 'streamBanner.classList.remove("hidden")' in js
+    # The persistent stream banner is gone; compaction no longer toggles it.
+    assert "streamBanner" not in js
+    assert "stream-banner" not in js
 
 
 def test_ui_javascript_files_pass_node_syntax_check():
@@ -141,8 +137,8 @@ def test_ui_checkboxes_are_custom_themed():
     assert ":focus-visible" in prim, "focus ring must remain for keyboard users"
 
 
-def test_ui_assets_cache_version_bumped_to_91():
-    """Verify modular CSS/JS assets use v=91 in both index.html and sw.js.
+def test_ui_assets_cache_version_bumped_to_92():
+    """Verify modular CSS/JS assets use v=92 in both index.html and sw.js.
 
     Review fix v5.5.9 (P2-7): this lockstep test now also pins the SW cache
     key and the intentionally-divergent `manifest.json?v=23` so a version
@@ -151,21 +147,21 @@ def test_ui_assets_cache_version_bumped_to_91():
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    assert 'const CACHE = "agy-local-v91"' in sw_js
+    assert 'const CACHE = "agy-local-v92"' in sw_js
     assert not (STATIC_DIR / "styles.css").exists()
 
     for css_name in CSS_MODULES:
-        asset = f"/static/css/{css_name}?v=91"
+        asset = f"/static/css/{css_name}?v=92"
         assert f'href="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
     for js_name in JS_MODULES:
-        asset = f"/static/js/{js_name}?v=91"
+        asset = f"/static/js/{js_name}?v=92"
         assert f'src="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
-    assert 'src="/static/app.js?v=91"' in html
-    assert '"/static/app.js?v=91"' in sw_js
+    assert 'src="/static/app.js?v=92"' in html
+    assert '"/static/app.js?v=92"' in sw_js
     # manifest.json keeps its own version line by design — pin it so drift is caught.
     assert "manifest.json?v=23" in html
     assert '"/static/manifest.json?v=23"' in sw_js
