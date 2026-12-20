@@ -403,10 +403,8 @@ pub fn migrate_sqlite_to_pg(src: &Path, pg_url: &str) -> Result<PgMigrationRepor
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(1))
                 .map_err(|e| anyhow!("table_info {}: {e}", table.name))?;
-            for row in rows {
-                if let Ok(name) = row {
-                    present.push(name);
-                }
+            for name in rows.flatten() {
+                present.push(name);
             }
         }
         let cols: Vec<&'static str> = table
