@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::agent::get_gemini_api_key;
 use crate::auth::constant_time_eq;
-use crate::config::load_config_cached;
+use crate::config::{load_config, load_config_cached};
 use crate::providers::{
     get_provider_upstream, get_unified_status, get_unified_status_fresh, internal_proxy_token,
 };
@@ -190,7 +190,13 @@ async fn strata_load_handler(
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
-    let mut cfg = load_config_cached(&st.db);
+    let mut cfg = load_config(&st.db);
+    let up = get_provider_upstream(&cfg);
+    if up["type"].as_str() == Some("llama_cpp") {
+        let res = crate::strata::llama_cpp_ensure_loaded(&st.http, &cfg).await;
+        let _ = crate::strata::probe_clear();
+        return Ok(Json(res));
+    }
     if let Some(Json(b)) = body {
         if let Some(m) = b["model"].as_str() {
             if cfg.get("strata").and_then(|v| v.as_object()).is_some() {
@@ -208,7 +214,11 @@ async fn strata_unload_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    let cfg = load_config_cached(&st.db);
+    let cfg = load_config(&st.db);
+    let up = get_provider_upstream(&cfg);
+    if up["type"].as_str() == Some("llama_cpp") {
+        return Ok(Json(crate::strata::llama_cpp_unload(&st.http, &cfg).await));
+    }
     let res = unload_model(&st.http, &cfg).await;
     Ok(Json(res))
 }

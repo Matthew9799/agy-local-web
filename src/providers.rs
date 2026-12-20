@@ -156,7 +156,7 @@ async fn send_probe_get(
         .get(url)
         .timeout(timeout)
         .header("Accept", "application/json");
-    if !api_key.trim().is_empty() {
+    if !api_key.trim().is_empty() && !crate::strata::is_placeholder_api_key(api_key) {
         r = r.bearer_auth(api_key.trim());
     }
     for (k, v) in extra_headers {
@@ -491,7 +491,7 @@ async fn openai_compat_status(client: &reqwest::Client, ptype: &str, up: &Value)
         "latency_ms": probe["latency_ms"],
         "proxies": {},
         "supports_wol": false,
-        "supports_load": false,
+        "supports_load": ptype == "llama_cpp",
     })
 }
 

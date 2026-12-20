@@ -116,6 +116,19 @@ pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>
     (ordered, default_lvl)
 }
 
+pub fn is_placeholder_api_key(key: &str) -> bool {
+    let t = key.trim();
+    t.eq_ignore_ascii_case("CHANGE_ME")
+        || t.eq_ignore_ascii_case("none")
+        || t.is_empty()
+        || t.eq_ignore_ascii_case("your-api-key")
+        || t.eq_ignore_ascii_case("sk-xxx")
+}
+
+pub fn key_is_usable(key: &str) -> bool {
+    !is_placeholder_api_key(key)
+}
+
 pub async fn http_json(
     client: &reqwest::Client,
     url: &str,
@@ -133,7 +146,10 @@ pub async fn http_json(
         .request(method, url)
         .timeout(Duration::from_secs_f64(clamped))
         .header("Accept", "application/json");
-    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(k) = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_api_key(s))
+    {
         req = req.bearer_auth(k);
     }
     if let Some(body) = payload {
@@ -552,6 +568,70 @@ pub async fn get_live_context(client: &reqwest::Client, cfg: &Value) -> Value {
     out
 }
 
+pub async fn llama_cpp_ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Value {
+    let up = crate::providers::get_provider_upstream(cfg);
+    let base = up["base_url"].as_str().unwrap_or("");
+    let api_key = up["api_key"]
+        .as_str()
+        .filter(|k| !is_placeholder_api_key(k));
+    let root = base.trim_end_matches('/').trim_end_matches("/v1");
+    let (code, props, _) = http_json(
+        client,
+        &format!("{root}/props"),
+        reqwest::Method::GET,
+        api_key,
+        None,
+        5.0,
+    )
+    .await;
+    if code == 401 || code == 403 {
+        return json!({"ok": false, "http_status": code, "error": "llama-server rejected the API key; set a real key in Settings"});
+    }
+    if code != 200 {
+        return json!({"ok": false, "http_status": code, "error": format!("llama-server unreachable at {base}")});
+    }
+    let sleeping = props
+        .as_ref()
+        .and_then(|p| p["is_sleeping"].as_bool())
+        .unwrap_or(false);
+    if sleeping {
+        // Wake by hitting a real inference endpoint (probe-exempt endpoints
+        // do not wake the server). /slots is not exempt and forces reload.
+        let _ = http_json(
+            client,
+            &format!("{root}/slots"),
+            reqwest::Method::GET,
+            api_key,
+            None,
+            5.0,
+        )
+        .await;
+    }
+    json!({"ok": true, "loaded": true, "was_sleeping": sleeping, "model": props.as_ref().and_then(|p| p["model_alias"].as_str()).unwrap_or("")})
+}
+
+pub async fn llama_cpp_unload(client: &reqwest::Client, cfg: &Value) -> Value {
+    let up = crate::providers::get_provider_upstream(cfg);
+    let base = up["base_url"].as_str().unwrap_or("");
+    let api_key = up["api_key"]
+        .as_str()
+        .filter(|k| !is_placeholder_api_key(k));
+    let root = base.trim_end_matches('/').trim_end_matches("/v1");
+    let (code, _, _) = http_json(
+        client,
+        &format!("{root}/models/unload"),
+        reqwest::Method::POST,
+        api_key,
+        Some(&json!({"model": up["model"].as_str().unwrap_or("")})),
+        5.0,
+    )
+    .await;
+    if code == 200 {
+        return json!({"ok": true, "http_status": 200, "router": true});
+    }
+    json!({"ok": true, "http_status": code, "unsupported": true, "note": "single-model llama-server has no unload endpoint; model stays resident (set --sleep-idle-seconds on the engine to free RAM on idle)"})
+}
+
 pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Value> {
     let base = strata_base_url(cfg);
     let api_key = cfg["strata"]["api_key"].as_str();
@@ -565,7 +645,14 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
     )
     .await;
     if code == 401 || code == 403 {
-        anyhow::bail!("Strata rejected API key (HTTP {})", code);
+        if api_key.is_some_and(|k| !k.is_empty() && !is_placeholder_api_key(k)) {
+            anyhow::bail!(
+                "Strata rejected API key (HTTP {code}); check the saved connection key against the engine's --api-key"
+            );
+        }
+        anyhow::bail!(
+            "Strata at {base} requires an API key (HTTP {code}) but the saved key is empty or a placeholder; set a real key in Settings"
+        );
     }
     let st = st_opt.filter(|_| code == 200).ok_or_else(|| {
         anyhow::anyhow!("Strata at {} is unreachable (HTTP {}: {})", base, code, raw)
@@ -589,6 +676,16 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
     .await;
     if lcode == 401 || lcode == 403 {
         anyhow::bail!("Strata rejected API key on load (HTTP {}: {})", lcode, lraw);
+    }
+    // llama.cpp single-model servers have no /v1/load or /v1/unload: a 404 here
+    // means the endpoint is the wrong kind of server, not a transient failure.
+    // The model is already resident in the process (or sleeping, in which case
+    // the next request wakes it), so treat 404 as already-loaded rather than
+    // erroring every turn. Strata's custom API never returns 404 for /v1/load.
+    if lcode == 404 {
+        return Ok(
+            json!({"loaded": true, "note": "llama.cpp single-model server: no /v1/load endpoint; model is resident (or wakes on next request)"}),
+        );
     }
     if lcode != 0 && !(200..300).contains(&lcode) {
         anyhow::bail!("Strata load failed (HTTP {}: {})", lcode, lraw);
@@ -638,9 +735,14 @@ pub async fn unload_model(client: &reqwest::Client, cfg: &Value) -> Value {
     )
     .await;
     json!({
-        "ok": code == 200,
+        "ok": code == 200 || code == 404,
         "http_status": code,
         "response": obj.unwrap_or_else(|| json!(raw.chars().take(200).collect::<String>())),
+        // 404 = single-model llama.cpp server with no /v1/unload; the model
+        // stays resident in the process (use --sleep-idle-seconds on the
+        // engine to free RAM on idle). Reported as ok so idle-unload and
+        // /unload do not error-loop against a server that cannot unload.
+        "unsupported": code == 404,
     })
 }
 

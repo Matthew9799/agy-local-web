@@ -313,7 +313,7 @@ fn build_connection_view(cfg: &Value) -> Value {
         "type": up["type"],
         "label": up["label"],
         "base_url": up["base_url"],
-        "has_api_key": !up["api_key"].as_str().unwrap_or("").is_empty(),
+        "has_api_key": !up["api_key"].as_str().unwrap_or("").is_empty() && !crate::strata::is_placeholder_api_key(up["api_key"].as_str().unwrap_or("")),
         "model": up["model"],
         "extra_headers": redact_extra_headers(&up["extra_headers"]),
         "compaction_token_threshold": cfg["agent"]["compaction_token_threshold"].as_i64().unwrap_or(96000),

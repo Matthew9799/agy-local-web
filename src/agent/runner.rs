@@ -441,6 +441,16 @@ impl AgentManager {
             waited += 1;
         }
         if self.helper_llm_inflight.load(Ordering::SeqCst) == 0 {
+            let up = get_provider_upstream(cfg);
+            let ptype = up["type"].as_str().unwrap_or("");
+            if ptype == "llama_cpp" {
+                let res = crate::strata::llama_cpp_ensure_loaded(&self.http, cfg).await;
+                if res["ok"].as_bool() != Some(true) {
+                    let mut g = lock_unpoison(turn);
+                    g.emit("status", json!({"stage": "warn", "detail": format!("llama.cpp notice: {}", res["error"].as_str().unwrap_or("engine check failed"))}));
+                }
+                return;
+            }
             let mut load_cfg = cfg.clone();
             if !selected_model.is_empty()
                 && load_cfg.get("strata").and_then(|v| v.as_object()).is_some()

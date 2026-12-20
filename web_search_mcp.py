@@ -245,17 +245,44 @@ def _tavily_api_key():
     container mounts /home/matt, so the host-side CLI login is visible
     inside the container with no secret injection. Result is cached for
     the process lifetime; never log or return the key in an envelope.
+
+    The container runs as root (HOME=/root), so Path.home() alone never
+    sees the host login: fall back to $AGY_HOST_USER's home (/home/<user>),
+    then the conventional /home/matt, and finally scan /home/*/.tavily.
     """
     global _TAVILY_KEY_CACHE
     if _TAVILY_KEY_CACHE is not None:
         return _TAVILY_KEY_CACHE or None
     key = os.environ.get("TAVILY_API_KEY", "").strip()
     if not key:
-        try:
-            with open(Path.home() / ".tavily" / "config.json", encoding="utf-8") as fh:
-                key = (json.load(fh).get("api_key") or "").strip()
-        except (OSError, ValueError, AttributeError):
-            key = ""
+        candidates = []
+        home = Path.home()
+        if home:
+            candidates.append(home / ".tavily" / "config.json")
+        user = os.environ.get("AGY_HOST_USER", "").strip()
+        if user:
+            candidates.append(Path("/home") / user / ".tavily" / "config.json")
+        candidates.append(Path("/home/matt/.tavily/config.json"))
+        for cand in candidates:
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    key = (json.load(fh).get("api_key") or "").strip()
+            except (OSError, ValueError, AttributeError):
+                key = ""
+            if key:
+                break
+        if not key:
+            try:
+                for cfg in sorted(Path("/home").glob("*/.tavily/config.json")):
+                    try:
+                        with open(cfg, encoding="utf-8") as fh:
+                            key = (json.load(fh).get("api_key") or "").strip()
+                    except (OSError, ValueError, AttributeError):
+                        key = ""
+                    if key:
+                        break
+            except OSError:
+                pass
     _TAVILY_KEY_CACHE = key
     return key or None
 

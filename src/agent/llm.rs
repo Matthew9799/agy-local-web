@@ -348,7 +348,10 @@ impl AgentManager {
         }
 
         let mut req = self.http.post(&url).json(&body);
-        if !api_key.is_empty() && api_key != "none" {
+        if !api_key.is_empty()
+            && api_key != "none"
+            && !crate::strata::is_placeholder_api_key(api_key)
+        {
             req = req.bearer_auth(api_key);
         }
         if let Some(hdrs) = extra_headers.as_object() {
@@ -855,7 +858,10 @@ impl AgentManager {
                 body["chat_template_kwargs"] = json!({"enable_thinking": false});
             }
             let mut req = self.http.post(&url).json(&body);
-            if !api_key.is_empty() && api_key != "none" {
+            if !api_key.is_empty()
+                && api_key != "none"
+                && !crate::strata::is_placeholder_api_key(api_key)
+            {
                 req = req.bearer_auth(api_key);
             }
             if let Some(hdrs) = extra_headers.as_object() {
@@ -970,7 +976,10 @@ impl AgentManager {
         let body =
             super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
         let mut req = self.http.post(&url).json(&body);
-        if !api_key.is_empty() && api_key != "none" {
+        if !api_key.is_empty()
+            && api_key != "none"
+            && !crate::strata::is_placeholder_api_key(api_key)
+        {
             req = req.bearer_auth(api_key);
         }
         if let Some(hdrs) = upstream["extra_headers"].as_object() {

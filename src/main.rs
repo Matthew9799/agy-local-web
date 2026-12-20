@@ -17,6 +17,7 @@ use agy_local_web::auth::ensure_initial_credentials;
 use agy_local_web::backups;
 use agy_local_web::config::{get_default_workspace, load_config_cached};
 use agy_local_web::db::Database;
+use agy_local_web::providers::get_provider_upstream;
 use agy_local_web::scheduler::{schedule_due, ScheduleDecision};
 use agy_local_web::server::{build_router, execute_schedule_trigger};
 use agy_local_web::strata::{get_full_status_cached, unload_model};
@@ -190,7 +191,7 @@ async fn async_main() {
         }));
     }
 
-    // Background 2: Strata idle unload monitor (every 60s)
+    // Background 2: Strata/llama.cpp idle unload monitor (every 60s)
     {
         let db_c = db.clone();
         let mgr_c = manager.clone();
@@ -223,18 +224,27 @@ async fn async_main() {
                     continue;
                 }
                 let cfg = load_config_cached(&db_c);
-                let prov_type = cfg["provider"]["type"].as_str().unwrap_or("");
-                if prov_type != "strata" {
+                let up = get_provider_upstream(&cfg);
+                let ptype = up["type"].as_str().unwrap_or("");
+                if ptype != "strata" && ptype != "llama_cpp" {
                     continue;
                 }
-                let st = get_full_status_cached(&http_c, &cfg).await;
+                let st = if ptype == "llama_cpp" {
+                    agy_local_web::strata::llama_cpp_ensure_loaded(&http_c, &cfg).await
+                } else {
+                    get_full_status_cached(&http_c, &cfg).await
+                };
                 let has_loaded = st["loaded"].as_bool().unwrap_or(false)
                     || st["loaded_models"]
                         .as_array()
                         .map(|a| !a.is_empty())
                         .unwrap_or(false);
                 if has_loaded && mgr_c.active_turns_count() == 0 {
-                    let res = unload_model(&http_c, &cfg).await;
+                    let res = if ptype == "llama_cpp" {
+                        agy_local_web::strata::llama_cpp_unload(&http_c, &cfg).await
+                    } else {
+                        unload_model(&http_c, &cfg).await
+                    };
                     if res["ok"].as_bool() == Some(true) {
                         mgr_c.touch_activity();
                         agy_local_web::strata::probe_clear();
