@@ -360,9 +360,11 @@ async fn send_json_capped(
         crate::util::validate_outbound_url_resolved_addrs(url, false, false)
             .await
             .ok()?;
-    let host_non_ip = validated_url
-        .host_str()
-        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    let host_non_ip = validated_url.host_str().is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
     if host_non_ip && addrs.is_empty() {
         return None;
     }
@@ -716,9 +718,11 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
             Ok(v) => v,
             Err(_) => return json!({"ok": false, "error": "blocked outbound URL"}),
         };
-    let host_non_ip = validated_url
-        .host_str()
-        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    let host_non_ip = validated_url.host_str().is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
     if host_non_ip && addrs.is_empty() {
         return json!({"ok": false, "error": "failed to resolve endpoint host"});
     }

@@ -252,7 +252,9 @@ pub fn looks_like_secret(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .any(|w| {
             (w.starts_with("sk-") && w.len() >= 20)
-                || ((w.starts_with("ghp_") || w.starts_with("gho_") || w.starts_with("github_pat_"))
+                || ((w.starts_with("ghp_")
+                    || w.starts_with("gho_")
+                    || w.starts_with("github_pat_"))
                     && w.len() >= 24)
                 || ((w.starts_with("xoxb-") || w.starts_with("xoxp-")) && w.len() >= 24)
                 || (w.starts_with("hf_") && w.len() >= 24)

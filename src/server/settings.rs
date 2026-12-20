@@ -1290,9 +1290,7 @@ async fn patch_settings_handler(
             validate_setting_value(k, v).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         }
         for (k, v) in obj {
-            if k == "gemini_api_key"
-                && matches!(v.as_str(), Some(MASKED_SECRET | "***"))
-            {
+            if k == "gemini_api_key" && matches!(v.as_str(), Some(MASKED_SECRET | "***")) {
                 continue;
             }
             if k == "default_workspace" {

@@ -334,9 +334,11 @@ async fn query_http_mcp(
         crate::util::validate_outbound_url_resolved_addrs(url, false, block_private)
             .await
             .map_err(|e| anyhow::anyhow!("MCP HTTP server URL rejected: {e}"))?;
-    let host_non_ip = validated_url
-        .host_str()
-        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    let host_non_ip = validated_url.host_str().is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
     if host_non_ip && addrs.is_empty() {
         anyhow::bail!("MCP HTTP server host failed DNS resolution (refusing unpinned fallback)");
     }
@@ -715,7 +717,6 @@ pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: V
         .collect();
     format!(
         "<untrusted_mcp_output server=\"{}\">\n{}\n</untrusted_mcp_output>",
-        safe_name,
-        safe_body
+        safe_name, safe_body
     )
 }

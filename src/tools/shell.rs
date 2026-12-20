@@ -765,10 +765,7 @@ impl ShellPool {
             .unwrap_or(false)
             || req_tid.is_some();
 
-        let owner_scope = turn_scope
-            .as_deref()
-            .map(|s| s.owner_scope())
-            .unwrap_or("");
+        let owner_scope = turn_scope.as_deref().map(|s| s.owner_scope()).unwrap_or("");
         if run_persistent {
             let tid = req_tid
                 .or(default_persistent_id)

@@ -859,7 +859,9 @@ impl AgentManager {
                 .is_err()
         });
         if host_non_ip && addrs.is_empty() {
-            return Err("Failed to resolve LLM endpoint host (refusing unpinned fallback)".to_string());
+            return Err(
+                "Failed to resolve LLM endpoint host (refusing unpinned fallback)".to_string(),
+            );
         }
         let pinned_holder;
         let stream_client: &reqwest::Client = if !addrs.is_empty() && host_non_ip {

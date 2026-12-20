@@ -300,7 +300,11 @@ impl AgentManager {
                 let cleaned = strip_chat_meta_tags(&raw);
                 let json_summary = serde_json::from_str::<Value>(cleaned.trim())
                     .ok()
-                    .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+                    .and_then(|v| {
+                        v.get("summary")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string)
+                    })
                     .unwrap_or_default();
                 let cand = if !json_summary.trim().is_empty() {
                     json_summary

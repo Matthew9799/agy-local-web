@@ -628,9 +628,7 @@ impl AgentManager {
         max_parallel: usize,
     ) -> Result<Value, String> {
         let configured_max = self.subagents_max_parallel();
-        if configured_max == 0
-            || (!self.subagents_enabled() && !self.native_subagents_enabled())
-        {
+        if configured_max == 0 || (!self.subagents_enabled() && !self.native_subagents_enabled()) {
             return Err("Subagents are disabled in settings".to_string());
         }
         let eff_max = max_parallel.max(1).min(configured_max);

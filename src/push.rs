@@ -387,7 +387,11 @@ async fn deliver_single_push(
     };
     let is_ip_host = parsed_url
         .host_str()
-        .map(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok())
+        .map(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        })
         .unwrap_or(false);
     if !is_ip_host && addrs.is_empty() {
         return DeliveryOutcome::Failed("Blocked push endpoint: DNS resolution failed".to_string());

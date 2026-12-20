@@ -90,7 +90,9 @@ fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
             filter: Some(|id, obj| {
                 // Skip giant raw binary/image streams that can never yield readable text.
                 match obj {
-                    lopdf::Object::Stream(ref s) if s.content.len() > MAX_PDF_FILE_BYTES as usize => {
+                    lopdf::Object::Stream(ref s)
+                        if s.content.len() > MAX_PDF_FILE_BYTES as usize =>
+                    {
                         None
                     }
                     _ => Some((id, obj.clone())),

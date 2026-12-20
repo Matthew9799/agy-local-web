@@ -322,7 +322,10 @@ async fn async_main() {
                             json!({"next_run_at": next_dt.timestamp() as f64}).as_object()
                         {
                             if st_c.db.update_schedule_fields(sid, upd).is_none() {
-                                tracing::warn!(schedule_id = sid, "failed to persist next_run_at; skipping trigger");
+                                tracing::warn!(
+                                    schedule_id = sid,
+                                    "failed to persist next_run_at; skipping trigger"
+                                );
                                 continue;
                             }
                         }

@@ -182,17 +182,14 @@ pub fn resolve_workspace_path(
     if let Some(sk_dir) = skills_dir {
         if let Ok(db_canon) = std::fs::canonicalize(sk_dir) {
             let shared_sk = std::fs::canonicalize(get_shared_skills_dir(sk_dir)).ok();
-            let in_skills = !for_write
-                && shared_sk
-                    .as_ref()
-                    .is_some_and(|s| resolved.starts_with(s));
+            let in_skills =
+                !for_write && shared_sk.as_ref().is_some_and(|s| resolved.starts_with(s));
             let in_sensitive_subdir = ["file_backups", "uploads", "shared", "sdk_sessions"]
                 .iter()
                 .any(|sub| resolved.starts_with(db_canon.join(sub)));
             // Allow workspaces nested inside db_dir (e.g. integration test harnesses) while
             // still blocking sensitive subdirectories and any path outside that workspace.
-            let inside_nested_ws =
-                ws_root.starts_with(&db_canon) && resolved.starts_with(&ws_root);
+            let inside_nested_ws = ws_root.starts_with(&db_canon) && resolved.starts_with(&ws_root);
             if (in_sensitive_subdir)
                 || (resolved.starts_with(&db_canon) && !in_skills && !inside_nested_ws)
             {

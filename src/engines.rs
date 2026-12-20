@@ -2106,9 +2106,11 @@ async fn fetch_gemini_models_live(
             Ok(v) => v,
             Err(e) => return (0, Vec::new(), Some(format!("Blocked outbound URL: {e}"))),
         };
-    let host_non_ip = validated_url
-        .host_str()
-        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err());
+    let host_non_ip = validated_url.host_str().is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
     if host_non_ip && addrs.is_empty() {
         return (
             0,

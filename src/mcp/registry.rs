@@ -344,7 +344,11 @@ pub fn is_builtin_web_search_server(server: &Value) -> bool {
     {
         return false;
     }
-    let Some(arg0) = server["args"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) else {
+    let Some(arg0) = server["args"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+    else {
         return false;
     };
     let scripts_dir = crate::config::get_scripts_dir();
@@ -513,7 +517,10 @@ pub fn import_mcp_json_config(data: &Value, source_path: &str, auto_enable: bool
             .unwrap_or(if has_url { "http" } else { "stdio" });
         let safe_id = {
             let slug = slugify_server_id(k);
-            if matches!(slug.as_str(), "web_search" | "audit" | "emailer" | "agent_notes" | "memory" | "overseerr") {
+            if matches!(
+                slug.as_str(),
+                "web_search" | "audit" | "emailer" | "agent_notes" | "memory" | "overseerr"
+            ) {
                 format!("imported_{slug}")
             } else {
                 slug
