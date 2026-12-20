@@ -25,9 +25,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target-cache \
-    sh -c 'unset CARGO_BUILD_JOBS; mkdir -p src app/static \
+    sh -c 'unset CARGO_BUILD_JOBS; mkdir -p src/bin app/static \
     && printf "pub fn _stub() {}\n" > src/lib.rs \
     && printf "fn main() {}\n" > src/main.rs \
+    && printf "fn main() {}\n" > src/bin/agy-pg-migrate.rs \
     && CARGO_TARGET_DIR=/target-cache cargo build --release --locked \
     && rm -rf src'
 
@@ -36,7 +37,7 @@ COPY src ./src
 COPY app/static ./app/static
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target-cache \
-    sh -c 'unset CARGO_BUILD_JOBS; touch src/lib.rs src/main.rs \
+    sh -c 'unset CARGO_BUILD_JOBS; touch src/lib.rs src/main.rs src/bin/agy-pg-migrate.rs \
     && CARGO_TARGET_DIR=/target-cache cargo build --release --locked \
     && strip /target-cache/release/agy-local-web \
     && mkdir -p /build/target/release \
@@ -45,7 +46,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # --- Stage 2: Minimal Debian Bookworm runtime ---------------------------------
 FROM debian:bookworm-slim
 
-ARG VERSION=5.10.19
+ARG VERSION=5.11.0
 LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.description="Memory-efficient Rust self-hosted Antigravity agentic web console for llama.cpp, Ollama, LM Studio, OpenAI-compatible APIs, Strata, and Gemini." \
       org.opencontainers.image.version="${VERSION}"
