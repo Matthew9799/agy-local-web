@@ -194,7 +194,7 @@ async fn strata_load_handler(
     let up = get_provider_upstream(&cfg);
     if up["type"].as_str() == Some("llama_cpp") {
         let res = crate::strata::llama_cpp_ensure_loaded(&st.http, &cfg).await;
-        let _ = crate::strata::probe_clear();
+        crate::strata::probe_clear();
         return Ok(Json(res));
     }
     if let Some(Json(b)) = body {
