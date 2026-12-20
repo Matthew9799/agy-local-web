@@ -574,6 +574,10 @@ def test_agent_share_file_card_preview_and_download(page, client):
     page.fill("#prompt-input", "Please share a server audit report")
     page.click("#btn-send")
 
+    # share_file now requires explicit user approval in non-YOLO mode.
+    page.wait_for_selector("#approval-dock:not(.hidden) .approval-card", timeout=15000)
+    page.click("#approval-dock .btn-allow")
+
     page.wait_for_selector(".shared-file-card", timeout=15000)
     card_text = page.locator(".shared-file-card").first.text_content() or ""
     assert "server-audit.md" in card_text
