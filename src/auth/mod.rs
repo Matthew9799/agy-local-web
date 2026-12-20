@@ -20,6 +20,7 @@ const LOGIN_MAX_FAILURES: usize = 5;
 
 static RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
 
+pub(crate) use password::get_secret;
 pub use password::{
     ensure_initial_credentials, get_default_username, hash_password, initial_password_path,
     set_new_password, verify_password,

@@ -86,6 +86,12 @@ fn read_file_tool(
         Ok(p) => p,
         Err(e) => return e,
     };
+    let Ok(sym_meta) = std::fs::symlink_metadata(&rp) else {
+        return format!("Error: file not found: {}", rp.display());
+    };
+    if !sym_meta.is_file() {
+        return format!("Error: not a regular file: {}", rp.display());
+    }
     let Ok(f) = std::fs::File::open(&rp) else {
         return format!("Error: file not found: {}", rp.display());
     };
@@ -323,10 +329,40 @@ fn edit_file_tool(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let Ok(old_bytes) = std::fs::read(&rp) else {
+    let Ok(sym_meta) = std::fs::symlink_metadata(&rp) else {
         return format!("Error reading {}", rp.display());
     };
-    let old = String::from_utf8_lossy(&old_bytes).into_owned();
+    if !sym_meta.is_file() {
+        return format!("Error: not a regular file: {}", rp.display());
+    }
+    let Ok(f) = std::fs::File::open(&rp) else {
+        return format!("Error reading {}", rp.display());
+    };
+    let Ok(meta) = f.metadata() else {
+        return format!("Error reading {}", rp.display());
+    };
+    if !meta.is_file() || meta.len() > MAX_READ_FILE_BYTES {
+        return format!(
+            "Error: {} exceeds maximum editable file size ({} bytes).",
+            rp.display(),
+            MAX_READ_FILE_BYTES
+        );
+    }
+    let mut old_bytes = Vec::new();
+    if f.take(MAX_READ_FILE_BYTES + 1)
+        .read_to_end(&mut old_bytes)
+        .is_err()
+        || old_bytes.len() as u64 > MAX_READ_FILE_BYTES
+    {
+        return format!(
+            "Error: {} exceeds maximum editable file size ({} bytes).",
+            rp.display(),
+            MAX_READ_FILE_BYTES
+        );
+    }
+    let Ok(old) = String::from_utf8(old_bytes) else {
+        return format!("Error: {} is not valid UTF-8 text.", rp.display());
+    };
     let text = match apply_edits_to_text(&old, args, true) {
         Ok(t) => t,
         Err(msg) => return msg.to_string(),
@@ -337,7 +373,17 @@ fn edit_file_tool(
             rp.display()
         );
     }
-    if let Err(e) = std::fs::write(&rp, &text) {
+    let tmp_path = rp.with_file_name(format!(
+        ".{}.agy_tmp_{}",
+        rp.file_name().and_then(|n| n.to_str()).unwrap_or("edit"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = std::fs::write(&tmp_path, &text) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return format!("Error writing {}: {e}", rp.display());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &rp) {
+        let _ = std::fs::remove_file(&tmp_path);
         return format!("Error writing {}: {e}", rp.display());
     }
     format!("Updated {}", rp.display())

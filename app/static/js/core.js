@@ -273,7 +273,12 @@
         }
       }
     } catch {}
-    try { sessionStorage.removeItem("agy_tab_cid"); } catch {}
+    try {
+      sessionStorage.removeItem("agy_tab_cid");
+      sessionStorage.removeItem("agy_loop_notice");
+      sessionStorage.removeItem("agy_compaction_summary");
+    } catch {}
+    if (typeof Agy.destroyAllCharts === "function") Agy.destroyAllCharts();
 
     state.user = null;
     state.totpEnabled = false;

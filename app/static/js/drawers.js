@@ -70,7 +70,7 @@
         const delay = Math.min(8000, 1000 * Math.pow(2, state.ptyRetries - 1));
         state.ptyTerm.write(`\r\n\x1b[33m[PTY disconnected — reconnecting in ${Math.round(delay / 1000)}s…]\x1b[0m\r\n`);
         setTimeout(() => {
-          if (!$("tools-drawer").classList.contains("hidden") && !$("tab-terminal").classList.contains("hidden") && !state.ptyWs) {
+          if (state.user && !$("tools-drawer").classList.contains("hidden") && !$("tab-terminal").classList.contains("hidden") && !state.ptyWs) {
             initPtyTerminal(false);
           }
         }, delay);

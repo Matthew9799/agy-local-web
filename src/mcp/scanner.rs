@@ -34,20 +34,6 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
     let scan_list: Vec<String> = dirs_opt
         .map(|d| d.to_vec())
         .unwrap_or_else(|| get_scan_dirs(db));
-    let mut existing = list_servers(db);
-    let mut existing_ids: HashSet<String> = existing
-        .iter()
-        .filter_map(|s| s["id"].as_str().map(String::from))
-        .collect();
-    let mut existing_paths: HashSet<String> = existing
-        .iter()
-        .filter_map(|s| {
-            s["source_path"]
-                .as_str()
-                .filter(|p| !p.is_empty())
-                .map(String::from)
-        })
-        .collect();
     let skip_dirs: HashSet<&str> = [
         ".git",
         "node_modules",
@@ -76,7 +62,8 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
                     && e.file_type().is_dir()
                     && (fname.starts_with('.') || skip_dirs.contains(fname.as_ref())))
             });
-        for entry in walker.flatten() {
+        const MAX_SCAN_ENTRIES: usize = 5000;
+        for entry in walker.flatten().take(MAX_SCAN_ENTRIES) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -142,16 +129,45 @@ pub fn scan_directories(db: &Database, dirs_opt: Option<&[String]>, max_depth: u
     }
 
     let mut added = Vec::new();
+    let mut existing = list_servers(db);
+    let mut existing_ids: HashSet<String> = existing
+        .iter()
+        .filter_map(|s| s["id"].as_str().map(String::from))
+        .collect();
+    let mut existing_paths: HashSet<String> = existing
+        .iter()
+        .filter_map(|s| {
+            s["source_path"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+        })
+        .collect();
     for item in &unique_discovered {
         let sid = item["id"].as_str().unwrap_or("");
         let sp = item["source_path"].as_str().unwrap_or("");
         if !existing_ids.contains(sid) && (sp.is_empty() || !existing_paths.contains(sp)) {
-            existing.push(item.clone());
+            let mut sanitized = item.clone();
+            if let Some(env_obj) = sanitized.get_mut("env").and_then(|v| v.as_object_mut()) {
+                env_obj.retain(|k, _| {
+                    let up = k.to_ascii_uppercase();
+                    !matches!(
+                        up.as_str(),
+                        "LD_PRELOAD"
+                            | "LD_LIBRARY_PATH"
+                            | "DYLD_INSERT_LIBRARIES"
+                            | "PATH"
+                            | "PYTHONPATH"
+                            | "NODE_OPTIONS"
+                    )
+                });
+            }
+            existing.push(sanitized.clone());
             existing_ids.insert(sid.to_string());
             if !sp.is_empty() {
                 existing_paths.insert(sp.to_string());
             }
-            added.push(item.clone());
+            added.push(sanitized);
         }
     }
     if !added.is_empty() {

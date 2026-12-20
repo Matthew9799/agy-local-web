@@ -178,6 +178,7 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
     reader.config_mut().trim_text(false);
     let mut paras = Vec::new();
     let mut para_stack: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
     let mut t_depth: usize = 0;
     let mut buf = Vec::new();
     loop {
@@ -191,7 +192,11 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
                 "p" => {
                     if let Some(cur_para) = para_stack.pop() {
                         if !cur_para.trim().is_empty() {
+                            total_chars = total_chars.saturating_add(cur_para.chars().count() + 1);
                             paras.push(cur_para);
+                            if total_chars >= max_chars {
+                                break;
+                            }
                         }
                     }
                 }
@@ -201,12 +206,16 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
             Ok(Event::Text(t)) if !para_stack.is_empty() && t_depth > 0 => {
                 let txt = text_content(&t);
                 if let Some(top) = para_stack.last_mut() {
-                    top.push_str(&txt);
+                    if top.len() < max_chars.saturating_mul(4).max(4096) {
+                        top.push_str(&txt);
+                    }
                 }
             }
             Ok(Event::CData(c)) if !para_stack.is_empty() && t_depth > 0 => {
                 if let Some(top) = para_stack.last_mut() {
-                    top.push_str(c.as_ref());
+                    if top.len() < max_chars.saturating_mul(4).max(4096) {
+                        top.push_str(c.as_ref());
+                    }
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -265,11 +274,14 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
     shared
 }
 
-fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
+fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String], max_chars: usize) -> String {
     let mut r = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let mut rows_txt = vec![format!("--- Sheet {} ---", sheet_num)];
+    let header = format!("--- Sheet {} ---", sheet_num);
+    let mut total_chars = header.chars().count();
+    let mut rows_txt = vec![header];
     let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_row_chars = 0usize;
     let mut cell_type = String::new();
     let mut cell_val = String::new();
     let mut in_v = false;
@@ -277,9 +289,15 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
     let mut in_t = false;
     let mut rph_depth: usize = 0;
     loop {
+        if total_chars >= max_chars {
+            break;
+        }
         match r.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name_str(e.name()).as_ref() {
-                "row" => cur_row.clear(),
+                "row" => {
+                    cur_row.clear();
+                    cur_row_chars = 0;
+                }
                 "c" => {
                     cell_type.clear();
                     cell_val.clear();
@@ -298,19 +316,30 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
             Ok(Event::End(e)) => match local_name_str(e.name()).as_ref() {
                 "row" => {
                     if cur_row.iter().any(|x| !x.is_empty()) {
-                        rows_txt.push(cur_row.join(" | "));
+                        let line = cur_row.join(" | ");
+                        total_chars = total_chars.saturating_add(line.chars().count() + 1);
+                        rows_txt.push(line);
+                        if total_chars >= max_chars {
+                            break;
+                        }
                     }
                 }
                 "c" => {
-                    let resolved = if cell_type == "s" {
+                    let budget = max_chars.saturating_sub(total_chars + cur_row_chars);
+                    if budget == 0 {
+                        continue;
+                    }
+                    let raw = if cell_type == "s" {
                         if let Ok(idx) = cell_val.trim().parse::<usize>() {
-                            shared.get(idx).cloned().unwrap_or_default()
+                            shared.get(idx).map(String::as_str).unwrap_or("")
                         } else {
-                            cell_val.clone()
+                            cell_val.as_str()
                         }
                     } else {
-                        cell_val.clone()
+                        cell_val.as_str()
                     };
+                    let resolved: String = raw.chars().take(budget).collect();
+                    cur_row_chars = cur_row_chars.saturating_add(resolved.chars().count() + 3);
                     cur_row.push(resolved);
                 }
                 "v" => in_v = false,
@@ -324,10 +353,14 @@ fn parse_worksheet(xml: &str, sheet_num: usize, shared: &[String]) -> String {
             },
             Ok(Event::Text(t)) if (in_v || (in_is && in_t)) && rph_depth == 0 => {
                 let txt = text_content(&t);
-                cell_val.push_str(&txt);
+                if cell_val.len() < max_chars.saturating_mul(4).max(4096) {
+                    cell_val.push_str(&txt);
+                }
             }
             Ok(Event::CData(c)) if (in_v || (in_is && in_t)) && rph_depth == 0 => {
-                cell_val.push_str(c.as_ref());
+                if cell_val.len() < max_chars.saturating_mul(4).max(4096) {
+                    cell_val.push_str(c.as_ref());
+                }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -356,7 +389,7 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
         let Some(xml) = read_zip_string(&mut zip, sf, &mut remaining) else {
             continue;
         };
-        let block = parse_worksheet(&xml, sidx + 1, &shared);
+        let block = parse_worksheet(&xml, sidx + 1, &shared, max_chars.saturating_sub(used));
         used += block.chars().count();
         out_blocks.push(block);
         if used >= max_chars {

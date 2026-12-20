@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::Metadata;
+use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use futures_util::StreamExt;
 use serde_json::Value;
 
 /// Current UNIX timestamp in fractional seconds.
@@ -114,4 +116,122 @@ pub fn json_string_map(v: &Value) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+/// True if `ip` is link-local (including cloud metadata 169.254.169.254 / fe80::),
+/// unspecified (`0.0.0.0` / `::`), or — when `block_private` is true — loopback,
+/// RFC1918/ULA private, or multicast.
+pub fn is_disallowed_ip(ip: IpAddr, block_private: bool) -> bool {
+    let c = ip.to_canonical();
+    match c {
+        IpAddr::V4(v4) => {
+            if v4.is_link_local() || v4.is_unspecified() {
+                return true;
+            }
+            if block_private && (v4.is_loopback() || v4.is_private() || v4.is_multicast()) {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            if is_link_local || v6.is_unspecified() {
+                return true;
+            }
+            if block_private && (v6.is_loopback() || is_ula || v6.is_multicast()) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// Validate scheme, host, and literal IP of an outbound HTTP(S) URL synchronously.
+pub fn validate_outbound_url(
+    raw: &str,
+    require_https: bool,
+    block_private: bool,
+) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "Invalid URL".to_string())?;
+    let scheme = parsed.scheme();
+    if require_https {
+        if scheme != "https" {
+            return Err("HTTPS URL is required".to_string());
+        }
+    } else if scheme != "http" && scheme != "https" {
+        return Err("URL must use http or https scheme".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("URL missing host".to_string());
+    };
+    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if block_private
+        && (host_low == "localhost"
+            || host_low.ends_with(".localhost")
+            || host_low.ends_with(".local"))
+    {
+        return Err("Refusing local/private endpoint URL".to_string());
+    }
+    if let Ok(ip) = host_low.parse::<IpAddr>() {
+        if is_disallowed_ip(ip, block_private) {
+            return Err("Endpoint IP address is not allowed".to_string());
+        }
+    }
+    Ok(parsed)
+}
+
+/// Validate an outbound URL including DNS resolution (blocks hostnames resolving
+/// to link-local / cloud metadata / unspecified IPs, and private/loopback when
+/// `block_private` is true). Best-effort DNS check: if lookup fails on a hostname
+/// (e.g., offline test or unreachable host), literal checks still apply.
+pub async fn validate_outbound_url_resolved(
+    raw: &str,
+    require_https: bool,
+    block_private: bool,
+) -> Result<reqwest::Url, String> {
+    let parsed = validate_outbound_url(raw, require_https, block_private)?;
+    let Some(host) = parsed.host_str() else {
+        return Err("URL missing host".to_string());
+    };
+    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_low.parse::<IpAddr>().is_ok() {
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host_low.as_str(), port)),
+    )
+    .await
+    {
+        for sa in addrs {
+            if is_disallowed_ip(sa.ip(), block_private) {
+                return Err(format!(
+                    "Endpoint host resolves to disallowed IP address ({})",
+                    sa.ip()
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Read an HTTP response body into UTF-8 text with a hard byte cap to prevent OOM.
+pub async fn read_response_text_capped(resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(max_bytes.min(64 * 1024));
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }

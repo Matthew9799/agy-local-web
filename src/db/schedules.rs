@@ -137,8 +137,7 @@ impl Database {
         let count = tx
             .execute("DELETE FROM schedules WHERE id = ?1", params![sid])
             .unwrap_or(0);
-        let _ = tx.commit();
-        count > 0
+        tx.commit().is_ok() && count > 0
     }
 
     pub fn create_schedule_run(

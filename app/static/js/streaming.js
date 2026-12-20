@@ -1344,6 +1344,7 @@
             // only to catch a summary that lands after `done` but before the
             // live turn object is torn down; no polling timers.
             setTimeout(() => {
+              if (!state.user) return;
               loadConversations($("conv-search").value).catch(() => {});
             }, 1200);
           } else if (evName === "error") {
@@ -1442,14 +1443,18 @@
           }
           return freshRow;
         };
-        const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+        const res = await fetch(`/api/conversations/${encodeURIComponent(cid)}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
         if (res.status === 401) { Agy.showLogin(); return; }
+        if (res.status === 404 || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
+          term = "error";
+          break;
+        }
         if (res.ok && res.body) {
           term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
         }
       }
       if ((term === "idle" || term === "stale") && state.activeConvId === cid) {
-        const synced = await api(`/api/conversations/${cid}`).catch(() => null);
+        const synced = await api(`/api/conversations/${encodeURIComponent(cid)}`).catch(() => null);
         if (synced?.messages) {
           state.messages = synced.messages;
           state.turnGen = Number(synced.gen || state.turnGen);
@@ -1458,14 +1463,16 @@
           renderMessages();
         }
       } else {
-        asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
+        asstMsg.status = (term === "error" || term === null) ? "error" : (term === "cancelled" ? "cancelled" : "done");
         if (state.activeConvId === cid) {
           finalizeAssistantRow(asstRow, asstMsg, state.messages.length - 1);
         }
       }
-      updateContextPillFromMessages();
-      refreshLiveContext(true);
-      refreshStatus();
+      if (!ac.signal.aborted && state.activeConvId === cid) {
+        updateContextPillFromMessages();
+        refreshLiveContext(true);
+        refreshStatus();
+      }
 
       if (state.activeConvId === cid && !ac.signal.aborted) {
         const prevGen = Number(state.turnGen || 0);

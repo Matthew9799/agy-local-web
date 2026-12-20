@@ -143,6 +143,9 @@
     if (typeof Agy.setStreamingUi === "function") Agy.setStreamingUi(false);
     else state.streaming = false;
     if (state.ptyWs) { try { state.ptyWs.close(); } catch {} state.ptyWs = null; }
+    if (state.ptyTerm) { try { state.ptyTerm.dispose(); } catch {} state.ptyTerm = null; }
+    state.ptyFit = null;
+    if (state._llamaSlotsTimer) { clearInterval(state._llamaSlotsTimer); state._llamaSlotsTimer = null; }
   }
 
   function startAppPolls() {
@@ -169,6 +172,7 @@
   function showLogin() {
     teardownApp();
     Agy.purgeSensitiveClientState?.();
+    try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}
     $("login-view").classList.remove("hidden");
     $("app-view").classList.add("hidden");
     if (window.PublicKeyCredential) $("btn-passkey-login").classList.remove("hidden");

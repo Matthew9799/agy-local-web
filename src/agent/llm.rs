@@ -313,6 +313,173 @@ fn build_gemini_payload(messages: &[Value], tools: &[Value]) -> Value {
     payload
 }
 
+fn sanitize_gemini_model_id(model: &str) -> Result<String, String> {
+    let m = model.trim();
+    if m.is_empty()
+        || m.contains("..")
+        || !m
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("Invalid Gemini model identifier: {m}"));
+    }
+    Ok(m.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_openai_sse_payload(
+    mgr: &AgentManager,
+    cid: &str,
+    turn: &Arc<Mutex<LiveTurn>>,
+    meta_ctx: &mut StreamStepMetaCtx,
+    meta_parser: &mut StreamMetaParser,
+    line: &str,
+    text: &mut String,
+    prompt_tokens: &mut i64,
+    completion_tokens: &mut i64,
+    cache_n: &mut i64,
+    predicted_per_second: &mut Option<f64>,
+    finish_reason: &mut String,
+    saw_done: &mut bool,
+    loop_reported: &mut bool,
+    tool_acc: &mut HashMap<usize, (String, String, String)>,
+) -> bool {
+    if !line.starts_with("data:") {
+        return false;
+    }
+    let payload = line[5..].trim();
+    if payload == "[DONE]" {
+        *saw_done = true;
+        return true;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return false;
+    };
+    if let Some(usage) = v.get("usage") {
+        *prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(*prompt_tokens);
+        *completion_tokens = usage["completion_tokens"]
+            .as_i64()
+            .unwrap_or(*completion_tokens);
+        if let Some(cached) = usage["prompt_tokens_details"]["cached_tokens"].as_i64() {
+            *cache_n = cached;
+        }
+    }
+    if let Some(timings) = v.get("timings") {
+        if let Some(cn) = timings["cache_n"].as_i64() {
+            *cache_n = cn;
+        }
+        if let Some(pps) = timings["predicted_per_second"].as_f64() {
+            *predicted_per_second = Some(pps);
+        }
+    }
+    let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+        return false;
+    };
+    if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+        if !fr.is_empty() {
+            *finish_reason = fr.to_string();
+        }
+    }
+    let delta = &choice["delta"];
+    if let Some(rc) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(|x| x.as_str())
+    {
+        if !rc.is_empty() {
+            mgr.push_thought_delta(cid, turn, rc, loop_reported);
+        }
+    }
+    if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+        if !c.is_empty() {
+            mgr.apply_stream_text_chunk(cid, turn, meta_ctx, meta_parser, c, text);
+        }
+    }
+    if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+        for tc in tcs {
+            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+            let entry = tool_acc
+                .entry(idx)
+                .or_insert_with(|| (format!("call_{}", idx + 1), String::new(), String::new()));
+            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                if !id.is_empty() {
+                    entry.0 = id.to_string();
+                }
+            }
+            if let Some(n) = tc["function"]["name"].as_str() {
+                entry.1.push_str(n);
+            }
+            if let Some(a) = tc["function"]["arguments"].as_str() {
+                entry.2.push_str(a);
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_gemini_sse_payload(
+    mgr: &AgentManager,
+    cid: &str,
+    turn: &Arc<Mutex<LiveTurn>>,
+    meta_ctx: &mut StreamStepMetaCtx,
+    meta_parser: &mut StreamMetaParser,
+    line: &str,
+    text: &mut String,
+    tool_calls: &mut Vec<Value>,
+    prompt_tokens: &mut i64,
+    completion_tokens: &mut i64,
+    cache_n: &mut i64,
+    finish_reason: &mut String,
+    loop_reported: &mut bool,
+) {
+    if !line.starts_with("data:") {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line[5..].trim()) else {
+        return;
+    };
+    if let Some(um) = v.get("usageMetadata") {
+        *prompt_tokens = um["promptTokenCount"].as_i64().unwrap_or(*prompt_tokens);
+        *completion_tokens = um["candidatesTokenCount"]
+            .as_i64()
+            .unwrap_or(*completion_tokens);
+        *cache_n = um["cachedContentTokenCount"].as_i64().unwrap_or(*cache_n);
+    }
+    if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
+        if fr.eq_ignore_ascii_case("MAX_TOKENS") {
+            *finish_reason = "length".to_string();
+        }
+    }
+    if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+        for p in parts {
+            let is_thought = p.get("thought").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                if !t.is_empty() {
+                    if is_thought {
+                        mgr.push_thought_delta(cid, turn, t, loop_reported);
+                    } else {
+                        mgr.apply_stream_text_chunk(cid, turn, meta_ctx, meta_parser, t, text);
+                    }
+                }
+            }
+            if let Some(fc) = p.get("functionCall") {
+                let fname = fc["name"].as_str().unwrap_or("tool");
+                let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                let call_id = format!(
+                    "call_gm_{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                );
+                tool_calls.push(json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": fname, "arguments": fargs.to_string()},
+                }));
+            }
+        }
+    }
+}
+
 impl AgentManager {
     pub(super) fn push_thought_delta(
         &self,
@@ -589,47 +756,34 @@ impl AgentManager {
             };
             let Some(item) = chunk else {
                 if !raw_buf.is_empty() {
-                    raw_buf.push(b'\n');
-                } else {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&raw_buf).trim().to_string();
-                raw_buf.clear();
-                if let Some(payload) = line.strip_prefix("data:").map(str::trim) {
-                    if payload == "[DONE]" {
-                        saw_done = true;
-                    } else if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                        if let Some(usage) = v.get("usage") {
-                            prompt_tokens =
-                                usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
-                            completion_tokens = usage["completion_tokens"]
-                                .as_i64()
-                                .unwrap_or(completion_tokens);
-                            if let Some(cached) =
-                                usage["prompt_tokens_details"]["cached_tokens"].as_i64()
-                            {
-                                cache_n = cached;
-                            }
-                        }
-                        if let Some(timings) = v.get("timings") {
-                            if let Some(cn) = timings["cache_n"].as_i64() {
-                                cache_n = cn;
-                            }
-                            if let Some(pps) = timings["predicted_per_second"].as_f64() {
-                                predicted_per_second = Some(pps);
-                            }
-                        }
-                        if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
-                            if !fr.is_empty() {
-                                finish_reason = fr.to_string();
-                            }
-                        }
-                    }
+                    let line = String::from_utf8_lossy(&raw_buf).trim().to_string();
+                    raw_buf.clear();
+                    parse_openai_sse_payload(
+                        self,
+                        cid,
+                        turn,
+                        meta_ctx,
+                        &mut meta_parser,
+                        &line,
+                        &mut text,
+                        &mut prompt_tokens,
+                        &mut completion_tokens,
+                        &mut cache_n,
+                        &mut predicted_per_second,
+                        &mut finish_reason,
+                        &mut saw_done,
+                        &mut loop_reported,
+                        &mut tool_acc,
+                    );
                 }
                 break;
             };
             received_any = true;
             let bytes = item.map_err(|e| format!("Stream read error: {e}"))?;
+            const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+            if raw_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+                return Err("SSE stream line exceeded 16 MiB limit".to_string());
+            }
             raw_buf.extend_from_slice(&bytes);
 
             let mut consumed = 0usize;
@@ -639,83 +793,25 @@ impl AgentManager {
                     .trim()
                     .to_string();
                 consumed = nl + 1;
-                if !line.starts_with("data:") {
-                    continue;
-                }
-                let payload = line[5..].trim();
-                if payload == "[DONE]" {
-                    saw_done = true;
+                if parse_openai_sse_payload(
+                    self,
+                    cid,
+                    turn,
+                    meta_ctx,
+                    &mut meta_parser,
+                    &line,
+                    &mut text,
+                    &mut prompt_tokens,
+                    &mut completion_tokens,
+                    &mut cache_n,
+                    &mut predicted_per_second,
+                    &mut finish_reason,
+                    &mut saw_done,
+                    &mut loop_reported,
+                    &mut tool_acc,
+                ) {
                     raw_buf.drain(..consumed);
                     break 'stream;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(payload) else {
-                    continue;
-                };
-                if let Some(usage) = v.get("usage") {
-                    prompt_tokens = usage["prompt_tokens"].as_i64().unwrap_or(prompt_tokens);
-                    completion_tokens = usage["completion_tokens"]
-                        .as_i64()
-                        .unwrap_or(completion_tokens);
-                    if let Some(cached) = usage["prompt_tokens_details"]["cached_tokens"].as_i64() {
-                        cache_n = cached;
-                    }
-                }
-                if let Some(timings) = v.get("timings") {
-                    if let Some(cn) = timings["cache_n"].as_i64() {
-                        cache_n = cn;
-                    }
-                    if let Some(pps) = timings["predicted_per_second"].as_f64() {
-                        predicted_per_second = Some(pps);
-                    }
-                }
-                let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
-                    continue;
-                };
-                if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
-                    if !fr.is_empty() {
-                        finish_reason = fr.to_string();
-                    }
-                }
-                let delta = &choice["delta"];
-                if let Some(rc) = delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .and_then(|x| x.as_str())
-                {
-                    if !rc.is_empty() {
-                        self.push_thought_delta(cid, turn, rc, &mut loop_reported);
-                    }
-                }
-                if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
-                    if !c.is_empty() {
-                        self.apply_stream_text_chunk(
-                            cid,
-                            turn,
-                            meta_ctx,
-                            &mut meta_parser,
-                            c,
-                            &mut text,
-                        );
-                    }
-                }
-                if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
-                    for tc in tcs {
-                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                        let entry = tool_acc.entry(idx).or_insert_with(|| {
-                            (format!("call_{}", idx + 1), String::new(), String::new())
-                        });
-                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
-                            if !id.is_empty() {
-                                entry.0 = id.to_string();
-                            }
-                        }
-                        if let Some(n) = tc["function"]["name"].as_str() {
-                            entry.1.push_str(n);
-                        }
-                        if let Some(a) = tc["function"]["arguments"].as_str() {
-                            entry.2.push_str(a);
-                        }
-                    }
                 }
             }
             if consumed > 0 {
@@ -804,8 +900,9 @@ impl AgentManager {
             } else {
                 false
             };
+        let safe_model = sanitize_gemini_model_id(model)?;
         let url = format!(
-            "{}/v1beta/models/{model}:streamGenerateContent?alt=sse",
+            "{}/v1beta/models/{safe_model}:streamGenerateContent?alt=sse",
             crate::engines::gemini_api_base_url()
         );
         let cancel_notify = lock_unpoison(turn).cancel_notify.clone();
@@ -910,28 +1007,30 @@ impl AgentManager {
                 if !raw_buf.is_empty() {
                     let line = String::from_utf8_lossy(&raw_buf).trim().to_string();
                     raw_buf.clear();
-                    if let Some(payload_str) = line.strip_prefix("data:").map(str::trim) {
-                        if let Ok(v) = serde_json::from_str::<Value>(payload_str) {
-                            if let Some(um) = v.get("usageMetadata") {
-                                prompt_tokens =
-                                    um["promptTokenCount"].as_i64().unwrap_or(prompt_tokens);
-                                completion_tokens = um["candidatesTokenCount"]
-                                    .as_i64()
-                                    .unwrap_or(completion_tokens);
-                                cache_n = um["cachedContentTokenCount"].as_i64().unwrap_or(cache_n);
-                            }
-                            if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
-                                if fr.eq_ignore_ascii_case("MAX_TOKENS") {
-                                    finish_reason = "length".to_string();
-                                }
-                            }
-                        }
-                    }
+                    parse_gemini_sse_payload(
+                        self,
+                        cid,
+                        turn,
+                        meta_ctx,
+                        &mut meta_parser,
+                        &line,
+                        &mut text,
+                        &mut tool_calls,
+                        &mut prompt_tokens,
+                        &mut completion_tokens,
+                        &mut cache_n,
+                        &mut finish_reason,
+                        &mut loop_reported,
+                    );
                 }
                 break;
             };
             received_any = true;
             let bytes = item.map_err(|e| format!("Gemini stream error: {e}"))?;
+            const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+            if raw_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+                return Err("Gemini SSE stream line exceeded 16 MiB limit".to_string());
+            }
             raw_buf.extend_from_slice(&bytes);
             let mut consumed = 0usize;
             while let Some(rel_nl) = raw_buf[consumed..].iter().position(|&b| b == b'\n') {
@@ -940,59 +1039,21 @@ impl AgentManager {
                     .trim()
                     .to_string();
                 consumed = nl + 1;
-                if !line.starts_with("data:") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(line[5..].trim()) else {
-                    continue;
-                };
-                if let Some(um) = v.get("usageMetadata") {
-                    prompt_tokens = um["promptTokenCount"].as_i64().unwrap_or(prompt_tokens);
-                    completion_tokens = um["candidatesTokenCount"]
-                        .as_i64()
-                        .unwrap_or(completion_tokens);
-                    cache_n = um["cachedContentTokenCount"].as_i64().unwrap_or(cache_n);
-                }
-                if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
-                    if fr.eq_ignore_ascii_case("MAX_TOKENS") {
-                        finish_reason = "length".to_string();
-                    }
-                }
-                if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
-                    for p in parts {
-                        let is_thought =
-                            p.get("thought").and_then(|x| x.as_bool()).unwrap_or(false);
-                        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
-                            if !t.is_empty() {
-                                if is_thought {
-                                    self.push_thought_delta(cid, turn, t, &mut loop_reported);
-                                } else {
-                                    self.apply_stream_text_chunk(
-                                        cid,
-                                        turn,
-                                        meta_ctx,
-                                        &mut meta_parser,
-                                        t,
-                                        &mut text,
-                                    );
-                                }
-                            }
-                        }
-                        if let Some(fc) = p.get("functionCall") {
-                            let fname = fc["name"].as_str().unwrap_or("tool");
-                            let fargs = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                            let call_id = format!(
-                                "call_gm_{}",
-                                &uuid::Uuid::new_v4().simple().to_string()[..10]
-                            );
-                            tool_calls.push(json!({
-                                "id": call_id,
-                                "type": "function",
-                                "function": {"name": fname, "arguments": fargs.to_string()},
-                            }));
-                        }
-                    }
-                }
+                parse_gemini_sse_payload(
+                    self,
+                    cid,
+                    turn,
+                    meta_ctx,
+                    &mut meta_parser,
+                    &line,
+                    &mut text,
+                    &mut tool_calls,
+                    &mut prompt_tokens,
+                    &mut completion_tokens,
+                    &mut cache_n,
+                    &mut finish_reason,
+                    &mut loop_reported,
+                );
             }
             if consumed > 0 {
                 raw_buf.drain(..consumed);
@@ -1053,7 +1114,7 @@ impl AgentManager {
     ) -> Option<String> {
         let api_key = upstream["api_key"].as_str().unwrap_or("");
         let model = upstream["model"].as_str().unwrap_or("default");
-        let budget = max_tokens.max(512);
+        let budget = max_tokens.max(1);
         if upstream["type"].as_str() == Some("gemini") {
             let eff_key = if api_key.trim().is_empty() {
                 get_gemini_api_key(&self.db)
@@ -1063,8 +1124,9 @@ impl AgentManager {
             if eff_key.trim().is_empty() {
                 return None;
             }
+            let safe_model = sanitize_gemini_model_id(model).ok()?;
             let url = format!(
-                "{}/v1beta/models/{model}:generateContent",
+                "{}/v1beta/models/{safe_model}:generateContent",
                 crate::engines::gemini_api_base_url()
             );
             let resp = self
@@ -1096,9 +1158,9 @@ impl AgentManager {
             return None;
         }
         let root = crate::engines::root_url_from_base(base_url);
-        let cached_caps = crate::cache::cache_get(&format!(
-            "reasoning_caps|{root}|{}",
-            crate::strata::effective_api_key(api_key).unwrap_or("")
+        let cached_caps = crate::cache::cache_get(&crate::strata::reasoning_caps_cache_key(
+            &root,
+            crate::strata::effective_api_key(api_key),
         ));
         let none_rejected = cached_caps
             .as_ref()
@@ -1196,7 +1258,7 @@ impl AgentManager {
         let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
         let api_key = upstream["api_key"].as_str().unwrap_or("");
         let model = upstream["model"].as_str().unwrap_or("default");
-        let budget = max_tokens.max(512);
+        let budget = max_tokens.max(1);
 
         if upstream["type"].as_str() == Some("gemini") {
             let eff_key = if api_key.trim().is_empty() {
@@ -1209,8 +1271,9 @@ impl AgentManager {
             }
             let mut body = build_gemini_payload(messages, tools);
             body["generationConfig"] = json!({"maxOutputTokens": budget, "temperature": 0.2});
+            let safe_model = sanitize_gemini_model_id(model).ok()?;
             let url = format!(
-                "{}/v1beta/models/{model}:generateContent",
+                "{}/v1beta/models/{safe_model}:generateContent",
                 crate::engines::gemini_api_base_url()
             );
             let resp = self
@@ -1249,9 +1312,9 @@ impl AgentManager {
         if let Some(conv) = self.db.get_conversation(cid) {
             let rlevel = conv["reasoning_level"].as_str().unwrap_or("medium");
             let root = crate::engines::root_url_from_base(base_url);
-            if let Some(caps) = crate::cache::cache_get(&format!(
-                "reasoning_caps|{root}|{}",
-                crate::strata::effective_api_key(api_key).unwrap_or("")
+            if let Some(caps) = crate::cache::cache_get(&crate::strata::reasoning_caps_cache_key(
+                &root,
+                crate::strata::effective_api_key(api_key),
             )) {
                 if let Some(ropts) = resolve_reasoning_opts(rlevel, &caps) {
                     apply_reasoning_opts(&mut body, &ropts);

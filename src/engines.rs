@@ -2105,7 +2105,7 @@ async fn fetch_gemini_models_live(
         Err(e) => return (0, Vec::new(), Some(e.to_string())),
     };
     let code = resp.status().as_u16();
-    let raw = resp.text().await.unwrap_or_default();
+    let raw = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
     if code != 200 {
         return (
             code,
@@ -2414,6 +2414,9 @@ pub async fn list_engine_models(
     if norm_base.is_empty() {
         return json!({"ok": false, "models": [], "error": "Base URL is required.", "latency_ms": 0});
     }
+    if let Err(e) = crate::util::validate_outbound_url_resolved(&norm_base, false, false).await {
+        return json!({"ok": false, "models": [], "error": format!("Invalid endpoint URL: {e}"), "latency_ms": 0});
+    }
     let clamped = if timeout_secs.is_finite() {
         timeout_secs.clamp(0.1, 60.0)
     } else {
@@ -2565,12 +2568,31 @@ pub async fn test_engine_connection(
         _ if normalize_v1_base_url(bu).is_empty() => {
             return json!({"ok": false, "models": [], "error": "Base URL is required.", "latency_ms": 0});
         }
-        "llama_cpp" => probe_llama_cpp(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await,
-        "ollama" => probe_ollama(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await,
-        "lm_studio" => probe_lm_studio(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await,
-        "vllm" => probe_vllm(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await,
         _ => {
-            probe_openai_compat(client, ptype, label, bu, mdl, ak, &hdrs, clamped, "", false).await
+            let norm_bu = normalize_v1_base_url(bu);
+            if let Err(e) =
+                crate::util::validate_outbound_url_resolved(&norm_bu, false, false).await
+            {
+                return json!({"ok": false, "models": [], "error": format!("Invalid endpoint URL: {e}"), "latency_ms": 0});
+            }
+            match ptype {
+                "llama_cpp" => {
+                    probe_llama_cpp(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await
+                }
+                "ollama" => {
+                    probe_ollama(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await
+                }
+                "lm_studio" => {
+                    probe_lm_studio(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await
+                }
+                "vllm" => probe_vllm(client, label, bu, mdl, ak, &hdrs, clamped, "", false).await,
+                _ => {
+                    probe_openai_compat(
+                        client, ptype, label, bu, mdl, ak, &hdrs, clamped, "", false,
+                    )
+                    .await
+                }
+            }
         }
     };
     let ok = st["desktop_reachable"].as_bool().unwrap_or(false)

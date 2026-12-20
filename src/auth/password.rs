@@ -90,7 +90,7 @@ fn write_secret_file_0600(path: &Path, content: &str) {
     }
 }
 
-pub(super) fn get_secret(db: &Database) -> Vec<u8> {
+pub(crate) fn get_secret(db: &Database) -> Vec<u8> {
     let lock = CACHED_SECRET.get_or_init(|| Mutex::new(None));
     let mut guard = lock_unpoison(lock);
     if let Some(ref sec) = *guard {

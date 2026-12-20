@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use super::registry::list_servers;
@@ -105,6 +105,56 @@ fn action_payload(request_payload: Option<(&str, Value)>) -> Value {
     json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
 }
 
+struct ChildPgidGuard(Option<u32>);
+impl Drop for ChildPgidGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_child_pgid(Some(pid));
+        }
+    }
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+            };
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            total = total.saturating_add(take);
+            if total > max_bytes {
+                reader.consume(take);
+                anyhow::bail!("MCP stdio line exceeded {} bytes", max_bytes);
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(take);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = avail.len();
+        total = total.saturating_add(len);
+        if total > max_bytes {
+            reader.consume(len);
+            anyhow::bail!("MCP stdio line exceeded {} bytes", max_bytes);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
+
 async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>) -> Result<Value> {
     let cmd_str = server["command"].as_str().unwrap_or("");
     if cmd_str.is_empty() {
@@ -145,6 +195,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     }
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
+    let mut pgid_guard = ChildPgidGuard(child_pid);
     let mut stdin = child
         .stdin
         .take()
@@ -153,26 +204,25 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("stdout missing"))?;
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
 
-    if let Err(e) = stdin
-        .write_all(format!("{}\n", initialize_payload()).as_bytes())
-        .await
+    if let Err(e) = tokio::time::timeout(Duration::from_secs(5), async {
+        stdin
+            .write_all(format!("{}\n", initialize_payload()).as_bytes())
+            .await?;
+        stdin.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("MCP stdio initialize write timeout"))?
     {
         kill_child_pgid(child_pid);
+        pgid_guard.0 = None;
         let _ = child.kill().await;
         let _ = child.wait().await;
         return Err(e.into());
     }
-    let _ = stdin.flush().await;
     let init_res = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Ok(Some(ln)) = lines.next_line().await {
-            if ln.len() > MAX_MCP_MSG_BYTES {
-                anyhow::bail!(
-                    "MCP initialize response exceeded {} bytes",
-                    MAX_MCP_MSG_BYTES
-                );
-            }
+        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES).await? {
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(1) {
                     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -189,12 +239,14 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             kill_child_pgid(child_pid);
+            pgid_guard.0 = None;
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(e);
         }
         Err(_) => {
             kill_child_pgid(child_pid);
+            pgid_guard.0 = None;
             let _ = child.kill().await;
             let _ = child.wait().await;
             anyhow::bail!("MCP stdio initialize timeout");
@@ -202,17 +254,18 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     }
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
-    stdin.write_all(format!("{}\n", notif).as_bytes()).await?;
-    stdin
-        .write_all(format!("{}\n", action_payload(request_payload)).as_bytes())
-        .await?;
-    stdin.flush().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        stdin.write_all(format!("{}\n", notif).as_bytes()).await?;
+        stdin
+            .write_all(format!("{}\n", action_payload(request_payload)).as_bytes())
+            .await?;
+        stdin.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("MCP stdio request write timeout"))??;
 
     let result = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Ok(Some(ln)) = lines.next_line().await {
-            if ln.len() > MAX_MCP_MSG_BYTES {
-                anyhow::bail!("MCP stdio response exceeded {} bytes", MAX_MCP_MSG_BYTES);
-            }
+        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES).await? {
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(2) {
                     return Ok(v);
@@ -223,6 +276,7 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
     })
     .await;
     kill_child_pgid(child_pid);
+    pgid_guard.0 = None;
     let _ = child.kill().await;
     let _ = child.wait().await;
     match result {
@@ -240,10 +294,9 @@ async fn query_http_mcp(
     if url.is_empty() {
         anyhow::bail!("MCP HTTP server missing URL");
     }
-    let parsed_url = reqwest::Url::parse(url)?;
-    if !matches!(parsed_url.scheme(), "http" | "https") {
-        anyhow::bail!("MCP HTTP server requires http:// or https:// URL");
-    }
+    crate::util::validate_outbound_url_resolved(url, false, false)
+        .await
+        .map_err(|e| anyhow::anyhow!("MCP HTTP server URL rejected: {e}"))?;
     let http = mcp_http_client(client);
 
     let init_resp = http

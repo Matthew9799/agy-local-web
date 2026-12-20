@@ -181,7 +181,7 @@
       });
       card.querySelector(".act-shared-download").addEventListener("click", (ev) => {
         ev.stopPropagation();
-        if (f.url) Agy.downloadViaFetch(f.url, f.name);
+        if (f.url && Agy.isSafeAssetUrl(f.url)) Agy.downloadViaFetch(f.url, f.name);
       });
       tray.appendChild(card);
     }

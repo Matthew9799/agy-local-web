@@ -302,8 +302,31 @@ async fn export_conv_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
     let msgs = st.db.get_messages(&cid);
+    let safe_cid = cid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect::<String>();
+    let fname = if safe_cid.is_empty() {
+        "conversation".to_string()
+    } else {
+        format!("conversation-{safe_cid}")
+    };
     if q.format == "json" {
-        return Ok(Json(json!({"conversation": conv, "messages": msgs})).into_response());
+        return Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/json; charset=utf-8".to_string(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{fname}.json\""),
+                ),
+            ],
+            serde_json::to_string_pretty(&json!({"conversation": conv, "messages": msgs}))
+                .unwrap_or_else(|_| "{}".to_string()),
+        )
+            .into_response());
     }
     let title = conv["title"].as_str().unwrap_or("Conversation");
     let mut md = format!("# {title}\n\n");
@@ -316,7 +339,20 @@ async fn export_conv_handler(
             content
         ));
     }
-    Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response())
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/markdown; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{fname}.md\""),
+            ),
+        ],
+        md,
+    )
+        .into_response())
 }
 
 async fn fork_conv_handler(
@@ -503,7 +539,14 @@ fn build_turn_sse_response(
                                 );
                                 break;
                             }
-                            continue;
+                            // Close stream after signaling lag so the client reconnects
+                            // and replays the authoritative history instead of silently missing deltas.
+                            yield Ok(
+                                axum::response::sse::Event::default()
+                                    .event("resync")
+                                    .data(json!({"lagged": true, "gen": turn_gen}).to_string()),
+                            );
+                            break;
                         }
                         Err(_) => break,
                     }

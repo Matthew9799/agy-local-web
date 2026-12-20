@@ -419,11 +419,8 @@
         ts: Date.now(),
         conversations: state.conversations.slice(0, 30),
         activeConvId: state.activeConvId,
-        messages: state.messages.slice(-20),
-        mcpCatalog: state.mcpCatalog || [],
         personas: state.personas || [],
         workspaces: state.workspaces || [],
-        connection: state.connection || null,
       };
       localStorage.setItem("agy_boot_cache_v1", JSON.stringify(snap));
     } catch {}
@@ -490,6 +487,10 @@
   let _activeParentConvId = null;
 
   async function downloadViaFetch(url, fallbackFilename = "download", convIdIfMissing = null) {
+    if (typeof Agy.isSafeAssetUrl === "function" && !Agy.isSafeAssetUrl(url)) {
+      showToast("Blocked unsafe download URL", 4000);
+      return;
+    }
     try {
       const resp = await fetch(url, { credentials: "same-origin" });
       if (resp.status === 401) { Agy.showLogin(); return; }

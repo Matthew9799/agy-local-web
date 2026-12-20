@@ -99,6 +99,9 @@ fn check_ws_origin(headers: &HeaderMap) -> Result<(), ApiErr> {
     Err(api_err(StatusCode::FORBIDDEN, "WebSocket Origin mismatch"))
 }
 
+static PTY_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
+
 async fn terminal_ws_handler(
     _auth: AuthSession,
     headers: HeaderMap,
@@ -106,7 +109,16 @@ async fn terminal_ws_handler(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiErr> {
     check_ws_origin(&headers)?;
-    Ok(ws.on_upgrade(move |socket| handle_terminal_ws(socket, q.cwd)))
+    let permit = PTY_SEMAPHORE.try_acquire().map_err(|_| {
+        api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent terminal sessions",
+        )
+    })?;
+    Ok(ws.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        handle_terminal_ws(socket, q.cwd).await;
+    }))
 }
 
 async fn terminal_run_handler(
@@ -143,12 +155,17 @@ async fn terminal_run_handler(
 }
 
 async fn docker_containers_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
-    let out = Command::new("docker")
-        .args(["ps", "-a", "--format", "{{json .}}"])
-        .output()
-        .await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker")
+            .args(["ps", "-a", "--format", "{{json .}}"])
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
     let mut containers = Vec::new();
-    if let Ok(o) = out {
+    if let Some(o) = out {
         if o.status.success() {
             for line in String::from_utf8_lossy(&o.stdout).lines() {
                 if let Ok(v) = serde_json::from_str::<Value>(line) {
@@ -285,33 +302,39 @@ async fn list_files_handler(
     if !dir.is_dir() {
         return Err(api_err(StatusCode::NOT_FOUND, "Directory not found"));
     }
-    let mut entries = Vec::new();
-    let rd = std::fs::read_dir(&dir)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = meta
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        entries.push(json!({
-            "name": name,
-            "path": entry.path().display().to_string(),
-            "is_dir": is_dir,
-            "size": size,
-            "mtime": mtime,
-        }));
-    }
-    entries.sort_by(|a, b| {
-        let ad = a["is_dir"].as_bool().unwrap_or(false);
-        let bd = b["is_dir"].as_bool().unwrap_or(false);
-        bd.cmp(&ad)
-            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
-    });
+    let dir_c = dir.clone();
+    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+        let mut entries = Vec::new();
+        let rd = std::fs::read_dir(&dir_c).map_err(|e| e.to_string())?;
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            entries.push(json!({
+                "name": name,
+                "path": entry.path().display().to_string(),
+                "is_dir": is_dir,
+                "size": size,
+                "mtime": mtime,
+            }));
+        }
+        entries.sort_by(|a, b| {
+            let ad = a["is_dir"].as_bool().unwrap_or(false);
+            let bd = b["is_dir"].as_bool().unwrap_or(false);
+            bd.cmp(&ad)
+                .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(
         json!({"path": dir.display().to_string(), "entries": entries}),
     ))
@@ -378,34 +401,32 @@ async fn write_file_handler(
     let p = files_confine(&st.db, path_str, true)?;
     // Review fix (P2): record a pre-write backup before overwriting/deleting
     // existing content, matching the agent file-edit safety pipeline.
-    let pre_text = std::fs::read_to_string(&p).ok().filter(|_| p.is_file());
     let db_c = st.db.clone();
     let p_c = p.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(old) = pre_text {
-            // One synthetic "turn" per editor save, so repeated saves of the
-            // same file keep the first pre-save copy (undoable baseline).
-            let _ = crate::backups::record_backup(
-                &db_c,
-                "ui-editor",
-                "edit",
-                "overwrite",
-                &p_c,
-                Some(&old),
-                None,
-            );
-        }
-    })
-    .await;
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let p_w = p.clone();
     let content_w = content.to_string();
-    tokio::task::spawn_blocking(move || std::fs::write(&p_w, &content_w))
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let p_w = p.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if p_c.is_file() {
+            if let Ok(old) = std::fs::read_to_string(&p_c) {
+                let _ = crate::backups::record_backup(
+                    &db_c,
+                    "ui-editor",
+                    "edit",
+                    "overwrite",
+                    &p_c,
+                    Some(&old),
+                    None,
+                );
+            }
+        }
+        if let Some(parent) = p_w.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&p_w, &content_w)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(
         json!({"ok": true, "path": p.display().to_string(), "size": content.len()}),
     ))
@@ -466,23 +487,31 @@ async fn git_diff_handler(
 }
 
 async fn logs_sources_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
-    let mut sources = BTreeMap::new();
-    let log_dir = get_log_dir();
-    if let Ok(rd) = std::fs::read_dir(&log_dir) {
-        for e in rd.flatten() {
-            if e.path().is_file() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                sources.insert(
-                    format!("file:{name}"),
-                    json!({"id": format!("file:{name}"), "label": name, "type": "file", "path": e.path().display().to_string()}),
-                );
+    let mut sources = tokio::task::spawn_blocking(|| {
+        let mut sources = BTreeMap::new();
+        let log_dir = get_log_dir();
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    sources.insert(
+                        format!("file:{name}"),
+                        json!({"id": format!("file:{name}"), "label": name, "type": "file", "path": e.path().display().to_string()}),
+                    );
+                }
             }
         }
-    }
-    if let Ok(out) = Command::new("docker")
-        .args(["ps", "--format", "{{.Names}}"])
-        .output()
-        .await
+        sources
+    })
+    .await
+    .unwrap_or_default();
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker")
+            .args(["ps", "--format", "{{.Names}}"])
+            .output(),
+    )
+    .await
     {
         if out.status.success() {
             for ln in String::from_utf8_lossy(&out.stdout).lines() {

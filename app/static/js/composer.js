@@ -466,10 +466,12 @@
         }
       }
 
-      updateContextPillFromMessages();
-      refreshLiveContext(true);
-      notifyTurnDone(asstMsg.content);
-      refreshStatus();
+      if (!ac.signal.aborted && state.activeConvId === cid) {
+        updateContextPillFromMessages();
+        refreshLiveContext(true);
+        notifyTurnDone(asstMsg.content);
+        refreshStatus();
+      }
 
       let check = null;
       for (let i = 0; i < 3; i++) {
@@ -490,7 +492,11 @@
       }
     } catch (e) {
       if (e.name !== "AbortError") {
-        asstMsg.content += (asstMsg.content ? "\n\n" : "") + `**Error:** ${e.message}`;
+        const errDelta = (asstMsg.content ? "\n\n" : "") + `**Error:** ${e.message}`;
+        asstMsg.content += errDelta;
+        if (Array.isArray(asstMsg.segments) && asstMsg.segments.length > 0) {
+          asstMsg.segments.push({ type: "text", text: errDelta });
+        }
         asstMsg.status = "error";
         if (state.activeConvId === cid) {
           const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);

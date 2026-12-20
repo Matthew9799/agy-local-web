@@ -46,7 +46,11 @@ pub(crate) fn mask_quoted_and_heredocs(cmd: &str) -> String {
         // v5.6.7: heredoc detection MUST run before quote masking — an opener like
         // `<<'EOF'` or `<<"EOF"` contains quote characters, and masking them first
         // would swallow the `<<` operator so the body never gets masked.
-        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+        if bytes[i] == b'<'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'<'
+            && !(i + 2 < bytes.len() && bytes[i + 2] == b'<')
+        {
             let mut j = i + 2;
             // Allow an optional `-` (indent-suppressing heredoc) and whitespace.
             if j < bytes.len() && bytes[j] == b'-' {
@@ -108,7 +112,7 @@ pub(crate) fn mask_quoted_and_heredocs(cmd: &str) -> String {
                 out[i] = b' ';
                 i += 1;
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
                         out[i] = b' ';
                         out[i + 1] = b' ';
                         i += 2;
@@ -332,7 +336,7 @@ pub fn wrap_host_command(cmd: &str, workdir: &str) -> String {
 
 pub struct PersistentTerm {
     pub child: Child,
-    pub stdin: ChildStdin,
+    pub stdin: Arc<Mutex<ChildStdin>>,
     pub output_buf: Arc<Mutex<String>>,
     pub last_cwd: String,
     pub created_at: Instant,
@@ -406,7 +410,7 @@ pub struct BgCmdState {
     pub done: bool,
     pub exit_code: Option<i32>,
     pub output: String,
-    pub stdin: Option<ChildStdin>,
+    pub stdin: Arc<Mutex<Option<ChildStdin>>>,
     pub pid: Option<u32>,
     /// v5.3.7: creation & finish timestamps — `sweep_bg_tasks()` prunes finished entries after BG_TASK_GRACE.
     pub created_at: Instant,
@@ -640,7 +644,7 @@ impl ShellPool {
 
         let bg_id = Uuid::new_v4().simple().to_string()[..10].to_string();
         let pid = child.id();
-        let stdin = child.stdin.take();
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let state = Arc::new(Mutex::new(BgCmdState {
@@ -691,7 +695,7 @@ impl ShellPool {
             guard.finished_at = Some(Instant::now());
             guard.pid = None;
             guard.exit_code = exit;
-            guard.stdin = None;
+            *lock_unpoison(&guard.stdin) = None;
         });
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -769,7 +773,7 @@ impl ShellPool {
                             tid.to_string(),
                             PersistentTerm {
                                 child,
-                                stdin,
+                                stdin: Arc::new(Mutex::new(stdin)),
                                 output_buf: buf,
                                 last_cwd: cwd.to_string(),
                                 created_at: now,
@@ -788,23 +792,31 @@ impl ShellPool {
 
         let _term_serialize = lock_unpoison(&exec_lock);
         let marker = format!("__AGY_DONE_{}__", Uuid::new_v4().simple());
-        let output_buf = {
+        let (stdin_arc, output_buf) = {
             let mut pool = lock_unpoison(&self.terms);
             let Some(term) = pool.get_mut(tid) else {
                 return format!("Error: failed to start persistent terminal {tid}");
             };
             term.last_used = Instant::now();
             lock_unpoison(&term.output_buf).clear();
-            let script = format!("{cmd}\necho {marker}:$?\n");
-            if let Err(e) = term
-                .stdin
-                .write_all(script.as_bytes())
-                .and_then(|_| term.stdin.flush())
-            {
-                return format!("Error writing to persistent terminal {tid}: {e}");
-            }
-            term.output_buf.clone()
+            (term.stdin.clone(), term.output_buf.clone())
         };
+        let script = format!("{cmd}\necho {marker}:$?\n");
+        let write_err = {
+            let mut stdin_g = lock_unpoison(&stdin_arc);
+            stdin_g
+                .write_all(script.as_bytes())
+                .and_then(|_| stdin_g.flush())
+                .err()
+        };
+        if let Some(e) = write_err {
+            if let Some(mut dead) = lock_unpoison(&self.terms).remove(tid) {
+                kill_pgid_or_pid(dead.child.id(), libc::SIGKILL);
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+            return format!("Error writing to persistent terminal {tid}: {e}");
+        }
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
@@ -920,9 +932,10 @@ impl ShellPool {
             }
             return format!("Command {id} has already finished.");
         }
-        let mut g = lock_unpoison(&state);
+        let stdin_arc = lock_unpoison(&state).stdin.clone();
         let input = args.get("Input").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(stdin) = g.stdin.as_mut() {
+        let mut stdin_guard = lock_unpoison(&stdin_arc);
+        if let Some(stdin) = stdin_guard.as_mut() {
             if let Err(e) = stdin
                 .write_all(input.as_bytes())
                 .and_then(|_| stdin.flush())
@@ -971,6 +984,18 @@ impl ShellPool {
         };
         if let Some(pid) = pid_opt {
             kill_pgid_or_pid(pid, libc::SIGTERM);
+            // Escalate to SIGKILL after a short grace period if the process ignores SIGTERM.
+            let st_esc = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(750));
+                let still_running = {
+                    let g = lock_unpoison(&st_esc);
+                    !g.done && g.pid == Some(pid)
+                };
+                if still_running {
+                    kill_pgid_or_pid(pid, libc::SIGKILL);
+                }
+            });
             true
         } else {
             false

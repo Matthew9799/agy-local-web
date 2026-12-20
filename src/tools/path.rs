@@ -163,6 +163,9 @@ pub fn resolve_workspace_path(
     if trimmed.is_empty() {
         return Err("Error: path is required.".to_string());
     }
+    if workspace.trim().is_empty() {
+        return Err("Error: active workspace is not configured.".to_string());
+    }
     let p = expand_tilde(trimmed);
     let ws_root = canonicalize_partial_strict(Path::new(workspace))?;
     let target = if p.is_absolute() { p } else { ws_root.join(p) };

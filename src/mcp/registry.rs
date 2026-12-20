@@ -207,40 +207,15 @@ pub fn seed_defaults() -> Vec<Value> {
         }
         // The MCP child runs as root (HOME=/root) inside the container, so
         // ~/.tavily/config.json is not where the host's `tvly login` wrote
-        // it. Forward the host home so the Python fallback finds the key.
+        // Forward AGY_HOST_USER (if valid) so the MCP child can locate its own config at runtime.
         if let Ok(user) = std::env::var("AGY_HOST_USER") {
-            if !user.trim().is_empty() {
-                search_env.insert("AGY_HOST_USER".to_string(), json!(user.trim()));
-            }
-        }
-        // Fallback: read the host's tvly login directly from the mounted
-        // home dir so the child does not depend on Path.home() at all.
-        if !search_env.contains_key("TAVILY_API_KEY") {
-            let home = std::env::var("AGY_HOST_USER")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-            if let Some(user) = home {
-                candidates.push(std::path::PathBuf::from(format!(
-                    "/home/{}/.tavily/config.json",
-                    user.trim()
-                )));
-            }
-            candidates.push(std::path::PathBuf::from("/home/matt/.tavily/config.json"));
-            for cand in candidates {
-                if let Ok(raw) = std::fs::read_to_string(&cand) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(k) = v
-                            .get("api_key")
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            search_env.insert("TAVILY_API_KEY".to_string(), json!(k));
-                            break;
-                        }
-                    }
-                }
+            let trimmed = user.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains('/')
+                && !trimmed.contains('\\')
+                && !trimmed.contains("..")
+            {
+                search_env.insert("AGY_HOST_USER".to_string(), json!(trimmed));
             }
         }
         items.push(normalize_server(&json!({

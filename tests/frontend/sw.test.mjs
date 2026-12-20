@@ -60,6 +60,9 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
     if (nextFetchOffline) throw new Error("network down");
     return {
       ok: !req.url.includes("notok"),
+      type: "basic",
+      redirected: false,
+      headers: { get: () => "" },
       url: req.url,
       clone() {
         return { ...this, cloned: true };

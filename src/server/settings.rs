@@ -1,7 +1,5 @@
 //! LLM connection/profile settings, application configuration, Web Push, and MCP registry routes.
 
-use std::net::IpAddr;
-
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post, put};
@@ -22,7 +20,7 @@ use crate::mcp::{
 use crate::providers::get_provider_upstream;
 use crate::push::{add_subscription, get_public_key, remove_subscription, send_push};
 use crate::strata::{resolve_proxy_url, strata_base_url};
-use crate::util::env_truthy;
+use crate::util::{env_truthy, validate_outbound_url_resolved};
 use crate::AppState;
 
 use super::common::{api_err, origin_host_from_headers, ApiErr, AuthSession};
@@ -153,72 +151,98 @@ fn restore_masked_mcp_env(srv: &mut Value, prev: Option<&Value>) {
     }
 }
 
-fn is_disallowed_ip(ip: IpAddr, block_private: bool) -> bool {
-    let c = ip.to_canonical();
-    match c {
-        IpAddr::V4(v4) => {
-            if v4.is_link_local() || v4.is_unspecified() {
-                return true;
-            }
-            if block_private && (v4.is_loopback() || v4.is_private() || v4.is_multicast()) {
-                return true;
-            }
-            false
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-            if is_link_local || v6.is_unspecified() {
-                return true;
-            }
-            if block_private && (v6.is_loopback() || is_ula || v6.is_multicast()) {
-                return true;
-            }
-            false
-        }
-    }
-}
-
-fn validate_outbound_url(
+async fn validate_outbound_url(
     raw: &str,
     require_https: bool,
     block_private: bool,
 ) -> Result<(), ApiErr> {
-    let parsed = reqwest::Url::parse(raw.trim())
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "Invalid URL"))?;
-    let scheme = parsed.scheme();
-    if require_https {
-        if scheme != "https" {
-            return Err(api_err(StatusCode::BAD_REQUEST, "HTTPS URL is required"));
-        }
-    } else if scheme != "http" && scheme != "https" {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "URL must use http or https scheme",
-        ));
+    validate_outbound_url_resolved(raw, require_https, block_private)
+        .await
+        .map(|_| ())
+        .map_err(|msg| api_err(StatusCode::BAD_REQUEST, msg))
+}
+
+async fn validate_strata_host(host: &str) -> Result<(), ApiErr> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Ok(());
     }
-    let Some(host) = parsed.host_str() else {
-        return Err(api_err(StatusCode::BAD_REQUEST, "URL missing host"));
-    };
-    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if block_private
-        && (host_low == "localhost"
-            || host_low.ends_with(".localhost")
-            || host_low.ends_with(".local"))
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
     {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "Refusing local/private endpoint URL",
-        ));
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid strata_host"));
     }
-    if let Ok(ip) = host_low.parse::<IpAddr>() {
-        if is_disallowed_ip(ip, block_private) {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "Endpoint IP address is not allowed",
-            ));
+    let probe = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]/")
+    } else {
+        format!("http://{trimmed}/")
+    };
+    validate_outbound_url(&probe, false, false).await
+}
+
+fn validate_setting_value(key: &str, val: &Value) -> Result<(), String> {
+    match key {
+        "idle_unload_minutes" => {
+            let n = val
+                .as_f64()
+                .ok_or_else(|| "idle_unload_minutes must be a number".to_string())?;
+            if !n.is_finite() || !(0.0..=10_080.0).contains(&n) {
+                return Err("idle_unload_minutes must be between 0 and 10080".to_string());
+            }
         }
+        "compaction_token_threshold" => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| "compaction_token_threshold must be an integer".to_string())?;
+            if !(1_000..=10_000_000).contains(&n) {
+                return Err("compaction_token_threshold out of range".to_string());
+            }
+        }
+        "llama_cram_mib" => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| "llama_cram_mib must be an integer".to_string())?;
+            if !(0..=1_048_576).contains(&n) {
+                return Err("llama_cram_mib out of range".to_string());
+            }
+        }
+        "subagents_max_parallel" => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| "subagents_max_parallel must be an integer".to_string())?;
+            if !(1..=32).contains(&n) {
+                return Err("subagents_max_parallel must be between 1 and 32".to_string());
+            }
+        }
+        "auto_resume_enabled"
+        | "llama_slot_caching"
+        | "llama_golden_prefill"
+        | "llama_golden_blocking"
+        | "mandatory_notes_enabled"
+        | "subagents_enabled"
+        | "native_subagents_enabled"
+        | "subagents_orchestrator_only"
+        | "push_enabled" => {
+            if !val.is_boolean() {
+                return Err(format!("{key} must be a boolean"));
+            }
+        }
+        "gemini_api_key" | "default_workspace" | "theme" => {
+            if !val.is_string() {
+                return Err(format!("{key} must be a string"));
+            }
+        }
+        "mcp_scan_dirs" | "extra_file_roots" => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("{key} must be an array of strings"))?;
+            if !arr.iter().all(|v| v.is_string()) {
+                return Err(format!("{key} must contain only strings"));
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -371,12 +395,41 @@ async fn put_connection_handler(
         .trim()
         .to_string();
     if !new_base.is_empty() {
-        validate_outbound_url(&new_base, false, false)?;
+        validate_outbound_url(&new_base, false, false).await?;
+    }
+    for key in ["lms2_proxy_url", "lms_proxy_url"] {
+        if let Some(u) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+            if !u.is_empty() {
+                validate_outbound_url(u, false, false).await?;
+            }
+        }
+    }
+    if let Some(sh) = obj.get("strata_host").and_then(|v| v.as_str()) {
+        validate_strata_host(sh).await?;
     }
     let prev_cfg = load_config(&st.db);
     let prev_up = get_provider_upstream(&prev_cfg);
     let prev_base = prev_up["base_url"].as_str().unwrap_or("").trim();
-    let same_origin = if new_base.is_empty() || prev_base.is_empty() {
+    let strata_origin_changed = obj
+        .get("strata_host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|sh| {
+            let prev_sh = prev_cfg["desktop"]["host"].as_str().unwrap_or("").trim();
+            !prev_sh.is_empty() && !sh.eq_ignore_ascii_case(prev_sh)
+        })
+        || obj
+            .get("strata_port")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .is_some_and(|sp| {
+                let prev_sp = prev_cfg["desktop"]["port"].as_u64().unwrap_or(1234);
+                sp != prev_sp
+            });
+    let same_origin = if strata_origin_changed && new_base.is_empty() {
+        false
+    } else if new_base.is_empty() || prev_base.is_empty() {
         true
     } else {
         url_origin(&new_base) == url_origin(prev_base)
@@ -429,7 +482,12 @@ async fn put_connection_handler(
     if val["type"].as_str() == Some("gemini") {
         if let Some(k) = val["api_key"].as_str() {
             if !k.is_empty() {
-                let _ = st.db.set_setting("gemini_api_key", &json!(k));
+                if let Err(e) = st.db.set_setting("gemini_api_key", &json!(k)) {
+                    return Err(api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to persist Gemini key: {e}"),
+                    ));
+                }
             }
         }
     }
@@ -459,13 +517,42 @@ async fn test_connection_handler(
         .to_string();
     let mut same_origin = true;
     if let Some(obj) = body.as_object() {
+        for key in ["lms2_proxy_url", "lms_proxy_url"] {
+            if let Some(u) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                if !u.is_empty() {
+                    validate_outbound_url(u, false, false).await?;
+                }
+            }
+        }
+        if let Some(sh) = obj.get("strata_host").and_then(|v| v.as_str()) {
+            validate_strata_host(sh).await?;
+        }
+        let mut has_new_base = false;
         if let Some(new_base) = obj.get("base_url").and_then(|v| v.as_str()).map(str::trim) {
             if !new_base.is_empty() {
-                validate_outbound_url(new_base, false, false)?;
+                has_new_base = true;
+                validate_outbound_url(new_base, false, false).await?;
                 if !prev_base.is_empty() {
                     same_origin = url_origin(new_base) == url_origin(&prev_base);
                 }
             }
+        }
+        let strata_host_changed = obj
+            .get("strata_host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sh| {
+                let prev_sh = cfg["desktop"]["host"].as_str().unwrap_or("").trim();
+                !prev_sh.is_empty() && !sh.eq_ignore_ascii_case(prev_sh)
+            });
+        let strata_port_changed = obj
+            .get("strata_port")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .is_some_and(|sp| sp != cfg["desktop"]["port"].as_u64().unwrap_or(1234));
+        if !has_new_base && (strata_host_changed || strata_port_changed) {
+            same_origin = false;
         }
         if let Some(prov) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
             if !same_origin {
@@ -492,6 +579,19 @@ async fn test_connection_handler(
             }
             if let Some(eh) = prov.get_mut("extra_headers") {
                 restore_masked_headers(eh, &prev_up["extra_headers"], same_origin);
+            }
+        }
+        if !same_origin {
+            if let Some(s) = cfg.get_mut("strata").and_then(|v| v.as_object_mut()) {
+                let explicit_key = obj
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .filter(|k| !k.is_empty() && *k != MASKED_SECRET);
+                if let Some(k) = explicit_key {
+                    s.insert("api_key".to_string(), json!(k));
+                } else {
+                    s.insert("api_key".to_string(), json!(""));
+                }
             }
         }
         if let Some(sh) = obj
@@ -581,26 +681,89 @@ async fn save_profile_handler(
         .iter()
         .find(|p| p["id"].as_str() == Some(&pid))
         .cloned();
+    // Validate outbound URLs on the profile before saving or restoring secrets.
+    for url_opt in [
+        body.get("base_url").and_then(|v| v.as_str()),
+        body.get("connection")
+            .and_then(|c| c.get("base_url"))
+            .and_then(|v| v.as_str()),
+        body.get("lms2_proxy_url").and_then(|v| v.as_str()),
+        body.get("lms_proxy_url").and_then(|v| v.as_str()),
+        body.get("connection")
+            .and_then(|c| c.get("lms2_proxy_url"))
+            .and_then(|v| v.as_str()),
+        body.get("connection")
+            .and_then(|c| c.get("lms_proxy_url"))
+            .and_then(|v| v.as_str()),
+    ] {
+        if let Some(u) = url_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            validate_outbound_url(u, false, false).await?;
+        }
+    }
+    for sh in [
+        body.get("strata_host").and_then(|v| v.as_str()),
+        body.get("connection")
+            .and_then(|c| c.get("strata_host"))
+            .and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_strata_host(sh).await?;
+    }
+
     let stored_conn = st.db.get_setting("llm_connection");
+    let origins_match = |candidate: Option<&str>, reference: Option<&str>| -> bool {
+        match (
+            candidate.map(str::trim).filter(|s| !s.is_empty()),
+            reference.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(a), Some(b)) => url_origin(a) == url_origin(b),
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    };
+    let prof_new_base = body.get("base_url").and_then(|v| v.as_str()).or_else(|| {
+        body.get("connection")
+            .and_then(|c| c.get("base_url"))
+            .and_then(|v| v.as_str())
+    });
+    let ep_prev_base = existing_prof.as_ref().and_then(|ep| {
+        ep.get("base_url").and_then(|v| v.as_str()).or_else(|| {
+            ep.get("connection")
+                .and_then(|c| c.get("base_url"))
+                .and_then(|v| v.as_str())
+        })
+    });
+    let sc_prev_base = stored_conn
+        .as_ref()
+        .and_then(|sc| sc.get("base_url").and_then(|v| v.as_str()));
+    let same_origin_ep = origins_match(prof_new_base, ep_prev_base);
+    let same_origin_sc = origins_match(prof_new_base, sc_prev_base);
+
     let restore_key = |field_key: Option<&str>, nested: bool| -> Option<Value> {
         if field_key == Some(MASKED_SECRET) {
-            if let Some(ref ep) = existing_prof {
-                let k = if nested {
-                    &ep["connection"]["api_key"]
-                } else {
-                    &ep["api_key"]
-                };
-                if k.as_str().map(|s| !s.is_empty()).unwrap_or(false) {
-                    return Some(k.clone());
+            if same_origin_ep {
+                if let Some(ref ep) = existing_prof {
+                    let k = if nested {
+                        &ep["connection"]["api_key"]
+                    } else {
+                        &ep["api_key"]
+                    };
+                    if k.as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+                        return Some(k.clone());
+                    }
                 }
             }
-            if let Some(ref sc) = stored_conn {
-                if sc["api_key"]
-                    .as_str()
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false)
-                {
-                    return Some(sc["api_key"].clone());
+            if same_origin_sc {
+                if let Some(ref sc) = stored_conn {
+                    if sc["api_key"]
+                        .as_str()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                    {
+                        return Some(sc["api_key"].clone());
+                    }
                 }
             }
         }
@@ -636,7 +799,12 @@ async fn save_profile_handler(
                     .or_else(|| stored_conn.as_ref().and_then(|sc| sc.get("extra_headers")))
                     .cloned()
                     .unwrap_or(Value::Null);
-                restore_masked_headers(eh, &prev_eh, true);
+                let eh_same_origin = if existing_prof.is_some() {
+                    same_origin_ep
+                } else {
+                    same_origin_sc
+                };
+                restore_masked_headers(eh, &prev_eh, eh_same_origin);
             }
         }
     }
@@ -645,7 +813,14 @@ async fn save_profile_handler(
     } else {
         profiles.push(body.clone());
     }
-    let _ = st.db.set_setting("llm_profiles", &json!(profiles));
+    st.db
+        .set_setting("llm_profiles", &json!(profiles))
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save profile: {e}"),
+            )
+        })?;
     let safe_profile = redact_profile(body);
     let safe_profiles: Vec<Value> = profiles.into_iter().map(redact_profile).collect();
     Ok(Json(
@@ -708,6 +883,18 @@ async fn activate_profile_handler(
             );
         }
     }
+    if let Some(co) = conn.as_object() {
+        for key in ["base_url", "lms2_proxy_url", "lms_proxy_url"] {
+            if let Some(u) = co.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                if !u.is_empty() {
+                    validate_outbound_url(u, false, false).await?;
+                }
+            }
+        }
+        if let Some(sh) = co.get("strata_host").and_then(|v| v.as_str()) {
+            validate_strata_host(sh).await?;
+        }
+    }
     if let Err(e) = st.db.set_setting("llm_connection", &conn) {
         return Err(api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -737,7 +924,14 @@ async fn delete_profile_handler(
     if profiles.len() == before {
         return Err(api_err(StatusCode::NOT_FOUND, "Profile not found"));
     }
-    let _ = st.db.set_setting("llm_profiles", &json!(profiles));
+    st.db
+        .set_setting("llm_profiles", &json!(profiles))
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to delete profile: {e}"),
+            )
+        })?;
     let safe_profiles: Vec<Value> = profiles.into_iter().map(redact_profile).collect();
     Ok(Json(json!({"ok": true, "profiles": safe_profiles})))
 }
@@ -887,7 +1081,15 @@ async fn patch_settings_handler(
     if let Some(obj) = body.as_object() {
         validate_mutable_settings_keys(obj).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         for (k, v) in obj {
-            let _ = st.db.set_setting(k, v);
+            validate_setting_value(k, v).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        }
+        for (k, v) in obj {
+            st.db.set_setting(k, v).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to persist setting '{k}': {e}"),
+                )
+            })?;
         }
         invalidate_config_cache();
     }
@@ -912,7 +1114,14 @@ async fn patch_auto_resume_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let enabled = body["enabled"].as_bool().unwrap_or(true);
-    let _ = st.db.set_setting("auto_resume_enabled", &json!(enabled));
+    st.db
+        .set_setting("auto_resume_enabled", &json!(enabled))
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save auto_resume_enabled: {e}"),
+            )
+        })?;
     Ok(Json(json!({"ok": true, "enabled": enabled})))
 }
 
@@ -934,7 +1143,7 @@ async fn push_subscribe_handler(
 ) -> Result<Json<Value>, ApiErr> {
     let ep = body["endpoint"].as_str().unwrap_or("").trim();
     let insecure_ok = env_truthy("AGY_ALLOW_INSECURE_PUSH");
-    validate_outbound_url(ep, !insecure_ok, !insecure_ok)?;
+    validate_outbound_url(ep, !insecure_ok, !insecure_ok).await?;
     let ua = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())

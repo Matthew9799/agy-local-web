@@ -113,6 +113,14 @@ pub fn execute_share_file(
     let (display_name, bytes): (String, Vec<u8>) = if let Some(path_str) = raw_path {
         let resolved =
             resolve_workspace_path(path_str, workspace, allow_outside_reads, false, db_dir)?;
+        let sym_meta = std::fs::symlink_metadata(&resolved)
+            .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
+        if !sym_meta.is_file() {
+            return Err(format!(
+                "Error: {} is not a regular file.",
+                resolved.display()
+            ));
+        }
         let f = std::fs::File::open(&resolved)
             .map_err(|e| format!("Error: cannot read {}: {e}", resolved.display()))?;
         let meta = f

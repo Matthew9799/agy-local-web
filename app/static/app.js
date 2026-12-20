@@ -134,6 +134,33 @@
         ev.preventDefault(); first.focus();
       }
     });
+    // Track & restore focus when any .modal-overlay opens or closes.
+    let _lastFocusedBeforeModal = null;
+    if (typeof MutationObserver !== "undefined") {
+      const modalObs = new MutationObserver((muts) => {
+        for (const m of muts) {
+          if (m.type !== "attributes" || m.attributeName !== "class") continue;
+          const el = m.target;
+          const isHidden = el.classList.contains("hidden");
+          const wasHidden = (m.oldValue || "").split(/\s+/).includes("hidden");
+          if (wasHidden && !isHidden) {
+            if (document.activeElement && !el.contains(document.activeElement)) {
+              _lastFocusedBeforeModal = document.activeElement;
+            }
+          } else if (!wasHidden && isHidden) {
+            const anyOpen = [...document.querySelectorAll(".modal-overlay")].some((o) => !o.classList.contains("hidden"));
+            if (!anyOpen && _lastFocusedBeforeModal && typeof _lastFocusedBeforeModal.focus === "function") {
+              const prev = _lastFocusedBeforeModal;
+              _lastFocusedBeforeModal = null;
+              try { prev.focus(); } catch {}
+            }
+          }
+        }
+      });
+      document.querySelectorAll(".modal-overlay").forEach((el) => {
+        modalObs.observe(el, { attributes: true, attributeFilter: ["class"], attributeOldValue: true });
+      });
+    }
     // ---- Sidebar resize: drag the edge handle to set width, persisted per browser ----
     const SIDEBAR_W_KEY = "agy_sidebar_w";
     const SIDEBAR_W_MIN = 220;
@@ -970,13 +997,27 @@
       }
       if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 900) { ev.preventDefault(); hideSlashPopover(); $("composer").requestSubmit(); }
     });
+    let _sending = false;
     $("composer").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      if (_sending && !state.streaming) return;
       const text = input.value.trim();
+      const prevDraft = input.value;
+      _sending = true;
       input.value = ""; input.style.height = "auto";
       state.promptHistoryIdx = -1;
       saveDraft(state.activeConvId, "");
-      await sendPrompt(text);
+      try {
+        await sendPrompt(text);
+      } catch (e) {
+        if (!input.value) {
+          input.value = prevDraft;
+          saveDraft(state.activeConvId, prevDraft);
+        }
+        throw e;
+      } finally {
+        _sending = false;
+      }
     });
     $("messages").addEventListener("toggle", async (ev) => {
       const det = ev.target;
@@ -1110,8 +1151,9 @@
     if (cfgData?.connection?.type === "llama_cpp" && cfgData?.llama_slots?.enabled && cfgData.llama_slots.golden_blocking && cfgData.llama_slots.server_slots != null) {
       Agy.runGoldenPrefillEnsure?.({ silent: true });
     }
-    setInterval(() => {
-      if (state.streaming || document.visibilityState !== "visible") return;
+    if (state._llamaSlotsTimer) clearInterval(state._llamaSlotsTimer);
+    state._llamaSlotsTimer = setInterval(() => {
+      if (!state.user || state.streaming || document.visibilityState !== "visible") return;
       if ((state.connection?.type || "") !== "llama_cpp") return;
       api("/api/llama-slots/status")
         .then((ls) => { state.llamaSlots = ls; Agy.refreshGoldenPrefillPanel?.(); })

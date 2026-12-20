@@ -309,7 +309,9 @@ impl Database {
                 params![format!("live_transcript:{}", cid)],
             );
         }
-        let _ = tx.commit();
+        if tx.commit().is_err() {
+            return None;
+        }
         prompt
     }
 }

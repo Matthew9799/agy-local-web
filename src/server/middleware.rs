@@ -95,13 +95,15 @@ pub(super) async fn security_headers_mw(req: Request<Body>, next: Next) -> Respo
     //     only realistic path to opening such a socket. See THREAT_MODEL
     //     residual-risk register.)
     //   - worker: 'self' for the /sw.js service worker.
-    h.insert(
-        "content-security-policy",
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-             img-src 'self' data: blob:; frame-src 'self'; connect-src 'self' ws: wss:; \
-             worker-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'",
-        ),
-    );
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                 img-src 'self' data: blob:; frame-src 'self'; connect-src 'self' ws: wss:; \
+                 worker-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'",
+            ),
+        );
+    }
     resp
 }

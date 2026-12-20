@@ -102,22 +102,25 @@ impl Database {
             // last_seen writes so an active tab does not turn every
             // authenticated request into a SQLite UPDATE on the shared
             // connection mutex. The cached row's expiry is still authoritative.
-            let should_touch = cache
-                .get(sid)
-                .map(|e| e.last_touch.elapsed() >= Duration::from_secs(SESSION_TOUCH_WRITE_SECS))
+            let prev_last_touch = cache.get(sid).map(|e| e.last_touch);
+            let should_touch = prev_last_touch
+                .map(|t| t.elapsed() >= Duration::from_secs(SESSION_TOUCH_WRITE_SECS))
                 .unwrap_or(true);
-            if should_touch {
+            let new_last_touch = if should_touch {
                 let _ = conn.execute(
                     "UPDATE sessions SET last_seen = ?1 WHERE id = ?2",
                     params![now, sid],
                 );
-            }
+                Instant::now()
+            } else {
+                prev_last_touch.unwrap_or_else(Instant::now)
+            };
             cache.insert(
                 sid.to_string(),
                 SessionCacheEntry {
                     cached_at: Instant::now(),
                     val: Some(v.clone()),
-                    last_touch: Instant::now(),
+                    last_touch: new_last_touch,
                 },
             );
             v

@@ -297,8 +297,8 @@ async fn backup_export_handler(
         .db_dir()
         .join(format!(".agy_backup_{}.db", Uuid::new_v4().simple()));
     let db_c = st.db.clone();
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let _cleanup = TempFileCleanup(tmp.clone());
+    let tmp_for_backup = tmp.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -307,16 +307,33 @@ async fn backup_export_handler(
                 .write(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(&tmp)
+                .open(&tmp_for_backup)
                 .map_err(|e| e.to_string())?;
         }
-        db_c.backup_sqlite_to_file(&tmp)
-            .map_err(|e| e.to_string())?;
-        std::fs::read(&tmp).map_err(|e| e.to_string())
+        db_c.backup_sqlite_to_file(&tmp_for_backup)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let file = match tokio::fs::File::open(&tmp).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+    };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    // Stream from disk so large SQLite backups never buffer whole in RAM; clean up temp file on stream drop.
+    let reader = tokio_util::io::ReaderStream::new(file);
+    let stream = async_stream::stream! {
+        let _cleanup = TempFileCleanup(tmp);
+        futures_util::pin_mut!(reader);
+        while let Some(chunk) = futures_util::StreamExt::next(&mut reader).await {
+            yield chunk;
+        }
+    };
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-sqlite3".to_string()),
@@ -324,8 +341,9 @@ async fn backup_export_handler(
                 header::CONTENT_DISPOSITION,
                 "attachment; filename=\"agy_local_backup.db\"".to_string(),
             ),
+            (header::CONTENT_LENGTH, len.to_string()),
         ],
-        bytes,
+        axum::body::Body::from_stream(stream),
     )
         .into_response())
 }

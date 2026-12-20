@@ -340,14 +340,26 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
     }
 }
 
-pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
+pub async fn handle_terminal_ws(mut ws: WebSocket, cwd: String) {
     let default_ws = get_default_workspace();
     let workdir = resolve_workdir(&cwd, &default_ws);
 
     let Ok(fds) = open_pty_pair() else {
+        let _ = ws
+            .send(Message::Text(
+                "\r\n[Terminal error: failed to allocate PTY]\r\n".to_string(),
+            ))
+            .await;
+        let _ = ws.close().await;
         return;
     };
     let Ok((mut child, master_fd)) = spawn_pty_child(fds, &workdir, &default_ws) else {
+        let _ = ws
+            .send(Message::Text(
+                "\r\n[Terminal error: failed to spawn shell]\r\n".to_string(),
+            ))
+            .await;
+        let _ = ws.close().await;
         return;
     };
 
@@ -358,6 +370,12 @@ pub async fn handle_terminal_ws(ws: WebSocket, cwd: String) {
     };
     let Ok(async_master) = reg_result else {
         let _ = child.kill().await;
+        let _ = ws
+            .send(Message::Text(
+                "\r\n[Terminal error: failed to register PTY]\r\n".to_string(),
+            ))
+            .await;
+        let _ = ws.close().await;
         return;
     };
     bridge_ws_pty(ws, Arc::new(async_master), child).await;

@@ -215,15 +215,18 @@ impl LiveTurn {
             if let Some((last_ev, last_val)) = self.history.last_mut() {
                 if last_ev == event {
                     if let (Some(prev_d), Some(new_d)) = (
-                        last_val
-                            .get("delta")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
+                        last_val.get("delta").and_then(|v| v.as_str()),
                         data.get("delta").and_then(|v| v.as_str()),
                     ) {
-                        if let Some(o) = last_val.as_object_mut() {
-                            o.insert("delta".to_string(), json!(format!("{prev_d}{new_d}")));
-                            coalesced = true;
+                        // Cap coalesced delta entry at 16 KiB to avoid O(N^2) reallocations on huge turns.
+                        if prev_d.len().saturating_add(new_d.len()) <= 16_384 {
+                            let mut merged = String::with_capacity(prev_d.len() + new_d.len());
+                            merged.push_str(prev_d);
+                            merged.push_str(new_d);
+                            if let Some(o) = last_val.as_object_mut() {
+                                o.insert("delta".to_string(), Value::String(merged));
+                                coalesced = true;
+                            }
                         }
                     }
                 }

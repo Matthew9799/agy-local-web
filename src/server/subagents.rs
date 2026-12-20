@@ -64,17 +64,41 @@ async fn put_subagent_settings_handler(
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    if let Some(v) = body.get("enabled") {
-        let _ = st.db.set_setting("subagents_enabled", v);
-    }
-    if let Some(v) = body.get("native_enabled") {
-        let _ = st.db.set_setting("native_subagents_enabled", v);
-    }
-    if let Some(v) = body.get("orchestrator_only") {
-        let _ = st.db.set_setting("subagents_orchestrator_only", v);
+    for (body_key, db_key) in [
+        ("enabled", "subagents_enabled"),
+        ("native_enabled", "native_subagents_enabled"),
+        ("orchestrator_only", "subagents_orchestrator_only"),
+    ] {
+        if let Some(v) = body.get(body_key) {
+            if !v.is_boolean() {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("{body_key} must be a boolean"),
+                ));
+            }
+            st.db.set_setting(db_key, v).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to save {db_key}: {e}"),
+                )
+            })?;
+        }
     }
     if let Some(v) = body.get("max_parallel") {
-        let _ = st.db.set_setting("subagents_max_parallel", v);
+        let Some(n) = v.as_i64().filter(|n| (1..=32).contains(n)) else {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "max_parallel must be an integer between 1 and 32",
+            ));
+        };
+        st.db
+            .set_setting("subagents_max_parallel", &json!(n))
+            .map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to save subagents_max_parallel: {e}"),
+                )
+            })?;
     }
     Ok(Json(json!({
         "ok": true,

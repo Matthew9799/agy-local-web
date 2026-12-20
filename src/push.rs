@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -160,24 +159,9 @@ pub fn add_subscription(
     if endpoint.is_empty() {
         anyhow::bail!("Missing push subscription endpoint");
     }
-    let parsed_ep = reqwest::Url::parse(&endpoint).context("Invalid push subscription URL")?;
-    if parsed_ep.scheme() != "http" && parsed_ep.scheme() != "https" {
-        anyhow::bail!("Unsupported push subscription scheme");
-    }
-    if let Some(h) = parsed_ep.host_str() {
-        if let Ok(ip) = h.trim_matches(['[', ']']).parse::<IpAddr>() {
-            let c = ip.to_canonical();
-            let disallowed = match c {
-                IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
-            };
-            if disallowed {
-                anyhow::bail!("Push endpoint IP address is not allowed");
-            }
-        }
-    } else {
-        anyhow::bail!("Push subscription URL missing host");
-    }
+    let insecure_ok = crate::util::env_truthy("AGY_ALLOW_INSECURE_PUSH");
+    crate::util::validate_outbound_url(&endpoint, !insecure_ok, !insecure_ok)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let p256dh = sub["keys"]["p256dh"]
         .as_str()
         .unwrap_or("")
@@ -328,12 +312,13 @@ fn sign_vapid_jwt(signing_key: &SigningKey, aud: &str, sub: &str) -> Result<Stri
 }
 
 fn endpoint_origin(endpoint: &str) -> String {
-    if let Some((scheme, rest)) = endpoint.split_once("://") {
-        let host = rest.split('/').next().unwrap_or("");
-        format!("{}://{}", scheme, host)
-    } else {
-        endpoint.to_string()
+    if let Ok(u) = reqwest::Url::parse(endpoint) {
+        let orig = u.origin().ascii_serialization();
+        if orig != "null" {
+            return orig;
+        }
     }
+    endpoint.to_string()
 }
 
 enum DeliveryOutcome {
@@ -366,7 +351,18 @@ async fn deliver_single_push(
         Err(e) => return DeliveryOutcome::Failed(e.to_string()),
     };
     let auth_hdr = format!("vapid t={}, k={}", jwt, pub_key);
-    match client
+    let insecure_ok = crate::util::env_truthy("AGY_ALLOW_INSECURE_PUSH");
+    if let Err(e) =
+        crate::util::validate_outbound_url_resolved(endpoint, !insecure_ok, !insecure_ok).await
+    {
+        return DeliveryOutcome::Failed(format!("Blocked push endpoint: {e}"));
+    }
+    let no_redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| client.clone());
+    match no_redirect_client
         .post(endpoint)
         .timeout(Duration::from_secs(10))
         .header("Authorization", auth_hdr)
@@ -380,7 +376,7 @@ async fn deliver_single_push(
         Ok(r) if r.status().is_success() => DeliveryOutcome::Sent,
         Ok(r) => {
             let code = r.status().as_u16();
-            let txt = r.text().await.unwrap_or_default();
+            let txt = crate::util::read_response_text_capped(r, 4096).await;
             let err = format!(
                 "HTTP {}: {}",
                 code,

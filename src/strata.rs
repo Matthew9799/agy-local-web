@@ -170,12 +170,20 @@ pub async fn http_json_with_headers(
     payload: Option<&Value>,
     timeout_secs: f64,
 ) -> (u16, Option<Value>, String) {
+    if let Err(e) = crate::util::validate_outbound_url_resolved(url, false, false).await {
+        return (0, None, format!("Blocked outbound URL: {e}"));
+    }
     let clamped = if timeout_secs.is_finite() {
         timeout_secs.clamp(0.5, 300.0)
     } else {
         5.0
     };
-    let mut req = client
+    let req_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs_f64(clamped))
+        .build()
+        .unwrap_or_else(|_| client.clone());
+    let mut req = req_client
         .request(method, url)
         .timeout(Duration::from_secs_f64(clamped))
         .header("Accept", "application/json");
@@ -193,7 +201,7 @@ pub async fn http_json_with_headers(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let raw = resp.text().await.unwrap_or_default();
+            let raw = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
             let parsed = if raw.trim().is_empty() {
                 None
             } else {
@@ -343,6 +351,15 @@ pub(crate) fn empty_reasoning_caps() -> Value {
     json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false})
 }
 
+/// Build a cache key for reasoning capabilities without embedding plaintext API keys.
+pub fn reasoning_caps_cache_key(root: &str, api_key: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(api_key.unwrap_or("").as_bytes());
+    let hx = hex::encode(h.finalize());
+    format!("reasoning_caps|{}|{}", root, &hx[..16])
+}
+
 pub async fn probe_reasoning_capabilities(
     client: &reqwest::Client,
     base_url: &str,
@@ -353,9 +370,9 @@ pub async fn probe_reasoning_capabilities(
     if root.is_empty() {
         return empty_reasoning_caps();
     }
-    // Key by (root, api_key) so a wrong key never serves a cached success
-    // from a previous good key, and vice versa.
-    let ckey = format!("reasoning_caps|{}|{}", root, api_key.unwrap_or(""));
+    // Key by (root, SHA-256(api_key)) so a wrong key never serves a cached success
+    // from a previous good key, without storing plaintext secrets in cache keys.
+    let ckey = reasoning_caps_cache_key(root, api_key);
     if let Some(hit) = cache_get(&ckey) {
         return hit;
     }
@@ -666,12 +683,17 @@ pub async fn llama_cpp_unload(client: &reqwest::Client, cfg: &Value) -> Value {
 
 pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Value> {
     let base = strata_base_url(cfg);
-    let api_key = cfg["strata"]["api_key"].as_str();
-    let (code, st_opt, raw) = http_json(
+    let api_key = cfg["strata"]["api_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg["provider"]["api_key"].as_str());
+    let extra_headers = crate::util::json_string_map(&cfg["provider"]["extra_headers"]);
+    let (code, st_opt, raw) = http_json_with_headers(
         client,
         &format!("{}/v1/status", base),
         reqwest::Method::GET,
         api_key,
+        &extra_headers,
         None,
         4.0,
     )
@@ -694,14 +716,20 @@ pub async fn ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Result<Valu
     }
 
     let t0 = std::time::Instant::now();
-    let timeout_secs = cfg["strata"]["load_timeout_seconds"]
+    let timeout_raw = cfg["strata"]["load_timeout_seconds"]
         .as_f64()
         .unwrap_or(300.0);
-    let (lcode, lobj, lraw) = http_json(
+    let timeout_secs = if timeout_raw.is_finite() {
+        timeout_raw.clamp(1.0, 600.0)
+    } else {
+        300.0
+    };
+    let (lcode, lobj, lraw) = http_json_with_headers(
         client,
         &format!("{}/v1/load", base),
         reqwest::Method::POST,
         api_key,
+        &extra_headers,
         Some(&json!({})),
         timeout_secs.min(300.0),
     )

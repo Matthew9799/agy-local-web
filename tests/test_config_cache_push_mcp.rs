@@ -78,6 +78,8 @@ async fn test_web_push_vapid_aes128gcm_and_pruning() {
     let mock_ep_ok = common::start_mock_http(|_, _| (201, "text/plain", String::new())).await;
     let mock_ep_gone = common::start_mock_http(|_, _| (410, "text/plain", String::new())).await;
 
+    // Local mock push endpoints use http://127.0.0.1 — opt in explicitly for this test.
+    std::env::set_var("AGY_ALLOW_INSECURE_PUSH", "1");
     add_subscription(
         &env.db,
         &json!({
@@ -105,6 +107,7 @@ async fn test_web_push_vapid_aes128gcm_and_pruning() {
 
     let client = reqwest::Client::new();
     let res = send_push(&env.db, &client, "Done", "Body", "/", "t1", "localhost").await;
+    std::env::remove_var("AGY_ALLOW_INSECURE_PUSH");
     assert_eq!(res["sent"], json!(1));
     assert_eq!(res["pruned"], json!(1));
     assert_eq!(list_subscriptions(&env.db).len(), 1);

@@ -41,6 +41,13 @@ self.addEventListener("activate", (ev) => {
   );
 });
 
+function isCacheableResponse(res, origin) {
+  if (!res || !res.ok || res.redirected || res.type !== "basic") return false;
+  if (origin !== self.location.origin) return false;
+  const cc = (res.headers && res.headers.get("cache-control")) || "";
+  return !/no-store|private/i.test(cc);
+}
+
 self.addEventListener("fetch", (ev) => {
   const url = new URL(ev.request.url);
   if (ev.request.method !== "GET" || url.pathname.startsWith("/api/")) return;
@@ -57,7 +64,7 @@ self.addEventListener("fetch", (ev) => {
         cache.match(cacheKey).then((cached) => {
           const network = fetch(ev.request)
             .then((res) => {
-              if (res.ok && url.origin === self.location.origin) {
+              if (isCacheableResponse(res, url.origin)) {
                 cache.put(cacheKey, res.clone());
               }
               return res;
@@ -74,7 +81,7 @@ self.addEventListener("fetch", (ev) => {
       caches.match(cacheKey).then((cached) => {
         if (cached) return cached;
         return fetch(ev.request).then((res) => {
-          if (res.ok && url.origin === self.location.origin) {
+          if (isCacheableResponse(res, url.origin)) {
             const clone = res.clone();
             caches.open(CACHE).then((c) => c.put(cacheKey, clone));
           }
@@ -87,7 +94,7 @@ self.addEventListener("fetch", (ev) => {
   ev.respondWith(
     fetch(ev.request)
       .then((res) => {
-        if (res.ok && url.origin === self.location.origin) {
+        if (isCacheableResponse(res, url.origin)) {
           const clone = res.clone();
           caches.open(CACHE).then((c) => c.put(cacheKey, clone));
         }

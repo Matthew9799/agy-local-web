@@ -304,7 +304,23 @@
 
   let _chartInstances = [];
 
+  function pruneCharts() {
+    _chartInstances = _chartInstances.filter((c) => {
+      if (c && c.canvas && c.canvas.isConnected) return true;
+      try { c?.destroy?.(); } catch {}
+      return false;
+    });
+  }
+
+  function destroyAllCharts() {
+    for (const c of _chartInstances) {
+      try { c?.destroy?.(); } catch {}
+    }
+    _chartInstances = [];
+  }
+
   function renderChartBlocks(container) {
+    pruneCharts();
     const nodes = [...container.querySelectorAll(".md-chart-block:not([data-chart-done])")];
     if (!nodes.length) return;
     const run = () => {
@@ -333,6 +349,8 @@
     formatInline,
     stripMarkdownPreview,
     renderMarkdown,
+    pruneCharts,
+    destroyAllCharts,
     enhanceRenderedMarkdown,
     parseChartData,
     chartConfigFor,

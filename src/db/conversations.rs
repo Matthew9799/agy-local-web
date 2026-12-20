@@ -224,8 +224,7 @@ impl Database {
                 count = c;
             }
         }
-        let _ = tx.commit();
-        count > 0
+        tx.commit().is_ok() && count > 0
     }
 
     pub fn fork_conversation(&self, cid: &str, up_to_message_id: Option<&str>) -> Option<Value> {

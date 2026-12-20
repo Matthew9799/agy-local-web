@@ -302,11 +302,18 @@ async fn preview_upload_handler(
         .unwrap_or("")
         .to_ascii_lowercase();
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
         let p_c = p.clone();
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p_c))
-            .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let md = std::fs::metadata(&p_c)?;
+            if md.len() > MAX_IMAGE_BYTES {
+                return Err(std::io::Error::other("image exceeds 32MB preview limit"));
+            }
+            std::fs::read(&p_c)
+        })
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         let mime = mime_guess::from_path(&p).first_or_octet_stream();
         return Ok((
             [
