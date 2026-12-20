@@ -76,15 +76,32 @@ pub(crate) fn is_blocked_mcp_env_key(k: &str) -> bool {
             | "DYLD_INSERT_LIBRARIES"
             | "DYLD_LIBRARY_PATH"
             | "PATH"
+            | "HOME"
+            | "TMPDIR"
             | "PYTHONPATH"
             | "PYTHONSTARTUP"
             | "PYTHONHOME"
+            | "PYTHONUSERBASE"
             | "NODE_OPTIONS"
             | "NODE_PATH"
+            | "NODE_EXTRA_CA_CERTS"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "GIT_SSH_COMMAND"
+            | "GIT_CONFIG_GLOBAL"
+            | "CARGO_BUILD_RUSTC_WRAPPER"
             | "BASH_ENV"
             | "ENV"
+            | "SHELLOPTS"
+            | "PS4"
+            | "ZDOTDIR"
             | "PERL5OPT"
+            | "PERL5LIB"
             | "RUBYOPT"
+            | "RUBYLIB"
             | "GCONV_PATH"
             | "IFS"
     )
@@ -224,20 +241,16 @@ pub fn seed_defaults() -> Vec<Value> {
         // auto-enabled by the key alone — AGY_ENABLE_WEB_SEARCH still gates it.
         let mut search_env = serde_json::Map::new();
         search_env.insert("SEARXNG_URL".to_string(), json!(searx_url));
-        if let Ok(key) = std::env::var("TAVILY_API_KEY") {
-            if !key.trim().is_empty() {
-                search_env.insert("TAVILY_API_KEY".to_string(), json!(key.trim()));
-            }
-        }
-        // The MCP child runs as root (HOME=/root) inside the container, so
-        // ~/.tavily/config.json is not where the host's `tvly login` wrote
-        // Forward AGY_HOST_USER (if valid) so the MCP child can locate its own config at runtime.
+        // Forward TAVILY_API_KEY dynamically at spawn time in mcp/client.rs
+        // rather than persisting it in plaintext inside Postgres settings.
         if let Ok(user) = std::env::var("AGY_HOST_USER") {
             let trimmed = user.trim();
             if !trimmed.is_empty()
-                && !trimmed.contains('/')
-                && !trimmed.contains('\\')
-                && !trimmed.contains("..")
+                && trimmed.len() <= 64
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && !trimmed.starts_with('-')
             {
                 search_env.insert("AGY_HOST_USER".to_string(), json!(trimmed));
             }

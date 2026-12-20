@@ -12,11 +12,20 @@
 /// compaction retry might fix (keyword match, intentionally loose).
 pub(super) fn is_context_overflow_error(err: &str) -> bool {
     let low_e = err.to_ascii_lowercase();
-    low_e.contains("context")
-        || low_e.contains("too long")
-        || low_e.contains("exceed")
+    low_e.contains("context length")
+        || low_e.contains("context window")
+        || low_e.contains("context size")
+        || low_e.contains("context overflow")
+        || low_e.contains("contextoverflow")
+        || low_e.contains("context_overflow")
+        || low_e.contains("maximum context")
+        || low_e.contains("maximum tokens")
+        || low_e.contains("prompt is too long")
+        || low_e.contains("too many tokens")
+        || low_e.contains("token limit")
         || low_e.contains("n_ctx")
-        || low_e.contains("maximum")
+        || low_e.contains("exceeds the available context")
+        || low_e.contains("exceed_context_size_error")
 }
 
 /// A final text ending in a bare colon (and not a fenced block) is a dangling
@@ -139,6 +148,12 @@ mod tests {
         assert!(is_context_overflow_error("CONTEXTOVERFLOW"));
         assert!(!is_context_overflow_error("connection reset by peer"));
         assert!(!is_context_overflow_error("401 Unauthorized"));
+        assert!(!is_context_overflow_error(
+            "429 rate limit exceeded: quota exhausted"
+        ));
+        assert!(!is_context_overflow_error(
+            "SSE response body exceeded 4 MiB limit"
+        ));
     }
 
     #[test]

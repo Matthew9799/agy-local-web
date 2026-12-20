@@ -132,8 +132,6 @@ async fn test_same_origin_key_exfiltration_blocked_and_keys_never_echoed() {
     let env = common::TestEnv::new();
     env.login().await;
 
-    let mut received_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let ra = received_auth.clone();
     let mock_url = common::start_mock_http(move |path, _| {
         let _ = path;
         (
@@ -143,8 +141,6 @@ async fn test_same_origin_key_exfiltration_blocked_and_keys_never_echoed() {
         )
     })
     .await;
-    let _ = &mut received_auth;
-    let _ = ra;
 
     let secret_key = "sk-super-secret-audit-key-99999";
     let secret_hdr = "hdr-secret-value-88888";
@@ -214,16 +210,15 @@ async fn test_same_origin_key_exfiltration_blocked_and_keys_never_echoed() {
     let exfil = profiles
         .iter()
         .find(|p| p["name"].as_str() == Some("exfil"));
-    if let Some(p) = exfil {
-        let k = p["connection"]["api_key"]
-            .as_str()
-            .or_else(|| p["api_key"].as_str())
-            .unwrap_or("");
-        assert_ne!(
-            k, secret_key,
-            "stored key copied across origins into profile!"
-        );
-    }
+    let p = exfil.expect("exfil profile should be saved");
+    let k = p["connection"]["api_key"]
+        .as_str()
+        .or_else(|| p["api_key"].as_str())
+        .unwrap_or("");
+    assert_ne!(
+        k, secret_key,
+        "stored key copied across origins into profile!"
+    );
 }
 
 #[test]

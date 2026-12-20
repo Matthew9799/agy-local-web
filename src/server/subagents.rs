@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, auth_is_root, ensure_conv_access, ApiErr, AuthSession, RequireRoot};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -60,7 +60,7 @@ async fn get_subagent_settings_handler(
 }
 
 async fn put_subagent_settings_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -124,22 +124,51 @@ fn default_sub_lim() -> usize {
 }
 
 async fn list_subagents_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     Query(q): Query<SubagentListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    let runs =
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if let Some(ref pcid) = q.parent_cid {
+        if !pcid.is_empty() {
+            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+        }
+    }
+    let mut runs =
         st.db
             .subagent_runs_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.batch_id);
+    if !is_root {
+        runs.retain(|r| {
+            let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
+            !pcid.is_empty() && st.db.user_owns_conversation(pcid, &user, false)
+        });
+    }
     Ok(Json(json!({"runs": runs})))
 }
 
 async fn create_subagent_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
+    let ws = body["workspace"].as_str().unwrap_or("");
+    if !is_root && !ws.trim().is_empty() {
+        let cand = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws.trim()))
+            .unwrap_or_else(|_| std::path::PathBuf::from(ws.trim()));
+        let ok = crate::config::get_default_workspaces().iter().any(|root| {
+            let rc = crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
+                .unwrap_or_else(|_| std::path::PathBuf::from(root));
+            cand.starts_with(&rc)
+        });
+        if !ok {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Workspace must be inside configured workspace roots",
+            ));
+        }
+    }
     let prompt = body["prompt"].as_str().unwrap_or("").trim();
     if prompt.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Prompt is required"));
@@ -153,7 +182,7 @@ async fn create_subagent_handler(
             body["batch_id"].as_str().unwrap_or(""),
             body["role"].as_str().unwrap_or(""),
             body["model"].as_str().unwrap_or(""),
-            body["workspace"].as_str().unwrap_or(""),
+            ws,
             body["read_only"].as_bool().unwrap_or(false),
         )
         .map_err(|e| api_err(StatusCode::CONFLICT, e))?;
@@ -161,11 +190,12 @@ async fn create_subagent_handler(
 }
 
 async fn create_subagent_batch_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
     let items = body["items"]
         .as_array()
         .or_else(|| body["tasks"].as_array())
@@ -180,6 +210,27 @@ async fn create_subagent_batch_handler(
             "Batch cannot exceed 25 subagent items",
         ));
     }
+    if !is_root {
+        let allowed = crate::config::get_default_workspaces();
+        for it in &items {
+            let ws = it["workspace"].as_str().unwrap_or("").trim();
+            if !ws.is_empty() {
+                let cand = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws))
+                    .unwrap_or_else(|_| std::path::PathBuf::from(ws));
+                let ok = allowed.iter().any(|root| {
+                    let rc = crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
+                        .unwrap_or_else(|_| std::path::PathBuf::from(root));
+                    cand.starts_with(&rc)
+                });
+                if !ok {
+                    return Err(api_err(
+                        StatusCode::FORBIDDEN,
+                        "Workspace must be inside configured workspace roots",
+                    ));
+                }
+            }
+        }
+    }
     let has_non_empty = items
         .iter()
         .any(|it| !it["prompt"].as_str().unwrap_or("").trim().is_empty());
@@ -191,8 +242,8 @@ async fn create_subagent_batch_handler(
     }
     let mp = body["max_parallel"]
         .as_u64()
-        .map(|n| n as usize)
-        .unwrap_or_else(|| st.manager.subagents_max_parallel());
+        .map(|n| (n as usize).clamp(1, 32))
+        .unwrap_or_else(|| st.manager.subagents_max_parallel().clamp(1, 32));
     let out = st
         .manager
         .launch_subagent_batch(&cid, &items, mp)
@@ -204,17 +255,30 @@ async fn create_subagent_batch_handler(
 }
 
 async fn list_batches_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     Query(q): Query<SubagentListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        json!({"batches": st.db.subagent_batches_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500))}),
-    ))
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if let Some(ref pcid) = q.parent_cid {
+        if !pcid.is_empty() {
+            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+        }
+    }
+    let mut batches = st
+        .db
+        .subagent_batches_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500));
+    if !is_root {
+        batches.retain(|b| {
+            let pcid = b["parent_conversation_id"].as_str().unwrap_or("");
+            !pcid.is_empty() && st.db.user_owns_conversation(pcid, &user, false)
+        });
+    }
+    Ok(Json(json!({"batches": batches})))
 }
 
 async fn get_batch_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(batch_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -222,6 +286,8 @@ async fn get_batch_handler(
     if runs.is_empty() {
         return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
     }
+    let pcid = runs[0]["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     Ok(Json(json!({
         "batch_id": batch_id,
         "runs": runs,
@@ -230,41 +296,60 @@ async fn get_batch_handler(
 }
 
 async fn cancel_batch_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(batch_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let runs = st.db.subagent_runs_list(None, 200, &batch_id);
+    if runs.is_empty() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
+    }
+    let pcid = runs[0]["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let cancelled = st.manager.cancel_batch(&batch_id);
     Ok(Json(json!({"ok": true, "cancelled": cancelled})))
 }
 
 async fn retry_batch_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(batch_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let runs = st.db.subagent_runs_list(None, 200, &batch_id);
+    if runs.is_empty() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
+    }
+    let pcid = runs[0]["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let runs = st.manager.retry_failed_batch(&batch_id).await;
     Ok(Json(json!({"ok": true, "runs": runs})))
 }
 
 async fn get_subagent_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(run) = st.db.subagent_run_get(&rid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
     };
+    let pcid = run["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let msgs = st.db.subagent_run_messages(&rid);
     Ok(Json(json!({"run": run, "messages": msgs})))
 }
 
 async fn steer_subagent_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(run) = st.db.subagent_run_get(&rid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
+    };
+    let pcid = run["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let text = body["text"].as_str().unwrap_or("").trim();
     if text.is_empty() {
         return Err(api_err(
@@ -280,10 +365,15 @@ async fn steer_subagent_handler(
 }
 
 async fn retry_subagent_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(run) = st.db.subagent_run_get(&rid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
+    };
+    let pcid = run["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let run = st
         .manager
         .retry_subagent(&rid)
@@ -293,16 +383,21 @@ async fn retry_subagent_handler(
 }
 
 async fn cancel_subagent_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(run) = st.db.subagent_run_get(&rid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
+    };
+    let pcid = run["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let ok = st.manager.cancel_subagent(&rid);
     Ok(Json(json!({"ok": ok})))
 }
 
 async fn synthesize_subagent_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -310,6 +405,7 @@ async fn synthesize_subagent_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
     };
     let parent_cid = run["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, parent_cid)?;
     if parent_cid.is_empty() || st.db.get_conversation(parent_cid).is_none() {
         return Err(api_err(
             StatusCode::NOT_FOUND,

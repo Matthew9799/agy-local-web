@@ -333,7 +333,7 @@
   async function sendPrompt(rawPrompt) {
     let prompt = rawPrompt.trim();
     if (!prompt && !state.attachments.length && !state.contextConversations.length) return;
-    if (_preSendInFlight && !state.streaming) return;
+    if (_preSendInFlight) return;
 
     const targetCidBeforeAwait = state.activeConvId;
     const prevDraftRaw = rawPrompt;
@@ -520,7 +520,10 @@
             streamErr = re;
           }
         }
-        if (streamErr && !term) throw streamErr;
+        if (!term) {
+          if (streamErr) throw streamErr;
+          throw new Error("Stream disconnected and reconnect attempts failed.");
+        }
       } else {
         asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
         if (state.activeConvId === cid && !ac.signal.aborted) {

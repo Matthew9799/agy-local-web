@@ -149,16 +149,20 @@ def envelope(tool, status, data=None, notes=None, untrusted=False, error=None, p
     return out
 
 
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
+)
 _DEFANG_RE = re.compile(r"https?://", re.IGNORECASE)
+_XML_TOOL_RE = re.compile(r"<(/?)(tool_call|function)\b", re.IGNORECASE)
 
 
 def _defang(text):
-    """Case-insensitively defang http(s):// schemes."""
-    return _DEFANG_RE.sub(
+    """Case-insensitively defang http(s):// schemes and neutralize XML tool tags."""
+    out = _DEFANG_RE.sub(
         lambda m: "hxxps://" if len(m.group(0)) == 8 else "hxxp://",
         text,
     )
+    return _XML_TOOL_RE.sub(r"< \1\2", out)
 
 
 def _clamp_int(value, default, minimum, maximum=None):
@@ -815,6 +819,13 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
     url = (url or "").strip()
     if not url:
         return envelope("web_fetch", "error", error="url is empty")
+    if len(url) > MAX_URL_CHARS:
+        return envelope("web_fetch", "refused", error="url exceeds maximum length")
+
+    parsed_u = urllib.parse.urlparse(url)
+    if parsed_u.scheme not in ("http", "https") or not parsed_u.hostname:
+        record_history("web_fetch", url[:MAX_URL_CHARS], "refused", 0)
+        return envelope("web_fetch", "refused", error="only http/https URLs are allowed")
 
     max_chars = _clamp_int(max_chars, 3000, 200, MAX_CONTENT_CHARS)
 
@@ -826,6 +837,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
 
     if backend_name == "tavily":
         try:
+            resolve_public_target(url)
             text, title = tavily_extract(url, max_chars)
         except ValueError as e:
             record_history("web_fetch", url, "refused", 0)

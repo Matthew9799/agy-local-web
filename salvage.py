@@ -28,6 +28,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import urllib.parse
 
 TABLES = [
@@ -135,9 +136,10 @@ def _fetch_rows(src, table, cols, pk):
 def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> dict:
     src_uri = f"file:{urllib.parse.quote(os.path.abspath(src_path), safe='/:')}?mode=ro&immutable=1"
     src = sqlite3.connect(src_uri, uri=True)
-    tmp_path = dest_path + ".tmp"
-    if os.path.exists(tmp_path):
-        os.unlink(tmp_path)
+    dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".salvage-", suffix=".tmp", dir=dest_dir)
+    os.close(fd)
+    os.chmod(tmp_path, 0o600)
     dst = sqlite3.connect(tmp_path)
     report = {"source": src_path, "dest": dest_path, "tables": {}}
     failed_tables = []

@@ -92,11 +92,6 @@ pub(crate) fn strata_upstream_resolved(
     let api_key = cfg["strata"]["api_key"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            cfg["provider"]["api_key"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-        })
         .map(String::from);
     let model = cfg["strata"]["model"]
         .as_str()
@@ -352,17 +347,38 @@ pub async fn http_json_with_headers(
     payload: Option<&Value>,
     timeout_secs: f64,
 ) -> (u16, Option<Value>, String) {
-    if let Err(e) = crate::util::validate_outbound_url_resolved(url, false, false).await {
-        return (0, None, format!("Blocked outbound URL: {e}"));
-    }
+    let (validated_url, addrs) =
+        match crate::util::validate_outbound_url_resolved_addrs(url, false, false).await {
+            Ok(v) => v,
+            Err(e) => return (0, None, format!("Blocked outbound URL: {e}")),
+        };
     let clamped = if timeout_secs.is_finite() {
         timeout_secs.clamp(0.5, 300.0)
     } else {
         5.0
     };
-    let req_client = no_redirect_client();
+    let pinned_holder;
+    let req_client: &reqwest::Client = if !addrs.is_empty()
+        && validated_url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_err()
+        }) {
+        pinned_holder = match crate::util::build_pinned_client(
+            &validated_url,
+            &addrs,
+            Duration::from_secs(5),
+            Some(Duration::from_secs_f64(clamped)),
+        ) {
+            Ok(c) => c,
+            Err(e) => return (0, None, e),
+        };
+        &pinned_holder
+    } else {
+        no_redirect_client()
+    };
     let mut req = req_client
-        .request(method, url)
+        .request(method, validated_url.as_str())
         .timeout(Duration::from_secs_f64(clamped))
         .header("Accept", "application/json");
     let eff_key = api_key.and_then(effective_api_key);
@@ -430,10 +446,21 @@ pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
     if url.trim().is_empty() {
         return false;
     }
-    if crate::util::validate_outbound_url_resolved(url, false, false)
-        .await
-        .is_err()
-    {
+    let Ok((_parsed, addrs)) =
+        crate::util::validate_outbound_url_resolved_addrs(url, false, false).await
+    else {
+        return false;
+    };
+    if !addrs.is_empty() {
+        let dur = Duration::from_millis(timeout_ms.max(50));
+        for sa in addrs {
+            if matches!(
+                tokio::time::timeout(dur, tokio::net::TcpStream::connect(sa)).await,
+                Ok(Ok(_))
+            ) {
+                return true;
+            }
+        }
         return false;
     }
     let (host, port) = extract_url_host_port(url);

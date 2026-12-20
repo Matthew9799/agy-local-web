@@ -212,9 +212,10 @@ impl Database {
         let text_s: String = text.chars().take(8000).collect();
         let ts = now_ts();
         self.with_client(move |c| {
-            let Some(row) = c
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let Some(row) = tx
                 .query_opt(
-                    "SELECT messages_json FROM subagent_runs WHERE id = $1",
+                    "SELECT messages_json FROM subagent_runs WHERE id = $1 FOR UPDATE",
                     &[&rid_s],
                 )
                 .map_err(|e| anyhow!("{e}"))?
@@ -233,12 +234,13 @@ impl Database {
                 arr.drain(..excess);
             }
             let js = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string());
-            let updated = c
+            let updated = tx
                 .query_opt(
                     "UPDATE subagent_runs SET messages_json = $1 WHERE id = $2 RETURNING *",
                     &[&js, &rid_s],
                 )
                 .map_err(|e| anyhow!("{e}"))?;
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok(updated.map(|r| row_to_subagent_run(&r)))
         })
         .ok()

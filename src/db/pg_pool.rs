@@ -21,6 +21,7 @@ type JobFn = Box<dyn FnOnce(&mut postgres::Client) -> Result<Box<dyn Any + Send>
 struct PgJob {
     f: JobFn,
     reply: mpsc::Sender<Result<Box<dyn Any + Send>>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Validate a Postgres schema identifier (prevents SQL injection in `search_path`).
@@ -41,6 +42,15 @@ pub fn sanitize_schema_name(raw: &str) -> Result<String> {
 }
 
 fn connect_one(url: &str, schema: Option<&str>) -> Result<postgres::Client> {
+    let url_low = url.to_ascii_lowercase();
+    if url_low.contains("sslmode=require")
+        || url_low.contains("sslmode=verify-ca")
+        || url_low.contains("sslmode=verify-full")
+    {
+        return Err(anyhow!(
+            "AGY_PG_URL requests TLS (sslmode=require/verify-*), which is not compiled into this binary; use a loopback/private tunnel or terminate TLS via a local proxy (refusing silent plaintext downgrade)"
+        ));
+    }
     let mut cfg: postgres::Config = url.parse().map_err(|e| anyhow!("bad AGY_PG_URL: {e}"))?;
     cfg.connect_timeout(Duration::from_secs(5));
     let mut c = cfg
@@ -72,6 +82,9 @@ fn worker_loop(
         let Ok(job) = job else {
             break;
         };
+        if job.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
         // Ensure a live socket (lazy reconnect after PG restarts).
         if client.as_ref().is_none_or(|c| c.is_closed()) {
             match connect_one(&url, schema.as_deref()) {
@@ -101,9 +114,8 @@ fn worker_loop(
 }
 
 pub struct PgPool {
-    tx: Mutex<mpsc::Sender<PgJob>>,
+    tx: Mutex<mpsc::SyncSender<PgJob>>,
     schema: String,
-    url: String,
 }
 
 impl PgPool {
@@ -114,7 +126,7 @@ impl PgPool {
         };
         let schema_name = clean_schema.clone().unwrap_or_else(|| "public".to_string());
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<PgJob>();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<PgJob>(128);
         let shared_rx = Arc::new(Mutex::new(cmd_rx));
 
         // Fail fast on the first connection on a helper OS thread (never Tokio).
@@ -166,16 +178,11 @@ impl PgPool {
         Ok(Self {
             tx: Mutex::new(cmd_tx),
             schema: schema_name,
-            url: url.to_string(),
         })
     }
 
     pub fn schema(&self) -> &str {
         &self.schema
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
     }
 
     /// Execute a closure against a live `postgres::Client` on the worker pool.
@@ -186,21 +193,30 @@ impl PgPool {
         F: FnOnce(&mut postgres::Client) -> Result<T> + Send + 'static,
     {
         let (reply_tx, reply_rx) = mpsc::channel();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let boxed: JobFn = Box::new(move |c| {
             let val = f(c)?;
             Ok(Box::new(val) as Box<dyn Any + Send>)
         });
         {
             let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            tx.send(PgJob {
+            tx.try_send(PgJob {
                 f: boxed,
                 reply: reply_tx,
+                cancelled: cancelled.clone(),
             })
-            .map_err(|_| anyhow!("pg worker pool stopped"))?;
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => anyhow!("pg worker pool queue full"),
+                mpsc::TrySendError::Disconnected(_) => anyhow!("pg worker pool stopped"),
+            })?;
         }
-        let any_val = reply_rx
-            .recv_timeout(JOB_TIMEOUT)
-            .map_err(|_| anyhow!("pg operation timed out"))??;
+        let any_val = match reply_rx.recv_timeout(JOB_TIMEOUT) {
+            Ok(r) => r?,
+            Err(_) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                return Err(anyhow!("pg operation timed out"));
+            }
+        };
         any_val
             .downcast::<T>()
             .map(|b| *b)

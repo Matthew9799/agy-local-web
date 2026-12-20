@@ -264,7 +264,7 @@
       if (done) break;
       opts.onBytes?.();
       buf += decoder.decode(value, { stream: true });
-      buf = buf.replace(/\r\n/g, "\n");
+      buf = buf.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       const parts = buf.split("\n\n");
       buf = parts.pop() || "";
       for (const frame of parts) {
@@ -312,6 +312,8 @@
     if (typeof Agy.destroyAllCharts === "function") Agy.destroyAllCharts();
 
     state.user = null;
+    state.role = "user";
+    state.isRoot = false;
     state.totpEnabled = false;
     state.geminiConfigured = false;
     state.conversations = [];
@@ -449,6 +451,45 @@
     return String(p || "").replace(/\/+$/, "").split("/").pop() || "";
   }
 
+  function promptPassword(titleText) {
+    return new Promise((resolve) => {
+      if (typeof document === "undefined" || !document.body) {
+        resolve(typeof prompt === "function" ? prompt(titleText) : null);
+        return;
+      }
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay";
+      overlay.style.zIndex = "110";
+      overlay.innerHTML = `
+        <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-label="${escapeHtml(titleText)}">
+          <div class="modal-head"><h3>${escapeHtml(titleText)}</h3></div>
+          <form class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+            <input type="password" class="input-text" autocomplete="current-password" placeholder="Enter password" required />
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn btn-ghost btn-sm pw-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary btn-sm pw-ok">Confirm</button>
+            </div>
+          </form>
+        </div>`;
+      const input = overlay.querySelector('input[type="password"]');
+      const form = overlay.querySelector("form");
+      const done = (val) => {
+        overlay.remove();
+        document.removeEventListener("keydown", onKey);
+        resolve(val);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); done(null); }
+      };
+      overlay.querySelector(".pw-cancel").addEventListener("click", () => done(null));
+      overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(null); });
+      form.addEventListener("submit", (ev) => { ev.preventDefault(); done(input.value || null); });
+      document.addEventListener("keydown", onKey);
+      document.body.appendChild(overlay);
+      try { input.focus(); } catch {}
+    });
+  }
+
   Object.assign(Agy, {
     ICONS,
     iconSvg,
@@ -463,6 +504,7 @@
     copyToClipboard,
     readSseFrames,
     purgeSensitiveClientState,
+    promptPassword,
     escapeHtml,
     loadScriptOnce,
     loadCssOnce,

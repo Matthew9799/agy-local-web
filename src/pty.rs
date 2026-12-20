@@ -85,29 +85,44 @@ fn resolve_workdir(cwd: &str, default_ws: &str) -> String {
     }
 }
 
+fn is_safe_host_user(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 64
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !u.starts_with('-')
+}
+
 fn build_shell_command(workdir: &str, default_ws: &str) -> Command {
-    if host_exec_available() {
+    let mut c = if host_exec_available() {
         let host_user = get_host_user();
         let inner = format!(
             "cd -- {} 2>/dev/null || cd -- {}; exec /bin/bash -i",
             sh_quote(workdir),
             sh_quote(default_ws)
         );
-        let mut c = Command::new("nsenter");
-        c.args([
+        let mut cmd = Command::new("nsenter");
+        cmd.args([
             "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--",
         ]);
-        if !host_user.is_empty() {
-            c.args(["su", "-s", "/bin/bash", "-c", &inner, "--", &host_user]);
+        if is_safe_host_user(&host_user) {
+            cmd.args(["su", "-s", "/bin/bash", "-c", &inner, "--", &host_user]);
         } else {
-            c.args(["/bin/bash", "-c", &inner]);
+            cmd.args(["/bin/bash", "-c", &inner]);
         }
-        c
+        cmd
     } else {
-        let mut c = Command::new("/bin/bash");
-        c.arg("-i");
-        c
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg("-i");
+        cmd
+    };
+    c.env_clear();
+    for var in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TZ"] {
+        if let Ok(val) = std::env::var(var) {
+            c.env(var, val);
+        }
     }
+    c
 }
 
 fn spawn_pty_child(
@@ -135,7 +150,9 @@ fn spawn_pty_child(
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0);
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }

@@ -282,16 +282,20 @@
     `;
     footer.querySelector(".act-copy").addEventListener("click", async () => {
       const ok = await Agy.copyToClipboard(m.content || "");
-      if (ok) showToast("Copied Markdown");
+      showToast(ok ? "Copied Markdown" : "Failed to copy Markdown");
     });
     footer.querySelector(".act-artifact").addEventListener("click", async () => {
       if (!state.activeConvId) return;
       const firstLine = (m.content || "").split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 60) || "Saved Output";
       const title = prompt("Artifact title:", firstLine);
       if (!title) return;
-      await api("/api/artifacts", { method: "POST", body: JSON.stringify({ conversation_id: state.activeConvId, title, content: m.content || "" }) });
-      showToast("Saved to Artifacts!");
-      Agy.loadArtifacts?.();
+      try {
+        await api("/api/artifacts", { method: "POST", body: JSON.stringify({ conversation_id: state.activeConvId, title, content: m.content || "" }) });
+        showToast("Saved to Artifacts!");
+        Agy.loadArtifacts?.();
+      } catch (e) {
+        showToast(`Failed to save artifact: ${e?.message || e}`);
+      }
     });
     const regenBtn = footer.querySelector(".act-regen");
     if (regenBtn) {

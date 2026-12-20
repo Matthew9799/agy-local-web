@@ -96,14 +96,20 @@ test("sw.js install, activate, fetch, push, notificationclick achieve ~100% cove
   listeners.fetch({ request: { method: "GET", url: "https://agy.local/api/status" }, respondWith: () => (responded = true) });
   assert.equal(responded, false);
 
-  // fetch: cache-first miss -> fetch -> cache put -> cache hit
+  // fetch: cache-first miss -> fetch -> cache put -> cache hit (scoped to /static/)
   let respPromise;
-  listeners.fetch({ request: { method: "GET", url: "https://agy.local/icon-192.png" }, respondWith: (pr) => (respPromise = pr) });
+  listeners.fetch({ request: { method: "GET", url: "https://agy.local/static/icon-192.png" }, respondWith: (pr) => (respPromise = pr) });
   const iconRes = await respPromise;
   assert.equal(iconRes.ok, true);
-  listeners.fetch({ request: { method: "GET", url: "https://agy.local/icon-192.png" }, respondWith: (pr) => (respPromise = pr) });
+  listeners.fetch({ request: { method: "GET", url: "https://agy.local/static/icon-192.png" }, respondWith: (pr) => (respPromise = pr) });
   const cachedIcon = await respPromise;
   assert.equal(cachedIcon.cloned, true);
+
+  // fetch: non-/static/ .png uses network-first (never cache-first)
+  listeners.fetch({ request: { method: "GET", url: "https://agy.local/uploads/secret.png" }, respondWith: (pr) => (respPromise = pr) });
+  assert.equal((await respPromise).ok, true);
+  listeners.fetch({ request: { method: "GET", url: "https://agy.local/uploads/secret.png" }, respondWith: (pr) => (respPromise = pr) });
+  assert.equal((await respPromise).cloned, undefined);
 
   // fetch: network-first ok & offline fallback
   listeners.fetch({ request: { method: "GET", url: "https://agy.local/index.html" }, respondWith: (pr) => (respPromise = pr) });

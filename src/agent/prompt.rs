@@ -82,7 +82,8 @@ impl AgentManager {
         if let Some(note) = self.db.agent_note_get(cid) {
             let txt = note["note"].as_str().unwrap_or("").trim();
             if !txt.is_empty() {
-                sections.push(format!("<resume_note>\n{txt}\n</resume_note>"));
+                let safe = txt.replace("</resume_note>", "<\\/resume_note>");
+                sections.push(format!("<resume_note>\n{safe}\n</resume_note>"));
             }
         }
 

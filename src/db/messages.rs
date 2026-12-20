@@ -209,10 +209,11 @@ impl Database {
                 .map(|r| r.get(0))
                 .unwrap_or(0);
             if limit == 0 {
+                const MAX_UNBOUNDED_PAGE: i64 = 5_000;
                 let rows = c
                     .query(
-                        "SELECT * FROM messages WHERE conversation_id = $1 AND hidden = 0 ORDER BY created_at ASC, seq ASC",
-                        &[&cid_s],
+                        "SELECT * FROM (SELECT * FROM messages WHERE conversation_id = $1 AND hidden = 0 ORDER BY created_at DESC, seq DESC LIMIT $2) sub ORDER BY created_at ASC, seq ASC",
+                        &[&cid_s, &MAX_UNBOUNDED_PAGE],
                     )
                     .map_err(|e| anyhow!("{e}"))?;
                 let msgs: Vec<Value> = rows.iter().map(row_to_msg).collect();
@@ -220,7 +221,8 @@ impl Database {
                     .first()
                     .and_then(|m| m["id"].as_str())
                     .map(String::from);
-                return Ok(json!({"messages": msgs, "total_messages": total, "has_more": false, "oldest_id": oldest}));
+                let has_more = total > msgs.len() as i64;
+                return Ok(json!({"messages": msgs, "total_messages": total, "has_more": has_more, "oldest_id": oldest}));
             }
             let lim_usize = limit.min(500);
             let lim_plus = (lim_usize as i64) + 1;
@@ -264,6 +266,20 @@ impl Database {
             }))
         })
         .unwrap_or_else(|_| json!({"messages": [], "total_messages": 0, "has_more": false, "oldest_id": Value::Null}))
+    }
+
+    pub fn get_message_conversation_id(&self, mid: &str) -> Option<String> {
+        let mid_s = mid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt(
+                    "SELECT conversation_id FROM messages WHERE id = $1",
+                    &[&mid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.and_then(|r| r.try_get::<_, String>(0).ok()))
+        })
+        .ok()?
     }
 
     pub fn get_tool_output(&self, mid: &str, tool_id: &str) -> Option<Value> {

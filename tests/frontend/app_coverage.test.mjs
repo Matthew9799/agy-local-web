@@ -121,6 +121,12 @@ test("passkey register/login/delete error and delete flows", async () => {
     await ctx.flush(10);
     // Register with failing options endpoint -> error toast (non-NotAllowedError)
     ctx.document.getElementById("btn-passkey-register").click();
+    await ctx.flush(2);
+    const pwInput = ctx.document.querySelector('.modal-overlay input[type="password"][autocomplete="current-password"]');
+    if (pwInput) {
+      pwInput.value = "test-pw";
+      pwInput.closest("form").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
+    }
     await ctx.flush(8);
     assert.ok(ctx.document.querySelector(".toast")?.textContent.includes("Passkey error"), "expected passkey error toast");
 

@@ -148,13 +148,22 @@ pub fn is_disallowed_ip(ip: IpAddr, block_private: bool) -> bool {
             let segs = v6.segments();
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
             if is_link_local || v6.is_unspecified() {
                 return true;
             }
-            if block_private && (v6.is_loopback() || is_ula || v6.is_multicast()) {
-                return true;
+            if is_nat64 {
+                let embedded_v4 = IpAddr::V4(std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                ));
+                if is_disallowed_ip(embedded_v4, block_private) {
+                    return true;
+                }
             }
-            false
+            block_private && (v6.is_loopback() || is_ula || v6.is_multicast())
         }
     }
 }
@@ -273,6 +282,29 @@ pub async fn validate_outbound_url_resolved(
     validate_outbound_url_resolved_addrs(raw, require_https, block_private)
         .await
         .map(|(url, _)| url)
+}
+
+/// Build a no-redirect `reqwest::Client` pinned to the pre-validated `addrs`
+/// (mitigating DNS rebinding TOCTOU) when `host` is a domain name.
+pub fn build_pinned_client(
+    url: &reqwest::Url,
+    addrs: &[std::net::SocketAddr],
+    connect_timeout: std::time::Duration,
+    total_timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout);
+    if let Some(t) = total_timeout {
+        b = b.timeout(t);
+    }
+    if let Some(host) = url.host_str() {
+        let pin_host = host.trim_matches(['[', ']']);
+        if !addrs.is_empty() && pin_host.parse::<IpAddr>().is_err() {
+            b = b.resolve_to_addrs(pin_host, addrs);
+        }
+    }
+    b.build().map_err(|e| format!("HTTP client error: {e}"))
 }
 
 /// Read an HTTP response body into UTF-8 text with a hard byte cap to prevent OOM.

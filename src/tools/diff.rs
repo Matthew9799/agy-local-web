@@ -356,6 +356,7 @@ pub struct PreShellRepoState {
 
 #[derive(Clone, Default)]
 pub struct PreShellFileState {
+    pub ws_root: PathBuf,
     pub repos: Vec<PreShellRepoState>,
     pub explicit_paths: HashMap<PathBuf, Option<String>>,
 }
@@ -404,7 +405,13 @@ fn git_repo_root(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let out = Command::new("git")
-        .arg("-C")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -426,7 +433,13 @@ fn git_repo_root(dir: &Path) -> Option<PathBuf> {
 
 fn git_porcelain_paths(repo_root: &Path) -> Vec<(String, String)> {
     let Ok(out) = Command::new("git")
-        .arg("-C")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
         .arg(repo_root)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         .output()
@@ -616,6 +629,7 @@ pub fn capture_pre_shell_state(
     }
 
     PreShellFileState {
+        ws_root,
         repos,
         explicit_paths,
     }
@@ -632,6 +646,9 @@ pub fn collect_post_shell_changes(pre: &PreShellFileState) -> Vec<(String, Optio
         for (xy, rel) in git_porcelain_paths(&repo.root).into_iter().take(300) {
             let abs = canonicalize_partial_strict(&repo.root.join(&rel))
                 .unwrap_or_else(|_| repo.root.join(&rel));
+            if !pre.ws_root.as_os_str().is_empty() && !abs.starts_with(&pre.ws_root) {
+                continue;
+            }
             visited_dirty.insert(abs.clone());
             let before = if let Some(prev) = repo.pre_dirty.get(&abs) {
                 prev.clone()

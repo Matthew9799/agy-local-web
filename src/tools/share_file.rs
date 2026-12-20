@@ -216,7 +216,18 @@ pub fn execute_share_file(
     let id = Uuid::new_v4().simple().to_string()[..10].to_string();
     let stored_name = format!("{id}_{display_name}");
     let dest = shared_dir.join(&stored_name);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("Error: failed writing shared file: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&dest)
+        .map_err(|e| format!("Error: failed creating shared file: {e}"))?;
+    std::io::Write::write_all(&mut f, &bytes)
+        .map_err(|e| format!("Error: failed writing shared file: {e}"))?;
 
     let ext = dest
         .extension()

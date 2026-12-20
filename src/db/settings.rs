@@ -94,6 +94,7 @@ fn decrypt_setting_value(db: &Database, key: &str, raw: String) -> Option<String
         let cipher = derive_settings_cipher(db)?;
         let nonce = Nonce::from_slice(&blob[..12]);
         let pt = cipher.decrypt(nonce, &blob[12..]).ok()?;
+        tracing::warn!(key = %key, "read legacy enc:v1 setting without AAD; re-save to upgrade to enc:v2");
         return String::from_utf8(pt).ok();
     }
     Some(raw)

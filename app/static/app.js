@@ -120,7 +120,8 @@
     document.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Tab') return;
       const open = [...document.querySelectorAll('.modal-overlay')]
-        .filter((el) => !el.classList.contains('hidden'));
+        .filter((el) => !el.classList.contains('hidden'))
+        .sort((a, b) => (parseInt(getComputedStyle(a).zIndex, 10) || 0) - (parseInt(getComputedStyle(b).zIndex, 10) || 0));
       if (!open.length) return;
       const top = open[open.length - 1];
       const focusables = [...top.querySelectorAll(FOCUSABLE_SEL)]
@@ -226,10 +227,10 @@
       } else if (ev.key === "Escape") {
         const slashPop = $("slash-popover");
         if (slashPop && !slashPop.classList.contains("hidden")) { hideSlashPopover(); return; }
-        const diffModal = $("diff-review-modal");
-        if (diffModal && !diffModal.classList.contains("hidden")) { closeDiffReviewModal(); return; }
         const uvModal = $("upload-viewer-modal");
         if (uvModal && !uvModal.classList.contains("hidden")) { uvModal.classList.add("hidden"); return; }
+        const diffModal = $("diff-review-modal");
+        if (diffModal && !diffModal.classList.contains("hidden")) { closeDiffReviewModal(); return; }
         const palette = $("cmd-palette");
         if (palette && !palette.classList.contains("hidden")) { closePalette(); return; }
         const modelSheet = $("model-sheet-modal");
@@ -976,7 +977,7 @@
       } catch (e) { showToast(e.message, 4000); }
     });
     $("btn-totp-confirm").addEventListener("click", async () => {
-      const currentPassword = prompt("Confirm your current password to enable 2FA:");
+      const currentPassword = await (Agy.promptPassword ? Agy.promptPassword("Confirm your current password to enable 2FA:") : prompt("Confirm your current password to enable 2FA:"));
       if (!currentPassword) return;
       try {
         await api("/api/security/totp/enable", { method: "POST", body: JSON.stringify({ code: $("totp-verify-input").value.trim(), current_password: currentPassword }) });
@@ -1133,18 +1134,21 @@
     $("composer").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (_sending && !state.streaming) return;
+      const submitCid = state.activeConvId;
       const text = input.value.trim();
       const prevDraft = input.value;
       _sending = true;
       input.value = ""; input.style.height = "auto";
       state.promptHistoryIdx = -1;
-      saveDraft(state.activeConvId, "");
+      saveDraft(submitCid, "");
       try {
         await sendPrompt(text);
       } catch (e) {
-        if (!input.value) {
+        if (state.activeConvId === submitCid && !input.value) {
           input.value = prevDraft;
-          saveDraft(state.activeConvId, prevDraft);
+          saveDraft(submitCid, prevDraft);
+        } else if (submitCid) {
+          saveDraft(submitCid, prevDraft);
         }
         throw e;
       } finally {
@@ -1214,8 +1218,14 @@
   }
 
   async function cancelActiveTurn() {
-    settleActiveCancelledUi();
     const cid = state.activeConvId;
+    const ac = state.abortController;
+    if (ac) {
+      ac.abort();
+      if (state.abortController === ac) state.abortController = null;
+    }
+    settleActiveCancelledUi();
+    Agy.setStreamingUi?.(false);
     if (cid) {
       await api(`/api/conversations/${encodeURIComponent(cid)}/cancel`, { method: "POST" }).catch(() => {});
       if (state.activeConvId === cid) {
@@ -1223,7 +1233,6 @@
         refreshLiveContext(true);
       }
     }
-    if (state.abortController) state.abortController.abort();
     showToast("Generation cancelled");
   }
 

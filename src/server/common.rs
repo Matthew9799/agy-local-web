@@ -34,6 +34,50 @@ impl FromRequestParts<AppState> for AuthSession {
     }
 }
 
+/// Axum extractor enforcing authenticated session AND root role.
+pub(super) struct RequireRoot(pub Value);
+
+#[axum::async_trait]
+impl FromRequestParts<AppState> for RequireRoot {
+    type Rejection = ApiErr;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthSession(sess) = AuthSession::from_request_parts(parts, state).await?;
+        let _ = require_root(&state.db, &sess)?;
+        Ok(RequireRoot(sess))
+    }
+}
+
+pub(super) fn auth_is_root(db: &crate::db::Database, sess: &Value) -> (String, bool) {
+    let user = sess_user(sess).unwrap_or("").trim().to_ascii_lowercase();
+    let is_root = !user.is_empty() && db.is_user_root(&user);
+    (user, is_root)
+}
+
+pub(super) fn require_root(db: &crate::db::Database, sess: &Value) -> Result<String, ApiErr> {
+    let user = sess_user(sess)?.to_string();
+    let norm = user.trim().to_ascii_lowercase();
+    if norm.is_empty() || !db.is_user_root(&norm) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Root privileges required"));
+    }
+    Ok(user)
+}
+
+pub(super) fn ensure_conv_access(
+    db: &crate::db::Database,
+    sess: &Value,
+    cid: &str,
+) -> Result<(String, bool), ApiErr> {
+    let (user, is_root) = auth_is_root(db, sess);
+    if !db.user_owns_conversation(cid, &user, is_root) {
+        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
+    }
+    Ok((user, is_root))
+}
+
 /// Review fix v5.5.9 P2-2: auth identity is NEVER defaulted. `verify_session_token`
 /// already requires the `u` claim, so a missing claim means the session payload
 /// is malformed — fail closed with 401 instead of manufacturing an `admin` identity.

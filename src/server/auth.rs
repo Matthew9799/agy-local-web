@@ -27,7 +27,7 @@ use crate::db::{normalize_role, normalize_username, ROLE_ROOT, ROLE_USER};
 use crate::util::{env_truthy, lock_unpoison};
 use crate::AppState;
 
-use super::common::{api_err, sess_sid, sess_user, ApiErr, AuthSession};
+use super::common::{api_err, require_root, sess_sid, sess_user, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -125,6 +125,44 @@ pub(super) fn routes() -> Router<AppState> {
 
 static PASSKEY_BEGIN_RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> =
     OnceLock::new();
+static REGISTER_RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
+
+fn check_register_rate_limit(ip: &str) -> Result<(), u64> {
+    const WINDOW_SECS: f64 = 3600.0;
+    const MAX_REQUESTS: usize = 10;
+    const MAX_IPS: usize = 4096;
+    let lock = REGISTER_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = lock_unpoison(lock);
+    let now = Instant::now();
+    if map.len() >= MAX_IPS && !map.contains_key(ip) {
+        map.retain(|_, q| {
+            q.back()
+                .map(|t| now.duration_since(*t).as_secs_f64() <= WINDOW_SECS)
+                .unwrap_or(false)
+        });
+    }
+    let q = map.entry(ip.to_string()).or_default();
+    while let Some(&front) = q.front() {
+        if now.duration_since(front).as_secs_f64() > WINDOW_SECS {
+            q.pop_front();
+        } else {
+            break;
+        }
+    }
+    if q.len() >= MAX_REQUESTS {
+        let rem = q
+            .front()
+            .map(|&oldest| {
+                (WINDOW_SECS - now.duration_since(oldest).as_secs_f64())
+                    .max(1.0)
+                    .ceil() as u64
+            })
+            .unwrap_or(60);
+        return Err(rem);
+    }
+    q.push_back(now);
+    Ok(())
+}
 
 fn check_passkey_begin_rate_limit(ip: &str) -> Result<(), u64> {
     const WINDOW_SECS: f64 = 60.0;
@@ -203,20 +241,7 @@ fn clear_session_cookie_header(headers: &HeaderMap) -> HeaderValue {
 }
 
 fn user_is_root(db: &crate::db::Database, username: &str) -> bool {
-    if db.is_user_root(username) {
-        return true;
-    }
-    // If no user row exists yet for the default env username, treat it as root.
-    let norm = username.trim().to_ascii_lowercase();
-    norm == get_default_username().to_ascii_lowercase() && db.get_user_auth(&norm).is_none()
-}
-
-fn require_root(db: &crate::db::Database, sess: &Value) -> Result<String, ApiErr> {
-    let user = sess_user(sess)?.to_string();
-    if !user_is_root(db, &user) {
-        return Err(api_err(StatusCode::FORBIDDEN, "Root privileges required"));
-    }
-    Ok(user)
+    db.is_user_root(username)
 }
 
 async fn auth_config_handler(State(st): State<AppState>) -> Json<Value> {
@@ -250,6 +275,12 @@ async fn register_handler(
         return Err(api_err(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Too many requests. Try again in {wait}s."),
+        ));
+    }
+    if let Err(wait) = check_register_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many registrations from this IP. Try again in {wait}s."),
         ));
     }
     let uname = normalize_username(&body.username)
@@ -709,10 +740,10 @@ async fn change_password_handler(
             "Current password incorrect",
         ));
     }
-    if body.new_password.len() < 8 {
+    if body.new_password.chars().count() < 8 || body.new_password.chars().count() > 1024 {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
-            "New password must be at least 8 characters",
+            "New password must be between 8 and 1024 characters",
         ));
     }
     clear_login_failures(&ip);
@@ -722,7 +753,7 @@ async fn change_password_handler(
     tokio::task::spawn_blocking(move || set_user_password(&db_set, &user_set, &new_pw))
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let user = sess_user(&sess)?;
     let cur = sess_sid(&sess);
     st.db.revoke_other_sessions(user, cur);
@@ -824,6 +855,7 @@ async fn totp_enable_handler(
     }
     clear_login_failures(&ip);
     let _ = st.db.set_user_totp_enabled(&user, true, &pending);
+    let _ = st.db.set_user_totp_pending(&user, "");
     if user.eq_ignore_ascii_case(&get_default_username()) {
         let _ = st.db.set_setting("totp_secret", &json!(pending));
         let _ = st.db.set_setting("totp_enabled", &json!(true));

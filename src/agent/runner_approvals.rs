@@ -461,14 +461,28 @@ impl AgentManager {
         rid: &str,
         tool_err: &mut String,
     ) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3600);
         loop {
-            if lock_unpoison(parent_turn).cancelled {
-                self.cancel_subagent(rid);
-                *tool_err = "Cancelled".to_string();
-                return "Subagent cancelled.".to_string();
+            {
+                let g = lock_unpoison(parent_turn);
+                if g.cancelled {
+                    drop(g);
+                    self.cancel_subagent(rid);
+                    *tool_err = "Cancelled".to_string();
+                    return "Subagent cancelled.".to_string();
+                }
+                if g.interrupted_for_queue {
+                    *tool_err = "Interrupted by queued message".to_string();
+                    return "Interrupted by queued message while waiting for subagent.".to_string();
+                }
             }
-            if let Some(cur) = self.db.subagent_run_get(rid) {
-                match cur["status"].as_str().unwrap_or("") {
+            if tokio::time::Instant::now() >= deadline {
+                self.cancel_subagent(rid);
+                *tool_err = "Subagent wait timed out after 3600s".to_string();
+                return tool_err.clone();
+            }
+            match self.db.subagent_run_get(rid) {
+                Some(cur) => match cur["status"].as_str().unwrap_or("") {
                     "done" => return cur["result"].as_str().unwrap_or("").to_string(),
                     "error" | "cancelled" => {
                         *tool_err = cur["error"]
@@ -478,6 +492,10 @@ impl AgentManager {
                         return tool_err.clone();
                     }
                     _ => {}
+                },
+                None => {
+                    *tool_err = "Subagent run record disappeared".to_string();
+                    return tool_err.clone();
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

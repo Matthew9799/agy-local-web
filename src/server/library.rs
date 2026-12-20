@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::skills::{delete_skill, get_skill, list_skills, save_skill, set_skill_enabled};
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, ApiErr, AuthSession, RequireRoot};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -51,7 +51,7 @@ struct PersonaCreateReq {
 }
 
 async fn create_persona_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<PersonaCreateReq>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -68,7 +68,7 @@ async fn create_persona_handler(
 }
 
 async fn delete_persona_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(pid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -92,7 +92,7 @@ struct TemplateCreateReq {
 }
 
 async fn create_template_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<TemplateCreateReq>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -104,7 +104,7 @@ async fn create_template_handler(
 }
 
 async fn delete_template_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(tid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -135,7 +135,7 @@ fn default_true() -> bool {
 }
 
 async fn create_skill_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<SkillCreateReq>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -151,7 +151,7 @@ async fn create_skill_handler(
 }
 
 async fn patch_skill_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(name): AxumPath<String>,
     Json(body): Json<Value>,
@@ -176,7 +176,7 @@ async fn patch_skill_handler(
 }
 
 async fn delete_skill_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {

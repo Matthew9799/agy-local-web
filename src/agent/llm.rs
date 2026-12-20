@@ -486,6 +486,7 @@ fn parse_openai_sse_payload(
         return Ok(true);
     }
     let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        tracing::warn!(cid = %cid, len = payload.len(), "dropping malformed OpenAI SSE JSON chunk");
         return Ok(false);
     };
     if let Some(err) = v.get("error") {
@@ -538,6 +539,7 @@ fn parse_openai_sse_payload(
         }
     }
     if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+        const MAX_TOOL_CALLS_PER_STEP: usize = 64;
         for tc in tcs {
             let idx = if let Some(i) = tc.get("index").and_then(|x| x.as_u64()) {
                 i as usize
@@ -556,13 +558,17 @@ fn parse_openai_sse_payload(
                     }
                     next
                 }
+            } else if let Some(&last_idx) = tool_acc.keys().max() {
+                // Continuation fragment omitting both index and id belongs to the last active call.
+                last_idx
             } else {
-                let mut next = tool_acc.len();
-                while tool_acc.contains_key(&next) {
-                    next += 1;
-                }
-                next
+                0
             };
+            if !tool_acc.contains_key(&idx) && tool_acc.len() >= MAX_TOOL_CALLS_PER_STEP {
+                return Err(format!(
+                    "Tool call count exceeded maximum of {MAX_TOOL_CALLS_PER_STEP} per step"
+                ));
+            }
             let entry = tool_acc
                 .entry(idx)
                 .or_insert_with(|| (format!("call_{}", idx + 1), String::new(), String::new()));
@@ -572,7 +578,9 @@ fn parse_openai_sse_payload(
                 }
             }
             if let Some(n) = tc["function"]["name"].as_str() {
-                entry.1.push_str(n);
+                if !n.is_empty() && entry.1 != n {
+                    entry.1.push_str(n);
+                }
             }
             if let Some(a) = tc["function"]["arguments"].as_str() {
                 if entry.2.len().saturating_add(a.len()) > MAX_TOOL_ARGS_BYTES {
@@ -608,7 +616,9 @@ fn parse_gemini_sse_payload(
     if !line.starts_with("data:") {
         return Ok(false);
     }
-    let Ok(v) = serde_json::from_str::<Value>(line[5..].trim()) else {
+    let payload = line[5..].trim();
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        tracing::warn!(cid = %cid, len = payload.len(), "dropping malformed Gemini SSE JSON chunk");
         return Ok(false);
     };
     if let Some(err) = v.get("error") {
@@ -839,6 +849,29 @@ impl AgentManager {
         reasoning_opts: Option<&ReasoningRequestOpts>,
     ) -> Result<StepOutcome, String> {
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let (validated_url, addrs) =
+            crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
+                .await
+                .map_err(|e| format!("Blocked LLM endpoint URL: {e}"))?;
+        let pinned_holder;
+        let stream_client: &reqwest::Client = if !addrs.is_empty()
+            && validated_url.host_str().is_some_and(|h| {
+                h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+            }) {
+            pinned_holder = crate::util::build_pinned_client(
+                &validated_url,
+                &addrs,
+                Duration::from_secs(20),
+                None,
+            )?;
+            &pinned_holder
+        } else {
+            &self.http
+        };
+        let extra_hdrs_map = crate::util::json_string_map(extra_headers);
+        let eff_key = crate::strata::effective_api_key(api_key);
         let build_req = |with_reasoning: bool| {
             let mut body = json!({
                 "model": model,
@@ -856,20 +889,11 @@ impl AgentManager {
                     apply_reasoning_opts(&mut body, opts);
                 }
             }
-            let mut req = self.http.post(&url).json(&body);
-            if let Some(k) = crate::strata::effective_api_key(api_key) {
+            let mut req = stream_client.post(validated_url.as_str()).json(&body);
+            if let Some(k) = eff_key {
                 req = req.bearer_auth(k);
             }
-            if let Some(hdrs) = extra_headers.as_object() {
-                for (k, v) in hdrs {
-                    if !k.trim().is_empty() {
-                        if let Some(vs) = v.as_str() {
-                            req = req.header(k.as_str(), vs);
-                        }
-                    }
-                }
-            }
-            req
+            crate::strata::apply_validated_extra_headers(req, &extra_hdrs_map, eff_key.is_some())
         };
 
         let req = build_req(reasoning_opts.is_some());
@@ -951,7 +975,11 @@ impl AgentManager {
         let mut think_splitter = ThinkTagSplitter::new();
         let mut loop_reported = false;
 
+        let stream_deadline = tokio::time::Instant::now() + Duration::from_secs(3600);
         'stream: loop {
+            if tokio::time::Instant::now() >= stream_deadline {
+                return Err("Stream exceeded maximum total duration (3600s)".to_string());
+            }
             let idle_dur = if received_any {
                 Duration::from_secs(180)
             } else {
@@ -1232,7 +1260,11 @@ impl AgentManager {
         let mut loop_reported = false;
         let mut meta_parser = StreamMetaParser::new(meta_ctx.enabled);
 
+        let stream_deadline = tokio::time::Instant::now() + Duration::from_secs(3600);
         'gstream: loop {
+            if tokio::time::Instant::now() >= stream_deadline {
+                return Err("Gemini stream exceeded maximum total duration (3600s)".to_string());
+            }
             let idle_dur = if received_any {
                 Duration::from_secs(180)
             } else {
@@ -1435,6 +1467,30 @@ impl AgentManager {
             .unwrap_or(false);
         let extra_headers = upstream["extra_headers"].clone();
         let url = format!("{base_url}/chat/completions");
+        let (validated_url, addrs) =
+            crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
+                .await
+                .ok()?;
+        let pinned_holder;
+        let one_shot_client: &reqwest::Client = if !addrs.is_empty()
+            && validated_url.host_str().is_some_and(|h| {
+                h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+            }) {
+            pinned_holder = crate::util::build_pinned_client(
+                &validated_url,
+                &addrs,
+                Duration::from_secs(10),
+                Some(Duration::from_secs(30)),
+            )
+            .ok()?;
+            &pinned_holder
+        } else {
+            &self.http
+        };
+        let extra_hdrs_map = crate::util::json_string_map(&extra_headers);
+        let eff_key = crate::strata::effective_api_key(api_key);
         let messages = json!([{"role": "user", "content": prompt}]);
         let send_chat = |with_no_think: bool| {
             let mut body = json!({
@@ -1450,26 +1506,22 @@ impl AgentManager {
                 }
                 body["chat_template_kwargs"] = json!({"enable_thinking": false});
             }
-            let mut req = self.http.post(&url).json(&body);
-            if let Some(k) = crate::strata::effective_api_key(api_key) {
+            let mut req = one_shot_client.post(validated_url.as_str()).json(&body);
+            if let Some(k) = eff_key {
                 req = req.bearer_auth(k);
             }
-            if let Some(hdrs) = extra_headers.as_object() {
-                for (k, v) in hdrs {
-                    if !k.trim().is_empty() {
-                        if let Some(vs) = v.as_str() {
-                            req = req.header(k.as_str(), vs);
-                        }
-                    }
-                }
-            }
+            req = crate::strata::apply_validated_extra_headers(
+                req,
+                &extra_hdrs_map,
+                eff_key.is_some(),
+            );
             req.timeout(Duration::from_secs(30)).send()
         };
 
         let mut resp = match send_chat(true).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!("one_shot_completion request failed: {e}");
+                tracing::warn!("one_shot_completion request failed: {}", e.without_url());
                 return None;
             }
         };
@@ -1477,23 +1529,23 @@ impl AgentManager {
             resp = match send_chat(false).await {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::warn!("one_shot_completion retry failed: {e}");
+                    tracing::warn!("one_shot_completion retry failed: {}", e.without_url());
                     return None;
                 }
             };
         }
         if !resp.status().is_success() {
             let st = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
+            let err_txt = crate::util::read_response_text_capped(resp, 4096).await;
             tracing::warn!(
-                "one_shot_completion HTTP {} from {}: {}",
+                "one_shot_completion HTTP {}: {}",
                 st,
-                url,
                 truncate_chars(&err_txt, 200)
             );
             return None;
         }
-        let v: Value = resp.json().await.ok()?;
+        let body_txt = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
+        let v: Value = serde_json::from_str(&body_txt).ok()?;
         let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
         let cleaned = strip_thinking_blocks(raw);
         if cleaned.is_empty() {
@@ -1565,6 +1617,28 @@ impl AgentManager {
             return None;
         }
         let url = format!("{base_url}/chat/completions");
+        let (validated_url, addrs) =
+            crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
+                .await
+                .ok()?;
+        let pinned_holder;
+        let bk_client: &reqwest::Client = if !addrs.is_empty()
+            && validated_url.host_str().is_some_and(|h| {
+                h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+            }) {
+            pinned_holder = crate::util::build_pinned_client(
+                &validated_url,
+                &addrs,
+                Duration::from_secs(10),
+                Some(Duration::from_secs(120)),
+            )
+            .ok()?;
+            &pinned_holder
+        } else {
+            &self.http
+        };
         let mut body =
             super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
         // Keep KV-cache prefix byte-identical to stream_openai_step by forwarding the
@@ -1581,39 +1655,36 @@ impl AgentManager {
                 }
             }
         }
-        let mut req = self.http.post(&url).json(&body);
-        if let Some(k) = crate::strata::effective_api_key(api_key) {
+        let extra_hdrs_map = crate::util::json_string_map(&upstream["extra_headers"]);
+        let eff_key = crate::strata::effective_api_key(api_key);
+        let mut req = bk_client.post(validated_url.as_str()).json(&body);
+        if let Some(k) = eff_key {
             req = req.bearer_auth(k);
         }
-        if let Some(hdrs) = upstream["extra_headers"].as_object() {
-            for (k, v) in hdrs {
-                if !k.trim().is_empty() {
-                    if let Some(vs) = v.as_str() {
-                        req = req.header(k.as_str(), vs);
-                    }
-                }
-            }
-        }
+        req = crate::strata::apply_validated_extra_headers(req, &extra_hdrs_map, eff_key.is_some());
         let resp = match req.timeout(Duration::from_secs(120)).send().await {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!("context_bookkeeping_completion request failed: {e}");
+                tracing::warn!(
+                    "context_bookkeeping_completion request failed: {}",
+                    e.without_url()
+                );
                 return None;
             }
         };
         if !resp.status().is_success() {
             let st = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
+            let err_txt = crate::util::read_response_text_capped(resp, 4096).await;
             tracing::warn!(
-                "context_bookkeeping_completion HTTP {} from {} (cid={}): {}",
+                "context_bookkeeping_completion HTTP {} (cid={}): {}",
                 st,
-                url,
                 cid,
                 truncate_chars(&err_txt, 200)
             );
             return None;
         }
-        let v: Value = resp.json().await.ok()?;
+        let body_txt = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
+        let v: Value = serde_json::from_str(&body_txt).ok()?;
         let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
         let cleaned = strip_thinking_blocks(raw);
         if cleaned.is_empty() {

@@ -237,14 +237,26 @@ pub fn record_backup(
     let orig_path = set_dir.join(format!("{name}.orig"));
 
     // Copy original bytes once per file per turn so multiple edits preserve the pre-turn state.
+    let write_0600_nofollow = |path: &Path, bytes: &[u8]| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut f) = opts.open(path) {
+            let _ = std::io::Write::write_all(&mut f, bytes);
+        }
+    };
     if matches!(op, "delete" | "edit" | "overwrite" | "append")
         && !orig_path.exists()
         && !is_symlink_path(&orig_path)
     {
         if let Some(text) = pre_text {
-            let _ = std::fs::write(&orig_path, text.as_bytes());
+            write_0600_nofollow(&orig_path, text.as_bytes());
         } else if let Some(bytes) = read_regular_file_capped(target, MAX_BACKUP_BYTES) {
-            let _ = std::fs::write(&orig_path, bytes);
+            write_0600_nofollow(&orig_path, &bytes);
         }
     }
 
@@ -258,10 +270,17 @@ pub fn record_backup(
     });
     let meta_path = set_dir.join(format!("{name}.meta.json"));
     if !is_symlink_path(&meta_path) {
-        let _ = std::fs::write(
-            &meta_path,
-            serde_json::to_string_pretty(&entry).unwrap_or_default(),
-        );
+        let meta_bytes = serde_json::to_string_pretty(&entry).unwrap_or_default();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut f) = opts.open(&meta_path) {
+            let _ = std::io::Write::write_all(&mut f, meta_bytes.as_bytes());
+        }
     }
 
     let _lg = lock_unpoison(ledger_lock());
@@ -502,13 +521,24 @@ pub fn backup_status(db: &Database) -> Value {
     let mut bytes_on_disk = 0u64;
     if let Ok(conv_dirs) = std::fs::read_dir(&root) {
         for conv in conv_dirs.flatten() {
-            if let Ok(sets) = std::fs::read_dir(conv.path()) {
+            let cp = conv.path();
+            if is_symlink_path(&cp) || !cp.is_dir() {
+                continue;
+            }
+            if let Ok(sets) = std::fs::read_dir(&cp) {
                 for set in sets.flatten() {
+                    let sp = set.path();
+                    if is_symlink_path(&sp) || !sp.is_dir() {
+                        continue;
+                    }
                     dirs_on_disk += 1;
-                    if let Ok(files) = std::fs::read_dir(set.path()) {
+                    if let Ok(files) = std::fs::read_dir(&sp) {
                         for f in files.flatten() {
-                            if let Ok(m) = f.metadata() {
-                                bytes_on_disk += m.len();
+                            let fp = f.path();
+                            if let Ok(m) = std::fs::symlink_metadata(&fp) {
+                                if m.file_type().is_file() {
+                                    bytes_on_disk += m.len();
+                                }
                             }
                         }
                     }

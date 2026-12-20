@@ -173,6 +173,8 @@ input[type="checkbox"]:checked:disabled {
 .badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11px;

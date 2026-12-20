@@ -247,14 +247,14 @@ impl Database {
         let wid_s = wid.to_string();
         let wid_sel = wid.to_string();
         self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
             if let Some(la) = log_opt {
-                let old: String = c
+                let old: String = tx
                     .query_opt(
-                        "SELECT log FROM workflow_steps WHERE workflow_id = $1 AND step_no = $2",
+                        "SELECT log FROM workflow_steps WHERE workflow_id = $1 AND step_no = $2 FOR UPDATE",
                         &[&wid_s, &step_no],
                     )
-                    .ok()
-                    .flatten()
+                    .map_err(|e| anyhow!("{e}"))?
                     .and_then(|r| r.try_get(0).ok())
                     .unwrap_or_default();
                 let merged = format!("{old}\n{la}").trim_matches('\n').to_string();
@@ -263,19 +263,22 @@ impl Database {
                 builder.push_str("log", tail.join("\n"));
             }
             if !builder.is_empty() {
-                let _ = builder.execute(
-                    c,
-                    "workflow_steps",
-                    "workflow_id = {p1} AND step_no = {p2}",
-                    [PgVal::Text(wid_s), PgVal::I64(step_no)],
-                );
+                builder
+                    .execute(
+                        &mut tx,
+                        "workflow_steps",
+                        "workflow_id = {p1} AND step_no = {p2}",
+                        [PgVal::Text(wid_s), PgVal::I64(step_no)],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
             }
-            let row = c
+            let row = tx
                 .query_opt(
                     "SELECT * FROM workflow_steps WHERE workflow_id = $1 AND step_no = $2",
                     &[&wid_sel, &step_no],
                 )
                 .map_err(|e| anyhow!("{e}"))?;
+            tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok(row.map(|r| row_to_workflow_step(&r)))
         })
         .ok()

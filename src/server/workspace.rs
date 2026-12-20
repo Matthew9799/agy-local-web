@@ -26,7 +26,7 @@ use crate::tools::canonicalize_partial_strict;
 use crate::util::env_truthy;
 use crate::AppState;
 
-use super::common::{api_err, sse_response, ApiErr, AuthSession};
+use super::common::{api_err, sse_response, ApiErr, RequireRoot};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -92,7 +92,7 @@ static PTY_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
 
 async fn terminal_ws_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     headers: HeaderMap,
     Query(q): Query<TermWsQuery>,
     ws: WebSocketUpgrade,
@@ -111,7 +111,7 @@ async fn terminal_ws_handler(
 }
 
 async fn terminal_run_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -143,7 +143,7 @@ async fn terminal_run_handler(
     Ok(Json(json!({"ok": true, "output": out})))
 }
 
-async fn docker_containers_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
+async fn docker_containers_handler(_auth: RequireRoot) -> Result<Json<Value>, ApiErr> {
     let out = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new("docker")
@@ -179,7 +179,7 @@ pub(crate) fn valid_container_name(name: &str) -> bool {
 }
 
 async fn docker_restart_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
     if !valid_container_name(&name) {
@@ -287,7 +287,7 @@ pub(crate) fn files_confine(db: &Database, raw: &str, for_write: bool) -> Result
 }
 
 async fn list_files_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -338,7 +338,7 @@ async fn list_files_handler(
 }
 
 async fn read_file_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -386,7 +386,7 @@ async fn read_file_handler(
 }
 
 async fn write_file_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -408,23 +408,49 @@ async fn write_file_handler(
     let content_w = content.to_string();
     let p_w = p.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        if p_c.is_file() {
-            if let Ok(old) = std::fs::read_to_string(&p_c) {
-                let _ = crate::backups::record_backup(
-                    &db_c,
-                    "ui-editor",
-                    "edit",
-                    "overwrite",
-                    &p_c,
-                    Some(&old),
-                    None,
-                );
+        const MAX_PREWRITE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+        if let Ok(md) = std::fs::symlink_metadata(&p_c) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing to overwrite symlink",
+                ));
+            }
+            if md.file_type().is_file() && md.len() <= MAX_PREWRITE_BACKUP_BYTES {
+                if let Ok(f) = std::fs::File::open(&p_c) {
+                    let mut buf = Vec::new();
+                    if f.take(MAX_PREWRITE_BACKUP_BYTES + 1)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                        && buf.len() as u64 <= MAX_PREWRITE_BACKUP_BYTES
+                    {
+                        if let Ok(old) = String::from_utf8(buf) {
+                            let _ = crate::backups::record_backup(
+                                &db_c,
+                                "ui-editor",
+                                "edit",
+                                "overwrite",
+                                &p_c,
+                                Some(&old),
+                                None,
+                            );
+                        }
+                    }
+                }
             }
         }
         if let Some(parent) = p_w.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::write(&p_w, &content_w)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&p_w)?;
+        std::io::Write::write_all(&mut file, content_w.as_bytes())
     })
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -443,21 +469,39 @@ struct GitDiffQuery {
 }
 
 async fn run_git_capped(ws: &str, args: &[&str]) -> Option<String> {
-    const MAX_GIT_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_GIT_BYTES: usize = 2 * 1024 * 1024;
     let mut child = Command::new("git")
-        .args(["-C", ws])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            ws,
+        ])
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
+    let mut stdout = child.stdout.take()?;
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(MAX_GIT_BYTES);
-        let read_fut = limited.read_to_end(&mut buf);
-        let (_, _) = tokio::join!(read_fut, child.wait());
+        let read_fut = async {
+            let mut buf = Vec::new();
+            let mut scratch = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut scratch).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_GIT_BYTES {
+                    let take = n.min(MAX_GIT_BYTES - buf.len());
+                    buf.extend_from_slice(&scratch[..take]);
+                }
+            }
+            buf
+        };
+        let (buf, _) = tokio::join!(read_fut, child.wait());
         String::from_utf8_lossy(&buf).into_owned()
     })
     .await
@@ -465,7 +509,7 @@ async fn run_git_capped(ws: &str, args: &[&str]) -> Option<String> {
 }
 
 async fn git_diff_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Query(q): Query<GitDiffQuery>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -493,7 +537,7 @@ async fn git_diff_handler(
     })))
 }
 
-async fn logs_sources_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
+async fn logs_sources_handler(_auth: RequireRoot) -> Result<Json<Value>, ApiErr> {
     let mut sources = tokio::task::spawn_blocking(|| {
         let mut sources = BTreeMap::new();
         let log_dir = get_log_dir();
@@ -614,7 +658,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -
 }
 
 async fn logs_stream_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     Query(q): Query<LogStreamQuery>,
 ) -> Result<Response, ApiErr> {
     let permit = LOG_STREAM_SEMAPHORE.try_acquire().map_err(|_| {

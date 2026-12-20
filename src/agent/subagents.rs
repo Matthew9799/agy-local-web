@@ -306,6 +306,7 @@ impl AgentManager {
             rid: String,
             child_cid: String,
             counted_active: bool,
+            completed: bool,
             inserted_turns: Vec<Arc<Mutex<LiveTurn>>>,
             relay: Option<tokio::task::JoinHandle<()>>,
         }
@@ -313,6 +314,20 @@ impl AgentManager {
             fn drop(&mut self) {
                 if let Some(r) = self.relay.take() {
                     r.abort();
+                }
+                if !self.completed {
+                    if let Some(cur) = self.mgr.db.subagent_run_get(&self.rid) {
+                        if matches!(cur["status"].as_str(), Some("queued" | "running")) {
+                            self.mgr.db.subagent_run_update(
+                                &self.rid,
+                                Some("error"),
+                                None,
+                                Some("Subagent terminated unexpectedly"),
+                                None,
+                                None,
+                            );
+                        }
+                    }
                 }
                 if self.counted_active {
                     let mut cnt = lock_unpoison(&self.mgr.active_turns);
@@ -338,6 +353,7 @@ impl AgentManager {
             rid: rid.clone(),
             child_cid: child_cid.clone(),
             counted_active: false,
+            completed: false,
             inserted_turns: Vec::new(),
             relay: None,
         };
@@ -579,6 +595,7 @@ impl AgentManager {
             },
         );
 
+        cleanup.completed = true;
         self.emit_subagent_update_to_parent(&parent_cid, &rid);
     }
 
@@ -639,6 +656,9 @@ impl AgentManager {
             flag.store(true, Ordering::SeqCst);
             n.notify_waiters();
         }
+        if let Some(handle) = lock_unpoison(&self.subagent_tasks).remove(rid) {
+            handle.abort();
+        }
         if let Some(run) = self.db.subagent_run_get(rid) {
             let parent_cid = run["parent_conversation_id"]
                 .as_str()
@@ -688,28 +708,34 @@ impl AgentManager {
             .subagent_run_add_message(rid, "user", trimmed)
             .unwrap_or(run);
         let messages = self.db.subagent_run_messages(rid);
-        let queue_view: Vec<String> = {
+        let (delivered, queue_view): (bool, Vec<String>) = {
+            let turns = lock_unpoison(&self.turns);
+            let active_turn = turns.get(&cid).cloned();
             let mut qs = lock_unpoison(&self.queues);
             let q = qs.entry(cid.clone()).or_default();
             if q.len() < 16 {
                 q.push_back((trimmed.to_string(), false));
             }
-            q.iter().map(|(p, _)| p.clone()).collect()
-        };
-        if let Some(t) = lock_unpoison(&self.turns).get(&cid).cloned() {
-            let mut g = lock_unpoison(&t);
-            if !g.done && !g.cancelled {
-                g.interrupt_for_queue = true;
-                g.emit("queue_update", json!({"queue": queue_view}));
-                if g.running_tools == 0 {
-                    g.interrupted_for_queue = true;
-                    g.cancel_notify.notify_waiters();
+            let view = q.iter().map(|(p, _)| p.clone()).collect();
+            let mut notified = false;
+            if let Some(t) = active_turn {
+                let mut g = lock_unpoison(&t);
+                if !g.done && !g.cancelled {
+                    g.interrupt_for_queue = true;
+                    g.emit("queue_update", json!({"queue": view}));
+                    if g.running_tools == 0 {
+                        g.interrupted_for_queue = true;
+                        g.cancel_notify.notify_waiters();
+                    }
+                    notified = true;
                 }
             }
-        }
+            (notified, view)
+        };
+        let _ = queue_view;
         Ok(json!({
             "ok": true,
-            "queued": true,
+            "queued": delivered,
             "run": updated_run,
             "messages": messages,
         }))

@@ -445,9 +445,11 @@
     if (active) {
       sendBtn.textContent = "Steer ↵";
       sendBtn.title = "Queue steering message (runs as soon as current step finishes)";
+      sendBtn.setAttribute("aria-label", "Queue steering message");
     } else {
       sendBtn.innerHTML = '<svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>';
       sendBtn.title = "Send message";
+      sendBtn.setAttribute("aria-label", "Send message");
     }
     $("stream-banner").classList.toggle("hidden", !active);
     if (active) {
@@ -1081,7 +1083,8 @@
         (evName, dataStr) => {
           let payload = {};
           try { payload = JSON.parse(dataStr); } catch { return; }
-          if (firstFramePending) {
+          if (!Array.isArray(asstMsg.tools)) asstMsg.tools = [];
+          if (firstFramePending && evName !== "idle" && evName !== "stale" && evName !== "error") {
             firstFramePending = false;
             try {
               const nextRow = resetOnFirstFrame();
@@ -1100,6 +1103,9 @@
             // instead of finalizing a half-rendered row.
             terminalEvent = "resync";
           } else if (evName === "start") {
+            if (payload.gen != null && Number.isFinite(Number(payload.gen))) {
+              state.turnGen = Number(payload.gen);
+            }
             if (userMsg) userMsg.id = payload.user_message_id || userMsg.id;
             asstMsg.id = payload.assistant_message_id || asstMsg.id;
             if (asstRow && asstMsg.id) asstRow.dataset.msgId = asstMsg.id;

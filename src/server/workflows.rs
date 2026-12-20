@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::workflows::{normalize_spec, run_workflow};
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, auth_is_root, ensure_conv_access, ApiErr, AuthSession, RequireRoot};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -49,14 +49,12 @@ pub(super) fn routes() -> Router<AppState> {
 }
 
 async fn create_workflow_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.db.get_conversation(&cid).is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
-    }
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let steps_raw = body["steps"].as_array().cloned().unwrap_or_default();
     let normalized =
         normalize_spec(&steps_raw).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
@@ -96,13 +94,25 @@ fn default_wf_lim() -> usize {
 }
 
 async fn list_workflows_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     Query(q): Query<WorkflowListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if let Some(ref pcid) = q.parent_cid {
+        if !pcid.is_empty() {
+            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
+        }
+    }
     let mut items = st
         .db
         .workflows_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.status);
+    if !is_root {
+        items.retain(|w| {
+            let pcid = w["parent_conversation_id"].as_str().unwrap_or("");
+            !pcid.is_empty() && st.db.user_owns_conversation(pcid, &user, false)
+        });
+    }
     for w in &mut items {
         if let Some(wid) = w["id"].as_str().map(str::to_string) {
             let stats = st.db.workflow_stats(&wid);
@@ -115,13 +125,15 @@ async fn list_workflows_handler(
 }
 
 async fn get_workflow_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(wid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(wf) = st.db.workflow_get(&wid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
     };
+    let pcid = wf["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     Ok(Json(json!({
         "workflow": wf,
         "steps": st.db.workflow_steps_list(&wid),
@@ -130,11 +142,16 @@ async fn get_workflow_handler(
 }
 
 async fn steer_workflow_step_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath((wid, step_no)): AxumPath<(String, i64)>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(wf) = st.db.workflow_get(&wid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
+    };
+    let pcid = wf["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let text = body["text"].as_str().unwrap_or("");
     if text.trim().is_empty() {
         return Err(api_err(
@@ -151,10 +168,15 @@ async fn steer_workflow_step_handler(
 }
 
 async fn retry_workflow_step_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath((wid, step_no)): AxumPath<(String, i64)>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(wf) = st.db.workflow_get(&wid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
+    };
+    let pcid = wf["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let step = st
         .manager
         .retry_workflow_step(&wid, step_no)
@@ -164,25 +186,29 @@ async fn retry_workflow_step_handler(
 }
 
 async fn cancel_workflow_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(wid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.db.workflow_get(&wid).is_none() {
+    let Some(wf) = st.db.workflow_get(&wid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
-    }
+    };
+    let pcid = wf["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let out = st.manager.cancel_workflow(&wid).await;
     Ok(Json(json!({"ok": true, "workflow": out["workflow"]})))
 }
 
 async fn delete_workflow_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(wid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.db.workflow_get(&wid).is_none() {
+    let Some(wf) = st.db.workflow_get(&wid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
-    }
+    };
+    let pcid = wf["parent_conversation_id"].as_str().unwrap_or("");
+    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
     let _ = st.manager.cancel_workflow(&wid).await;
     if !st.db.workflow_delete(&wid) {
         return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
@@ -198,7 +224,7 @@ async fn list_wf_templates_handler(
 }
 
 async fn create_wf_template_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -231,7 +257,7 @@ async fn get_wf_template_handler(
 }
 
 async fn patch_wf_template_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(tid): AxumPath<String>,
     Json(body): Json<Value>,
@@ -264,7 +290,7 @@ async fn patch_wf_template_handler(
 }
 
 async fn delete_wf_template_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(tid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -275,15 +301,13 @@ async fn delete_wf_template_handler(
 }
 
 async fn launch_wf_template_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(tid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let cid = body["conversation_id"].as_str().unwrap_or("");
-    if st.db.get_conversation(cid).is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
-    }
+    let _ = ensure_conv_access(&st.db, &sess, cid)?;
     if st.db.wf_template_get(&tid).is_none() {
         return Err(api_err(StatusCode::NOT_FOUND, "Template not found"));
     }

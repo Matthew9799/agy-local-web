@@ -16,7 +16,7 @@ use crate::util::{lock_unpoison, now_ts};
 use crate::workflows::normalize_spec;
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, ApiErr, RequireRoot};
 
 static SCHED_INFLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -49,14 +49,14 @@ pub(super) fn routes() -> Router<AppState> {
 }
 
 async fn list_schedules_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(json!({"schedules": st.db.list_schedules()})))
 }
 
 async fn create_schedule_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -104,7 +104,7 @@ async fn create_schedule_handler(
 }
 
 async fn patch_schedule_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
@@ -183,7 +183,7 @@ async fn patch_schedule_handler(
 }
 
 async fn delete_schedule_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -194,27 +194,32 @@ async fn delete_schedule_handler(
 }
 
 async fn run_schedule_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(sched) = st.db.get_schedule(&sid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
     };
-    if schedule_inflight(&sid) {
+    let claimed = {
+        let mut guard = lock_unpoison(&SCHED_INFLIGHT);
+        guard.insert(sid.clone())
+    };
+    if !claimed {
         return Ok(Json(
             json!({"ok": true, "triggered": false, "already_running": true}),
         ));
     }
+    let claim = ClaimGuard(sid.clone());
     let st_c = st.clone();
     tokio::spawn(async move {
-        execute_schedule_trigger(&st_c, &sched).await;
+        execute_schedule_trigger_claimed(&st_c, &sched, claim).await;
     });
     Ok(Json(json!({"ok": true, "triggered": true})))
 }
 
 async fn list_automations_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(json!({
@@ -235,7 +240,7 @@ fn default_runs_lim() -> usize {
 }
 
 async fn list_automation_runs_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Query(q): Query<RunListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -246,14 +251,20 @@ async fn list_automation_runs_handler(
 
 pub async fn execute_schedule_trigger(st: &AppState, sched: &Value) {
     let sid = sched["id"].as_str().unwrap_or("");
-    let sname = sched["name"].as_str().unwrap_or("Scheduled");
-    {
+    let claimed = {
         let mut guard = lock_unpoison(&SCHED_INFLIGHT);
-        if !guard.insert(sid.to_string()) {
-            return;
-        }
+        guard.insert(sid.to_string())
+    };
+    if !claimed {
+        return;
     }
-    let _claim = ClaimGuard(sid.to_string());
+    let claim = ClaimGuard(sid.to_string());
+    execute_schedule_trigger_claimed(st, sched, claim).await;
+}
+
+async fn execute_schedule_trigger_claimed(st: &AppState, sched: &Value, _claim: ClaimGuard) {
+    let sid = sched["id"].as_str().unwrap_or("");
+    let sname = sched["name"].as_str().unwrap_or("Scheduled");
 
     let ws = sched["workspace"]
         .as_str()

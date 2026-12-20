@@ -38,23 +38,42 @@ impl Database {
         })?;
 
         let bytes = serde_json::to_vec_pretty(&snapshot)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(dest)?;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f.write_all(&bytes)?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            dest.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("backup"),
+            uuid::Uuid::new_v4().simple()
+        );
+        let tmp_path = parent.join(tmp_name);
+        let write_res = (|| -> Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                let mut f = opts.open(&tmp_path)?;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                let mut f = opts.open(&tmp_path)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+            }
+            std::fs::rename(&tmp_path, dest)?;
             Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(dest, bytes)?;
-            Ok(())
-        }
+        write_res
     }
 }

@@ -224,9 +224,12 @@ impl Database {
         let cid_s = cid.to_string();
         let cid_sel = cid.to_string();
         self.with_client(move |c| {
-            if let Err(e) = builder.execute(c, "conversations", "id = {p1}", [PgVal::Text(cid_s)]) {
-                tracing::error!(cid = %cid_sel, error = %e, "failed to update conversation fields");
-            }
+            builder
+                .execute(c, "conversations", "id = {p1}", [PgVal::Text(cid_s)])
+                .map_err(|e| {
+                    tracing::error!(cid = %cid_sel, error = %e, "failed to update conversation fields");
+                    anyhow!("{e}")
+                })?;
             let row = c
                 .query_opt("SELECT * FROM conversations WHERE id = $1", &[&cid_sel])
                 .map_err(|e| anyhow!("{e}"))?;
@@ -259,27 +262,31 @@ impl Database {
                 }
             }
             for target in &cids_to_del {
-                let _ = tx.execute(
+                tx.execute(
                     "DELETE FROM workflow_steps WHERE workflow_id IN (SELECT id FROM workflows WHERE parent_conversation_id = $1)",
                     &[target],
-                );
-                let _ = tx.execute(
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+                tx.execute(
                     "DELETE FROM agent_resume_notes WHERE conversation_id = $1",
                     &[target],
-                );
-                let _ = tx.execute(
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+                tx.execute(
                     "DELETE FROM plan_steps WHERE conversation_id = $1",
                     &[target],
-                );
+                )
+                .map_err(|e| anyhow!("{e}"))?;
                 let k1 = format!("compaction_anchor:{target}");
                 let k2 = format!("live_transcript:{target}");
-                let _ = tx.execute("DELETE FROM settings WHERE key IN ($1, $2)", &[&k1, &k2]);
+                tx.execute("DELETE FROM settings WHERE key IN ($1, $2)", &[&k1, &k2])
+                    .map_err(|e| anyhow!("{e}"))?;
             }
             let mut count = 0u64;
             for target in cids_to_del.iter().rev() {
                 let n = tx
                     .execute("DELETE FROM conversations WHERE id = $1", &[target])
-                    .unwrap_or(0);
+                    .map_err(|e| anyhow!("{e}"))?;
                 if target == &root_cid {
                     count = n;
                 }
@@ -294,14 +301,16 @@ impl Database {
         let cid_s = cid.to_string();
         let stop_opt = up_to_message_id.map(str::to_string);
         self.with_client(move |c| {
-            let Some(orig_row) = c
-                .query_opt("SELECT * FROM conversations WHERE id = $1", &[&cid_s])
+            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            let Some(orig_row) = tx
+                .query_opt("SELECT * FROM conversations WHERE id = $1 FOR SHARE", &[&cid_s])
                 .map_err(|e| anyhow!("{e}"))?
             else {
                 return Ok(None);
             };
             let orig = row_to_conv(&orig_row);
-            let msg_rows = c
+            let owner = orig["owner_username"].as_str().unwrap_or("").to_string();
+            let msg_rows = tx
                 .query(
                     "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC, seq ASC",
                     &[&cid_s],
@@ -336,13 +345,12 @@ impl Database {
             let aor = orig["allow_outside_reads"].as_bool().unwrap_or(true) as i64;
             let rfe = orig["review_file_edits"].as_bool().unwrap_or(true) as i64;
 
-            let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
             tx.execute(
-                "INSERT INTO conversations (id, title, workspace, proxy_mode, backend, model, persona_id, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, mcp_servers_json, reasoning_level, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                "INSERT INTO conversations (id, title, workspace, proxy_mode, backend, model, persona_id, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, mcp_servers_json, reasoning_level, owner_username, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
                 &[
                     &new_cid, &title, &ws, &pm, &be, &mo, &pid, &lw, &aat, &aor, &rfe, &mcp_json,
-                    &clean_rl, &now, &now,
+                    &clean_rl, &owner, &now, &now,
                 ],
             )
             .map_err(|e| anyhow!("{e}"))?;

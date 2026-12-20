@@ -96,12 +96,15 @@ async fn run_levels(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, no
             }
             let deps = parse_deps(step_row);
             let bad = deps.into_iter().any(|d| {
-                d >= 1
-                    && d <= steps_now.len()
-                    && matches!(
-                        steps_now[d - 1]["status"].as_str().unwrap_or(""),
-                        "error" | "cancelled" | "skipped"
-                    )
+                steps_now
+                    .iter()
+                    .find(|sr| sr["step_no"].as_i64() == Some(d as i64))
+                    .is_some_and(|sr| {
+                        matches!(
+                            sr["status"].as_str().unwrap_or(""),
+                            "error" | "cancelled" | "skipped"
+                        )
+                    })
             });
             if bad {
                 let step_no = step_row["step_no"].as_i64().unwrap_or((i + 1) as i64);
@@ -126,13 +129,18 @@ async fn run_levels(mgr: &Arc<AgentManager>, db: &Arc<Database>, wf_id: &str, no
             continue;
         }
 
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         let mut handles = Vec::new();
         for i in &pending {
             let mgr_c = mgr.clone();
             let db_c = db.clone();
             let wid_c = wf_id.to_string();
             let idx = *i;
+            let sem_c = sem.clone();
             handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return false;
+                };
                 run_step(&mgr_c, &db_c, &wid_c, idx).await
             }));
         }
@@ -502,9 +510,22 @@ async fn exec_step(
             let t_allow_all = target_conv["allow_all_tools"].as_bool().unwrap_or(true);
             let t_allow_outside = target_conv["allow_outside_reads"].as_bool().unwrap_or(true);
             let t_skip_review = !target_conv["review_file_edits"].as_bool().unwrap_or(false);
+            let p_ws = parent_conv["workspace"].as_str().unwrap_or("").trim();
+            let t_ws = target_conv["workspace"].as_str().unwrap_or("").trim();
+            let p_mcps: std::collections::BTreeSet<&str> = parent_conv["mcp_servers"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let t_mcps: std::collections::BTreeSet<&str> = target_conv["mcp_servers"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let extra_mcp = t_mcps.iter().any(|m| !p_mcps.contains(m));
             if (t_allow_all && !p_allow_all)
                 || (t_allow_outside && !p_allow_outside)
                 || (t_skip_review && !p_skip_review)
+                || extra_mcp
+                || (!t_ws.is_empty() && t_ws != p_ws)
             {
                 return json!({
                     "status": "error",

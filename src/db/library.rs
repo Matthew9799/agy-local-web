@@ -147,6 +147,17 @@ impl Database {
         })
     }
 
+    pub fn get_artifact_conversation_id(&self, aid: &str) -> Option<String> {
+        let a = aid.to_string();
+        self.with_client(move |c| {
+            let row = c
+                .query_opt("SELECT conversation_id FROM artifacts WHERE id = $1", &[&a])
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(row.and_then(|r| r.try_get::<_, String>(0).ok()))
+        })
+        .ok()?
+    }
+
     pub fn delete_artifact(&self, aid: &str) -> bool {
         let a = aid.to_string();
         self.with_client(move |c| {

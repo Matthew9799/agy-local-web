@@ -76,7 +76,10 @@ self.addEventListener("fetch", (ev) => {
     );
     return;
   }
-  if (url.pathname.endsWith(".png") || url.pathname.endsWith(".ico") || url.pathname.endsWith(".svg")) {
+  if (
+    url.pathname.startsWith("/static/") &&
+    (url.pathname.endsWith(".png") || url.pathname.endsWith(".ico") || url.pathname.endsWith(".svg"))
+  ) {
     ev.respondWith(
       caches.match(cacheKey).then((cached) => {
         if (cached) return cached;

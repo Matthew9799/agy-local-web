@@ -224,6 +224,13 @@ pub fn format_ask_user_answer_result(questions: &[Value], submission: &Value) ->
             }
         }
 
+        const MAX_ANSWER_CHARS: usize = 4_000;
+        let selected: Vec<String> = selected
+            .into_iter()
+            .take(32)
+            .map(|s| s.chars().take(MAX_ANSWER_CHARS).collect())
+            .collect();
+        let custom_text: String = custom_text.chars().take(MAX_ANSWER_CHARS).collect();
         let mut parts = selected.clone();
         if !custom_text.is_empty() && !parts.iter().any(|p| p == &custom_text) {
             parts.push(custom_text.clone());

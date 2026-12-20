@@ -377,8 +377,4 @@
   gap: 8px;
 }
 
-/* Minimalist composer mode: keep generic progress/compaction bars suppressed above composer */
-#stream-banner,
-#compaction-banner {
-  display: none !important;
-}
+/* Keep live reconnect/compaction banners visible when active (never hidden by !important). */

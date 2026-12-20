@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::row_map::{row_to_map, row_to_object, row_to_passkey};
 use super::{now_ts, Database, SessionCacheEntry};
@@ -50,7 +50,11 @@ impl Database {
                 if entry.cached_at.elapsed().as_secs_f64() < 30.0 {
                     return match &entry.val {
                         Some(val) => {
-                            if val["expires_at"].as_f64().unwrap_or(0.0) < now {
+                            let expired = val["expires_at"].as_f64().unwrap_or(0.0) < now;
+                            let last_seen = val["last_seen"].as_f64().unwrap_or(now);
+                            let idle_expired =
+                                now - last_seen > crate::auth::SESSION_IDLE_TIMEOUT_SECONDS as f64;
+                            if expired || idle_expired {
                                 cache.remove(sid);
                                 None
                             } else {
@@ -226,7 +230,6 @@ impl Database {
             name.trim().to_string()
         };
         let cid = cred_id.to_string();
-        let cid_ret = cred_id.to_string();
         let u = username.to_string();
         let pk = public_key.to_string();
         let sc = sign_count as i64;
@@ -241,7 +244,6 @@ impl Database {
                 .map_err(|e| anyhow!("pg add_passkey: {e}"))?;
             Ok(row_to_passkey(&row))
         })
-        .or_else(|_| Ok(json!({"id": cid_ret})))
     }
 
     pub fn get_passkey(&self, cred_id: &str) -> Option<Value> {

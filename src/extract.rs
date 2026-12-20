@@ -242,7 +242,11 @@ fn extract_docx_text(path: &Path, max_chars: usize) -> String {
 }
 
 fn parse_shared_strings(sxml: &str) -> Vec<String> {
+    const MAX_SHARED_STRINGS: usize = 100_000;
+    const MAX_SHARED_ENTRY_BYTES: usize = 64 * 1024;
+    const MAX_SHARED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
     let mut shared = Vec::new();
+    let mut total_bytes: usize = 0;
     let mut r = Reader::from_str(sxml);
     let mut buf = Vec::new();
     let mut cur = String::new();
@@ -252,7 +256,10 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
     loop {
         match r.read_event_into(&mut buf) {
             Ok(Event::Empty(e)) => {
-                if local_name_str(e.name()).as_ref() == "si" && !in_si {
+                if local_name_str(e.name()).as_ref() == "si"
+                    && !in_si
+                    && shared.len() < MAX_SHARED_STRINGS
+                {
                     shared.push(String::new());
                 }
             }
@@ -267,6 +274,10 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
             },
             Ok(Event::End(e)) => match local_name_str(e.name()).as_ref() {
                 "si" => {
+                    if shared.len() >= MAX_SHARED_STRINGS || total_bytes >= MAX_SHARED_TOTAL_BYTES {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(cur.len());
                     shared.push(cur.clone());
                     in_si = false;
                 }
@@ -275,11 +286,28 @@ fn parse_shared_strings(sxml: &str) -> Vec<String> {
                 _ => {}
             },
             Ok(Event::Text(t)) if in_si && in_t && rph_depth == 0 => {
-                let txt = text_content(&t);
-                cur.push_str(&txt);
+                if cur.len() < MAX_SHARED_ENTRY_BYTES {
+                    let txt = text_content(&t);
+                    let rem = MAX_SHARED_ENTRY_BYTES - cur.len();
+                    if txt.len() <= rem {
+                        cur.push_str(&txt);
+                    } else {
+                        let clipped: String = txt.chars().take(rem).collect();
+                        cur.push_str(&clipped);
+                    }
+                }
             }
             Ok(Event::CData(c)) if in_si && in_t && rph_depth == 0 => {
-                cur.push_str(c.as_ref());
+                if cur.len() < MAX_SHARED_ENTRY_BYTES {
+                    let txt = c.as_ref();
+                    let rem = MAX_SHARED_ENTRY_BYTES - cur.len();
+                    if txt.len() <= rem {
+                        cur.push_str(txt);
+                    } else {
+                        let clipped: String = txt.chars().take(rem).collect();
+                        cur.push_str(&clipped);
+                    }
+                }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}

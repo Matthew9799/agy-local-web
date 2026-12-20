@@ -160,12 +160,19 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
   const jsDir = path.resolve("app/static/js");
   const files = fs.readdirSync(jsDir).filter((f) => f.endsWith(".js"));
   const offenders = [];
-  const SAFE =
-    /^(?:escapeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass)\s*\(|^new\s+Date\([^)]*\)\.(?:toLocaleString|toLocaleDateString|toLocaleTimeString)\s*\(\s*\)$/;
+  const SAFE_FN_RE =
+    /^(?:escapeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass)\s*\(/;
+  const SAFE_DATE_RE =
+    /^new\s+Date\([^)]*\)\.(?:toLocaleString|toLocaleDateString|toLocaleTimeString)\s*\(\s*\)$/;
+  const isSafeCall = (expr) => {
+    const m = expr.match(SAFE_FN_RE);
+    if (m) return isBalancedWrapped(expr.slice(m[0].length - 1), "(", ")");
+    return SAFE_DATE_RE.test(expr);
+  };
   const SAFE_CALL_RE =
     /\b(?:escapeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass|toLocaleString|toLocaleDateString|toLocaleTimeString)\s*\(/;
   const SINK_RE =
-    /\.innerHTML\s*\+?=|\.outerHTML\s*=|insertAdjacentHTML\s*\(|\.srcdoc\s*=/;
+    /\.innerHTML\s*\+?=|\.outerHTML\s*=|insertAdjacentHTML\s*\(|\.srcdoc\s*=|document\.write(?:ln)?\s*\(|createContextualFragment\s*\(/g;
 
   // Proven static-enum class properties returned by local helpers that only
   // emit hardcoded literal class names (verified in attachments.js / tools-ui.js / settings.js).
@@ -531,7 +538,7 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
       return plusParts.every((p) => isSafeExpr(p, src, seenVars, nearOffset));
     }
     // Known safe direct wrapper call (single call expression, balanced parens)
-    if (SAFE.test(expr)) return true;
+    if (isSafeCall(expr)) return true;
     // `.trim()` on a safe expression
     const trimmed = expr.replace(/\.trim\s*\(\s*\)$/, "");
     if (trimmed !== expr) return isSafeExpr(trimmed, src, seenVars, nearOffset);
@@ -639,19 +646,21 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
     const src = fs.readFileSync(path.join(jsDir, file), "utf-8");
     const lines = src.split("\n");
     for (let i = 0; i < lines.length; i += 1) {
-      const m = SINK_RE.exec(lines[i]);
-      if (!m) continue;
+      SINK_RE.lastIndex = 0;
+      let m;
+      while ((m = SINK_RE.exec(lines[i])) !== null) {
       // Compute absolute offset of the sink match within `src`.
       const lineStartOffset = lines.slice(0, i).reduce((acc, l) => acc + l.length + 1, 0);
       const matchOffset = lineStartOffset + m.index;
       const stmt = extractStmt(src, matchOffset);
       // Strip sink prefix and (for insertAdjacentHTML) the closing `)`.
       const isInsertAdj = /^insertAdjacentHTML\s*\(/.test(stmt);
+      const isDocWrite = /^document\.write(?:ln)?\s*\(|^createContextualFragment\s*\(/.test(stmt);
       let rhs = stmt
-        .replace(/^(?:\.innerHTML\s*\+?=|\.outerHTML\s*=|\.srcdoc\s*=|insertAdjacentHTML\s*\(\s*["'][^"']*["']\s*,)/, "")
+        .replace(/^(?:\.innerHTML\s*\+?=|\.outerHTML\s*=|\.srcdoc\s*=|insertAdjacentHTML\s*\(\s*["'][^"']*["']\s*,|document\.write(?:ln)?\s*\(|createContextualFragment\s*\()/, "")
         .replace(/;\s*$/, "")
         .trim();
-      if (isInsertAdj && rhs.endsWith(")")) rhs = rhs.slice(0, -1).trim();
+      if ((isInsertAdj || isDocWrite) && rhs.endsWith(")")) rhs = rhs.slice(0, -1).trim();
       // Clearing (`= ""`) and static literals (no `${` interpolation) are fine.
       if (/^""$|^''$/.test(rhs)) continue;
       const stmtEndOffset = matchOffset + stmt.length;
@@ -670,6 +679,7 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
           offenders.push(`${file}:${i + 1}: unsafe interpolation \${${content.trim().replace(/\s+/g, " ").slice(0, 90)}}`);
         }
       });
+      }
     }
   }
   assert.deepEqual(

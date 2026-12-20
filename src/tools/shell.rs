@@ -741,6 +741,14 @@ impl ShellPool {
 
         let wrapped = wrap_host_command(cmd, if explicit_cwd.is_some() { cwd } else { "" });
         let mut command = Command::new("/bin/bash");
+        command.env_clear();
+        for var in [
+            "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
+        ] {
+            if let Ok(val) = std::env::var(var) {
+                command.env(var, val);
+            }
+        }
         command
             .arg("-lc")
             .arg(&wrapped)
@@ -925,6 +933,14 @@ impl ShellPool {
                 }
                 let shell_cmd = wrap_host_command("exec /bin/bash", cwd);
                 let mut c = Command::new("/bin/bash");
+                c.env_clear();
+                for var in [
+                    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
+                ] {
+                    if let Ok(val) = std::env::var(var) {
+                        c.env(var, val);
+                    }
+                }
                 c.arg("-c")
                     .arg(&shell_cmd)
                     .process_group(0)
@@ -1179,11 +1195,8 @@ impl ShellPool {
             let st_esc = state.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(750));
-                let still_running = {
-                    let g = lock_unpoison(&st_esc);
-                    !g.done && g.pid == Some(pid)
-                };
-                if still_running {
+                let g = lock_unpoison(&st_esc);
+                if !g.done && g.pid == Some(pid) {
                     kill_pgid_or_pid(pid, libc::SIGKILL);
                 }
             });

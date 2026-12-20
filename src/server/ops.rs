@@ -1,4 +1,4 @@
-//! Host operations summary, fail2ban unban, admin scripts, and SQLite/file backups routes.
+//! Host operations summary, fail2ban unban, admin scripts, and Postgres/file backups routes.
 
 use std::net::IpAddr;
 use std::process::Stdio;
@@ -20,7 +20,7 @@ use crate::config::{get_disk_paths, get_scripts_dir};
 use crate::util::env_csv;
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, ApiErr, RequireRoot};
 
 struct TempFileCleanup(std::path::PathBuf);
 impl Drop for TempFileCleanup {
@@ -42,7 +42,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
 }
 
-async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> {
+async fn ops_summary_handler(_auth: RequireRoot) -> Result<Json<Value>, ApiErr> {
     let load_nums: Vec<f64> = std::fs::read_to_string("/proc/loadavg")
         .unwrap_or_default()
         .split_whitespace()
@@ -196,7 +196,7 @@ async fn ops_summary_handler(_auth: AuthSession) -> Result<Json<Value>, ApiErr> 
 }
 
 async fn fail2ban_unban_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let jail = body["jail"].as_str().unwrap_or("sshd").trim();
@@ -235,7 +235,7 @@ async fn fail2ban_unban_handler(
 }
 
 async fn ops_run_script_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     let name = body["script"]
@@ -275,37 +275,71 @@ async fn ops_run_script_handler(
     }
     // v5.5.0 hardening: audit-log every allowlisted script execution.
     tracing::info!(target: "agy::audit", script = %name, path = %resolved.display(), "ops run-script executed");
-    const MAX_SCRIPT_OUT: u64 = 256 * 1024;
-    let mut child = Command::new("/bin/bash")
-        .arg("--")
-        .arg(&resolved)
+    const MAX_SCRIPT_OUT: usize = 256 * 1024;
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg("--").arg(&resolved).env_clear();
+    for var in [
+        "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
+        mut reader: Option<R>,
+        cap: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 8192];
+        if let Some(ref mut r) = reader {
+            while let Ok(n) = r.read(&mut scratch).await {
+                if n == 0 {
+                    break;
+                }
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&scratch[..take]);
+                }
+            }
+        }
+        out
+    }
     let run_res = tokio::time::timeout(Duration::from_secs(120), async {
-        let read_out = async {
-            let mut buf = Vec::new();
-            if let Some(s) = stdout_pipe {
-                let _ = s.take(MAX_SCRIPT_OUT).read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let read_err = async {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr_pipe {
-                let _ = s.take(MAX_SCRIPT_OUT).read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let (stdout, stderr, status) = tokio::join!(read_out, read_err, child.wait());
+        let (stdout, stderr, status) = tokio::join!(
+            drain_capped(stdout_pipe, MAX_SCRIPT_OUT),
+            drain_capped(stderr_pipe, MAX_SCRIPT_OUT),
+            child.wait()
+        );
         status.map(|st| (st, stdout, stderr))
     })
-    .await
-    .map_err(|_| api_err(StatusCode::GATEWAY_TIMEOUT, "Script timed out after 120s"))?
+    .await;
+    let run_res = match run_res {
+        Ok(r) => r,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            return Err(api_err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Script timed out after 120s",
+            ));
+        }
+    }
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let (status, stdout, stderr) = run_res;
     Ok(Json(json!({
@@ -317,7 +351,7 @@ async fn ops_run_script_handler(
 }
 
 async fn backup_export_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Response, ApiErr> {
     let tmp = st
@@ -363,7 +397,7 @@ async fn backup_export_handler(
 }
 
 async fn file_backup_status_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let db = st.db.clone();
@@ -374,7 +408,7 @@ async fn file_backup_status_handler(
 }
 
 async fn file_backup_sweep_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let removed = tokio::task::spawn_blocking({

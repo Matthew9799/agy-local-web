@@ -3,7 +3,7 @@
   .mobile-only { display: inline-flex; }
   .desktop-only { display: none; }
   /* Prevent iOS Safari auto-zoom on focus (requires >= 16px font-size) */
-  textarea, input[type="text"], input[type="password"], input[type="search"], select {
+  textarea, input[type="text"], input[type="password"], input[type="search"], input[type="number"], select {
     font-size: 16px !important;
   }
   .sidebar {

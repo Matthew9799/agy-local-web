@@ -187,6 +187,18 @@ impl AgentManager {
             .collect()
     }
 
+    pub fn approval_conversation_id(&self, approval_id: &str) -> Option<String> {
+        lock_unpoison(&self.approvals)
+            .get(approval_id)
+            .map(|a| a.conversation_id.clone())
+    }
+
+    pub fn question_conversation_id(&self, question_id: &str) -> Option<String> {
+        lock_unpoison(&self.pending_questions)
+            .get(question_id)
+            .map(|q| q.conversation_id.clone())
+    }
+
     pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {
         let item = lock_unpoison(&self.approvals).remove(approval_id);
         let Some(ap) = item else {
@@ -286,7 +298,7 @@ impl AgentManager {
             let mut tombstones = lock_unpoison(&self.cancel_tombstones);
             if let Some(&ts) = tombstones.get(cid) {
                 tombstones.remove(cid);
-                if now_ts() - ts <= 10.0 {
+                if now_ts() - ts <= 3.0 {
                     let mut g = lock_unpoison(&turn);
                     g.cancelled = true;
                     g.cancel_notify.notify_waiters();
@@ -357,7 +369,19 @@ impl AgentManager {
             // turn creation. Record a short-lived tombstone so start_or_queue
             // self-cancels the turn when it is inserted, instead of the
             // cancel being silently dropped.
-            lock_unpoison(&self.cancel_tombstones).insert(cid.to_string(), now_ts());
+            let mut tombs = lock_unpoison(&self.cancel_tombstones);
+            let now = now_ts();
+            tombs.retain(|_, ts| now - *ts <= 3.0);
+            if tombs.len() >= 512 && !tombs.contains_key(cid) {
+                if let Some(oldest_k) = tombs
+                    .iter()
+                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(k, _)| k.clone())
+                {
+                    tombs.remove(&oldest_k);
+                }
+            }
+            tombs.insert(cid.to_string(), now);
         }
         let ids: Vec<String> = lock_unpoison(&self.approvals)
             .iter()
@@ -2224,7 +2248,16 @@ impl AgentManager {
 
         let mut step_called_update_steps = false;
         for (tc_pos, tc) in step.tool_calls.iter().enumerate() {
-            if lock_unpoison(ctx.turn).cancelled {
+            let (is_cancelled, is_steered) = {
+                let g = lock_unpoison(ctx.turn);
+                (g.cancelled, g.interrupted_for_queue)
+            };
+            if is_cancelled || is_steered {
+                let reason = if is_cancelled {
+                    "Cancelled by user."
+                } else {
+                    "Interrupted by queued message."
+                };
                 let remaining_handles: Vec<(usize, ParallelToolJoin)> =
                     prelaunched_parallel.drain().map(|(_, v)| v).collect();
                 for (_, h) in &remaining_handles {
@@ -2240,14 +2273,18 @@ impl AgentManager {
                     g.running_tools = g.running_tools.saturating_sub(1);
                     if t_idx < g.tools.len() {
                         g.tools[t_idx]["status"] = json!("error");
-                        g.tools[t_idx]["error"] = json!("Cancelled by user.");
+                        g.tools[t_idx]["error"] = json!(reason);
+                        let emitted = g.tools[t_idx].clone();
+                        g.emit("tool_result", emitted);
                     }
                 }
                 for (_, t_idx, _) in remaining_subs {
                     g.running_tools = g.running_tools.saturating_sub(1);
                     if t_idx < g.tools.len() {
                         g.tools[t_idx]["status"] = json!("error");
-                        g.tools[t_idx]["error"] = json!("Cancelled by user.");
+                        g.tools[t_idx]["error"] = json!(reason);
+                        let emitted = g.tools[t_idx].clone();
+                        g.emit("tool_result", emitted);
                     }
                 }
                 break;

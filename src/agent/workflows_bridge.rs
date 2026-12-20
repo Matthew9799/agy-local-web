@@ -139,6 +139,26 @@ impl AgentManager {
             if !self.is_workflow_running(wf_id)
                 && matches!(wf["status"].as_str(), Some("done" | "error" | "cancelled"))
             {
+                // Reset any downstream skipped steps so the retried branch executes cleanly.
+                for ds in self.db.workflow_steps_list(wf_id) {
+                    if ds["status"].as_str() == Some("skipped") {
+                        if let Some(dno) = ds["step_no"].as_i64() {
+                            self.db.workflow_step_update(
+                                wf_id,
+                                dno,
+                                Some("pending"),
+                                Some(""),
+                                Some(""),
+                                None,
+                                None,
+                                Some(0),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
                 self.db.workflow_update(wf_id, Some("running"), None, None);
                 let mgr_c = self.clone();
                 let db_c = self.db.clone();
@@ -158,6 +178,11 @@ impl AgentManager {
         lock_unpoison(&self.workflows_cancelled).insert(wf_id.to_string());
         self.db
             .workflow_update(wf_id, Some("cancelled"), None, Some(now_ts()));
+        let parent_cid = self
+            .db
+            .workflow_get(wf_id)
+            .and_then(|w| w["parent_conversation_id"].as_str().map(String::from))
+            .unwrap_or_default();
         for s in self.db.workflow_steps_list(wf_id) {
             if matches!(s["status"].as_str(), Some("pending" | "running")) {
                 if let Some(no) = s["step_no"].as_i64() {
@@ -181,7 +206,7 @@ impl AgentManager {
                     }
                 }
                 if let Some(child_cid) = s["child_conversation_id"].as_str() {
-                    if !child_cid.is_empty() {
+                    if !child_cid.is_empty() && child_cid != parent_cid {
                         self.cancel_turn(child_cid);
                     }
                 }

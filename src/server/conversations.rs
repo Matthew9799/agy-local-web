@@ -19,26 +19,31 @@ use crate::config::get_default_workspace;
 use crate::util::lock_unpoison;
 use crate::AppState;
 
-use super::common::{api_err, sess_user, sse_response, ApiErr, AuthSession};
+use super::common::{api_err, auth_is_root, ensure_conv_access, sse_response, ApiErr, AuthSession};
 
-fn auth_is_root(db: &crate::db::Database, sess: &Value) -> (String, bool) {
-    let user = sess_user(sess).unwrap_or("").trim().to_ascii_lowercase();
-    let is_root = db.is_user_root(&user)
-        || (user == crate::auth::get_default_username().to_ascii_lowercase()
-            && db.get_user_auth(&user).is_none());
-    (user, is_root)
-}
-
-fn ensure_conv_access(
-    db: &crate::db::Database,
-    sess: &Value,
-    cid: &str,
-) -> Result<(String, bool), ApiErr> {
-    let (user, is_root) = auth_is_root(db, sess);
-    if !db.user_owns_conversation(cid, &user, is_root) {
-        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
+fn validate_conv_workspace(raw: &str, is_root: bool) -> Result<String, ApiErr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(get_default_workspace());
     }
-    Ok((user, is_root))
+    if is_root {
+        return Ok(trimmed.to_string());
+    }
+    let cand = crate::tools::canonicalize_partial_strict(std::path::Path::new(trimmed))
+        .unwrap_or_else(|_| std::path::PathBuf::from(trimmed));
+    let allowed = crate::config::get_default_workspaces();
+    let ok = allowed.iter().any(|root| {
+        let root_c = crate::tools::canonicalize_partial_strict(std::path::Path::new(root))
+            .unwrap_or_else(|_| std::path::PathBuf::from(root));
+        cand.starts_with(&root_c)
+    });
+    if !ok {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Workspace must be inside configured workspace roots",
+        ));
+    }
+    Ok(cand.display().to_string())
 }
 
 pub(super) fn routes() -> Router<AppState> {
@@ -131,23 +136,19 @@ async fn create_conv_handler(
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
-    let (owner, _) = auth_is_root(&st.db, &sess);
+    let (owner, is_root) = auth_is_root(&st.db, &sess);
     let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
     let title = b["title"].as_str().unwrap_or("New Chat");
-    let ws = b["workspace"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(get_default_workspace);
+    let raw_ws = b["workspace"].as_str().unwrap_or("");
+    let ws = validate_conv_workspace(raw_ws, is_root)?;
     let proxy_mode = b["proxy_mode"].as_str().unwrap_or("auto");
     let backend = b["backend"].as_str().unwrap_or("auto");
     let model = b["model"].as_str().unwrap_or("");
     let persona_id = b["persona_id"].as_str().unwrap_or("");
     let lightweight = b["lightweight"].as_bool().unwrap_or(false);
-    let allow_all_tools = b["allow_all_tools"].as_bool().unwrap_or(false);
-    let allow_outside_reads = b["allow_outside_reads"].as_bool().unwrap_or(false);
-    let review_file_edits = b["review_file_edits"].as_bool().unwrap_or(false);
-    let mcp_servers: Vec<String> = b["mcp_servers"]
+    let req_allow_all = b["allow_all_tools"].as_bool().unwrap_or(false);
+    let req_allow_outside = b["allow_outside_reads"].as_bool().unwrap_or(false);
+    let req_mcp: Vec<String> = b["mcp_servers"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -155,6 +156,16 @@ async fn create_conv_handler(
                 .collect()
         })
         .unwrap_or_default();
+    if !is_root && (req_allow_all || req_allow_outside || !req_mcp.is_empty()) {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Root privileges required for elevated tool or MCP settings",
+        ));
+    }
+    let allow_all_tools = req_allow_all;
+    let allow_outside_reads = req_allow_outside;
+    let review_file_edits = b["review_file_edits"].as_bool().unwrap_or(false);
+    let mcp_servers = req_mcp;
     let reasoning_level = b["reasoning_level"].as_str().unwrap_or("medium");
 
     let conv = st
@@ -176,7 +187,11 @@ async fn create_conv_handler(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cid_owned = conv["id"].as_str().unwrap_or("").to_string();
     if !cid_owned.is_empty() && !owner.is_empty() {
-        st.db.set_conversation_owner(&cid_owned, &owner);
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            st.db.set_conversation_owner(&cid_owned, &owner)
+        })) {
+            tracing::warn!(cid = %cid_owned, "panic setting conversation owner: {e:?}");
+        }
     }
     let conv = if !cid_owned.is_empty() {
         st.db.get_conversation(&cid_owned).unwrap_or(conv)
@@ -263,10 +278,14 @@ async fn get_conv_handler(
 }
 
 async fn get_tool_output_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath((mid, tool_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(cid) = st.db.get_message_conversation_id(&mid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Tool call not found"));
+    };
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(t) = st.db.get_tool_output(&mid, &tool_id) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Tool call not found"));
     };
@@ -295,13 +314,34 @@ async fn patch_conv_handler(
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
+    let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(raw) = body.as_object() else {
         return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
     };
     let mut map = serde_json::Map::new();
     for (k, v) in raw {
         if !MUTABLE_CONV_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "workspace" {
+            let Some(ws_raw) = v.as_str() else {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "workspace must be a string",
+                ));
+            };
+            let validated = validate_conv_workspace(ws_raw, is_root)?;
+            map.insert(k.clone(), json!(validated));
+            continue;
+        }
+        if !is_root && matches!(k.as_str(), "allow_all_tools" | "allow_outside_reads") {
+            if v.as_bool() == Some(true) {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Root privileges required for elevated tool settings",
+                ));
+            }
+            map.insert(k.clone(), json!(false));
             continue;
         }
         if k == "mcp_servers" {
@@ -317,6 +357,12 @@ async fn patch_conv_handler(
                     "mcp_servers must contain only strings",
                 ));
             }
+            if !is_root && !arr.is_empty() {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Root privileges required to attach MCP servers",
+                ));
+            }
         }
         map.insert(k.clone(), v.clone());
     }
@@ -327,11 +373,12 @@ async fn patch_conv_handler(
 }
 
 async fn refresh_summary_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let force = body.and_then(|b| b["force"].as_bool()).unwrap_or(true);
     let res = st.manager.refresh_conversation_summary(&cid, force).await;
     Ok(Json(res))
@@ -737,10 +784,11 @@ async fn stream_conv_handler(
 }
 
 async fn conv_context_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     Ok(Json(st.manager.context_usage(&cid).await))
 }
 
@@ -765,22 +813,21 @@ async fn cancel_turn_handler(
 }
 
 async fn get_resume_note_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     Ok(Json(json!({"note": st.db.agent_note_get(&cid)})))
 }
 
 async fn put_resume_note_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.db.get_conversation(&cid).is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
-    }
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(note) = body["note"].as_str() else {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -795,20 +842,22 @@ async fn put_resume_note_handler(
 }
 
 async fn delete_resume_note_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     Ok(Json(
         json!({"ok": true, "deleted": st.db.agent_note_delete(&cid)}),
     ))
 }
 
 async fn list_approvals_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     Ok(Json(json!({
         "pending": st.manager.list_pending_approvals(&cid),
         "pending_questions": st.manager.list_pending_questions(&cid),
@@ -817,11 +866,15 @@ async fn list_approvals_handler(
 }
 
 async fn resolve_approval_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(approval_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(cid) = st.manager.approval_conversation_id(&approval_id) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Approval not found"));
+    };
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let approved = body["approved"]
         .as_bool()
         .or_else(|| body["allow"].as_bool())
@@ -831,10 +884,11 @@ async fn resolve_approval_handler(
 }
 
 async fn list_questions_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     Ok(Json(json!({
         "pending": st.manager.list_pending_questions(&cid),
         "running": st.manager.is_running(&cid),
@@ -842,11 +896,15 @@ async fn list_questions_handler(
 }
 
 async fn resolve_question_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(question_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(cid) = st.manager.question_conversation_id(&question_id) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Question not found"));
+    };
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let skipped = body["skipped"]
         .as_bool()
         .or_else(|| body["skip"].as_bool())

@@ -23,7 +23,7 @@
     if (!window.PublicKeyCredential) { showToast("Passkeys not supported on this browser"); return; }
     const devName = prompt("Name this passkey device (e.g. Matt's iPhone Face ID):", navigator.platform || "Face ID / Passkey");
     if (!devName) return;
-    const currentPassword = prompt("Confirm your current password to register a passkey:");
+    const currentPassword = await (Agy.promptPassword ? Agy.promptPassword("Confirm your current password to register a passkey:") : prompt("Confirm your current password to register a passkey:"));
     if (!currentPassword) return;
     try {
       const opts = await api("/api/auth/passkey/register/options", {
@@ -91,6 +91,16 @@
         body: JSON.stringify({ username, challenge_id: challengeId, credential: payload }),
       });
       state.user = res.username || username || "admin";
+      state.role = res.role || "user";
+      state.isRoot = Boolean(res.is_root);
+      try {
+        const me = await api("/api/auth/me");
+        if (me?.username) state.user = me.username;
+        if (me?.role) state.role = me.role;
+        if (typeof me?.is_root === "boolean") state.isRoot = me.is_root;
+        if (typeof me?.totp_enabled === "boolean") state.totpEnabled = me.totp_enabled;
+        if (typeof me?.gemini_configured === "boolean") state.geminiConfigured = me.gemini_configured;
+      } catch {}
       await Agy.bootApp();
     } catch (e) {
       if (e.name !== "NotAllowedError") {
@@ -202,7 +212,14 @@
       const el = $(id);
       if (el) el.innerHTML = "";
     });
-    ["conn-api-key", "conn-extra-headers", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input"].forEach((id) => {
+    try {
+      if (typeof history !== "undefined" && history.replaceState && window.location?.search?.includes("cid=")) {
+        const u = new URL(window.location.href);
+        u.searchParams.delete("cid");
+        history.replaceState({}, "", u.pathname + (u.search || "") + (u.hash || ""));
+      }
+    } catch {}
+    ["conn-api-key", "conn-extra-headers", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input", "admin-new-password", "reg-pass", "reg-pass-confirm"].forEach((id) => {
       const el = $(id);
       if (el && "value" in el) el.value = "";
     });

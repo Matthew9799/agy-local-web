@@ -17,7 +17,7 @@ use crate::db::hex10;
 use crate::extract::extract_document_text;
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, auth_is_root, ensure_conv_access, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -47,13 +47,24 @@ struct ArtifactQuery {
 }
 
 async fn list_artifacts_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     Query(q): Query<ArtifactQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        json!({"artifacts": st.db.list_artifacts(q.conversation_id.as_deref())}),
-    ))
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    if let Some(ref cid) = q.conversation_id {
+        if !cid.is_empty() {
+            let _ = ensure_conv_access(&st.db, &sess, cid)?;
+        }
+    }
+    let mut items = st.db.list_artifacts(q.conversation_id.as_deref());
+    if !is_root {
+        items.retain(|a| {
+            let cid = a["conversation_id"].as_str().unwrap_or("");
+            !cid.is_empty() && st.db.user_owns_conversation(cid, &user, false)
+        });
+    }
+    Ok(Json(json!({"artifacts": items})))
 }
 
 #[derive(Deserialize)]
@@ -70,10 +81,19 @@ fn default_kind() -> String {
 }
 
 async fn create_artifact_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     Json(body): Json<ArtifactCreateReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (_, is_root) = auth_is_root(&st.db, &sess);
+    if !body.conversation_id.is_empty() {
+        let _ = ensure_conv_access(&st.db, &sess, &body.conversation_id)?;
+    } else if !is_root {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "conversation_id is required",
+        ));
+    }
     let a = st
         .db
         .create_artifact(
@@ -87,10 +107,19 @@ async fn create_artifact_handler(
 }
 
 async fn delete_artifact_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(aid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let Some(cid) = st.db.get_artifact_conversation_id(&aid) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "Artifact not found"));
+    };
+    let (_, is_root) = auth_is_root(&st.db, &sess);
+    if !cid.is_empty() {
+        let _ = ensure_conv_access(&st.db, &sess, &cid)?;
+    } else if !is_root {
+        return Err(api_err(StatusCode::NOT_FOUND, "Artifact not found"));
+    }
     if !st.db.delete_artifact(&aid) {
         return Err(api_err(StatusCode::NOT_FOUND, "Artifact not found"));
     }
@@ -615,16 +644,14 @@ fn confine_dir_filename(base: &Path, fname: &str) -> Result<PathBuf, ApiErr> {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid filename"));
     }
     let candidate = base.join(fname);
-    if let (Ok(base_canon), Ok(cand_canon)) = (
-        std::fs::canonicalize(base),
-        std::fs::canonicalize(&candidate),
-    ) {
-        if !cand_canon.starts_with(&base_canon) {
-            return Err(api_err(StatusCode::FORBIDDEN, "Refusing symlink escape"));
-        }
-        return Ok(cand_canon);
+    let base_canon = std::fs::canonicalize(base)
+        .map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
+    let cand_canon = std::fs::canonicalize(&candidate)
+        .map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
+    if !cand_canon.starts_with(&base_canon) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Refusing symlink escape"));
     }
-    Ok(candidate)
+    Ok(cand_canon)
 }
 
 fn safe_shared_path(fname: &str) -> Result<PathBuf, ApiErr> {
@@ -691,7 +718,10 @@ async fn download_upload_handler(
                     format!("attachment; filename=\"{clean_name}\""),
                 ),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'".to_string(),
+                ),
                 (header::CONTENT_LENGTH, len.to_string()),
             ],
             body,

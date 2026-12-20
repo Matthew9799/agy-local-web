@@ -232,9 +232,19 @@ pub fn save_skill(
 ) -> Result<SharedSkill> {
     let slug = slugify_skill(name)?;
     let root = get_shared_skills_dir(db.db_dir());
-    let skill_dir = root.join(&slug);
+    let root_canon = std::fs::canonicalize(&root)?;
+    let skill_dir = root_canon.join(&slug);
+    if let Ok(md) = std::fs::symlink_metadata(&skill_dir) {
+        if md.file_type().is_symlink() {
+            anyhow::bail!("Refusing symlinked skill directory");
+        }
+    }
     std::fs::create_dir_all(&skill_dir)?;
-    let skill_file = skill_dir.join("SKILL.md");
+    let skill_dir_canon = std::fs::canonicalize(&skill_dir)?;
+    if !skill_dir_canon.starts_with(&root_canon) {
+        anyhow::bail!("Refusing skill directory escape");
+    }
+    let skill_file = skill_dir_canon.join("SKILL.md");
     let clean_desc = description.replace(['\r', '\n'], " ").trim().to_string();
     let clean_body = content.trim();
     let raw = if clean_body.starts_with("---\n") || clean_body.starts_with("---\r\n") {
@@ -250,7 +260,18 @@ pub fn save_skill(
             slug, eff_desc, clean_body
         )
     };
-    std::fs::write(&skill_file, raw)?;
+    if raw.len() as u64 > MAX_SKILL_BYTES {
+        anyhow::bail!("Skill content exceeds maximum size ({MAX_SKILL_BYTES} bytes)");
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(&skill_file)?;
+    std::io::Write::write_all(&mut f, raw.as_bytes())?;
     if let Ok(rd) = std::fs::read_dir(&root) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -300,8 +321,17 @@ pub fn delete_skill(db: &Database, name: &str) -> bool {
     };
     let mut deleted = false;
     let skill_dir = root.join(&target_name);
-    if skill_dir.is_dir() && std::fs::remove_dir_all(&skill_dir).is_ok() {
-        deleted = true;
+    if let Ok(md) = std::fs::symlink_metadata(&skill_dir) {
+        if !md.file_type().is_symlink() && md.is_dir() {
+            if let (Ok(rc), Ok(sc)) = (
+                std::fs::canonicalize(&root),
+                std::fs::canonicalize(&skill_dir),
+            ) {
+                if sc.starts_with(&rc) && std::fs::remove_dir_all(&sc).is_ok() {
+                    deleted = true;
+                }
+            }
+        }
     }
     let flat = root.join(format!("{}.md", target_name));
     if flat.is_file() && std::fs::remove_file(&flat).is_ok() {
@@ -332,12 +362,16 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
     let budget = max_chars.saturating_sub(closing.len() + 2);
     let mut used: usize = lines.iter().map(|s| s.chars().count() + 1).sum();
     for sk in skills {
-        let header = format!("\n## Skill: {} — {} ({})", sk.name, sk.description, sk.path);
-        let body = if sk.content.chars().count() > 2500 {
-            let clip: String = sk.content.chars().take(2500).collect();
+        let safe_desc = sk
+            .description
+            .replace("</shared_skills>", "<\\/shared_skills>");
+        let safe_body_src = sk.content.replace("</shared_skills>", "<\\/shared_skills>");
+        let header = format!("\n## Skill: {} — {} ({})", sk.name, safe_desc, sk.path);
+        let body = if safe_body_src.chars().count() > 2500 {
+            let clip: String = safe_body_src.chars().take(2500).collect();
             format!("{}\n...[truncated; read full SKILL.md if needed]...", clip)
         } else {
-            sk.content.clone()
+            safe_body_src
         };
         let block = if body.is_empty() {
             header

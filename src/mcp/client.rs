@@ -226,6 +226,14 @@ async fn query_stdio_mcp(server: &Value, request_payload: Option<(&str, Value)>)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if server["id"].as_str() == Some("web_search") {
+        if let Ok(key) = std::env::var("TAVILY_API_KEY") {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                cmd.env("TAVILY_API_KEY", trimmed);
+            }
+        }
+    }
     if let Some(env_obj) = server["env"].as_object() {
         for (k, v) in env_obj {
             if is_blocked_mcp_env_key(k) {
@@ -332,8 +340,9 @@ async fn query_http_mcp(
     if url.is_empty() {
         anyhow::bail!("MCP HTTP server missing URL");
     }
+    let block_private = crate::util::env_truthy("AGY_MCP_BLOCK_PRIVATE");
     let (validated_url, addrs) =
-        crate::util::validate_outbound_url_resolved_addrs(url, false, false)
+        crate::util::validate_outbound_url_resolved_addrs(url, false, block_private)
             .await
             .map_err(|e| anyhow::anyhow!("MCP HTTP server URL rejected: {e}"))?;
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
@@ -697,5 +706,15 @@ pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: V
         }
         Err(e) => format!("Error: MCP: {}", e),
     };
-    crate::tools::truncate_chars(&raw_out, 48_000)
+    let clamped = crate::tools::truncate_chars(&raw_out, 48_000);
+    let safe_body = clamped
+        .replace("</untrusted_mcp_output>", "<\\/untrusted_mcp_output>")
+        .replace("<tool_call>", "< tool_call>")
+        .replace("</tool_call>", "</ tool_call>")
+        .replace("<function=", "< function=");
+    format!(
+        "<untrusted_mcp_output server=\"{}\">\n{}\n</untrusted_mcp_output>",
+        spec.server["name"].as_str().unwrap_or("mcp"),
+        safe_body
+    )
 }

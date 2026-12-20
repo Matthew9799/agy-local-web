@@ -343,11 +343,6 @@ impl Database {
         let next_disabled = disabled.unwrap_or(cur_disabled);
         let was_active_root = cur_role == ROLE_ROOT && !cur_disabled;
         let stays_active_root = next_role == ROLE_ROOT && !next_disabled;
-        if was_active_root && !stays_active_root && self.count_active_roots() <= 1 {
-            return Err(anyhow!(
-                "Cannot demote or disable the last active root user"
-            ));
-        }
         let next_display: String = match display_name {
             Some(d) => d.trim().chars().take(80).collect(),
             None => existing["display_name"].as_str().unwrap_or("").to_string(),
@@ -358,6 +353,19 @@ impl Database {
         let u_c = uname.clone();
         self.with_client(move |c| {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            if was_active_root && !stays_active_root {
+                let locked = tx
+                    .query(
+                        "SELECT username FROM users WHERE role = 'root' AND disabled = 0 FOR UPDATE",
+                        &[],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
+                if locked.len() <= 1 {
+                    return Err(anyhow!(
+                        "Cannot demote or disable the last active root user"
+                    ));
+                }
+            }
             tx.execute(
                 "UPDATE users SET display_name = $1, role = $2, disabled = $3, updated_at = $4 WHERE lower(username) = $5",
                 &[&next_display, &next_role, &dis_i, &now, &u_c],
@@ -380,7 +388,11 @@ impl Database {
             tx.commit().map_err(|e| anyhow!("{e}"))?;
             Ok(())
         })?;
-        if next_disabled || password_hash.is_some() {
+        if next_disabled
+            || password_hash.is_some()
+            || reset_totp
+            || (was_active_root && !stays_active_root)
+        {
             self.revoke_all_sessions_for_user(&uname);
         }
         self.get_user_public(&uname)
@@ -394,11 +406,19 @@ impl Database {
             .ok_or_else(|| anyhow!("User not found"))?;
         let is_active_root = existing["role"].as_str() == Some(ROLE_ROOT)
             && !existing["disabled"].as_bool().unwrap_or(false);
-        if is_active_root && self.count_active_roots() <= 1 {
-            return Err(anyhow!("Cannot delete the last active root user"));
-        }
         let deleted = self.with_client(move |c| {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
+            if is_active_root {
+                let locked = tx
+                    .query(
+                        "SELECT username FROM users WHERE role = 'root' AND disabled = 0 FOR UPDATE",
+                        &[],
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
+                if locked.len() <= 1 {
+                    return Err(anyhow!("Cannot delete the last active root user"));
+                }
+            }
             tx.execute("DELETE FROM sessions WHERE lower(username) = $1", &[&uname])
                 .map_err(|e| anyhow!("{e}"))?;
             tx.execute("DELETE FROM passkeys WHERE lower(username) = $1", &[&uname])

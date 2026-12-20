@@ -23,13 +23,13 @@ use crate::strata::send_wol;
 use crate::util::json_string_map;
 use crate::AppState;
 
-use super::common::{api_err, ApiErr, AuthSession};
+use super::common::{api_err, ApiErr, AuthSession, RequireRoot};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/internal/llm/:token/v1/*path",
-            any(internal_llm_proxy_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            any(internal_llm_proxy_handler).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/status", get(status_handler))
         .route("/api/strata/wake", post(strata_wake_handler))
@@ -80,9 +80,23 @@ async fn internal_llm_proxy_handler(
         target_url.push('?');
         target_url.push_str(&q);
     }
-    if let Err(e) = crate::util::validate_outbound_url_resolved(&target_url, false, false).await {
-        return Err(api_err(StatusCode::BAD_REQUEST, e));
-    }
+    let (validated_url, addrs) =
+        crate::util::validate_outbound_url_resolved_addrs(&target_url, false, false)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let pinned_holder;
+    let proxy_client: &reqwest::Client = if !addrs.is_empty()
+        && validated_url
+            .host_str()
+            .is_some_and(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
+    {
+        pinned_holder =
+            crate::util::build_pinned_client(&validated_url, &addrs, Duration::from_secs(20), None)
+                .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+        &pinned_holder
+    } else {
+        &st.manager.http
+    };
     let ak = upstream["api_key"].as_str().unwrap_or("");
     let extra_hdrs = json_string_map(&upstream["extra_headers"]);
     let ptype = upstream["type"].as_str().unwrap_or("");
@@ -90,26 +104,21 @@ async fn internal_llm_proxy_handler(
         ptype,
         "strata" | "llama_cpp" | "ollama" | "lm_studio" | "vllm"
     );
+    let eff_key = crate::strata::effective_api_key(ak);
 
     let mut last_err = String::from("Upstream unavailable");
     let mut last_status = 0u16;
     for attempt in 0..3 {
-        let mut req = st
-            .manager
-            .http
-            .request(method.clone(), &target_url)
+        let mut req = proxy_client
+            .request(method.clone(), validated_url.as_str())
             .body(body.clone());
         if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
             req = req.header("content-type", ct);
         }
-        if let Some(k) = crate::strata::effective_api_key(ak) {
+        if let Some(k) = eff_key {
             req = req.bearer_auth(k);
         }
-        for (hk, hv) in &extra_hdrs {
-            if !hk.is_empty() && !hv.is_empty() {
-                req = req.header(hk, hv);
-            }
-        }
+        req = crate::strata::apply_validated_extra_headers(req, &extra_hdrs, eff_key.is_some());
         match req.send().await {
             Ok(resp) if resp.status().as_u16() != 503 || attempt == 2 => {
                 last_status = resp.status().as_u16();
@@ -231,7 +240,7 @@ struct StatusQuery {
 }
 
 async fn strata_wake_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config_cached(&st.db);
@@ -242,7 +251,7 @@ async fn strata_wake_handler(
 }
 
 async fn strata_load_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -268,7 +277,7 @@ async fn strata_load_handler(
 }
 
 async fn strata_unload_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {

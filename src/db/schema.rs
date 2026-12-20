@@ -601,8 +601,7 @@ impl Database {
                     "SELECT value FROM settings WHERE key = $1",
                     &[&"allow_all_tools_default_migrated"],
                 )
-                .ok()
-                .flatten()
+                .map_err(|e| anyhow!("pg read allow_all_tools_default_migrated: {e}"))?
                 .and_then(|r| r.try_get(0).ok());
             if allow_mig.is_none() {
                 let mut tx = client.transaction().map_err(|e| anyhow!("pg tx: {e}"))?;
@@ -624,8 +623,7 @@ impl Database {
                     "SELECT value FROM settings WHERE key = $1",
                     &[&"schedules_legacy_home_workspace_migrated"],
                 )
-                .ok()
-                .flatten()
+                .map_err(|e| anyhow!("pg read schedules_legacy_home_workspace_migrated: {e}"))?
                 .and_then(|r| r.try_get(0).ok());
             if ws_mig.is_none() {
                 let mut tx = client.transaction().map_err(|e| anyhow!("pg tx: {e}"))?;

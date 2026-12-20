@@ -23,7 +23,9 @@ use crate::strata::{resolve_proxy_url, strata_base_url};
 use crate::util::{env_truthy, validate_outbound_url_resolved};
 use crate::AppState;
 
-use super::common::{api_err, origin_host_from_headers, ApiErr, AuthSession};
+use super::common::{
+    api_err, auth_is_root, origin_host_from_headers, ApiErr, AuthSession, RequireRoot,
+};
 
 const MASKED_SECRET: &str = "••••";
 
@@ -45,7 +47,6 @@ const MUTABLE_SETTINGS_KEYS: &[&str] = &[
     "compaction_token_threshold",
     "theme",
     "push_enabled",
-    "extra_file_roots",
 ];
 
 pub(super) fn routes() -> Router<AppState> {
@@ -101,9 +102,12 @@ pub(super) fn routes() -> Router<AppState> {
 
 fn is_sensitive_header_name(k: &str) -> bool {
     let low = k.to_ascii_lowercase();
-    ["auth", "key", "token", "secret", "cookie", "pass"]
-        .iter()
-        .any(|p| low.contains(p))
+    [
+        "auth", "key", "token", "secret", "cookie", "pass", "pwd", "bearer", "jwt", "session",
+        "cred", "sig", "private",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
 }
 
 fn redact_extra_headers(hdrs: &Value) -> Value {
@@ -134,18 +138,54 @@ fn redact_mcp_server(mut srv: Value) -> Value {
     srv
 }
 
+#[derive(PartialEq, Eq)]
+struct McpTargetKey {
+    transport: String,
+    command: String,
+    args: Vec<String>,
+    url_origin: Option<(String, String, u16)>,
+}
+
+fn mcp_server_target_key(srv: &Value) -> McpTargetKey {
+    let transport = srv["transport"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let command = srv["command"].as_str().unwrap_or("").trim().to_string();
+    let args: Vec<String> = srv["args"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let url_origin = srv["url"].as_str().and_then(url_origin);
+    McpTargetKey {
+        transport,
+        command,
+        args,
+        url_origin,
+    }
+}
+
 fn restore_masked_mcp_env(srv: &mut Value, prev: Option<&Value>) {
-    let Some(prev_env) = prev.and_then(|p| p.get("env")).and_then(|v| v.as_object()) else {
+    let Some(prev_val) = prev else {
         return;
     };
+    let same_target = mcp_server_target_key(srv) == mcp_server_target_key(prev_val);
+    let prev_env = prev_val.get("env").and_then(|v| v.as_object());
     if let Some(env_obj) = srv.get_mut("env").and_then(|v| v.as_object_mut()) {
         for (k, v) in env_obj.iter_mut() {
             if matches!(v.as_str(), Some(MASKED_SECRET | "***")) {
-                if let Some(orig) = prev_env.get(k) {
-                    *v = orig.clone();
-                } else {
-                    *v = json!("");
+                if same_target {
+                    if let Some(orig) = prev_env.and_then(|p| p.get(k)) {
+                        *v = orig.clone();
+                        continue;
+                    }
                 }
+                *v = json!("");
             }
         }
     }
@@ -236,7 +276,7 @@ fn validate_setting_value(key: &str, val: &Value) -> Result<(), String> {
                 return Err(format!("{key} must be a string"));
             }
         }
-        "mcp_scan_dirs" | "extra_file_roots" => {
+        "mcp_scan_dirs" => {
             let arr = val
                 .as_array()
                 .ok_or_else(|| format!("{key} must be an array of strings"))?;
@@ -438,7 +478,7 @@ async fn get_connection_handler(
 }
 
 async fn put_connection_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -594,7 +634,7 @@ async fn put_connection_handler(
 }
 
 async fn test_connection_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -766,7 +806,7 @@ async fn test_connection_handler(
 }
 
 async fn list_profiles_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let profiles: Vec<Value> = st
@@ -781,7 +821,7 @@ async fn list_profiles_handler(
 }
 
 async fn save_profile_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -976,7 +1016,7 @@ async fn save_profile_handler(
 }
 
 async fn activate_profile_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(pid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1057,7 +1097,7 @@ async fn activate_profile_handler(
 }
 
 async fn delete_profile_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(pid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1084,9 +1124,10 @@ async fn delete_profile_handler(
 }
 
 async fn get_config_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (_, is_root) = auth_is_root(&st.db, &sess);
     let mut cfg = load_config(&st.db);
     let conn_view = build_connection_view(&cfg);
     if let Some(s) = cfg.get_mut("strata") {
@@ -1102,14 +1143,17 @@ async fn get_config_handler(
     if workspaces.is_empty() {
         workspaces.push(get_default_workspace());
     }
-    let profiles: Vec<Value> = st
-        .db
-        .get_setting("llm_profiles")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .map(redact_profile)
-        .collect();
+    let profiles: Vec<Value> = if is_root {
+        st.db
+            .get_setting("llm_profiles")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .map(redact_profile)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let has_saved_conn = st
         .db
         .get_setting("llm_connection")
@@ -1132,24 +1176,32 @@ async fn get_config_handler(
         .and_then(|v| v.as_i64())
         .unwrap_or(30);
     let llama_slots = llama_slots::slot_cache_status(&st.db, &st.http).await;
+    let mcp_view: Vec<Value> = if is_root {
+        list_servers(&st.db)
+            .into_iter()
+            .map(redact_mcp_server)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Json(json!({
-        "config": cfg,
-        "connection": conn_view,
+        "config": if is_root { cfg } else { json!({"provider": {"type": conn_view["type"], "model": conn_view["model"]}}) },
+        "connection": if is_root { conn_view } else { json!({"type": conn_view["type"], "label": conn_view["label"], "model": conn_view["model"]}) },
         "profiles": profiles,
-        "needs_setup": !(has_saved_conn || has_env_conn),
+        "needs_setup": if is_root { !(has_saved_conn || has_env_conn) } else { false },
         "presets": presets,
-        "workspaces": workspaces,
+        "workspaces": if is_root { workspaces } else { vec![get_default_workspace()] },
         "default_workspace": get_default_workspace(),
-        "host_exec": host_exec_available(),
-        "mcp_servers": list_servers(&st.db).into_iter().map(redact_mcp_server).collect::<Vec<_>>(),
+        "host_exec": is_root && host_exec_available(),
+        "mcp_servers": mcp_view,
         "personas": st.db.list_personas(),
         "templates": st.db.list_templates(),
         "idle_unload_minutes": idle_unload,
         "llama_slots": llama_slots,
         "mandatory_notes_enabled": st.db.get_setting("mandatory_notes_enabled").and_then(|v| v.as_bool()).unwrap_or(true),
         "gemini_configured": !get_gemini_api_key(&st.db).is_empty(),
-        "strata_url": strata_url,
-        "proxy": proxy_info,
+        "strata_url": if is_root { strata_url } else { String::new() },
+        "proxy": if is_root { proxy_info } else { None },
     })))
 }
 
@@ -1198,7 +1250,7 @@ async fn llama_slots_status_handler(
 }
 
 async fn llama_slots_bake_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let res = llama_slots::bake_golden_slot(&st.db, &st.http).await;
@@ -1213,7 +1265,7 @@ async fn llama_slots_bake_handler(
 /// this run, and re-bakes automatically when the static-prefix hash changed
 /// (MCP list edits, persona changes, mandatory-notes toggle flips).
 async fn llama_slots_ensure_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let res = llama_slots::ensure_golden_prefill_blocking(&st.db, &st.http).await;
@@ -1221,7 +1273,7 @@ async fn llama_slots_ensure_handler(
 }
 
 async fn patch_settings_handler(
-    auth: AuthSession,
+    RequireRoot(sess): RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1240,7 +1292,7 @@ async fn patch_settings_handler(
         }
         invalidate_config_cache();
     }
-    get_settings_handler(auth, State(st)).await
+    get_settings_handler(AuthSession(sess), State(st)).await
 }
 
 async fn get_auto_resume_handler(
@@ -1256,7 +1308,7 @@ async fn get_auto_resume_handler(
 }
 
 async fn patch_auto_resume_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1283,7 +1335,7 @@ async fn push_vapid_key_handler(
 }
 
 async fn push_subscribe_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1302,7 +1354,7 @@ async fn push_subscribe_handler(
 }
 
 async fn push_unsubscribe_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1312,7 +1364,7 @@ async fn push_unsubscribe_handler(
 }
 
 async fn push_test_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1331,7 +1383,7 @@ async fn push_test_handler(
 }
 
 async fn list_mcp_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let servers: Vec<Value> = list_servers(&st.db)
@@ -1345,7 +1397,7 @@ async fn list_mcp_handler(
 }
 
 async fn add_mcp_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1366,7 +1418,7 @@ async fn add_mcp_handler(
 }
 
 async fn patch_mcp_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
@@ -1400,7 +1452,7 @@ async fn patch_mcp_handler(
 }
 
 async fn delete_mcp_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1416,7 +1468,7 @@ async fn delete_mcp_handler(
 }
 
 async fn import_mcp_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1449,7 +1501,7 @@ async fn import_mcp_handler(
 }
 
 async fn set_mcp_scan_dirs_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
@@ -1467,7 +1519,7 @@ async fn set_mcp_scan_dirs_handler(
 }
 
 async fn scan_mcp_handler(
-    _auth: AuthSession,
+    _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let db = st.db.clone();

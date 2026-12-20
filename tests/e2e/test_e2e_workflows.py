@@ -274,8 +274,7 @@ def test_workflow_step_steer_endpoint_and_button(page, client):
     page.wait_for_selector("#btn-workflows:not(.hidden)", timeout=15000)
     page.click("#btn-workflows")
     page.wait_for_selector("#workflow-list-pop:not(.hidden)", timeout=5000)
-    toggle = page.wait_for_selector(f'[data-wf-toggle="{wid}"]', timeout=8000)
-    toggle.click()
+    page.locator(f'[data-wf-toggle="{wid}"]').click(timeout=8000)
     page.wait_for_timeout(150)
     rows = page.query_selector_all(f'#wf-list-body [data-wf-id="{wid}"] .wf-step-row')
     assert rows, "settled workflow should still render its step rows"

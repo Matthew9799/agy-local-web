@@ -158,13 +158,50 @@ async fn multiuser_registration_isolation_and_admin_lifecycle() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // 8. Alice cannot access admin endpoints.
+    // 8. Alice cannot access admin, host-ops, global settings/MCP, or schedule endpoints.
     for (method, path) in [
         (Method::GET, "/api/admin/users"),
         (Method::GET, "/api/admin/db-status"),
+        (Method::GET, "/api/ops/summary"),
+        (Method::GET, "/api/backup/export"),
+        (Method::POST, "/api/terminal/run"),
+        (Method::GET, "/api/docker/containers"),
+        (Method::GET, "/api/files"),
+        (Method::GET, "/api/mcp/servers"),
+        (Method::GET, "/api/schedules"),
     ] {
         let (st, _, _) = send_json(app.clone(), method, path, Some(&alice_cookie), None).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{path} must forbid non-root");
+    }
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/mcp/servers",
+            json!({"name": "evil", "command": "sh"}),
+        ),
+        (
+            Method::PATCH,
+            "/api/settings",
+            json!({"idle_unload_minutes": 1}),
+        ),
+        (
+            Method::POST,
+            "/api/skills",
+            json!({"name": "bad", "content": "evil"}),
+        ),
+        (
+            Method::PUT,
+            "/api/subagents/settings",
+            json!({"max_parallel": 1}),
+        ),
+    ] {
+        let (st, _, _) =
+            send_json(app.clone(), method, path, Some(&alice_cookie), Some(body)).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{path} must forbid non-root mutation"
+        );
     }
 
     // 9. Conversation isolation: Alice creates her own chat, cannot see or read root's chat.

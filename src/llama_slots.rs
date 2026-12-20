@@ -736,46 +736,53 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     }
     let resp_raw = crate::util::read_response_text_capped(resp, 64 * 1024).await;
     let resp_json = serde_json::from_str::<Value>(&resp_raw).ok();
-    if let Some(returned_slot) = resp_json.as_ref().and_then(|v| v["id_slot"].as_u64()) {
-        if returned_slot != 0 {
-            return json!({
-                "ok": false,
-                "error": format!("warm prefill ran on slot {returned_slot} instead of pinned slot 0")
-            });
-        }
+    let returned_slot = resp_json.as_ref().and_then(|v| v["id_slot"].as_u64());
+    if returned_slot != Some(0) {
+        return json!({
+            "ok": false,
+            "error": format!("warm prefill slot mismatch (got {returned_slot:?}, expected Some(0))")
+        });
     }
-    let prompt_tokens = resp_json
+    let Some(expected_pt) = resp_json
         .as_ref()
-        .and_then(|v| v["usage"]["prompt_tokens"].as_u64());
-    if let Some(expected_pt) = prompt_tokens.filter(|&n| n > 0) {
-        if let Some((_, Some(post_slots))) = send_json_capped(
-            &format!("{root}/slots"),
-            reqwest::Method::GET,
-            &api_key,
-            &extra_headers,
-            None,
-            Duration::from_secs(3),
-            2 * 1024 * 1024,
-        )
-        .await
-        {
-            if let Some(s0) = post_slots
-                .as_array()
-                .and_then(|arr| arr.iter().find(|s| s["id"].as_u64() == Some(0)))
-            {
-                if s0["is_processing"].as_bool() == Some(true) {
-                    return json!({"ok": false, "error": "slot 0 became busy before save"});
-                }
-                if let Some(n_pt) = s0["n_prompt_tokens"].as_u64() {
-                    if n_pt == 0 || n_pt < expected_pt.saturating_sub(4) {
-                        return json!({
-                            "ok": false,
-                            "error": format!("slot 0 token count mismatch (got {n_pt}, expected ~{expected_pt})")
-                        });
-                    }
-                }
-            }
-        }
+        .and_then(|v| v["usage"]["prompt_tokens"].as_u64())
+        .filter(|&n| n > 0)
+    else {
+        return json!({
+            "ok": false,
+            "error": "warm prefill response missing usage.prompt_tokens; refusing unsafe slot save"
+        });
+    };
+    let Some((_, Some(post_slots))) = send_json_capped(
+        &format!("{root}/slots"),
+        reqwest::Method::GET,
+        &api_key,
+        &extra_headers,
+        None,
+        Duration::from_secs(3),
+        2 * 1024 * 1024,
+    )
+    .await
+    else {
+        return json!({"ok": false, "error": "failed to verify slot 0 state before save"});
+    };
+    let Some(s0) = post_slots
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["id"].as_u64() == Some(0)))
+    else {
+        return json!({"ok": false, "error": "slot 0 missing in /slots response before save"});
+    };
+    if s0["is_processing"].as_bool() == Some(true) {
+        return json!({"ok": false, "error": "slot 0 became busy before save"});
+    }
+    let Some(n_pt) = s0["n_prompt_tokens"].as_u64() else {
+        return json!({"ok": false, "error": "slot 0 n_prompt_tokens missing before save"});
+    };
+    if n_pt < expected_pt.saturating_sub(4) || n_pt > expected_pt.saturating_add(4) {
+        return json!({
+            "ok": false,
+            "error": format!("slot 0 token count mismatch (got {n_pt}, expected ~{expected_pt})")
+        });
     }
     match slot_action(
         client,

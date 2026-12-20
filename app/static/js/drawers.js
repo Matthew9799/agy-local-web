@@ -235,8 +235,12 @@
         row.innerHTML = `<span>${escapeHtml(s.label)} <code class="small muted">${escapeHtml(s.script)}</code></span><div class="docker-btns"><button class="btn btn-primary btn-xs btn-run-sc">${iconSvg("play", "agy-ic-xs")}Run</button><button class="btn btn-ghost btn-xs btn-log-sc">Log</button></div>`;
         row.querySelector(".btn-run-sc").addEventListener("click", async () => {
           if (!confirm(`Run ${s.script} now?`)) return;
-          await api("/api/ops/run-script", { method: "POST", body: JSON.stringify({ script: s.script }) });
-          showToast(`Started ${s.script} in background`);
+          try {
+            await api("/api/ops/run-script", { method: "POST", body: JSON.stringify({ script: s.script }) });
+            showToast(`Started ${s.script} in background`);
+          } catch (e) {
+            showToast(`Failed to run ${s.script}: ${e?.message || e}`);
+          }
         });
         row.querySelector(".btn-log-sc").addEventListener("click", async () => {
           selectDrawerTab("logs");
@@ -260,9 +264,13 @@
             row.className = "ops-row";
             row.innerHTML = `<span><code class="mono">${escapeHtml(ip)}</code> <span class="badge">${escapeHtml(j.name)}</span></span><button class="btn btn-danger btn-xs btn-unban">Unban</button>`;
             row.querySelector(".btn-unban").addEventListener("click", async () => {
-              await api("/api/ops/fail2ban/unban", { method: "POST", body: JSON.stringify({ jail: j.name, ip }) });
-              showToast(`Unbanned ${ip} from ${j.name}`);
-              loadOpsPanel();
+              try {
+                await api("/api/ops/fail2ban/unban", { method: "POST", body: JSON.stringify({ jail: j.name, ip }) });
+                showToast(`Unbanned ${ip} from ${j.name}`);
+                loadOpsPanel();
+              } catch (e) {
+                showToast(`Failed to unban ${ip}: ${e?.message || e}`);
+              }
             });
             f2b.appendChild(row);
           }
@@ -368,9 +376,13 @@
         if (rst) {
           rst.addEventListener("click", async () => {
             if (!confirm(`Restart container "${c.name}"?`)) return;
-            await api(`/api/docker/containers/${encodeURIComponent(c.name)}/restart`, { method: "POST" });
-            showToast(`Restarted ${c.name}`);
-            loadDockerContainers();
+            try {
+              await api(`/api/docker/containers/${encodeURIComponent(c.name)}/restart`, { method: "POST" });
+              showToast(`Restarted ${c.name}`);
+              loadDockerContainers();
+            } catch (e) {
+              showToast(`Failed to restart ${c.name}: ${e?.message || e}`);
+            }
           });
         }
         card.querySelector(".d-diag").addEventListener("click", () => {
