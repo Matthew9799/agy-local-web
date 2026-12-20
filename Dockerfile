@@ -45,9 +45,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # --- Stage 2: Minimal Debian Bookworm runtime ---------------------------------
 FROM debian:bookworm-slim
 
+ARG VERSION=5.10.19
 LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.description="Memory-efficient Rust self-hosted Antigravity agentic web console for llama.cpp, Ollama, LM Studio, OpenAI-compatible APIs, Strata, and Gemini." \
-      org.opencontainers.image.version="5.10.18"
+      org.opencontainers.image.version="${VERSION}"
 
 ENV IN_DOCKER=1 \
     HOST=0.0.0.0 \
@@ -92,7 +93,6 @@ WORKDIR /opt/agy-local-web
 # relative to CWD, not the manifest location); the gate fails the build on a
 # missing/tampered vendor file.
 COPY app/static ./app/static
-COPY scripts ./scripts
 RUN cd app/static/vendor && sha256sum -c VENDOR_CHECKSUMS.sha256
 
 RUN mkdir -p /data /workspace /var/log/agy

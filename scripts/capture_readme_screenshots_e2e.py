@@ -91,7 +91,6 @@ class _LLM(BaseHTTPRequestHandler):
         cid = "chatcmpl-readme"
         for i, text in enumerate(chunks):
             delta = {"content": text} if i else {"role": "assistant", "content": text}
-            self._send(200, b"") if False else None
             if i == 0:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -109,17 +108,16 @@ class _LLM(BaseHTTPRequestHandler):
 DEMO_CONV_ID = uuid.uuid4().hex[:12]
 
 
-def seed_demo(db_path: Path):
+def seed_demo(db_path: Path, workspace: str = "/workspace"):
     import sqlite3
     conn = sqlite3.connect(str(db_path), timeout=30)
     now = time.time()
     conn.execute(
         "INSERT INTO conversations (id, title, workspace, summary, created_at, updated_at) VALUES (?, 'README demo session', ?, 'Playwright-captured demo conversation for the README gallery.', ?, ?)",
-        (DEMO_CONV_ID, '/workspace', now, now),
+        (DEMO_CONV_ID, workspace, now, now),
     )
     # A user turn with a rich assistant reply incl. a plan table (task card)
     # and a tool-activity row, so the chat screenshot shows real UI structure.
-    import hashlib
     conn.execute(
         "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, created_at) "
         "VALUES (?, ?, 'user', ?, '', '[]', '[]', '{}', 'done', ?)",
@@ -215,7 +213,7 @@ def main():
         proc.kill()
         print("FATAL: server never became healthy")
         return 1
-    seed_demo(db_path)
+    seed_demo(db_path, str(tmp_root / "workspace"))
 
     try:
         with sync_playwright() as p:

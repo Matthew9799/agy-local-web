@@ -51,13 +51,17 @@ def test_connection_tab_shows_provider_controls(page):
 
 
 def test_connection_test_button_runs(page):
-    """#btn-conn-test pings the (mocked) endpoint and reports success/failure via toast."""
+    """#btn-conn-test pings the (mocked) endpoint and reports success/failure in #conn-test-result."""
     _open_settings(page)
     _stab(page, "conn")
     page.click("#btn-conn-test")
-    page.wait_for_timeout(1250)
-    toast = (page.text_content("#toast") or "").strip()
-    assert toast, "expected a connection test result toast"
+    page.wait_for_selector("#conn-test-result:not(.hidden)", timeout=5000)
+    page.wait_for_function(
+        "() => { const t = (document.getElementById('conn-test-result')?.textContent || '').trim(); return t && !t.includes('Testing'); }",
+        timeout=5000,
+    )
+    result_text = (page.text_content("#conn-test-result") or "").strip()
+    assert result_text, "expected connection test result text"
     assert page.evaluate("!!document.getElementById('security-modal')")
 
 

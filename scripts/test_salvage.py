@@ -85,6 +85,7 @@ def main():
         qc = con.execute("PRAGMA quick_check").fetchone()[0]
         con.close()
         print(f"source quick_check after corruption: {qc[:120]!r}")
+        assert qc != "ok", "corruption did not break quick_check"
         r = subprocess.run(
             [sys.executable, SALVAGE, src, dest, "--report", report],
             capture_output=True, text=True,

@@ -6,8 +6,9 @@ Strategy:
   (this script never touches a live DB; a copy taken while the app runs
   may miss WAL frames and read torn state).
 - Read only via URI mode=ro with immutable=1 (no WAL replay, no writes).
-- Recreate schema from sqlite_master DDL (tables, then indexes/triggers),
-  skipping FTS5 shadow tables which are rebuilt from agent_notes.
+- Recreate schema from sqlite_master DDL (tables first, copy rows,
+  then indexes/triggers), skipping FTS5 shadow tables which are rebuilt
+  from agent_notes.
 - Copy rows per-table in bounded batches, skipping rows that raise
   "database disk image is malformed" (logged, not fatal). PK lookups are
   attempted first; full scans are the fallback.
@@ -24,9 +25,10 @@ leaves a half-built file at the requested path.
 """
 import argparse
 import json
+import os
 import sqlite3
 import sys
-import os
+import urllib.parse
 
 TABLES = [
     "settings", "conversations", "messages", "sessions", "personas",
@@ -43,6 +45,11 @@ FTS_SHADOWS = {"agent_notes_fts_config", "agent_notes_fts_data",
                "agent_notes_fts_docsize", "agent_notes_fts_idx"}
 
 
+def _q(ident: str) -> str:
+    """Double-quote a SQLite identifier safely."""
+    return '"' + ident.replace('"', '""') + '"'
+
+
 def _is_corrupt(exc: Exception) -> bool:
     return "malformed" in str(exc).lower() or "disk image" in str(exc).lower()
 
@@ -50,7 +57,7 @@ def _is_corrupt(exc: Exception) -> bool:
 def _table_columns(src: sqlite3.Connection, table: str):
     """Column names via PRAGMA (does not scan the table body)."""
     try:
-        rows = src.execute(f"PRAGMA table_info({table})").fetchall()
+        rows = src.execute(f"PRAGMA table_info({_q(table)})").fetchall()
     except Exception:
         return None
     if not rows:
@@ -62,9 +69,11 @@ def _fetch_rows(src, table, cols, pk):
     """Return (rows, lost_count, method). Tries PK enumeration first
     (single-key lookups survive btree corruption that breaks full
     scans), then falls back to a full scan in batches."""
+    q_table = _q(table)
+    q_pk = _q(pk)
     # Method 1: enumerate PKs, fetch one row at a time.
     try:
-        ids = [r[0] for r in src.execute(f"SELECT {pk} FROM {table}")]
+        ids = [r[0] for r in src.execute(f"SELECT {q_pk} FROM {q_table}")]
     except Exception:
         ids = None
     if ids is not None:
@@ -72,7 +81,7 @@ def _fetch_rows(src, table, cols, pk):
         for i in ids:
             try:
                 row = src.execute(
-                    f"SELECT * FROM {table} WHERE {pk} = ?", (i,)
+                    f"SELECT * FROM {q_table} WHERE {q_pk} = ?", (i,)
                 ).fetchone()
                 if row is not None:
                     rows.append(row)
@@ -81,25 +90,40 @@ def _fetch_rows(src, table, cols, pk):
         return rows, lost, "pk-lookup"
     # Method 2: full scan (may raise mid-scan on corrupt pages).
     try:
-        rows = src.execute(f"SELECT * FROM {table}").fetchall()
+        rows = src.execute(f"SELECT * FROM {q_table}").fetchall()
         return rows, 0, "full-scan"
     except Exception as exc:
         if _is_corrupt(exc):
             # Last resort: fetch with LIMIT/OFFSET windows so good pages
-            # before the corrupt region are still recovered.
+            # before/after the corrupt region are still recovered.
+            window_size = 50
+            max_consecutive_failures = 20
+            max_rowid = None
+            try:
+                res = src.execute(f"SELECT MAX(rowid) FROM {q_table}").fetchone()
+                if res and isinstance(res[0], int) and res[0] >= 0:
+                    max_rowid = res[0]
+            except Exception:
+                max_rowid = None
             rows, lost = [], 0
             offset = 0
+            consecutive_failures = 0
             while True:
+                if max_rowid is not None and offset > max_rowid:
+                    break
                 try:
                     batch = src.execute(
-                        f"SELECT * FROM {table} LIMIT 50 OFFSET ?", (offset,)
+                        f"SELECT * FROM {q_table} LIMIT ? OFFSET ?",
+                        (window_size, offset),
                     ).fetchall()
                 except Exception:
-                    lost += 1
-                    offset += 50
-                    if offset > 100000:
+                    lost += window_size
+                    offset += window_size
+                    consecutive_failures += 1
+                    if consecutive_failures >= max_consecutive_failures:
                         break
                     continue
+                consecutive_failures = 0
                 if not batch:
                     break
                 rows.extend(batch)
@@ -109,12 +133,14 @@ def _fetch_rows(src, table, cols, pk):
 
 
 def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> dict:
-    src = sqlite3.connect(f"file:{src_path}?mode=ro&immutable=1", uri=True)
+    src_uri = f"file:{urllib.parse.quote(os.path.abspath(src_path), safe='/:')}?mode=ro&immutable=1"
+    src = sqlite3.connect(src_uri, uri=True)
     tmp_path = dest_path + ".tmp"
     if os.path.exists(tmp_path):
         os.unlink(tmp_path)
     dst = sqlite3.connect(tmp_path)
     report = {"source": src_path, "dest": dest_path, "tables": {}}
+    failed_tables = []
     try:
         dst.execute("PRAGMA journal_mode=DELETE")
         dst.execute("PRAGMA synchronous=FULL")
@@ -124,7 +150,7 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
         ).fetchall()
         fts_exists = any(name == "agent_notes_fts" for _, name, _ in objects)
         # Tables first (skip FTS shadow tables; create the virtual table
-        # itself so its shadow tables exist before triggers fire).
+        # itself so its shadow tables exist before FTS rebuild/triggers).
         for typ, name, sql in objects:
             if typ == "table" and name not in FTS_SHADOWS:
                 try:
@@ -132,14 +158,8 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
                 except Exception as e:
                     print(f"  schema {name}: FAILED {e}")
         dst.commit()
-        for typ, name, sql in objects:
-            if typ in ("index", "trigger"):
-                try:
-                    dst.execute(sql)
-                except Exception as e:
-                    print(f"  schema {name}: FAILED {e}")
-        dst.commit()
 
+        # Copy all table data before creating indexes and triggers.
         for t in TABLES:
             cols = _table_columns(src, t)
             if cols is None:
@@ -154,21 +174,53 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
                 report["tables"][t] = {"status": "read-failed", "error": str(e)}
                 continue
             ph = ",".join("?" * len(cols))
+            col_list = ", ".join(_q(c) for c in cols)
+            insert_sql = f"INSERT INTO {_q(t)} ({col_list}) VALUES ({ph})"
             inserted = 0
-            try:
-                dst.executemany(
-                    f"INSERT INTO {t} ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({ph})",
-                    rows,
-                )
-                inserted = len(rows)
-            except Exception as e:
-                print(f"{t}: INSERT FAILED {e}")
+            insert_errors = []
+            unexpected_insert_error = False
+            if rows:
+                try:
+                    dst.executemany(insert_sql, rows)
+                    inserted = len(rows)
+                except Exception as e:
+                    print(f"{t}: batch INSERT FAILED ({e}), falling back to row-by-row")
+                    dst.rollback()
+                    for row in rows:
+                        try:
+                            dst.execute(insert_sql, row)
+                            inserted += 1
+                        except sqlite3.IntegrityError as row_exc:
+                            lost += 1
+                            if len(insert_errors) < 20:
+                                insert_errors.append(str(row_exc))
+                        except Exception as row_exc:
+                            lost += 1
+                            unexpected_insert_error = True
+                            if len(insert_errors) < 20:
+                                insert_errors.append(str(row_exc))
             dst.commit()
-            report["tables"][t] = {
+            entry = {
                 "method": method, "salvaged": inserted, "lost": lost,
-                "total_seen": len(rows) + lost,
+                "total_seen": inserted + lost,
             }
+            if insert_errors:
+                entry["insert_errors"] = insert_errors
+            if unexpected_insert_error:
+                entry["unexpected_insert_error"] = True
+            if (len(rows) > 0 and inserted == 0) or unexpected_insert_error:
+                failed_tables.append(t)
+            report["tables"][t] = entry
             print(f"  {t}: {inserted} salvaged, {lost} lost ({method})")
+
+        # Create indexes and triggers AFTER copying all table data.
+        for typ, name, sql in objects:
+            if typ in ("index", "trigger"):
+                try:
+                    dst.execute(sql)
+                except Exception as e:
+                    print(f"  schema {name}: FAILED {e}")
+        dst.commit()
 
         # Rebuild FTS5 from salvaged agent_notes. Fatal when the FTS
         # table exists in the source schema — a broken FTS index would
@@ -188,6 +240,8 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
         quick = dst.execute("PRAGMA quick_check").fetchone()[0]
         report["integrity"] = integrity
         report["quick_check"] = quick
+        if failed_tables:
+            report["failed_tables"] = failed_tables
         print("integrity:", integrity)
         print("quick_check:", quick)
 
@@ -213,6 +267,7 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
             integrity == "ok"
             and quick == "ok"
             and report.get("write_roundtrip") is True
+            and not failed_tables
         )
         if not ok:
             dst.close()

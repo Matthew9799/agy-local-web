@@ -47,7 +47,7 @@
           <span>Authenticator 2FA Code</span>
           <input id="login-totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" autocomplete="one-time-code" />
         </label>
-        <div id="login-error" class="error-banner hidden"></div>
+        <div id="login-error" class="error-banner hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-full">Sign in</button>
         <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Sign in with Face ID / Passkey</button>
       </form>
@@ -82,10 +82,10 @@
           </div>
         </div>
         <div class="sidebar-header-icons">
-          <button id="btn-security" class="icon-btn agy-icon-btn" title="Settings, LLM Connection &amp; Security" aria-label="Settings">
+          <button id="btn-security" type="button" class="icon-btn agy-icon-btn" title="Settings, LLM Connection &amp; Security" aria-label="Settings">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
-          <button id="btn-close-sidebar" class="icon-btn agy-icon-btn mobile-only" title="Close menu" aria-label="Close menu">
+          <button id="btn-close-sidebar" type="button" class="icon-btn agy-icon-btn mobile-only" title="Close menu" aria-label="Close menu">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -103,7 +103,7 @@
         <div class="sidebar-section">
           <label class="field-label" for="workspace-select">Workspace</label>
           <select id="workspace-select" class="input-select"></select>
-          <input id="workspace-custom" class="input-text hidden" type="text" placeholder="/custom/path" />
+          <input id="workspace-custom" class="input-text hidden" type="text" placeholder="/custom/path" aria-label="Custom workspace path" />
         </div>
 
         <div class="sidebar-section settings-grid">
@@ -194,17 +194,17 @@
           <span class="sidebar-sec-title">Conversations <span class="sidebar-sec-chev">⌄</span></span>
           <div class="sidebar-sec-actions">
             <label class="sidebar-group-toggle" title="Group conversations by workspace folder">
-              <input id="toggle-group-ws" type="checkbox" />
+              <input id="toggle-group-ws" type="checkbox" aria-label="Group conversations by workspace" />
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M6 12h12M10 18h4"/></svg>
             </label>
-            <button id="btn-new-chat" class="icon-btn agy-icon-btn sm" title="New conversation" aria-label="New conversation">
+            <button id="btn-new-chat" type="button" class="icon-btn agy-icon-btn sm" title="New conversation" aria-label="New conversation">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             </button>
           </div>
         </div>
         <div class="sidebar-search-wrap">
           <svg class="sidebar-search-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
-          <input id="conv-search" class="input-text input-sm sidebar-search-input" type="search" placeholder="Search conversations…" />
+          <input id="conv-search" class="input-text input-sm sidebar-search-input" type="search" placeholder="Search conversations…" aria-label="Search conversations" />
         </div>
       </div>
       <div id="conv-list" class="conv-list"></div>
@@ -212,7 +212,7 @@
       <div class="sidebar-footer">
         <span id="user-label" class="muted small truncate">user</span>
         <div class="footer-btns">
-          <button id="btn-logout" class="btn btn-ghost btn-xs">Sign out</button>
+          <button id="btn-logout" type="button" class="btn btn-ghost btn-xs">Sign out</button>
         </div>
       </div>
       <div id="sidebar-resizer" class="sidebar-resizer" title="Drag to resize sidebar" aria-label="Resize sidebar" role="separator"></div>
@@ -223,7 +223,7 @@
       <!-- Top Bar (Antigravity minimal obsidian header) -->
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btn-open-sidebar" class="icon-btn agy-icon-btn mobile-only" title="Open conversations" aria-label="Open menu">
+          <button id="btn-open-sidebar" type="button" class="icon-btn agy-icon-btn mobile-only" title="Open conversations" aria-label="Open menu">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
           </button>
           <div id="topbar-conv-title" class="topbar-conv-title truncate">New conversation</div>
@@ -237,24 +237,24 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <select id="profile-switcher" class="input-select profile-switcher hidden" title="Quick-switch saved LLM connection profile"></select>
-          <button id="btn-live-agents" class="live-agents-chip hidden" title="Inspect active subagents">
+          <select id="profile-switcher" class="input-select profile-switcher hidden" title="Quick-switch saved LLM connection profile" aria-label="LLM connection profile"></select>
+          <button id="btn-live-agents" type="button" class="live-agents-chip hidden" title="Inspect active subagents">
             <span class="live-agents-dot"></span>
             <span id="live-agents-label">1 agent</span>
           </button>
-          <button id="btn-workflows" class="live-agents-chip hidden" title="Active workflows">
+          <button id="btn-workflows" type="button" class="live-agents-chip hidden" title="Active workflows">
             <span class="live-agents-dot wf"></span>
             <span id="workflows-label">0 workflows</span>
           </button>
-          <button id="btn-workflow-new" class="btn btn-ghost btn-sm hidden desktop-only" title="New workflow (1–n agents)">⧉ Workflow</button>
-          <button id="btn-cmd-palette" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
+          <button id="btn-workflow-new" type="button" class="btn btn-ghost btn-sm hidden desktop-only" title="New workflow (1–n agents)">⧉ Workflow</button>
+          <button id="btn-cmd-palette" type="button" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
           </button>
-          <button id="btn-terminal" class="icon-btn agy-icon-btn" title="Toggle Tools Drawer" aria-label="Toggle Tools Drawer">
+          <button id="btn-terminal" type="button" class="icon-btn agy-icon-btn" title="Toggle Tools Drawer" aria-label="Toggle Tools Drawer">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18"/></svg>
           </button>
-          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts" data-notify-state="off"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg></button>
-          <button id="btn-refresh-status" class="icon-btn agy-icon-btn" title="Refresh status" aria-label="Refresh status">
+          <button id="btn-notify" type="button" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts" data-notify-state="off"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg></button>
+          <button id="btn-refresh-status" type="button" class="icon-btn agy-icon-btn" title="Refresh status" aria-label="Refresh status">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           </button>
         </div>
@@ -274,10 +274,10 @@
                 <h2>Antigravity Local</h2>
                 <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings.</p>
                 <div class="quick-chips">
-                  <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
-                  <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
-                  <button class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
-                  <button class="chip" data-prompt="/status">Engine status</button>
+                  <button type="button" class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
+                  <button type="button" class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
+                  <button type="button" class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
+                  <button type="button" class="chip" data-prompt="/status">Engine status</button>
                 </div>
               </div>
             </div>
@@ -287,7 +287,7 @@
 
           <div id="queue-banner" class="queue-banner hidden">
             <span id="queue-banner-text">1 follow-up queued</span>
-            <button id="btn-clear-queue" class="btn btn-ghost btn-xs">Clear</button>
+            <button id="btn-clear-queue" type="button" class="btn btn-ghost btn-xs">Clear</button>
           </div>
 
           <div id="compaction-banner" class="compaction-banner hidden">
@@ -346,7 +346,7 @@
           <div id="templates-popover" class="templates-popover hidden">
             <div class="pop-header">
               <strong>Prompt Templates</strong>
-              <button id="btn-add-template" class="btn btn-ghost btn-xs">+ New</button>
+              <button id="btn-add-template" type="button" class="btn btn-ghost btn-xs">+ New</button>
             </div>
             <div id="templates-list" class="templates-list"></div>
           </div>
@@ -360,6 +360,7 @@
                 rows="1"
                 placeholder="Ask Antigravity anything…"
                 autocomplete="off"
+                aria-label="Message prompt"
               ></textarea>
               <div class="composer-toolbar">
                 <div class="composer-toolbar-left">
@@ -384,18 +385,18 @@
         <!-- Right-side Tools Drawer: Terminal | Docker | Files | Diff | Logs | Artifacts -->
         <aside id="tools-drawer" class="tools-drawer hidden">
           <div class="drawer-tabs">
-            <button class="tab-btn active" data-tab="terminal">PTY</button>
-            <button class="tab-btn" data-tab="docker">Docker</button>
-            <button class="tab-btn" data-tab="ops">Ops</button>
-            <button class="tab-btn" data-tab="automations">Auto</button>
-            <button class="tab-btn" data-tab="files">Files</button>
-            <button class="tab-btn" data-tab="diff">Diff</button>
-            <button class="tab-btn" data-tab="logs">Logs</button>
-            <button class="tab-btn" data-tab="artifacts">Art</button>
-            <button class="tab-btn" data-tab="subagents">Agents</button>
+            <button type="button" class="tab-btn active" data-tab="terminal">PTY</button>
+            <button type="button" class="tab-btn" data-tab="docker">Docker</button>
+            <button type="button" class="tab-btn" data-tab="ops">Ops</button>
+            <button type="button" class="tab-btn" data-tab="automations">Auto</button>
+            <button type="button" class="tab-btn" data-tab="files">Files</button>
+            <button type="button" class="tab-btn" data-tab="diff">Diff</button>
+            <button type="button" class="tab-btn" data-tab="logs">Logs</button>
+            <button type="button" class="tab-btn" data-tab="artifacts">Art</button>
+            <button type="button" class="tab-btn" data-tab="subagents">Agents</button>
             <div class="drawer-head-actions">
               <button id="btn-drawer-maximize" type="button" class="icon-btn" title="Maximize side panel" aria-label="Maximize side panel"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
-              <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
+              <button id="btn-close-tools" type="button" class="icon-btn" title="Close drawer" aria-label="Close tools drawer">✕</button>
             </div>
           </div>
 
@@ -409,7 +410,7 @@
                 <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\x1b[B">↓</button>
                 <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\x0c">Clear</button>
               </div>
-              <button id="btn-pty-reconnect" class="btn btn-ghost btn-xs">↻ Reconnect</button>
+              <button id="btn-pty-reconnect" type="button" class="btn btn-ghost btn-xs">↻ Reconnect</button>
             </div>
             <div id="xterm-container" class="xterm-container"></div>
           </div>
@@ -418,7 +419,7 @@
           <div id="tab-docker" class="tab-panel hidden">
             <div class="files-bar">
               <span class="small muted">Docker Containers</span>
-              <button id="btn-refresh-docker" class="btn btn-ghost btn-xs">↻ Refresh</button>
+              <button id="btn-refresh-docker" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
             </div>
             <div id="docker-list" class="docker-list"></div>
           </div>
@@ -427,7 +428,7 @@
           <div id="tab-ops" class="tab-panel hidden">
             <div class="files-bar">
               <span class="small muted">Homelab Ops, Fail2Ban &amp; Schedules</span>
-              <button id="btn-refresh-ops" class="btn btn-ghost btn-xs">↻ Refresh</button>
+              <button id="btn-refresh-ops" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
             </div>
             <div id="ops-body" class="ops-body">
               <div id="ops-metrics" class="ops-section"></div>
@@ -450,7 +451,7 @@
           <!-- Files Tab + Inline Preview -->
           <div id="tab-files" class="tab-panel hidden">
             <div class="files-bar">
-              <button id="btn-files-up" class="btn btn-ghost btn-xs">↑ Up</button>
+              <button id="btn-files-up" type="button" class="btn btn-ghost btn-xs">↑ Up</button>
               <span id="files-path" class="mono small muted truncate">/workspace</span>
             </div>
             <div id="files-list" class="files-list"></div>
@@ -458,11 +459,11 @@
               <div class="preview-header">
                 <span id="preview-name" class="mono small truncate"></span>
                 <div class="preview-actions">
-                  <button id="btn-preview-edit" class="btn btn-ghost btn-xs">Edit</button>
-                  <button id="btn-preview-save" class="btn btn-primary btn-xs hidden">Save</button>
-                  <button id="btn-preview-cancel" class="btn btn-ghost btn-xs hidden">Cancel</button>
-                  <button id="btn-preview-ask" class="btn btn-ghost btn-xs">Ask</button>
-                  <button id="btn-preview-close" class="icon-btn">✕</button>
+                  <button id="btn-preview-edit" type="button" class="btn btn-ghost btn-xs">Edit</button>
+                  <button id="btn-preview-save" type="button" class="btn btn-primary btn-xs hidden">Save</button>
+                  <button id="btn-preview-cancel" type="button" class="btn btn-ghost btn-xs hidden">Cancel</button>
+                  <button id="btn-preview-ask" type="button" class="btn btn-ghost btn-xs">Ask</button>
+                  <button id="btn-preview-close" type="button" class="icon-btn" title="Close file preview" aria-label="Close file preview">✕</button>
                 </div>
               </div>
               <div id="file-chunk-bar" class="file-chunk-bar hidden">
@@ -470,7 +471,7 @@
                 <button id="btn-file-load-more" type="button" class="btn btn-ghost btn-xs">Load next 400 lines</button>
               </div>
               <pre id="preview-content" class="preview-content"></pre>
-              <textarea id="preview-editor" class="preview-editor hidden" spellcheck="false"></textarea>
+              <textarea id="preview-editor" class="preview-editor hidden" spellcheck="false" aria-label="File editor"></textarea>
             </div>
           </div>
 
@@ -478,7 +479,7 @@
           <div id="tab-diff" class="tab-panel hidden">
             <div class="files-bar">
               <span id="diff-path" class="mono small muted truncate">/workspace</span>
-              <button id="btn-refresh-diff" class="btn btn-ghost btn-xs">↻ Refresh</button>
+              <button id="btn-refresh-diff" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
             </div>
             <div id="diff-view" class="diff-view"></div>
           </div>
@@ -486,8 +487,8 @@
           <!-- Live Log Tailer Tab -->
           <div id="tab-logs" class="tab-panel hidden">
             <div class="files-bar">
-              <select id="log-source-select" class="input-select"></select>
-              <button id="btn-log-toggle" class="btn btn-primary btn-xs">Stream</button>
+              <select id="log-source-select" class="input-select" aria-label="Log source"></select>
+              <button id="btn-log-toggle" type="button" class="btn btn-primary btn-xs">Stream</button>
             </div>
             <pre id="log-output" class="log-output">Select a log source and click Stream.</pre>
           </div>
@@ -496,16 +497,16 @@
           <div id="tab-artifacts" class="tab-panel hidden">
             <div class="files-bar">
               <span class="small muted">Saved Artifacts</span>
-              <button id="btn-refresh-artifacts" class="btn btn-ghost btn-xs">↻ Refresh</button>
+              <button id="btn-refresh-artifacts" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
             </div>
             <div id="artifacts-list" class="artifacts-list"></div>
             <div id="artifact-viewer" class="file-preview hidden">
               <div class="preview-header">
                 <span id="artifact-title" class="small truncate"></span>
                 <div class="preview-actions">
-                  <button id="btn-artifact-copy" class="btn btn-ghost btn-xs">Copy</button>
-                  <button id="btn-artifact-dl" class="btn btn-ghost btn-xs">⤓ .md</button>
-                  <button id="btn-artifact-close" class="icon-btn">✕</button>
+                  <button id="btn-artifact-copy" type="button" class="btn btn-ghost btn-xs">Copy</button>
+                  <button id="btn-artifact-dl" type="button" class="btn btn-ghost btn-xs">⤓ .md</button>
+                  <button id="btn-artifact-close" type="button" class="icon-btn" title="Close artifact preview" aria-label="Close artifact preview">✕</button>
                 </div>
               </div>
               <div id="artifact-body" class="preview-content md-body"></div>
@@ -535,7 +536,7 @@
             <div id="sub-insp-body" class="sub-insp-body md-body"></div>
             <div id="sub-insp-thread" class="orch-msg-thread hidden"></div>
             <form id="sub-insp-steer-form" class="sub-insp-steer-form hidden">
-              <input id="sub-insp-steer-input" type="text" class="input-text" placeholder="Send guidance to running agent…" autocomplete="off" />
+              <input id="sub-insp-steer-input" type="text" class="input-text" placeholder="Send guidance to running agent…" autocomplete="off" aria-label="Steer running subagent" />
               <button type="submit" class="btn btn-primary btn-xs">Send</button>
             </form>
           </div>
@@ -557,9 +558,9 @@
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
         <h3>Settings <span id="settings-build-badge" class="badge badge-indigo" title="Running build">…</span></h3>
-        <button id="btn-close-security" class="icon-btn">✕</button>
+        <button id="btn-close-security" type="button" class="icon-btn" title="Close settings" aria-label="Close settings">✕</button>
       </div>
-      <div class="settings-tabs">
+      <div class="settings-tabs" role="tablist" aria-label="Settings sections">
         <button class="settings-tab active" data-stab="conn" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>LLM Connection</button>
         <button class="settings-tab" data-stab="mcp" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>MCP Servers</button>
         <button class="settings-tab" data-stab="subagents" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Subagents</button>
@@ -671,7 +672,7 @@
                 </div>
                 <div id="conn-headers-group" class="field-group">
                   <label class="field-label" for="conn-extra-headers">Extra Headers (JSON, optional)</label>
-                  <input id="conn-extra-headers" class="input-text mono" type="text" placeholder='{"X-Title": "Antigravity"}' />
+                  <input id="conn-extra-headers" class="input-text mono" type="text" placeholder='{"X-Title": "Antigravity"}' autocomplete="off" />
                 </div>
               </div>
 
@@ -709,8 +710,8 @@
             <p class="muted small">Enable, disable, search, or auto-import MCP servers (<code>mcp.json</code> or Python/Node MCP scripts). Enabled servers attach automatically on the next turn.</p>
 
             <div class="inline-row" style="gap: 8px;">
-              <input id="mcp-search" class="input-text input-sm" type="search" placeholder="Search MCP servers by name, command, URL, or path…" />
-              <select id="mcp-filter" class="input-select" style="width: 120px; flex-shrink: 0;">
+              <input id="mcp-search" class="input-text input-sm" type="search" placeholder="Search MCP servers by name, command, URL, or path…" aria-label="Search MCP servers" />
+              <select id="mcp-filter" class="input-select" style="width: 120px; flex-shrink: 0;" aria-label="Filter MCP servers">
                 <option value="all">All</option>
                 <option value="enabled">Enabled</option>
                 <option value="disabled">Disabled</option>
@@ -738,24 +739,24 @@
           <section id="mcp-add-panel" class="sec-block hidden">
             <div class="sec-head">
               <h4>Add or Import MCP Server</h4>
-              <button id="btn-mcp-add-close" type="button" class="icon-btn">✕</button>
+              <button id="btn-mcp-add-close" type="button" class="icon-btn" title="Close add MCP form" aria-label="Close add MCP server form">✕</button>
             </div>
             <form id="mcp-add-form" class="stack-sm">
               <div class="two-col">
-                <input id="mcp-new-name" class="input-text" type="text" placeholder="Server Name (e.g. GitHub MCP)" required />
-                <select id="mcp-new-transport" class="input-select">
+                <input id="mcp-new-name" class="input-text" type="text" placeholder="Server Name (e.g. GitHub MCP)" required aria-label="MCP server name" />
+                <select id="mcp-new-transport" class="input-select" aria-label="MCP transport">
                   <option value="stdio">stdio (local command)</option>
                   <option value="http">http (Streamable HTTP URL)</option>
                 </select>
               </div>
               <div id="mcp-new-stdio-fields" class="two-col">
-                <input id="mcp-new-cmd" class="input-text mono" type="text" placeholder="Command (e.g. python3 or npx)" />
-                <input id="mcp-new-args" class="input-text mono" type="text" placeholder="Args (space-separated, e.g. /path/server.py)" />
+                <input id="mcp-new-cmd" class="input-text mono" type="text" placeholder="Command (e.g. python3 or npx)" aria-label="MCP command" />
+                <input id="mcp-new-args" class="input-text mono" type="text" placeholder="Args (space-separated, e.g. /path/server.py)" aria-label="MCP arguments" />
               </div>
               <div id="mcp-new-http-fields" class="hidden">
-                <input id="mcp-new-url" class="input-text mono" type="text" placeholder="http://host.docker.internal:8085/mcp" />
+                <input id="mcp-new-url" class="input-text mono" type="text" placeholder="http://host.docker.internal:8085/mcp" aria-label="MCP HTTP URL" />
               </div>
-              <input id="mcp-new-desc" class="input-text" type="text" placeholder="Short description (optional)" />
+              <input id="mcp-new-desc" class="input-text" type="text" placeholder="Short description (optional)" aria-label="MCP description" />
               <div class="inline-row" style="justify-content: space-between;">
                 <label class="toggle-item"><input id="mcp-new-enabled" type="checkbox" checked /><span>Enable immediately</span></label>
                 <button type="submit" class="btn btn-primary btn-sm">Save MCP Server</button>
@@ -763,7 +764,7 @@
             </form>
             <div class="stack-sm" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
               <span class="field-label">Or paste standard <code>mcp.json</code></span>
-              <textarea id="mcp-import-json" class="input-text mono" rows="3" placeholder='{"mcpServers": {"my-tool": {"command": "python3", "args": ["/workspace/my_mcp.py"]}}}'></textarea>
+              <textarea id="mcp-import-json" class="input-text mono" rows="3" placeholder='{"mcpServers": {"my-tool": {"command": "python3", "args": ["/workspace/my_mcp.py"]}}}' aria-label="Import MCP JSON"></textarea>
               <div class="inline-row" style="justify-content: flex-end;">
                 <button id="btn-mcp-import-json" type="button" class="btn btn-ghost btn-sm">Import JSON</button>
               </div>
@@ -779,7 +780,7 @@
             <p class="muted tiny">Directories scanned for <code>mcp.json</code> and Python/Node MCP scripts (automatically re-scanned whenever the agent creates or edits files in this session).</p>
             <div id="mcp-scan-dirs-list" class="mcp-dir-chips"></div>
             <div class="inline-row">
-              <input id="mcp-scan-dir-input" class="input-text mono input-sm" type="text" placeholder="/path/to/scan/for/mcps" />
+              <input id="mcp-scan-dir-input" class="input-text mono input-sm" type="text" placeholder="/path/to/scan/for/mcps" aria-label="MCP auto-scan directory" />
               <button id="btn-mcp-add-dir" type="button" class="btn btn-ghost btn-sm">+ Add Dir</button>
             </div>
           </section>
@@ -863,7 +864,7 @@
           <section class="sec-block">
             <div class="sec-head">
               <h4>Passkeys (Face ID / Touch ID)</h4>
-              <button id="btn-passkey-register" class="btn btn-primary btn-sm">+ Register this device</button>
+              <button id="btn-passkey-register" type="button" class="btn btn-primary btn-sm">+ Register this device</button>
             </div>
             <p class="muted small">Enable one-tap biometric login on iPhone, Mac, Android, or security keys.</p>
             <div id="passkeys-list" class="sessions-list"></div>
@@ -876,21 +877,21 @@
               <span id="totp-badge" class="badge">Off</span>
             </div>
             <div id="totp-off-panel">
-              <button id="btn-totp-setup" class="btn btn-primary btn-sm">Set up 2FA</button>
+              <button id="btn-totp-setup" type="button" class="btn btn-primary btn-sm">Set up 2FA</button>
               <div id="totp-setup-box" class="totp-setup-box hidden">
                 <div id="totp-qr" class="totp-qr"></div>
                 <div class="small muted">Secret: <code id="totp-secret-text"></code></div>
                 <div class="inline-row">
-                  <input id="totp-verify-input" class="input-text mono" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" />
-                  <button id="btn-totp-confirm" class="btn btn-primary btn-sm">Verify &amp; Enable</button>
+                  <input id="totp-verify-input" class="input-text mono" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" aria-label="TOTP verification code" />
+                  <button id="btn-totp-confirm" type="button" class="btn btn-primary btn-sm">Verify &amp; Enable</button>
                 </div>
               </div>
             </div>
             <div id="totp-on-panel" class="hidden">
               <div class="inline-row">
-                <input id="totp-disable-pw" class="input-text" type="password" placeholder="Current password to disable" />
-                <input id="totp-disable-code" class="input-text mono" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit 2FA code" />
-                <button id="btn-totp-disable" class="btn btn-danger btn-sm">Disable 2FA</button>
+                <input id="totp-disable-pw" class="input-text" type="password" placeholder="Current password to disable" aria-label="Current password to disable 2FA" />
+                <input id="totp-disable-code" class="input-text mono" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit 2FA code" aria-label="6-digit 2FA code" />
+                <button id="btn-totp-disable" type="button" class="btn btn-danger btn-sm">Disable 2FA</button>
               </div>
             </div>
           </section>
@@ -899,8 +900,8 @@
           <section class="sec-block">
             <h4>Change Password</h4>
             <form id="pw-form" class="stack-sm">
-              <input id="pw-current" class="input-text" type="password" placeholder="Current password" required />
-              <input id="pw-new" class="input-text" type="password" placeholder="New password (min 8 chars)" minlength="8" required />
+              <input id="pw-current" class="input-text" type="password" placeholder="Current password" required aria-label="Current password" />
+              <input id="pw-new" class="input-text" type="password" placeholder="New password (min 8 chars)" minlength="8" required aria-label="New password" />
               <button type="submit" class="btn btn-primary btn-sm">Update Password</button>
             </form>
           </section>
@@ -909,7 +910,7 @@
           <section class="sec-block">
             <div class="sec-head">
               <h4>Active Sessions</h4>
-              <button id="btn-revoke-others" class="btn btn-danger btn-sm">Revoke all others</button>
+              <button id="btn-revoke-others" type="button" class="btn btn-danger btn-sm">Revoke all others</button>
             </div>
             <div id="sessions-list" class="sessions-list"></div>
           </section>
@@ -925,8 +926,8 @@
             </div>
             <p class="muted small">Optional secondary cloud backend. Switch Backend to "Gemini Cloud" in the sidebar anytime.</p>
             <div class="inline-row">
-              <input id="gemini-key-input" class="input-text mono" type="password" placeholder="GEMINI_API_KEY (leave blank to clear)" />
-              <button id="btn-save-gemini-key" class="btn btn-primary btn-sm">Save</button>
+              <input id="gemini-key-input" class="input-text mono" type="password" placeholder="GEMINI_API_KEY (leave blank to clear)" autocomplete="off" aria-label="Gemini API key" />
+              <button id="btn-save-gemini-key" type="button" class="btn btn-primary btn-sm">Save</button>
             </div>
           </section>
 
@@ -934,8 +935,8 @@
           <section class="sec-block">
             <h4>Custom Personas</h4>
             <form id="persona-form" class="stack-sm">
-              <input id="persona-name" class="input-text" type="text" placeholder="Persona name (e.g. Python Architect)" required />
-              <textarea id="persona-instr" class="input-text" rows="2" placeholder="System instructions…"></textarea>
+              <input id="persona-name" class="input-text" type="text" placeholder="Persona name (e.g. Python Architect)" required aria-label="Persona name" />
+              <textarea id="persona-instr" class="input-text" rows="2" placeholder="System instructions…" aria-label="Persona system instructions"></textarea>
               <button type="submit" class="btn btn-primary btn-sm">Add Persona</button>
             </form>
           </section>
@@ -963,10 +964,10 @@
             <div id="shared-skills-list" class="sessions-list"></div>
             <form id="skill-form" class="stack-sm" style="margin-top: 8px;">
               <div class="two-col">
-                <input id="skill-name" class="input-text mono" type="text" placeholder="Skill name (e.g. code-review)" required />
-                <input id="skill-desc" class="input-text" type="text" placeholder="Short description" />
+                <input id="skill-name" class="input-text mono" type="text" placeholder="Skill name (e.g. code-review)" required aria-label="Skill name" />
+                <input id="skill-desc" class="input-text" type="text" placeholder="Short description" aria-label="Skill description" />
               </div>
-              <textarea id="skill-content" class="input-text mono" rows="3" placeholder="Skill instructions (Markdown)…"></textarea>
+              <textarea id="skill-content" class="input-text mono" rows="3" placeholder="Skill instructions (Markdown)…" aria-label="Skill instructions"></textarea>
               <div class="inline-row" style="justify-content: flex-end;">
                 <button id="btn-skill-save" type="submit" class="btn btn-primary btn-sm">Save Shared Skill</button>
               </div>
@@ -990,7 +991,7 @@
           <section class="sec-block">
             <div class="sec-head">
               <h4>Data Backup</h4>
-              <button id="btn-download-backup" class="btn btn-ghost btn-sm">⤓ Download Backup (.zip)</button>
+              <button id="btn-download-backup" type="button" class="btn btn-ghost btn-sm">⤓ Download Backup (.zip)</button>
             </div>
             <p class="muted small">Exports a consistent snapshot of all conversations, personas, templates, schedules, and artifacts.</p>
           </section>
@@ -1004,7 +1005,7 @@
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
         <h3>⧉ New Workflow</h3>
-        <button id="btn-close-workflow" class="icon-btn">✕</button>
+        <button id="btn-close-workflow" type="button" class="icon-btn" title="Close workflow dialog" aria-label="Close workflow dialog">✕</button>
       </div>
       <div class="modal-body">
         <p class="muted small">Deterministic multi-step plan. Steps in the same level run in parallel; a level waits for the previous one. Use <code>{{prev}}</code> in a prompt to inject the previous step's result. Steps marked with subagent enabled run as subagents when the Subagents feature is on — otherwise they run directly, so 1-agent and n-agent plans share one path.</p>
@@ -1037,10 +1038,10 @@
   </div>
 
   <!-- Workflow list panel (slides over the tools drawer area) -->
-  <div id="workflow-list-pop" class="orch-batch-pop hidden" style="position:fixed; top:56px; right:16px; z-index:60; width:min(420px, calc(100vw - 32px));">
+  <div id="workflow-list-pop" class="orch-batch-pop hidden" role="dialog" aria-label="Workflows">
     <div class="orch-batch-head">
       <strong>⧉ Workflows</strong>
-      <button id="btn-wf-list-close" type="button" class="btn btn-ghost btn-xs">✕</button>
+      <button id="btn-wf-list-close" type="button" class="btn btn-ghost btn-xs" aria-label="Close workflows panel">✕</button>
     </div>
     <div id="wf-list-body" class="orch-batch-rows" style="max-height:60vh; overflow:auto;"></div>
     <div class="orch-batch-head" style="border-top:1px solid var(--border); padding-top:8px;">
@@ -1195,7 +1196,7 @@
     <button id="btn-pill-return-chat" type="button" class="btn btn-primary btn-xs" title="Return to chat">Chat</button>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/js/core.js?v=89" defer></script>
   <script src="/static/js/markdown.js?v=89" defer></script>
   <script src="/static/js/auth.js?v=89" defer></script>

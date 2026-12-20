@@ -107,6 +107,7 @@
 #workflow-list-pop {
   top: calc(56px + env(safe-area-inset-top, 0px));
   right: max(12px, env(safe-area-inset-right, 0px));
+  width: min(420px, calc(100vw - 32px));
   max-height: calc(100dvh - 72px - env(safe-area-inset-top, 0px));
   overflow-y: auto;
   z-index: 76;

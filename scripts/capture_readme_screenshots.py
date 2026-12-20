@@ -4,15 +4,14 @@ Uses a pre-minted session cookie (agy_local_session) so no password needed.
 Screenshots land in /home/matt/agy-local-web/docs/screenshots/.
 """
 
+import os
 import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://127.0.0.1:8090"
-OUT = Path("/home/matt/agy-local-web/docs/screenshots")
-OUT.mkdir(parents=True, exist_ok=True)
-TOKEN = Path("/tmp/agy_session_token.txt").read_text().strip()
+BASE = os.environ.get("AGY_BASE_URL", "http://127.0.0.1:8090")
+OUT = Path(__file__).resolve().parents[1] / "docs" / "screenshots"
 
 RESULTS = []
 
@@ -32,6 +31,11 @@ def safe(page, name, fn, note=""):
 
 
 def main():
+    token = os.environ.get("AGY_SESSION_TOKEN", "").strip()
+    if not token:
+        print("Set AGY_SESSION_TOKEN env var before running.", file=sys.stderr)
+        return 1
+    OUT.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
 
@@ -45,7 +49,7 @@ def main():
         anon.close()
 
         ctx = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
-        ctx.add_cookies([{"name": "agy_local_session", "value": TOKEN, "url": BASE}])
+        ctx.add_cookies([{"name": "agy_local_session", "value": token, "url": BASE}])
         page = ctx.new_page()
 
         # 2. Main chat
@@ -90,7 +94,8 @@ def main():
 
         # 5. Tools drawer tabs
         def click_tab(tid):
-            page.evaluate(f"document.getElementById('{tid}')?.click()")
+            tab = tid.removeprefix("tab-")
+            page.evaluate(f"document.querySelector('.drawer-tabs [data-tab=\"{tab}\"]')?.click()")
             page.wait_for_timeout(1400)
 
         safe(page, "05-files", lambda: (click_tab("tab-files"), shot(page, "05-files", "file browser")))
@@ -139,7 +144,7 @@ def main():
 
         # 9. Mobile viewport chat
         mctx = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=3, is_mobile=True, has_touch=True)
-        mctx.add_cookies([{"name": "agy_local_session", "value": TOKEN, "url": BASE}])
+        mctx.add_cookies([{"name": "agy_local_session", "value": token, "url": BASE}])
         mpage = mctx.new_page()
 
         def mobile():

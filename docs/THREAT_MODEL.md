@@ -14,7 +14,7 @@ provider, or execution mode is added.
 
 ## Asset Inventory
 
-- Session cookies (HMAC-SHA256 signed, `HttpOnly`, `SameSite=Lax`, optional `Secure`), TOTP secrets, passkey credentials, and provider API keys (SQLite at rest; secrets in the notes MCP are Fernet-encrypted). **Residual risk (accepted):** the app's own `totp_secret` and `llm_connection.api_key` are stored plaintext in the SQLite settings table — at-rest encryption for these is a planned follow-up, not yet implemented. Protect the `/data` volume accordingly.
+- Session cookies (HMAC-SHA256 signed, `HttpOnly`, `SameSite=Lax`, optional `Secure`), TOTP secrets, passkey credentials, VAPID keys, push subscriptions, and provider API keys (AES-256-GCM encrypted at rest in SQLite `settings`, keyed via HKDF from `AGY_WEB_SECRET` / `.agy_web_secret`; secrets in the notes MCP are Fernet-encrypted). Protect the `/data` volume and `AGY_WEB_SECRET` accordingly.
 - Workspace files (protected by pre-write backups and the approval gate).
 - The host itself in Homelab mode (see above).
 - Conversation history and live transcripts (contain whatever the LLM saw, including fetched web content).

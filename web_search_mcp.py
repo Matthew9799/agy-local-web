@@ -34,13 +34,16 @@ Env:
                       this without a code change; it is read at call time.
 """
 import contextlib
+import html.parser
 import importlib.util
 import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import httpx
@@ -94,7 +97,7 @@ UA = {
 FETCH_UA = {
     "User-Agent": os.environ.get(
         "FETCH_USER_AGENT",
-        "agy-local-web/1.0 (homelab research; contact: mathius934@gmail.com)",
+        "agy-local-web/1.0 (homelab research)",
     ),
     "Accept": "text/html,application/xhtml+xml,application/json;q=0.8,*/*;q=0.4",
     "Accept-Language": "en-US,en;q=0.9",
@@ -120,6 +123,10 @@ CACHE_MAX = 256
 MAX_RESULTS = 15
 MAX_CONTENT_CHARS = 4000
 MAX_BODY_BYTES = 400_000
+MAX_REDIRECTS = 6
+MAX_URL_CHARS = 1000
+_HOST_USER_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 TAVILY_BASE = os.environ.get("TAVILY_API_BASE", "https://api.tavily.com").rstrip("/")
 _TAVILY_KEY_CACHE = None  # None = unloaded; "" = checked, no key anywhere
@@ -143,15 +150,36 @@ def envelope(tool, status, data=None, notes=None, untrusted=False, error=None, p
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_DEFANG_RE = re.compile(r"https?://", re.IGNORECASE)
+
+
+def _defang(text):
+    """Case-insensitively defang http(s):// schemes."""
+    return _DEFANG_RE.sub(
+        lambda m: "hxxps://" if len(m.group(0)) == 8 else "hxxp://",
+        text,
+    )
+
+
+def _clamp_int(value, default, minimum, maximum=None):
+    """Safely coerce an argument to int with fallback and bounds."""
+    try:
+        num = int(value or default)
+    except (TypeError, ValueError, OverflowError):
+        num = default
+    num = max(minimum, num)
+    if maximum is not None:
+        num = min(num, maximum)
+    return num
 
 
 def sanitize(text, limit=MAX_CONTENT_CHARS):
     """Strip control chars, defang URLs, collapse whitespace, truncate."""
     if not text:
         return ""
-    text = _CONTROL_RE.sub(" ", text)
+    text = _CONTROL_RE.sub(" ", str(text))
     # defang so pasted web text can't be auto-linkified/clicked
-    text = text.replace("http://", "hxxp://").replace("https://", "hxxps://")
+    text = _defang(text)
     text = text.replace("\r", "").replace("\n", " ")
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > limit:
@@ -200,8 +228,7 @@ def _get_fetch_client() -> httpx.Client:
                 _fetch_client = httpx.Client(
                     timeout=httpx.Timeout(FETCH_TIMEOUT, connect=3.0),
                     headers=FETCH_UA,
-                    follow_redirects=True,
-                    max_redirects=6,
+                    follow_redirects=False,
                     limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
                     http2=_HAS_H2,
                 )
@@ -241,14 +268,11 @@ def _cache_put(key, value):
 def _tavily_api_key():
     """Tavily API key from $TAVILY_API_KEY, else ~/.tavily/config.json.
 
-    The file fallback is what `tvly login` writes; on this host the agy
-    container mounts /home/matt, so the host-side CLI login is visible
-    inside the container with no secret injection. Result is cached for
+    The file fallback is what `tvly login` writes. Result is cached for
     the process lifetime; never log or return the key in an envelope.
 
-    The container runs as root (HOME=/root), so Path.home() alone never
-    sees the host login: fall back to $AGY_HOST_USER's home (/home/<user>),
-    then the conventional /home/matt, and finally scan /home/*/.tavily.
+    When running with HOME=/root, also check $AGY_HOST_USER's home
+    (/home/<user>) if AGY_HOST_USER is a valid simple username.
     """
     global _TAVILY_KEY_CACHE
     if _TAVILY_KEY_CACHE is not None:
@@ -260,9 +284,8 @@ def _tavily_api_key():
         if home:
             candidates.append(home / ".tavily" / "config.json")
         user = os.environ.get("AGY_HOST_USER", "").strip()
-        if user:
+        if user and _HOST_USER_RE.match(user) and ".." not in user:
             candidates.append(Path("/home") / user / ".tavily" / "config.json")
-        candidates.append(Path("/home/matt/.tavily/config.json"))
         for cand in candidates:
             try:
                 with open(cand, encoding="utf-8") as fh:
@@ -271,18 +294,6 @@ def _tavily_api_key():
                 key = ""
             if key:
                 break
-        if not key:
-            try:
-                for cfg in sorted(Path("/home").glob("*/.tavily/config.json")):
-                    try:
-                        with open(cfg, encoding="utf-8") as fh:
-                            key = (json.load(fh).get("api_key") or "").strip()
-                    except (OSError, ValueError, AttributeError):
-                        key = ""
-                    if key:
-                        break
-            except OSError:
-                pass
     _TAVILY_KEY_CACHE = key
     return key or None
 
@@ -396,20 +407,85 @@ def enabled_engines():
     return data
 
 
-def host_is_public(url):
-    """True when the host is not loopback/private/link-local (SSRF guard)."""
+def _ip_is_public(ip) -> bool:
+    """True only for globally routable unicast IPs (unwrapping v4-mapped v6)."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False
+    return bool(ip.is_global)
+
+
+def resolve_public_target(url):
+    """Validate URL scheme/host/DNS against SSRF rules and return pinned target.
+
+    Returns (pinned_ip, hostname, port, parsed_url) or raises ValueError.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url is empty")
     try:
         parsed = httpx.URL(url)
-    except httpx.InvalidURL:
-        return False
-    host = parsed.host
-    if host in ("localhost", "localhost.localdomain"):
-        return False
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"invalid url: {exc}") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("url must be http(s)")
+    raw_host = (parsed.host or "").strip()
+    host = raw_host.strip("[]").rstrip(".").lower()
+    if not host or host in ("localhost", "localhost.localdomain"):
+        raise ValueError("refused: non-public host (set ALLOW_LOCAL_FETCH=1 to allow)")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+
+    # Reject literal non-public IPs immediately before calling getaddrinfo.
     try:
-        ip = ipaddress.ip_address(host)
+        lit_ip = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
-        return True  # a public hostname
-    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
+        lit_ip = None
+    if lit_ip is not None:
+        if "%" in host or not _ip_is_public(lit_ip):
+            raise ValueError("refused: non-public host (set ALLOW_LOCAL_FETCH=1 to allow)")
+        unwrapped = lit_ip.ipv4_mapped if isinstance(lit_ip, ipaddress.IPv6Address) and lit_ip.ipv4_mapped is not None else lit_ip
+        return str(unwrapped), host, port, parsed
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"refused: unresolvable host ({exc})") from exc
+    if not infos:
+        raise ValueError("refused: unresolvable host")
+
+    validated_ips = []
+    for info in infos:
+        sockaddr = info[4]
+        addr = sockaddr[0]
+        if "%" in addr:
+            raise ValueError("refused: non-public host (set ALLOW_LOCAL_FETCH=1 to allow)")
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError as exc:
+            raise ValueError("refused: unresolvable host") from exc
+        if not _ip_is_public(ip):
+            raise ValueError("refused: non-public host (set ALLOW_LOCAL_FETCH=1 to allow)")
+        unwrapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
+        validated_ips.append(str(unwrapped))
+
+    return validated_ips[0], host, port, parsed
+
+
+def host_is_public(url):
+    """True when URL is http(s) and all resolved IPs are globally public (SSRF guard)."""
+    try:
+        resolve_public_target(url)
+    except ValueError:
         return False
     return True
 
@@ -422,44 +498,78 @@ HISTORY_MAX = 50
 def record_history(tool, query, status, n):
     with _history_lock:
         _HISTORY.append({"ts": int(time.time()), "tool": tool,
-                         "query": query[:200], "status": status, "results": n})
+                         "query": sanitize(query, 200), "status": status, "results": n})
         if len(_HISTORY) > HISTORY_MAX:
             del _HISTORY[: len(_HISTORY) - HISTORY_MAX]
-_DROP_TAGS = re.compile(
-    r"<(script|style|noscript|svg|nav|footer|header|iframe|form|button)[^>]*>.*?</\1>",
-    re.S | re.I | re.IGNORECASE,
-)
-_ANY_TAG = re.compile(r"<[^>]+>")
-_ENTITY = re.compile(r"&([a-zA-Z0-9]+);|&#(\d+);")
-
-_ENTITIES = {
-    "amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'", "nbsp": " ",
-}
 
 
-def _decode_entities(text):
-    def repl(m):
-        if m.group(1):
-            return _ENTITIES.get(m.group(1).lower(), m.group(0))
-        try:
-            return chr(int(m.group(2)))
-        except ValueError:
-            return m.group(0)
-    return _ENTITY.sub(repl, text)
+_DROP_TAG_NAMES = frozenset({
+    "script", "style", "noscript", "svg", "nav", "footer",
+    "header", "iframe", "form", "button",
+})
+_BLOCK_START_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "li"})
+_BLOCK_END_TAGS = frozenset({"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6"})
+
+
+class _TextExtractor(html.parser.HTMLParser):
+    """Linear-time HTML -> readable text extractor (avoids regex ReDoS)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._drop_stack = []
+        self._link_stack = []
+        self._parts = []
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if self._drop_stack:
+            if tag in _DROP_TAG_NAMES:
+                self._drop_stack.append(tag)
+            return
+        if tag in _DROP_TAG_NAMES:
+            self._drop_stack.append(tag)
+            return
+        if tag == "a":
+            href = ""
+            for k, v in attrs:
+                if k and k.lower() == "href" and v:
+                    href = v.strip()
+                    break
+            self._link_stack.append(href or None)
+        elif tag == "br":
+            self._parts.append("\n")
+        elif tag in _BLOCK_START_TAGS:
+            self._parts.append("\n ")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self._drop_stack:
+            if tag in self._drop_stack:
+                while self._drop_stack:
+                    if self._drop_stack.pop() == tag:
+                        break
+            return
+        if tag == "a" and self._link_stack:
+            href = self._link_stack.pop()
+            if href:
+                self._parts.append(f" [{href}]")
+        elif tag in _BLOCK_END_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._drop_stack and data:
+            self._parts.append(data)
+
+    def get_text(self):
+        return "".join(self._parts)
 
 
 def html_to_text(body, limit=MAX_CONTENT_CHARS):
-    """Crude but robust HTML -> readable text: drop junk tags, keep headings/links."""
-    text = _DROP_TAGS.sub(" ", body)
-    # keep link targets visible as data, defanged
-    text = re.sub(r'<a[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-                  lambda m: f"{m.group(2).strip()} [{m.group(1)}]", text,
-                  flags=re.S | re.I)
-    text = re.sub(r"<(h[1-6]|li)[^>]*>", r"\n ", text, flags=re.I)
-    text = re.sub(r"<br[^>]*>", "\n", text, flags=re.I)
-    text = re.sub(r"</(p|div|li|h[1-6])>", "\n", text, flags=re.I)
-    text = _ANY_TAG.sub(" ", text)
-    text = _decode_entities(text)
+    """HTML -> readable text via stdlib HTMLParser: drop junk tags, keep headings/links."""
+    parser = _TextExtractor()
+    parser.feed(body or "")
+    parser.close()
+    text = parser.get_text()
     lines = [sanitize(ln, 400) for ln in text.splitlines()]
     lines = [ln for ln in lines if ln]
     out = "\n".join(lines)
@@ -469,36 +579,95 @@ def html_to_text(body, limit=MAX_CONTENT_CHARS):
 
 
 def fetch_url(url, max_chars=MAX_CONTENT_CHARS):
-    """Fetch one URL with streaming byte cap + TTL cache. Returns (status_code, content_type, text, redirects)."""
-    if not url.startswith(("http://", "https://")):
+    """Fetch one URL with manual SSRF-checked redirects, IP pinning, byte cap, and TTL cache.
+
+    Returns (status_code, content_type, text, redirects).
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url is empty")
+    try:
+        parsed_initial = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"invalid url: {exc}") from exc
+    if parsed_initial.scheme.lower() not in ("http", "https"):
         raise ValueError("url must be http(s)")
-    if not ALLOW_LOCAL_FETCH and not host_is_public(url):
-        raise ValueError("refused: non-public host (set ALLOW_LOCAL_FETCH=1 to allow)")
+    initial_target = None
+    if not ALLOW_LOCAL_FETCH:
+        initial_target = resolve_public_target(url)
 
     cache_key = ("fetch", url, max_chars)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
+    client = _get_fetch_client()
+    current_url = url
+    redirects = []
     chunks = []
     total_bytes = 0
-    with _get_fetch_client().stream("GET", url) as resp:
-        redirects = [str(r.url) for r in resp.history]
-        resp.raise_for_status()
-        status_code = resp.status_code
-        ctype = resp.headers.get("content-type", "")
-        for chunk in resp.iter_bytes(chunk_size=16384):
-            if not chunk:
+    status_code = 0
+    ctype = ""
+
+    for hop in range(MAX_REDIRECTS + 1):
+        try:
+            cur_parsed = httpx.URL(current_url)
+        except httpx.InvalidURL as exc:
+            raise ValueError(f"invalid url: {exc}") from exc
+        if cur_parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError("url must be http(s)")
+
+        req_headers = None
+        req_ext = None
+        request_url = current_url
+        if not ALLOW_LOCAL_FETCH:
+            target = initial_target if (hop == 0 and initial_target is not None) else resolve_public_target(current_url)
+            pinned_ip, host, port, cur_parsed = target
+            request_url = str(cur_parsed.copy_with(host=pinned_ip))
+            default_port = 443 if cur_parsed.scheme.lower() == "https" else 80
+            host_header = f"[{host}]" if ":" in host else host
+            if port != default_port:
+                host_header = f"{host_header}:{port}"
+            req_headers = {"Host": host_header}
+            if cur_parsed.scheme.lower() == "https":
+                req_ext = {"sni_hostname": host}
+
+        with client.stream("GET", request_url, headers=req_headers, extensions=req_ext) as resp:
+            if resp.is_redirect and "location" in resp.headers:
+                if len(redirects) >= MAX_REDIRECTS:
+                    raise httpx.TooManyRedirects(
+                        f"Exceeded maximum allowed redirects ({MAX_REDIRECTS})",
+                        request=resp.request,
+                    )
+                location = resp.headers["location"].strip()
+                if not location:
+                    resp.raise_for_status()
+                next_url = urllib.parse.urljoin(current_url, location)
+                try:
+                    next_parsed = httpx.URL(next_url)
+                except httpx.InvalidURL as exc:
+                    raise ValueError(f"invalid redirect url: {exc}") from exc
+                if next_parsed.scheme.lower() not in ("http", "https"):
+                    raise ValueError("url must be http(s)")
+                redirects.append(current_url)
+                current_url = next_url
                 continue
-            remaining = MAX_BODY_BYTES - total_bytes
-            if remaining <= 0:
-                break
-            if len(chunk) > remaining:
-                chunks.append(chunk[:remaining])
-                total_bytes += remaining
-                break
-            chunks.append(chunk)
-            total_bytes += len(chunk)
+
+            resp.raise_for_status()
+            status_code = resp.status_code
+            ctype = resp.headers.get("content-type", "")
+            for chunk in resp.iter_bytes(chunk_size=16384):
+                if not chunk:
+                    continue
+                remaining = MAX_BODY_BYTES - total_bytes
+                if remaining <= 0:
+                    break
+                if len(chunk) > remaining:
+                    chunks.append(chunk[:remaining])
+                    total_bytes += remaining
+                    break
+                chunks.append(chunk)
+                total_bytes += len(chunk)
+            break
 
     raw = b"".join(chunks)
     text = raw.decode("utf-8", errors="replace")
@@ -560,8 +729,8 @@ def web_search(query: str, category: str = "", engines: str = "",
     if not query:
         return envelope("web_search", "error", error="query is empty")
 
-    max_results = max(1, min(int(max_results or 8), MAX_RESULTS))
-    page = max(1, int(page or 1))
+    max_results = _clamp_int(max_results, 8, 1, MAX_RESULTS)
+    page = _clamp_int(page, 1, 1)
 
     try:
         backend_name = _resolve_backend(backend or None)
@@ -578,7 +747,7 @@ def web_search(query: str, category: str = "", engines: str = "",
                         error=f"{backend_name if 'backend_name' in locals() else 'search'} request failed: {type(e).__name__}")
     except Exception as e:
         record_history("web_search", query, "error", 0)
-        return envelope("web_search", "error", error=f"{type(e).__name__}: {e}")
+        return envelope("web_search", "error", error=sanitize(f"{type(e).__name__}: {e}", 200))
 
     results = payload.get("results") or []
     rows = []
@@ -586,7 +755,7 @@ def web_search(query: str, category: str = "", engines: str = "",
         url = r.get("url") or ""
         rows.append([
             sanitize(r.get("title") or "", 200),
-            url.replace("http://", "hxxp://").replace("https://", "hxxps://"),
+            sanitize(url, MAX_URL_CHARS),
             sanitize(r.get("content") or "", 300),
             sanitize(r.get("engine") or ",".join(r.get("engines") or []), 80),
             sanitize(str(r.get("publishedDate") or r.get("pubdate") or ""), 40),
@@ -647,7 +816,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
     if not url:
         return envelope("web_fetch", "error", error="url is empty")
 
-    max_chars = max(200, min(int(max_chars or 3000), MAX_CONTENT_CHARS))
+    max_chars = _clamp_int(max_chars, 3000, 200, MAX_CONTENT_CHARS)
 
     try:
         backend_name = _resolve_backend(backend or None)
@@ -669,7 +838,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
             return envelope("web_fetch", "error", error=f"tavily extract failed: {type(e).__name__}")
         except Exception as e:
             record_history("web_fetch", url, "error", 0)
-            return envelope("web_fetch", "error", error=f"{type(e).__name__}: {e}")
+            return envelope("web_fetch", "error", error=sanitize(f"{type(e).__name__}: {e}", 200))
         notes = []
         if len(text) >= max_chars:
             notes.append("content truncated")
@@ -677,7 +846,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
         return envelope(
             "web_fetch", "ok", untrusted=True, notes=notes,
             data={
-                "url": url.replace("http://", "hxxp://").replace("https://", "hxxps://"),
+                "url": sanitize(url, MAX_URL_CHARS),
                 "http_status": 200,
                 "content_type": "text/plain (tavily extract)",
                 "chars": len(text),
@@ -702,7 +871,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
                         error=f"fetch failed: {type(e).__name__}")
     except Exception as e:
         record_history("web_fetch", url, "error", 0)
-        return envelope("web_fetch", "error", error=f"{type(e).__name__}: {e}")
+        return envelope("web_fetch", "error", error=sanitize(f"{type(e).__name__}: {e}", 200))
 
     notes = []
     if redirects:
@@ -714,7 +883,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
     return envelope(
         "web_fetch", "ok", untrusted=True, notes=notes,
         data={
-            "url": url.replace("http://", "hxxp://").replace("https://", "hxxps://"),
+            "url": sanitize(url, MAX_URL_CHARS),
             "http_status": status,
             "content_type": sanitize(ctype, 120),
             "chars": len(text),
@@ -735,14 +904,14 @@ def search_engines() -> dict:
         return envelope("search_engines", "error",
                         error=f"SearXNG config request failed: {type(e).__name__}")
     except Exception as e:
-        return envelope("search_engines", "error", error=f"{type(e).__name__}: {e}")
+        return envelope("search_engines", "error", error=sanitize(f"{type(e).__name__}: {e}", 200))
 
     return envelope(
         "search_engines", "ok",
         notes=[f"{len(data['engines'])} engines enabled, "
                f"{len(data['categories'])} categories"],
         data={"engines": data["engines"], "categories": data["categories"],
-              "base": SEARX_BASE.replace("http://", "hxxp://")},
+              "base": sanitize(SEARX_BASE, MAX_URL_CHARS)},
     )
 
 
@@ -751,13 +920,15 @@ def search_history(limit: int = 10) -> dict:
     """Show recent web searches and URL fetches made by this server instance
     (in-memory history: queries, statuses, result counts). Use to audit what
     was searched or fetched recently."""
-    limit = max(1, min(int(limit or 10), HISTORY_MAX))
-    rows = _HISTORY[-limit:]
+    limit = _clamp_int(limit, 10, 1, HISTORY_MAX)
+    with _history_lock:
+        total = len(_HISTORY)
+        rows = list(_HISTORY[-limit:])
     return envelope(
         "search_history", "ok" if rows else "not_checked",
-        notes=[f"{len(_HISTORY)} entries total, showing last {len(rows)}"],
+        notes=[f"{total} entries total, showing last {len(rows)}"],
         data={"cols": ["ts", "tool", "query", "status", "results"],
-              "rows": [[r["ts"], r["tool"], r["query"], r["status"], r["results"]]
+              "rows": [[r["ts"], r["tool"], sanitize(r["query"], 200), r["status"], r["results"]]
                        for r in rows]},
     )
 

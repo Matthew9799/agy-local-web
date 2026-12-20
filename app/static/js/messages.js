@@ -47,14 +47,22 @@
           if (f) openUploadViewer(f);
         });
       });
-      row.querySelector(".act-fork").addEventListener("click", async () => {
-        if (state.streaming || !state.activeConvId) return;
-        const data = await api(`/api/conversations/${state.activeConvId}/fork`, { method: "POST", body: JSON.stringify({ up_to_message_id: m.id }) });
-        state.conversations.unshift(data.conversation);
-        await Agy.selectConversation(data.conversation.id);
-        $("prompt-input").value = parsed.cleanText || m.content;
-        $("prompt-input").focus();
-        showToast("Forked conversation — edit and send!");
+      const forkBtn = row.querySelector(".act-fork");
+      forkBtn.addEventListener("click", async () => {
+        if (state.streaming || !state.activeConvId || forkBtn.disabled) return;
+        forkBtn.disabled = true;
+        try {
+          const data = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/fork`, { method: "POST", body: JSON.stringify({ up_to_message_id: m.id }) });
+          state.conversations.unshift(data.conversation);
+          await Agy.selectConversation(data.conversation.id);
+          $("prompt-input").value = parsed.cleanText || m.content;
+          $("prompt-input").focus();
+          showToast("Forked conversation — edit and send!");
+        } catch (e) {
+          showToast(e.message || "Failed to fork conversation");
+        } finally {
+          forkBtn.disabled = false;
+        }
       });
       return row;
     }
@@ -273,8 +281,8 @@
       </div>
     `;
     footer.querySelector(".act-copy").addEventListener("click", async () => {
-      await navigator.clipboard.writeText(m.content || "").catch(() => {});
-      showToast("Copied Markdown");
+      const ok = await Agy.copyToClipboard(m.content || "");
+      if (ok) showToast("Copied Markdown");
     });
     footer.querySelector(".act-artifact").addEventListener("click", async () => {
       if (!state.activeConvId) return;
@@ -288,11 +296,21 @@
     const regenBtn = footer.querySelector(".act-regen");
     if (regenBtn) {
       regenBtn.addEventListener("click", async () => {
-        if (state.streaming || !state.activeConvId) return;
-        const res = await api(`/api/conversations/${state.activeConvId}/regenerate`, { method: "POST" });
-        state.messages = res.messages || [];
-        renderMessages();
-        await Agy.sendPrompt?.(res.prompt);
+        if (state.streaming || !state.activeConvId || regenBtn.disabled) return;
+        regenBtn.disabled = true;
+        try {
+          const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/regenerate`, { method: "POST" });
+          state.messages = res.messages || [];
+          state.hasMoreMessages = Boolean(res.has_more);
+          state.totalMessages = typeof res.total === "number" ? res.total : state.messages.length;
+          state.oldestMsgId = res.oldest_id || state.messages[0]?.id || null;
+          renderMessages();
+          await Agy.sendPrompt?.(res.prompt);
+        } catch (e) {
+          showToast(e.message || "Failed to regenerate response");
+        } finally {
+          regenBtn.disabled = false;
+        }
       });
     }
     return footer;
@@ -356,9 +374,13 @@
 
   const INITIAL_RENDER_WINDOW = 20;
 
-  function renderMessages(showAll = false) {
+  function renderMessages(opts = false) {
+    const showAll = typeof opts === "object" && opts !== null ? Boolean(opts.showAll) : Boolean(opts);
+    const preserveScroll = typeof opts === "object" && opts !== null && Boolean(opts.preserveScroll);
     const box = $("messages");
     const empty = $("empty-state");
+    _ensureScrollListener(box);
+    const prevTop = preserveScroll ? box.scrollTop : 0;
     box.querySelectorAll(".msg-row, .load-earlier-btn").forEach((n) => n.remove());
     if (!state.messages.length) { empty.classList.remove("hidden"); return; }
     empty.classList.add("hidden");
@@ -376,13 +398,14 @@
       let localStartIdx = startIdx;
       btn.addEventListener("click", async () => {
         const prevHeight = box.scrollHeight;
-        const prevTop = box.scrollTop;
+        const prevScrollTop = box.scrollTop;
         if (localStartIdx > 0) {
           const olderFrag = document.createDocumentFragment();
           for (let i = 0; i < localStartIdx; i++) olderFrag.appendChild(renderMessageNode(state.messages[i], i));
           btn.after(olderFrag);
           localStartIdx = 0;
-          box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+          box.scrollTop = prevScrollTop + (box.scrollHeight - prevHeight);
+          _lastProgrammaticTop = box.scrollTop;
           const serverRem = Math.max(0, state.totalMessages - state.messages.length);
           if (state.hasMoreMessages && serverRem > 0) {
             btn.textContent = `▲ Load earlier messages (${serverRem} older)`;
@@ -392,10 +415,12 @@
           return;
         }
         if (state.hasMoreMessages && state.activeConvId && state.oldestMsgId) {
+          const reqCid = state.activeConvId;
           btn.disabled = true;
           btn.textContent = "Loading earlier messages…";
           try {
-            const page = await api(`/api/conversations/${state.activeConvId}?limit=25&before=${encodeURIComponent(state.oldestMsgId)}`);
+            const page = await api(`/api/conversations/${encodeURIComponent(reqCid)}?limit=25&before=${encodeURIComponent(state.oldestMsgId)}`);
+            if (state.activeConvId !== reqCid || !btn.isConnected) return;
             const older = page.messages || [];
             if (older.length) {
               state.messages = [...older, ...state.messages];
@@ -411,12 +436,14 @@
               } else {
                 btn.remove();
               }
-              box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+              box.scrollTop = prevScrollTop + (box.scrollHeight - prevHeight);
+              _lastProgrammaticTop = box.scrollTop;
             } else {
               state.hasMoreMessages = false;
               btn.remove();
             }
           } catch (e) {
+            if (state.activeConvId !== reqCid || !btn.isConnected) return;
             btn.disabled = false;
             btn.textContent = "Retry loading earlier messages";
             showToast(e.message);
@@ -429,7 +456,13 @@
       frag.appendChild(renderMessageNode(state.messages[i], i));
     }
     box.appendChild(frag);
-    scrollToBottom(true);
+    if (preserveScroll) {
+      box.scrollTop = prevTop;
+      _lastProgrammaticTop = box.scrollTop;
+      updateJumpButton();
+    } else {
+      scrollToBottom(true);
+    }
   }
 
   function isNearBottom(el, threshold = 90) {
@@ -437,9 +470,29 @@
   }
 
   let _programmaticScrollUntil = 0;
+  let _lastProgrammaticTop = 0;
+  let _scrollListenerBound = false;
   let _userScrolledUp = false;
   let _lastSseByteMs = 0;
   let _activeStreamReader = null;
+
+  function _ensureScrollListener(box) {
+    if (_scrollListenerBound || !box || typeof box.addEventListener !== "function") return;
+    _scrollListenerBound = true;
+    _lastProgrammaticTop = box.scrollTop;
+    box.addEventListener("scroll", () => {
+      const top = box.scrollTop;
+      if (top < _lastProgrammaticTop - 2 && !isNearBottom(box, 16)) {
+        _userScrolledUp = true;
+        state.autoScroll = false;
+        _programmaticScrollUntil = 0;
+        _lastProgrammaticTop = top;
+        updateJumpButton();
+        return;
+      }
+      _lastProgrammaticTop = top;
+    }, { passive: true });
+  }
 
   function updateJumpButton() {
     const box = $("messages");
@@ -454,11 +507,13 @@
   function scrollToBottom(force = false) {
     const box = $("messages");
     if (!box) return;
+    _ensureScrollListener(box);
     if (force) {
       _userScrolledUp = false;
       state.autoScroll = true;
-      _programmaticScrollUntil = Date.now() + 250;
+      _programmaticScrollUntil = 0;
       box.scrollTop = box.scrollHeight;
+      _lastProgrammaticTop = box.scrollTop;
       updateJumpButton();
     }
     if (!state.autoScroll) {
@@ -468,9 +523,15 @@
     if (_scrollRaf) return;
     _scrollRaf = requestAnimationFrame(() => {
       _scrollRaf = null;
-      if (state.autoScroll && box) {
-        _programmaticScrollUntil = Date.now() + 200;
-        box.scrollTop = box.scrollHeight;
+      if (state.autoScroll && !_userScrolledUp && box) {
+        if (box.scrollTop < _lastProgrammaticTop - 2 && !isNearBottom(box, 16)) {
+          _userScrolledUp = true;
+          state.autoScroll = false;
+          _lastProgrammaticTop = box.scrollTop;
+        } else {
+          box.scrollTop = box.scrollHeight;
+          _lastProgrammaticTop = box.scrollTop;
+        }
       }
       updateJumpButton();
     });
@@ -488,6 +549,8 @@
     scrollToBottom,
     getProgrammaticScrollUntil: () => _programmaticScrollUntil,
     setProgrammaticScrollUntil: (v) => { _programmaticScrollUntil = v; },
+    getLastProgrammaticTop: () => _lastProgrammaticTop,
+    setLastProgrammaticTop: (v) => { _lastProgrammaticTop = v; },
     getUserScrolledUp: () => _userScrolledUp,
     setUserScrolledUp: (v) => { _userScrolledUp = v; },
     getLastSseByteMs: () => _lastSseByteMs,

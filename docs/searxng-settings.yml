@@ -34,8 +34,8 @@
 use_default_settings: true
 
 server:
-  secret_key: "CHANGE-ME"
-  image_proxy: true
+  # Set SEARXNG_SECRET in the container environment (never commit a static secret_key).
+  image_proxy: false
 
 outgoing:
   # 2.0s (upstream default) was far below real-world engine latency — most

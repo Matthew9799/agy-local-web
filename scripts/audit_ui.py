@@ -16,8 +16,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("AGY_BASE", "http://127.0.0.1:8090")
-OUT = Path("reports/audit-2026-12-19")
-OUT.mkdir(parents=True, exist_ok=True)
+OUT = Path(os.environ.get("AGY_AUDIT_OUT", "reports/audit-ui"))
 
 results = []
 
@@ -47,6 +46,7 @@ def main():
     if not user or not pw:
         print("AGY_USER / AGY_PASS env vars are required", file=sys.stderr)
         sys.exit(2)
+    OUT.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
