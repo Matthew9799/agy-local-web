@@ -50,6 +50,9 @@
 
   const state = {
     user: null,
+    role: "user",
+    isRoot: false,
+    registrationEnabled: false,
     totpEnabled: false,
     geminiConfigured: false,
     pushSubscribed: false,

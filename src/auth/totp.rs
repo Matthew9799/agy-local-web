@@ -194,6 +194,50 @@ pub fn get_totp_secret(db: &Database) -> String {
         .unwrap_or_default()
 }
 
+pub fn is_user_totp_enabled(db: &Database, username: &str) -> bool {
+    let norm = username.trim().to_ascii_lowercase();
+    if let Some(u) = db.get_user_auth(&norm) {
+        if u["totp_enabled"].as_bool().unwrap_or(false) {
+            return true;
+        }
+    }
+    if norm == super::get_default_username().to_ascii_lowercase() {
+        return is_totp_enabled(db);
+    }
+    false
+}
+
+pub fn get_user_totp_secret(db: &Database, username: &str) -> String {
+    let norm = username.trim().to_ascii_lowercase();
+    if let Some(u) = db.get_user_auth(&norm) {
+        let sec = u["totp_secret"].as_str().unwrap_or("");
+        if !sec.is_empty() {
+            return sec.to_string();
+        }
+    }
+    if norm == super::get_default_username().to_ascii_lowercase() {
+        return get_totp_secret(db);
+    }
+    String::new()
+}
+
+pub fn get_user_totp_pending(db: &Database, username: &str) -> String {
+    let norm = username.trim().to_ascii_lowercase();
+    if let Some(u) = db.get_user_auth(&norm) {
+        let sec = u["totp_pending_secret"].as_str().unwrap_or("");
+        if !sec.is_empty() {
+            return sec.to_string();
+        }
+    }
+    if norm == super::get_default_username().to_ascii_lowercase() {
+        return db
+            .get_setting("totp_pending_secret")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
 fn url_encode_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {

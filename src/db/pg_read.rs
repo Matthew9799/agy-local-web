@@ -1,22 +1,23 @@
-//! Postgres read-serving path (v5.13.0).
+//! Postgres read-serving and best-effort write-through pool (v5.14.0).
 //!
-//! When `AGY_PG_READ=1` and `AGY_PG_URL` is set, a small subset of
-//! read-only `Database` methods (personas, templates, artifacts) are
-//! served from the Postgres replica instead of SQLite. Writes always
-//! stay on SQLite, and any Postgres error (connect, query, decode)
-//! falls back to the SQLite read path — serving never depends on
-//! Postgres being up.
+//! When `AGY_PG_READ=1` and `AGY_PG_URL` is set, read-only `Database`
+//! methods (personas, templates, artifacts, users) are served from
+//! Postgres with best-effort write-through on mutations so reads stay
+//! fresh without waiting for the periodic reconciler. Any Postgres error
+//! (connect, query, decode) falls back to the SQLite read path — serving
+//! never depends on Postgres being up.
 //!
-//! The replica is kept in sync by `pg_migrate::migrate_sqlite_to_pg`
-//! (boot + periodic), so PG reads may lag SQLite by up to one sync
-//! interval; that is acceptable for these reference-data reads.
+//! The pool transparently reconnects broken/closed clients (e.g. after a
+//! Postgres container restart) with a bounded connect timeout.
+
+use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use postgres::types::ToSql;
-use std::sync::Mutex;
 
-/// Parameter value for a PG read query. Mirrors the SQLite-side
-/// `rusqlite::types::Value` shapes used by the library reads.
+/// Parameter value for a PG query. Mirrors the SQLite-side
+/// `rusqlite::types::Value` shapes used by the DB layer.
 #[derive(Debug, Clone)]
 pub enum DbValue {
     Null,
@@ -72,7 +73,8 @@ impl<T: Into<DbValue>> From<Option<T>> for DbValue {
 }
 
 /// Translate SQLite-style `?` / `?N` placeholders to Postgres `$1..$n`
-/// and `rowid` to `seq` (the PG identity column used by `pg_migrate`).
+/// (honoring explicit positional indices like `?1 ... ?1` -> `$1 ... $1`)
+/// and `rowid` to `seq` (the PG identity column populated by `pg_migrate`).
 /// String literals are passed through untouched.
 pub fn pg_translate(sql: &str) -> String {
     let bytes = sql.as_bytes();
@@ -100,12 +102,26 @@ pub fn pg_translate(sql: &str) -> String {
             continue;
         }
         if b == b'?' {
-            n += 1;
-            out.push_str(&format!("${n}"));
             i += 1;
+            let start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
+            if i > start {
+                let idx_str = &sql[start..i];
+                if let Ok(explicit) = idx_str.parse::<usize>() {
+                    if explicit > 0 {
+                        if explicit > n {
+                            n = explicit;
+                        }
+                        out.push('$');
+                        out.push_str(idx_str);
+                        continue;
+                    }
+                }
+            }
+            n += 1;
+            out.push_str(&format!("${n}"));
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -133,10 +149,9 @@ pub fn pg_to_sql_pub(v: &DbValue) -> Box<dyn ToSql + Sync> {
 
 fn pg_to_sql(v: &DbValue) -> Box<dyn ToSql + Sync> {
     match v {
-        // `Option<String>` is the canonical NULL encoding for the
-        // postgres crate. All params bound by the current PG read
-        // call sites are TEXT ids, so this type-checks.
-        DbValue::Null => Box::new(Option::<String>::None) as Box<dyn ToSql + Sync>,
+        // Untyped NULLs sent via `None::<Option<String>>` work for TEXT; for
+        // non-TEXT nullable columns use `pg_typed_null` or SQL `NULL`.
+        DbValue::Null => Box::new(Option::<f64>::None) as Box<dyn ToSql + Sync>,
         DbValue::Bool(b) => Box::new(*b) as Box<dyn ToSql + Sync>,
         DbValue::Int(i) => Box::new(*i) as Box<dyn ToSql + Sync>,
         DbValue::Real(f) => Box::new(*f) as Box<dyn ToSql + Sync>,
@@ -147,8 +162,7 @@ fn pg_to_sql(v: &DbValue) -> Box<dyn ToSql + Sync> {
 
 /// Decode one PG row into a `serde_json::Map`, directed by the column
 /// type reported by the server. Unknown types fall back to TEXT, then
-/// NULL — never panics, so a decode miss degrades to SQLite fallback
-/// via the caller's error handling only when the query itself fails.
+/// NULL — never panics.
 pub fn pg_row_to_map(row: &postgres::Row) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::json;
     let mut map = serde_json::Map::new();
@@ -159,6 +173,12 @@ pub fn pg_row_to_map(row: &postgres::Row) -> serde_json::Map<String, serde_json:
                 .ok()
                 .flatten()
                 .map(serde_json::Value::from)
+                .unwrap_or(serde_json::Value::Null)
+        } else if *ty == postgres::types::Type::INT4 {
+            row.try_get::<_, Option<i32>>(i)
+                .ok()
+                .flatten()
+                .map(|n| serde_json::Value::from(n as i64))
                 .unwrap_or(serde_json::Value::Null)
         } else if *ty == postgres::types::Type::FLOAT8 {
             row.try_get::<_, Option<f64>>(i)
@@ -191,40 +211,110 @@ pub fn pg_row_to_map(row: &postgres::Row) -> serde_json::Map<String, serde_json:
     map
 }
 
-/// Small Postgres client pool for reads: a `Vec<Mutex<Client>>`.
-/// `take()` returns a locked client guard tied to `&self`; callers
-/// hold it for one query.
+fn connect_one(url: &str) -> Result<postgres::Client> {
+    let mut cfg: postgres::Config = url.parse().map_err(|e| anyhow!("bad AGY_PG_URL: {e}"))?;
+    cfg.connect_timeout(Duration::from_secs(5));
+    let mut c = cfg
+        .connect(postgres::NoTls)
+        .map_err(|e| anyhow!("pg connect: {e}"))?;
+    c.batch_execute(
+        "SET statement_timeout = '10s'; SET lock_timeout = '5s'; SET application_name = 'agy-local-web';",
+    )
+    .map_err(|e| anyhow!("pg init: {e}"))?;
+    Ok(c)
+}
+
+/// Small Postgres client pool: a `Vec<Mutex<Option<Client>>>` with lazy
+/// reconnect on closed/errored sockets so a Postgres restart never leaves
+/// the app stuck on dead connections.
 pub struct PgReadPool {
-    clients: Vec<Mutex<postgres::Client>>,
+    url: String,
+    clients: Vec<Mutex<Option<postgres::Client>>>,
 }
 
 impl PgReadPool {
     pub fn connect(url: &str) -> Result<Self> {
-        let mut cfg: postgres::Config = url.parse().map_err(|e| anyhow!("bad AGY_PG_URL: {e}"))?;
-        cfg.ssl_mode(postgres::config::SslMode::Prefer);
-        let mut clients = Vec::new();
-        for _ in 0..4 {
-            let mut c = cfg
-                .connect(postgres::NoTls)
-                .map_err(|e| anyhow!("pg connect: {e}"))?;
-            c.batch_execute("SET statement_timeout = '10s'; SET lock_timeout = '5s';")
-                .map_err(|e| anyhow!("pg init: {e}"))?;
-            clients.push(Mutex::new(c));
+        let mut clients = Vec::with_capacity(4);
+        // Fail fast on the first slot so unreachable PG disables the pool immediately.
+        clients.push(Mutex::new(Some(connect_one(url)?)));
+        for _ in 1..4 {
+            // Connect remaining slots eagerly when healthy, or lazily on demand.
+            clients.push(Mutex::new(connect_one(url).ok()));
         }
-        Ok(Self { clients })
+        Ok(Self {
+            url: url.to_string(),
+            clients,
+        })
     }
 
-    pub fn take(&self) -> std::sync::MutexGuard<'_, postgres::Client> {
-        let idx = self
-            .clients
+    fn acquire_idx(&self) -> usize {
+        self.clients
             .iter()
             .position(|c| c.try_lock().is_ok())
-            .unwrap_or(0);
-        self.clients[idx].lock().unwrap()
+            .unwrap_or(0)
+    }
+
+    pub fn query_with_reconnect(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<postgres::Row>> {
+        let idx = self.acquire_idx();
+        let mut guard = self.clients[idx].lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|c| c.is_closed()) {
+            *guard = Some(connect_one(&self.url)?);
+        }
+        let res = guard
+            .as_mut()
+            .unwrap()
+            .query(sql, params)
+            .map_err(|e| anyhow!("pg query: {e}"));
+        match res {
+            Ok(rows) => Ok(rows),
+            Err(first_err) => {
+                // Retry once on a fresh connection if the socket died mid-flight.
+                if guard.as_ref().is_none_or(|c| c.is_closed()) {
+                    let mut fresh = connect_one(&self.url)?;
+                    let rows = fresh
+                        .query(sql, params)
+                        .map_err(|e| anyhow!("pg query (retry): {e}"))?;
+                    *guard = Some(fresh);
+                    return Ok(rows);
+                }
+                Err(first_err)
+            }
+        }
+    }
+
+    pub fn exec_with_reconnect(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
+        let idx = self.acquire_idx();
+        let mut guard = self.clients[idx].lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|c| c.is_closed()) {
+            *guard = Some(connect_one(&self.url)?);
+        }
+        let res = guard
+            .as_mut()
+            .unwrap()
+            .execute(sql, params)
+            .map_err(|e| anyhow!("pg exec: {e}"));
+        match res {
+            Ok(n) => Ok(n),
+            Err(first_err) => {
+                if guard.as_ref().is_none_or(|c| c.is_closed()) {
+                    let mut fresh = connect_one(&self.url)?;
+                    let n = fresh
+                        .execute(sql, params)
+                        .map_err(|e| anyhow!("pg exec (retry): {e}"))?;
+                    *guard = Some(fresh);
+                    return Ok(n);
+                }
+                Err(first_err)
+            }
+        }
     }
 }
 
-/// `AGY_PG_READ=1|true|yes` (case-insensitive) enables PG read-serving.
+/// `AGY_PG_READ=1|true|yes|on` (case-insensitive) enables PG read-serving.
 /// Default off: all reads stay on SQLite.
 pub fn pg_read_env_enabled() -> bool {
     matches!(

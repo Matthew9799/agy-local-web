@@ -49,27 +49,45 @@ impl Database {
     pub fn create_persona(&self, name: &str, instructions: &str) -> Result<Value> {
         let pid = hex10();
         let now = now_ts();
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-            params![pid, name.trim(), instructions.trim(), now],
-        )?;
-        conn.query_row(
-            "SELECT * FROM personas WHERE id = ?1",
-            params![pid],
-            row_to_object,
-        )
-        .map_err(Into::into)
+        let cname = name.trim();
+        let cinstr = instructions.trim();
+        let val = {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![pid, cname, cinstr, now],
+            )?;
+            conn.query_row(
+                "SELECT * FROM personas WHERE id = ?1",
+                params![pid],
+                row_to_object,
+            )?
+        };
+        self.pg_exec_best_effort(
+            "INSERT INTO personas (id, name, instructions, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, instructions = EXCLUDED.instructions",
+            &[pid.into(), cname.into(), cinstr.into(), now.into()],
+        );
+        Ok(val)
     }
 
     pub fn delete_persona(&self, pid: &str) -> bool {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM personas WHERE id = ?1 AND is_builtin = 0",
-            params![pid],
-        )
-        .unwrap_or(0)
-            > 0
+        let deleted = {
+            let conn = self.conn();
+            conn.execute(
+                "DELETE FROM personas WHERE id = ?1 AND is_builtin = 0",
+                params![pid],
+            )
+            .unwrap_or(0)
+                > 0
+        };
+        if deleted {
+            self.pg_exec_best_effort(
+                "DELETE FROM personas WHERE id = ?1 AND is_builtin = 0",
+                &[pid.into()],
+            );
+        }
+        deleted
     }
 
     pub fn list_templates(&self) -> Vec<Value> {
@@ -96,27 +114,45 @@ impl Database {
     pub fn create_template(&self, name: &str, prompt: &str) -> Result<Value> {
         let tid = hex10();
         let now = now_ts();
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-            params![tid, name.trim(), prompt.trim(), now],
-        )?;
-        conn.query_row(
-            "SELECT * FROM templates WHERE id = ?1",
-            params![tid],
-            row_to_object,
-        )
-        .map_err(Into::into)
+        let cname = name.trim();
+        let cprompt = prompt.trim();
+        let val = {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![tid, cname, cprompt, now],
+            )?;
+            conn.query_row(
+                "SELECT * FROM templates WHERE id = ?1",
+                params![tid],
+                row_to_object,
+            )?
+        };
+        self.pg_exec_best_effort(
+            "INSERT INTO templates (id, name, prompt, is_builtin, created_at) VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, prompt = EXCLUDED.prompt",
+            &[tid.into(), cname.into(), cprompt.into(), now.into()],
+        );
+        Ok(val)
     }
 
     pub fn delete_template(&self, tid: &str) -> bool {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM templates WHERE id = ?1 AND is_builtin = 0",
-            params![tid],
-        )
-        .unwrap_or(0)
-            > 0
+        let deleted = {
+            let conn = self.conn();
+            conn.execute(
+                "DELETE FROM templates WHERE id = ?1 AND is_builtin = 0",
+                params![tid],
+            )
+            .unwrap_or(0)
+                > 0
+        };
+        if deleted {
+            self.pg_exec_best_effort(
+                "DELETE FROM templates WHERE id = ?1 AND is_builtin = 0",
+                &[tid.into()],
+            );
+        }
+        deleted
     }
 
     pub fn list_artifacts(&self, conversation_id: Option<&str>) -> Vec<Value> {
@@ -166,30 +202,44 @@ impl Database {
     ) -> Result<Value> {
         let aid = hex12();
         let now = now_ts();
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO artifacts (id, conversation_id, title, kind, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                aid,
-                cid,
-                &title.trim().chars().take(120).collect::<String>(),
-                kind,
-                content,
-                now
+        let ctitle: String = title.trim().chars().take(120).collect();
+        let val = {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO artifacts (id, conversation_id, title, kind, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![aid, cid, ctitle, kind, content, now],
+            )?;
+            conn.query_row(
+                "SELECT * FROM artifacts WHERE id = ?1",
+                params![aid],
+                row_to_object,
+            )?
+        };
+        self.pg_exec_best_effort(
+            "INSERT INTO artifacts (id, conversation_id, title, kind, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, kind = EXCLUDED.kind, content = EXCLUDED.content",
+            &[
+                aid.into(),
+                cid.into(),
+                ctitle.into(),
+                kind.into(),
+                content.into(),
+                now.into(),
             ],
-        )?;
-        conn.query_row(
-            "SELECT * FROM artifacts WHERE id = ?1",
-            params![aid],
-            row_to_object,
-        )
-        .map_err(Into::into)
+        );
+        Ok(val)
     }
 
     pub fn delete_artifact(&self, aid: &str) -> bool {
-        let conn = self.conn();
-        conn.execute("DELETE FROM artifacts WHERE id = ?1", params![aid])
-            .unwrap_or(0)
-            > 0
+        let deleted = {
+            let conn = self.conn();
+            conn.execute("DELETE FROM artifacts WHERE id = ?1", params![aid])
+                .unwrap_or(0)
+                > 0
+        };
+        if deleted {
+            self.pg_exec_best_effort("DELETE FROM artifacts WHERE id = ?1", &[aid.into()]);
+        }
+        deleted
     }
 }

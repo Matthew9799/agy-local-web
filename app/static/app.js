@@ -278,6 +278,8 @@
           body: JSON.stringify({ username, password, totp_code: totpCode }),
         });
         state.user = res.username || username.trim() || "admin";
+        state.role = res.role || "user";
+        state.isRoot = Boolean(res.is_root);
         $("login-totp").value = "";
         $("login-totp-wrap").classList.add("hidden");
         await bootApp();
@@ -285,6 +287,49 @@
         if (e.data && e.data.totp_required) { $("login-totp-wrap").classList.remove("hidden"); $("login-totp").focus(); }
         $("login-error").textContent = e.message;
         $("login-error").classList.remove("hidden");
+      }
+    });
+
+    $("btn-toggle-register")?.addEventListener("click", () => {
+      const regForm = $("register-form");
+      const loginForm = $("login-form");
+      const btn = $("btn-toggle-register");
+      if (!regForm || !loginForm) return;
+      const showReg = regForm.classList.contains("hidden");
+      regForm.classList.toggle("hidden", !showReg);
+      loginForm.classList.toggle("hidden", showReg);
+      $("reg-error")?.classList.add("hidden");
+      $("login-error")?.classList.add("hidden");
+      if (btn) btn.textContent = showReg ? "Back to sign in" : "Create an account";
+      if (showReg) $("reg-user")?.focus();
+      else $("login-user")?.focus();
+    });
+
+    $("register-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const errEl = $("reg-error");
+      if (errEl) errEl.classList.add("hidden");
+      const username = $("reg-user").value.trim();
+      const displayName = $("reg-display").value.trim();
+      const password = $("reg-pass").value;
+      const confirmPw = $("reg-pass-confirm").value;
+      if (password !== confirmPw) {
+        if (errEl) { errEl.textContent = "Passwords do not match"; errEl.classList.remove("hidden"); }
+        return;
+      }
+      $("reg-pass").value = "";
+      $("reg-pass-confirm").value = "";
+      try {
+        const res = await api("/api/auth/register", {
+          method: "POST",
+          body: JSON.stringify({ username, display_name: displayName, password }),
+        });
+        state.user = res.username || username;
+        state.role = res.role || "user";
+        state.isRoot = Boolean(res.is_root);
+        await bootApp();
+      } catch (e) {
+        if (errEl) { errEl.textContent = e.message || "Registration failed"; errEl.classList.remove("hidden"); }
       }
     });
 
@@ -959,6 +1004,52 @@
       } catch (e) { showToast(e.message || "Failed to revoke sessions", 4500); }
     });
 
+    $("toggle-allow-registration")?.addEventListener("change", async (ev) => {
+      const enabled = Boolean(ev.target.checked);
+      try {
+        const res = await api("/api/admin/registration", {
+          method: "PUT",
+          body: JSON.stringify({ enabled }),
+        });
+        state.registrationEnabled = Boolean(res.registration_enabled);
+        const badge = $("registration-status-badge");
+        if (badge) {
+          badge.textContent = state.registrationEnabled ? "Enabled" : "Disabled";
+          badge.className = "badge " + (state.registrationEnabled ? "badge-green" : "");
+        }
+        showToast(state.registrationEnabled ? "Self-registration enabled" : "Self-registration disabled");
+      } catch (e) {
+        ev.target.checked = !enabled;
+        showToast(e.message || "Failed to update registration setting", 4500);
+      }
+    });
+
+    $("admin-user-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const res = await api("/api/admin/users", {
+          method: "POST",
+          body: JSON.stringify({
+            username: $("admin-new-username").value.trim(),
+            display_name: $("admin-new-display").value.trim(),
+            password: $("admin-new-password").value,
+            role: $("admin-new-role").value,
+          }),
+        });
+        $("admin-new-username").value = "";
+        $("admin-new-display").value = "";
+        $("admin-new-password").value = "";
+        $("admin-new-role").value = "user";
+        showToast(`Created user "${res.user.username}"`);
+        await Agy.loadAdminUsers?.();
+      } catch (e) { showToast(e.message || "Failed to create user", 4500); }
+    });
+
+    $("btn-admin-refresh-users")?.addEventListener("click", () => {
+      Agy.loadAdminUsers?.();
+      Agy.loadAdminDbStatus?.();
+    });
+
     document.querySelectorAll(".chip").forEach((chip) => chip.addEventListener("click", () => sendPrompt(chip.dataset.prompt)));
     const input = $("prompt-input");
     input.addEventListener("paste", async (ev) => {
@@ -1213,6 +1304,9 @@
     try {
       const me = await api("/api/auth/me");
       state.user = me.username;
+      state.role = me.role || "user";
+      state.isRoot = Boolean(me.is_root);
+      state.registrationEnabled = Boolean(me.registration_enabled);
       state.totpEnabled = Boolean(me.totp_enabled);
       state.geminiConfigured = Boolean(me.gemini_configured);
       await bootApp();

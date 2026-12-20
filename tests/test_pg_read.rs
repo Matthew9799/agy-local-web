@@ -16,6 +16,10 @@ fn pg_translate_renumbers_placeholders_and_rowid() {
         pg_translate("SELECT * FROM t WHERE a = ? AND b = ?"),
         "SELECT * FROM t WHERE a = $1 AND b = $2"
     );
+    assert_eq!(
+        pg_translate("UPDATE passkeys SET sign_count = ?1 WHERE id = ?2 AND sign_count < ?1"),
+        "UPDATE passkeys SET sign_count = $1 WHERE id = $2 AND sign_count < $1"
+    );
 }
 
 #[test]

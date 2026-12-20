@@ -8,6 +8,23 @@ services:
     image: postgres:16-alpine
     container_name: agy-postgres
     restart: unless-stopped
+    shm_size: 128m
+    mem_limit: 256m
+    stop_grace_period: 30s
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - max_connections=50
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500ms
     environment:
       POSTGRES_USER: agy
       POSTGRES_PASSWORD: ${AGY_PG_PASSWORD:-agy}
@@ -64,11 +81,10 @@ services:
       - MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1
       - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
       - TZ=America/New_York
-      # Postgres replica (v5.13.0): syncs SQLite -> Postgres on boot and
-      # every AGY_PG_SYNC_SECS (default 300). Non-fatal; SQLite primary.
-      # PG read-serving (v5.13.0): personas/templates/artifacts reads are
-      # served from Postgres when AGY_PG_READ=1; any PG error falls back
-      # to SQLite. Writes always stay on SQLite.
+      # Postgres replica + read-serving (v5.14.0): syncs SQLite -> Postgres
+      # on boot and every AGY_PG_SYNC_SECS (default 300), and serves
+      # personas/templates/artifacts/users reads from Postgres with
+      # write-through & SQLite fallback.
       - AGY_PG_URL=postgres://agy:${AGY_PG_PASSWORD:-agy}@agy-postgres:5432/agy
       - AGY_PG_SYNC_SECS=${AGY_PG_SYNC_SECS:-300}
       - AGY_PG_READ=${AGY_PG_READ:-1}

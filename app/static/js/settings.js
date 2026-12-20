@@ -373,6 +373,10 @@
     }).catch(() => {});
     state.totpEnabled = Boolean(me.totp_enabled);
     state.geminiConfigured = Boolean(me.gemini_configured);
+    state.role = me.role || "user";
+    state.isRoot = Boolean(me.is_root);
+    state.registrationEnabled = Boolean(me.registration_enabled);
+    $("stab-btn-users")?.classList.toggle("hidden", !state.isRoot);
     if (connData) {
       state.providerPresets = connData.presets || state.providerPresets;
       state.connection = connData.connection;
@@ -387,7 +391,125 @@
       }
     }
     updateSecurityBadges();
-    await Promise.all([loadSessions(), loadPasskeys(), loadMcpSettings(defaultTab === "mcp"), syncPushUiState()]);
+    const tasks = [loadSessions(), loadPasskeys(), loadMcpSettings(defaultTab === "mcp"), syncPushUiState()];
+    if (state.isRoot) {
+      tasks.push(loadAdminUsers(), loadAdminDbStatus());
+    }
+    await Promise.all(tasks);
+  }
+
+  async function loadAdminUsers() {
+    const list = $("admin-users-list");
+    const toggle = $("toggle-allow-registration");
+    const badge = $("registration-status-badge");
+    if (!list) return;
+    try {
+      const data = await api("/api/admin/users");
+      const regOn = Boolean(data.registration_enabled);
+      state.registrationEnabled = regOn;
+      if (toggle) toggle.checked = regOn;
+      if (badge) {
+        badge.textContent = regOn ? "Enabled" : "Disabled";
+        badge.className = "badge " + (regOn ? "badge-green" : "");
+      }
+      list.innerHTML = "";
+      const users = data.users || [];
+      if (!users.length) {
+        list.innerHTML = '<p class="muted small">No users found.</p>';
+        return;
+      }
+      for (const u of users) {
+        const isSelf = String(u.username || "").toLowerCase() === String(state.user || "").toLowerCase();
+        const isRootRole = u.role === "root";
+        const row = document.createElement("div");
+        row.className = "session-row";
+        const lastLogin = u.last_login_at ? `Last login ${new Date(u.last_login_at * 1000).toLocaleString()}` : "Never logged in";
+        row.innerHTML = `
+          <div style="min-width:0;flex:1;">
+            <div class="small">
+              <strong>${escapeHtml(u.username)}</strong>
+              ${u.display_name && u.display_name !== u.username ? `<span class="muted"> (${escapeHtml(u.display_name)})</span>` : ""}
+              <span class="badge ${isRootRole ? "badge-indigo" : ""}">${isRootRole ? "Root" : "User"}</span>
+              ${u.disabled ? '<span class="badge badge-danger">Disabled</span>' : '<span class="badge badge-green">Active</span>'}
+              ${u.totp_enabled ? '<span class="badge">2FA</span>' : ""}
+              ${isSelf ? '<span class="badge">You</span>' : ""}
+            </div>
+            <div class="muted tiny truncate">${escapeHtml(lastLogin)}</div>
+          </div>
+          <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-ghost btn-xs btn-u-pw">Password</button>
+            ${isSelf ? "" : `<button type="button" class="btn btn-ghost btn-xs btn-u-role">${isRootRole ? "Make User" : "Make Root"}</button>`}
+            ${isSelf ? "" : `<button type="button" class="btn btn-ghost btn-xs btn-u-toggle">${u.disabled ? "Enable" : "Disable"}</button>`}
+            ${isSelf ? "" : '<button type="button" class="btn btn-danger btn-xs btn-u-del">Delete</button>'}
+          </div>
+        `;
+        row.querySelector(".btn-u-pw")?.addEventListener("click", async () => {
+          const pw = prompt(`New password for "${u.username}" (min 8 characters):`);
+          if (!pw) return;
+          try {
+            await api(`/api/admin/users/${encodeURIComponent(u.username)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ password: pw }),
+            });
+            showToast(`Updated password for ${u.username}`);
+          } catch (e) { showToast(e.message || "Failed to update password", 4500); }
+        });
+        row.querySelector(".btn-u-role")?.addEventListener("click", async () => {
+          const nextRole = isRootRole ? "user" : "root";
+          try {
+            await api(`/api/admin/users/${encodeURIComponent(u.username)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ role: nextRole }),
+            });
+            showToast(`Set ${u.username} role to ${nextRole}`);
+            await loadAdminUsers();
+          } catch (e) { showToast(e.message || "Failed to update role", 4500); }
+        });
+        row.querySelector(".btn-u-toggle")?.addEventListener("click", async () => {
+          try {
+            await api(`/api/admin/users/${encodeURIComponent(u.username)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ disabled: !u.disabled }),
+            });
+            showToast(`${u.disabled ? "Enabled" : "Disabled"} ${u.username}`);
+            await loadAdminUsers();
+          } catch (e) { showToast(e.message || "Failed to update user status", 4500); }
+        });
+        row.querySelector(".btn-u-del")?.addEventListener("click", async () => {
+          if (!confirm(`Delete user "${u.username}" and revoke their sessions?`)) return;
+          try {
+            await api(`/api/admin/users/${encodeURIComponent(u.username)}`, { method: "DELETE" });
+            showToast(`Deleted user ${u.username}`);
+            await loadAdminUsers();
+          } catch (e) { showToast(e.message || "Failed to delete user", 4500); }
+        });
+        list.appendChild(row);
+      }
+    } catch (e) {
+      list.innerHTML = `<p class="muted small">${escapeHtml(e.message || "Unable to load users")}</p>`;
+    }
+  }
+
+  async function loadAdminDbStatus() {
+    const badge = $("admin-db-mode-badge");
+    const detail = $("admin-db-status-detail");
+    if (!badge || !detail) return;
+    try {
+      const s = await api("/api/admin/db-status");
+      if (s.pg_read_enabled && s.pg_reachable) {
+        badge.textContent = "SQLite + PG Reads";
+        badge.className = "badge badge-green";
+      } else if (s.pg_url_configured) {
+        badge.textContent = "SQLite + PG Replica";
+        badge.className = "badge badge-indigo";
+      } else {
+        badge.textContent = "SQLite Only";
+        badge.className = "badge";
+      }
+      detail.textContent = `primary=${s.primary} · pg_read=${Boolean(s.pg_read_enabled)} · pg_reachable=${Boolean(s.pg_reachable)} · sync_interval=${s.pg_sync_secs}s`;
+    } catch {
+      detail.textContent = "";
+    }
   }
 
   function updateSecurityBadges() {
@@ -505,5 +627,7 @@
     loadSessions,
     loadAutoResumeSetting,
     loadSharedSkills,
+    loadAdminUsers,
+    loadAdminDbStatus,
   });
 })();

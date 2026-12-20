@@ -140,6 +140,20 @@ impl Database {
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at);
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'user',
+                totp_enabled INTEGER NOT NULL DEFAULT 0,
+                totp_secret TEXT NOT NULL DEFAULT '',
+                totp_pending_secret TEXT NOT NULL DEFAULT '',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                last_login_at REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
             CREATE TABLE IF NOT EXISTS passkeys (
                 id TEXT PRIMARY KEY,
                 username TEXT NOT NULL,
@@ -383,6 +397,12 @@ impl Database {
             "context_used",
             "INTEGER NOT NULL DEFAULT 0",
         );
+        ensure_column(
+            &conn,
+            "conversations",
+            "owner_username",
+            "TEXT NOT NULL DEFAULT ''",
+        );
 
         ensure_column(
             &conn,
@@ -557,8 +577,14 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_subagent_runs_batch ON subagent_runs(batch_id);
             CREATE INDEX IF NOT EXISTS idx_subagent_runs_status ON subagent_runs(status);
             CREATE INDEX IF NOT EXISTS idx_conversations_pinned_updated ON conversations(pinned, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_conversations_owner_pinned_updated ON conversations(owner_username, pinned DESC, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_streaming ON messages(status) WHERE status = 'streaming';
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_visible_created ON messages(conversation_id, created_at DESC) WHERE hidden = 0;
             CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_sessions_active_partial ON sessions(id, username, expires_at) WHERE revoked = 0;
+            CREATE INDEX IF NOT EXISTS idx_schedules_enabled_next ON schedules(enabled, next_run_at) WHERE enabled = 1;
+            CREATE INDEX IF NOT EXISTS idx_subagent_runs_active ON subagent_runs(parent_conversation_id, status) WHERE status IN ('queued', 'running');
+            CREATE INDEX IF NOT EXISTS idx_workflows_running ON workflows(status) WHERE status = 'running';
             CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at DESC);
             "#,
         )?;

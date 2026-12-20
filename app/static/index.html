@@ -12,16 +12,16 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/css/tokens.css?v=89" />
-  <link rel="stylesheet" href="/static/css/primitives.css?v=89" />
-  <link rel="stylesheet" href="/static/css/layout.css?v=89" />
-  <link rel="stylesheet" href="/static/css/chat.css?v=89" />
-  <link rel="stylesheet" href="/static/css/markdown.css?v=89" />
-  <link rel="stylesheet" href="/static/css/activity.css?v=89" />
-  <link rel="stylesheet" href="/static/css/composer.css?v=89" />
-  <link rel="stylesheet" href="/static/css/drawer.css?v=89" />
-  <link rel="stylesheet" href="/static/css/modals.css?v=89" />
-  <link rel="stylesheet" href="/static/css/responsive.css?v=89" />
+  <link rel="stylesheet" href="/static/css/tokens.css?v=90" />
+  <link rel="stylesheet" href="/static/css/primitives.css?v=90" />
+  <link rel="stylesheet" href="/static/css/layout.css?v=90" />
+  <link rel="stylesheet" href="/static/css/chat.css?v=90" />
+  <link rel="stylesheet" href="/static/css/markdown.css?v=90" />
+  <link rel="stylesheet" href="/static/css/activity.css?v=90" />
+  <link rel="stylesheet" href="/static/css/composer.css?v=90" />
+  <link rel="stylesheet" href="/static/css/drawer.css?v=90" />
+  <link rel="stylesheet" href="/static/css/modals.css?v=90" />
+  <link rel="stylesheet" href="/static/css/responsive.css?v=90" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -51,6 +51,29 @@
         <button type="submit" class="btn btn-primary btn-full">Sign in</button>
         <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Sign in with Face ID / Passkey</button>
       </form>
+      <form id="register-form" class="hidden" autocomplete="off">
+        <label>
+          <span>Username</span>
+          <input id="reg-user" type="text" name="username" placeholder="jdoe" minlength="2" maxlength="64" required autocomplete="username" />
+        </label>
+        <label>
+          <span>Display Name (optional)</span>
+          <input id="reg-display" type="text" name="display_name" placeholder="Jane Doe" maxlength="80" autocomplete="name" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="reg-pass" type="password" name="password" minlength="8" required autocomplete="new-password" placeholder="At least 8 characters" />
+        </label>
+        <label>
+          <span>Confirm Password</span>
+          <input id="reg-pass-confirm" type="password" name="password_confirm" minlength="8" required autocomplete="new-password" placeholder="Repeat password" />
+        </label>
+        <div id="reg-error" class="error-banner hidden" role="alert"></div>
+        <button id="btn-reg-submit" type="submit" class="btn btn-primary btn-full">Create account</button>
+      </form>
+      <div id="login-mode-toggle-wrap" class="login-mode-toggle hidden" style="margin-top:12px; text-align:center;">
+        <button id="btn-toggle-register" type="button" class="btn btn-ghost btn-sm">Create an account</button>
+      </div>
     </div>
   </div>
 
@@ -565,6 +588,7 @@
         <button class="settings-tab" data-stab="mcp" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>MCP Servers</button>
         <button class="settings-tab" data-stab="subagents" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Subagents</button>
         <button class="settings-tab" data-stab="security" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Security</button>
+        <button id="stab-btn-users" class="settings-tab hidden" data-stab="users" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Users</button>
         <button class="settings-tab" data-stab="general" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>Personas &amp; Backup</button>
       </div>
       <div class="modal-body">
@@ -916,6 +940,59 @@
           </section>
         </div>
 
+        <!-- TAB: Users (Root Only) -->
+        <div id="stab-users" class="settings-pane hidden">
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Self-Registration</h4>
+              <span id="registration-status-badge" class="badge">Disabled</span>
+            </div>
+            <p class="muted small">Allow new standard users to register an account directly from the login page. Self-registered accounts always receive the <code>user</code> role.</p>
+            <label class="toggle-item">
+              <input id="toggle-allow-registration" type="checkbox" />
+              <span>Allow user registration on the login screen</span>
+            </label>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Create User</h4>
+            </div>
+            <form id="admin-user-form" class="stack-sm">
+              <div class="two-col">
+                <input id="admin-new-username" class="input-text mono" type="text" placeholder="Username (e.g. alice)" minlength="2" maxlength="64" required aria-label="New username" />
+                <input id="admin-new-display" class="input-text" type="text" placeholder="Display name (optional)" maxlength="80" aria-label="New user display name" />
+              </div>
+              <div class="two-col">
+                <input id="admin-new-password" class="input-text" type="password" placeholder="Password (min 8 chars)" minlength="8" required aria-label="New user password" />
+                <select id="admin-new-role" class="input-select" aria-label="New user role">
+                  <option value="user">User (standard)</option>
+                  <option value="root">Root (admin)</option>
+                </select>
+              </div>
+              <div class="inline-row" style="justify-content: flex-end;">
+                <button id="btn-admin-create-user" type="submit" class="btn btn-primary btn-sm">+ Create User</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>User Directory</h4>
+              <button id="btn-admin-refresh-users" type="button" class="btn btn-ghost btn-sm">↻ Refresh</button>
+            </div>
+            <div id="admin-users-list" class="sessions-list"></div>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Database Status</h4>
+              <span id="admin-db-mode-badge" class="badge">SQLite</span>
+            </div>
+            <div id="admin-db-status-detail" class="muted tiny mono"></div>
+          </section>
+        </div>
+
         <!-- TAB 3: Personas, Cloud Fallback & Backup -->
         <div id="stab-general" class="settings-pane hidden">
           <!-- Cloud Fallback (Gemini API Key) -->
@@ -1197,21 +1274,21 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/js/core.js?v=89" defer></script>
-  <script src="/static/js/markdown.js?v=89" defer></script>
-  <script src="/static/js/auth.js?v=89" defer></script>
-  <script src="/static/js/context-pill.js?v=89" defer></script>
-  <script src="/static/js/models.js?v=89" defer></script>
-  <script src="/static/js/conversations.js?v=89" defer></script>
-  <script src="/static/js/attachments.js?v=89" defer></script>
-  <script src="/static/js/tools-ui.js?v=89" defer></script>
-  <script src="/static/js/messages.js?v=89" defer></script>
-  <script src="/static/js/streaming.js?v=89" defer></script>
-  <script src="/static/js/composer.js?v=89" defer></script>
-  <script src="/static/js/drawers.js?v=89" defer></script>
-  <script src="/static/js/subagents.js?v=89" defer></script>
-  <script src="/static/js/workflows.js?v=89" defer></script>
-  <script src="/static/js/settings.js?v=89" defer></script>
-  <script src="/static/app.js?v=89" defer></script>
+  <script src="/static/js/core.js?v=90" defer></script>
+  <script src="/static/js/markdown.js?v=90" defer></script>
+  <script src="/static/js/auth.js?v=90" defer></script>
+  <script src="/static/js/context-pill.js?v=90" defer></script>
+  <script src="/static/js/models.js?v=90" defer></script>
+  <script src="/static/js/conversations.js?v=90" defer></script>
+  <script src="/static/js/attachments.js?v=90" defer></script>
+  <script src="/static/js/tools-ui.js?v=90" defer></script>
+  <script src="/static/js/messages.js?v=90" defer></script>
+  <script src="/static/js/streaming.js?v=90" defer></script>
+  <script src="/static/js/composer.js?v=90" defer></script>
+  <script src="/static/js/drawers.js?v=90" defer></script>
+  <script src="/static/js/subagents.js?v=90" defer></script>
+  <script src="/static/js/workflows.js?v=90" defer></script>
+  <script src="/static/js/settings.js?v=90" defer></script>
+  <script src="/static/app.js?v=90" defer></script>
 </body>
 </html>

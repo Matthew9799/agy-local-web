@@ -12,6 +12,23 @@ services:
     image: postgres:16-alpine
     container_name: agy-postgres
     restart: unless-stopped
+    shm_size: 128m
+    mem_limit: 256m
+    stop_grace_period: 30s
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - max_connections=50
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500ms
     environment:
       POSTGRES_USER: agy
       POSTGRES_PASSWORD: ${AGY_PG_PASSWORD:-agy}
@@ -77,10 +94,12 @@ services:
       - MALLOC_ARENA_MAX=2
       - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
       - TZ=${TZ:-UTC}
-      # Postgres replica (v5.12.0): syncs SQLite -> Postgres on boot and
-      # every AGY_PG_SYNC_SECS (default 300). Non-fatal; SQLite primary.
+      # Postgres replica (v5.14.0): syncs SQLite -> Postgres on boot and
+      # every AGY_PG_SYNC_SECS (default 300). Set AGY_PG_READ=1 to serve
+      # reference/user reads from Postgres with SQLite fallback.
       - AGY_PG_URL=postgres://agy:${AGY_PG_PASSWORD:-agy}@postgres:5432/agy
       - AGY_PG_SYNC_SECS=${AGY_PG_SYNC_SECS:-300}
+      - AGY_PG_READ=${AGY_PG_READ:-0}
     volumes:
       - ./data:/data
       - ${WORKSPACE_DIR:-./workspace}:/workspace

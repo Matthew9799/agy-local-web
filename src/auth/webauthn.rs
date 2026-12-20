@@ -511,7 +511,10 @@ pub fn complete_passkey_login(
     if (auth_data[32] & 0x01) == 0 {
         anyhow::bail!("User presence bit missing");
     }
-    if crate::auth::is_totp_enabled(db) && (auth_data[32] & 0x04) == 0 {
+    if db.is_user_disabled(username) {
+        anyhow::bail!("Account is disabled.");
+    }
+    if crate::auth::is_user_totp_enabled(db, username) && (auth_data[32] & 0x04) == 0 {
         anyhow::bail!("User verification required when 2FA is enabled");
     }
     let new_sign_count =

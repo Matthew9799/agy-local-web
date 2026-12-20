@@ -19,7 +19,27 @@ use crate::config::get_default_workspace;
 use crate::util::lock_unpoison;
 use crate::AppState;
 
-use super::common::{api_err, sse_response, ApiErr, AuthSession};
+use super::common::{api_err, sess_user, sse_response, ApiErr, AuthSession};
+
+fn auth_is_root(db: &crate::db::Database, sess: &Value) -> (String, bool) {
+    let user = sess_user(sess).unwrap_or("").trim().to_ascii_lowercase();
+    let is_root = db.is_user_root(&user)
+        || (user == crate::auth::get_default_username().to_ascii_lowercase()
+            && db.get_user_auth(&user).is_none());
+    (user, is_root)
+}
+
+fn ensure_conv_access(
+    db: &crate::db::Database,
+    sess: &Value,
+    cid: &str,
+) -> Result<(String, bool), ApiErr> {
+    let (user, is_root) = auth_is_root(db, sess);
+    if !db.user_owns_conversation(cid, &user, is_root) {
+        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
+    }
+    Ok((user, is_root))
+}
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -87,11 +107,12 @@ struct ConvListQuery {
 }
 
 async fn list_convs_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     Query(q): Query<ConvListQuery>,
 ) -> Result<Json<Value>, ApiErr> {
-    let mut convs = st.db.list_conversations(&q.q);
+    let (user, is_root) = auth_is_root(&st.db, &sess);
+    let mut convs = st.db.list_conversations_for_user(&q.q, &user, is_root);
     for c in &mut convs {
         if let Some(cid) = c["id"].as_str().map(str::to_string) {
             let running = st.manager.is_running(&cid);
@@ -106,10 +127,11 @@ async fn list_convs_handler(
 }
 
 async fn create_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (owner, _) = auth_is_root(&st.db, &sess);
     let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
     let title = b["title"].as_str().unwrap_or("New Chat");
     let ws = b["workspace"]
@@ -152,6 +174,15 @@ async fn create_conv_handler(
             reasoning_level,
         )
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cid_owned = conv["id"].as_str().unwrap_or("").to_string();
+    if !cid_owned.is_empty() && !owner.is_empty() {
+        st.db.set_conversation_owner(&cid_owned, &owner);
+    }
+    let conv = if !cid_owned.is_empty() {
+        st.db.get_conversation(&cid_owned).unwrap_or(conv)
+    } else {
+        conv
+    };
     Ok(Json(json!({"conversation": conv})))
 }
 
@@ -167,11 +198,12 @@ struct ConvGetQuery {
 }
 
 async fn get_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Query(q): Query<ConvGetQuery>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(conv) = st.db.get_conversation(&cid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
@@ -258,11 +290,12 @@ const MUTABLE_CONV_KEYS: &[&str] = &[
 ];
 
 async fn patch_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(raw) = body.as_object() else {
         return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
     };
@@ -305,10 +338,11 @@ async fn refresh_summary_handler(
 }
 
 async fn delete_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     st.manager.reset_conversation(&cid);
     if !st.db.delete_conversation(&cid) {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
@@ -336,11 +370,12 @@ fn default_md() -> String {
 }
 
 async fn export_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(conv) = st.db.get_conversation(&cid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
@@ -399,25 +434,36 @@ async fn export_conv_handler(
 }
 
 async fn fork_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let (owner, _) = ensure_conv_access(&st.db, &sess, &cid)?;
     let up_to = body
         .as_ref()
         .and_then(|b| b["message_id"].as_str().map(str::to_string));
     let Some(forked) = st.db.fork_conversation(&cid, up_to.as_deref()) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
+    let fid = forked["id"].as_str().unwrap_or("").to_string();
+    if !fid.is_empty() && !owner.is_empty() {
+        st.db.set_conversation_owner(&fid, &owner);
+    }
+    let forked = if !fid.is_empty() {
+        st.db.get_conversation(&fid).unwrap_or(forked)
+    } else {
+        forked
+    };
     Ok(Json(json!({"ok": true, "conversation": forked})))
 }
 
 async fn regen_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let conv_lock = st.manager.conv_lock(&cid);
     let Ok(_guard) = conv_lock.try_lock() else {
         return Err(api_err(
@@ -442,10 +488,11 @@ async fn regen_conv_handler(
 }
 
 async fn conv_context_snippet_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let Some(snip) = st.db.build_conversation_context_snippet(&cid, 4000) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };
@@ -601,14 +648,12 @@ fn build_turn_sse_response(
 }
 
 async fn chat_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiErr> {
-    if st.db.get_conversation(&cid).is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
-    }
+    let (user, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
     let raw_prompt = body["prompt"]
         .as_str()
         .or_else(|| body["message"].as_str())
@@ -634,6 +679,9 @@ async fn chat_handler(
         for item in ref_ids.iter().take(5) {
             let rc = item.as_str().unwrap_or("").trim();
             if rc.is_empty() || rc == cid || !seen.insert(rc.to_string()) {
+                continue;
+            }
+            if !st.db.user_owns_conversation(rc, &user, is_root) {
                 continue;
             }
             if let Some(snip) = st.db.build_conversation_context_snippet(rc, 6000) {
@@ -676,14 +724,12 @@ async fn chat_handler(
 }
 
 async fn stream_conv_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
     Query(q): Query<StreamQuery>,
 ) -> Result<Response, ApiErr> {
-    if st.db.get_conversation(&cid).is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
-    }
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     Ok(build_turn_sse_response(
         st.manager.get_live_turn(&cid),
         q.gen,
@@ -699,19 +745,21 @@ async fn conv_context_handler(
 }
 
 async fn clear_queue_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     st.manager.clear_queue(&cid);
     Ok(Json(json!({"ok": true, "queue": []})))
 }
 
 async fn cancel_turn_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Result<Json<Value>, ApiErr> {
+    let _ = ensure_conv_access(&st.db, &sess, &cid)?;
     let cancelled = st.manager.cancel_turn(&cid);
     Ok(Json(json!({"ok": true, "cancelled": cancelled})))
 }

@@ -67,37 +67,93 @@ impl Database {
     }
 
     pub fn list_conversations(&self, query: &str) -> Vec<Value> {
+        self.list_conversations_for_user(query, "", true)
+    }
+
+    pub fn list_conversations_for_user(
+        &self,
+        query: &str,
+        owner_username: &str,
+        is_root: bool,
+    ) -> Vec<Value> {
         let conn = self.read_conn();
         let q = query.trim();
-        let sql = if q.is_empty() {
-            "SELECT * FROM conversations
-             WHERE title NOT LIKE '[Subagent] %'
-               AND id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
-             ORDER BY pinned DESC, updated_at DESC"
-                .to_string()
+        let owner_norm = owner_username.trim().to_ascii_lowercase();
+        let owner_filter = if is_root {
+            ""
         } else {
-            "SELECT DISTINCT c.* FROM conversations c
-             LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
-             WHERE c.title NOT LIKE '[Subagent] %'
-               AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
-               AND (c.title LIKE ?1 ESCAPE '\\' OR c.workspace LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\')
-             ORDER BY c.pinned DESC, c.updated_at DESC"
-                .to_string()
+            " AND lower(c.owner_username) = ?2"
+        };
+        let owner_filter_no_alias = if is_root {
+            ""
+        } else {
+            " AND lower(owner_username) = ?1"
+        };
+        let sql = if q.is_empty() {
+            format!(
+                "SELECT * FROM conversations
+                 WHERE title NOT LIKE '[Subagent] %'
+                   AND id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != ''){}
+                 ORDER BY pinned DESC, updated_at DESC",
+                owner_filter_no_alias
+            )
+        } else {
+            format!(
+                "SELECT DISTINCT c.* FROM conversations c
+                 LEFT JOIN messages m ON m.conversation_id = c.id AND m.hidden = 0
+                 WHERE c.title NOT LIKE '[Subagent] %'
+                   AND c.id NOT IN (SELECT child_conversation_id FROM subagent_runs WHERE child_conversation_id != '')
+                   AND (c.title LIKE ?1 ESCAPE '\\' OR c.workspace LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'){}
+                 ORDER BY c.pinned DESC, c.updated_at DESC",
+                owner_filter
+            )
         };
         let Ok(mut stmt) = conn.prepare(&sql) else {
             return Vec::new();
         };
         let rows = if q.is_empty() {
-            stmt.query_map([], row_to_conv)
+            if is_root {
+                stmt.query_map([], row_to_conv)
+            } else {
+                stmt.query_map(params![owner_norm], row_to_conv)
+            }
         } else {
             let escaped = q
                 .replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_");
             let like = format!("%{}%", escaped);
-            stmt.query_map(params![like], row_to_conv)
+            if is_root {
+                stmt.query_map(params![like], row_to_conv)
+            } else {
+                stmt.query_map(params![like, owner_norm], row_to_conv)
+            }
         };
         rows.ok().map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn set_conversation_owner(&self, cid: &str, owner_username: &str) {
+        let owner = owner_username.trim().to_ascii_lowercase();
+        let conn = self.conn();
+        let _ = conn.execute(
+            "UPDATE conversations SET owner_username = ?1 WHERE id = ?2",
+            params![owner, cid],
+        );
+    }
+
+    pub fn user_owns_conversation(&self, cid: &str, username: &str, is_root: bool) -> bool {
+        if is_root {
+            return self.get_conversation(cid).is_some();
+        }
+        let norm = username.trim().to_ascii_lowercase();
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT owner_username FROM conversations WHERE id = ?1",
+            params![cid],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|owner| owner.trim().eq_ignore_ascii_case(&norm))
+        .unwrap_or(false)
     }
 
     pub fn update_conversation_fields(

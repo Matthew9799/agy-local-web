@@ -201,9 +201,35 @@ pub fn hash_password(password: &str) -> String {
     )
 }
 
+pub fn is_registration_enabled(db: &Database) -> bool {
+    db.get_setting("allow_user_registration")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 pub fn verify_password(db: &Database, username: &str, password: &str) -> bool {
+    let trimmed = username.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        dummy_pbkdf2(password);
+        return false;
+    }
+    // Check multi-user table first.
+    if let Some(u) = db.get_user_auth(&trimmed) {
+        if u["disabled"].as_bool().unwrap_or(false) {
+            dummy_pbkdf2(password);
+            return false;
+        }
+        let stored = u["password_hash"].as_str().unwrap_or("");
+        if !stored.is_empty() {
+            return verify_pbkdf2_stored(stored, password);
+        }
+    }
+    // Backward-compatible fallback for default root user (env hash / legacy setting).
     let (expected_user, stored) = get_credentials(db);
-    let user_ok = constant_time_eq(username.trim().as_bytes(), expected_user.as_bytes());
+    let user_ok = constant_time_eq(
+        trimmed.as_bytes(),
+        expected_user.to_ascii_lowercase().as_bytes(),
+    );
     if !user_ok || stored.is_empty() {
         // Constant-work dummy PBKDF2 pass to avoid leaking whether username exists via response timing.
         dummy_pbkdf2(password);
@@ -212,19 +238,71 @@ pub fn verify_password(db: &Database, username: &str, password: &str) -> bool {
     verify_pbkdf2_stored(&stored, password)
 }
 
-pub fn set_new_password(db: &Database, new_password: &str) -> Result<()> {
+pub fn set_user_password(db: &Database, username: &str, new_password: &str) -> Result<()> {
     let len = new_password.chars().count();
     if !(8..=1024).contains(&len) {
         anyhow::bail!("Password must be between 8 and 1024 characters");
     }
-    db.set_setting("password_hash", &Value::String(hash_password(new_password)))?;
-    let pw_file = initial_password_path(db);
-    if pw_file.exists() {
-        if let Err(e) = std::fs::remove_file(&pw_file) {
-            tracing::warn!(path = %pw_file.display(), error = %e, "failed to delete initial password file after password change");
+    let hashed = hash_password(new_password);
+    let norm = username.trim().to_ascii_lowercase();
+    let root_norm = get_default_username().to_ascii_lowercase();
+    if db.get_user_auth(&norm).is_some() {
+        db.set_user_password_hash(&norm, &hashed)?;
+    } else if norm == root_norm {
+        let _ = db.upsert_user(&root_norm, &root_norm, &hashed, crate::db::ROLE_ROOT);
+    } else {
+        anyhow::bail!("User not found");
+    }
+    if norm == root_norm {
+        db.set_setting("password_hash", &Value::String(hashed))?;
+        let pw_file = initial_password_path(db);
+        if pw_file.exists() {
+            if let Err(e) = std::fs::remove_file(&pw_file) {
+                tracing::warn!(path = %pw_file.display(), error = %e, "failed to delete initial password file after password change");
+            }
         }
     }
     Ok(())
+}
+
+pub fn set_new_password(db: &Database, new_password: &str) -> Result<()> {
+    let root = get_default_username();
+    set_user_password(db, &root, new_password)
+}
+
+fn sync_root_user_row(db: &Database, user: &str, stored_hash: &str) {
+    let root_norm = user.trim().to_ascii_lowercase();
+    if root_norm.is_empty() {
+        return;
+    }
+    let existing = db.get_user_auth(&root_norm);
+    if existing.is_none() {
+        let _ = db.upsert_user(&root_norm, user.trim(), stored_hash, crate::db::ROLE_ROOT);
+    } else if let Some(ref u) = existing {
+        // Ensure root keeps role=root and inherits password_hash if empty.
+        let need_hash =
+            u["password_hash"].as_str().unwrap_or("").is_empty() && !stored_hash.is_empty();
+        if need_hash {
+            let _ = db.set_user_password_hash(&root_norm, stored_hash);
+        }
+    }
+    // Migrate legacy root TOTP setting into the root user row once if unset on the user.
+    if let Some(u) = db.get_user_auth(&root_norm) {
+        let user_totp = u["totp_enabled"].as_bool().unwrap_or(false);
+        let legacy_totp = db
+            .get_setting("totp_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !user_totp && legacy_totp {
+            let sec = db
+                .get_setting("totp_secret")
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if !sec.is_empty() {
+                let _ = db.set_user_totp_enabled(&root_norm, true, &sec);
+            }
+        }
+    }
 }
 
 pub fn ensure_initial_credentials(db: &Database) {
@@ -238,22 +316,36 @@ pub fn ensure_initial_credentials(db: &Database) {
         .trim()
         .to_string();
     if !env_plain.is_empty() {
-        if !matches!(db.get_setting("password_hash"), Some(Value::String(s)) if !s.is_empty()) {
-            let _ = db.set_setting("password_hash", &Value::String(hash_password(&env_plain)));
-            tracing::info!(
-                "plaintext AGY_WEB_PASSWORD promoted to a PBKDF2 hash in the DB at startup"
-            );
+        let root = get_default_username();
+        let root_norm = root.trim().to_ascii_lowercase();
+        let (stored_hash, freshly_promoted) = match db.get_setting("password_hash") {
+            Some(Value::String(s)) if !s.is_empty() => (s, false),
+            _ => {
+                let h = hash_password(&env_plain);
+                let _ = db.set_setting("password_hash", &Value::String(h.clone()));
+                tracing::info!(
+                    "plaintext AGY_WEB_PASSWORD promoted to a PBKDF2 hash in the DB at startup"
+                );
+                (h, true)
+            }
+        };
+        sync_root_user_row(db, &root, &stored_hash);
+        if freshly_promoted {
+            let _ = db.set_user_password_hash(&root_norm, &stored_hash);
         }
         return;
     }
     let (user, stored) = get_credentials(db);
     if !stored.is_empty() {
+        sync_root_user_row(db, &user, &stored);
         return;
     }
     let mut rnd = [0u8; 16];
     OsRng.fill_bytes(&mut rnd);
     let initial_pw = B64U.encode(rnd);
-    let _ = db.set_setting("password_hash", &Value::String(hash_password(&initial_pw)));
+    let hashed = hash_password(&initial_pw);
+    let _ = db.set_setting("password_hash", &Value::String(hashed.clone()));
+    sync_root_user_row(db, &user, &hashed);
     let pw_file = initial_password_path(db);
     let content = format!("username={}\npassword={}\n", user, initial_pw);
     if let Err(e) = write_secret_file_0600(&pw_file, &content) {

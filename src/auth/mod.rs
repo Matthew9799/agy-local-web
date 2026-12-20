@@ -26,7 +26,7 @@ static GLOBAL_RATE_LIMIT: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
 pub(crate) use password::get_secret;
 pub use password::{
     ensure_initial_credentials, get_default_username, hash_password, initial_password_path,
-    set_new_password, verify_password,
+    is_registration_enabled, set_new_password, set_user_password, verify_password,
 };
 pub use session::{
     create_session_token, extract_cookie, extract_session_token, require_session,
@@ -45,8 +45,9 @@ pub const SESSION_IDLE_TIMEOUT_SECONDS: u64 = 24 * 3600;
 /// on the shared connection mutex (review fix v5.5.9 P1-3 mitigation).
 pub const SESSION_TOUCH_WRITE_SECS: u64 = 60;
 pub use totp::{
-    build_totp_uri, generate_totp_secret, get_totp_secret, is_totp_enabled, render_qr_svg,
-    verify_totp_code, verify_totp_code_for_db,
+    build_totp_uri, generate_totp_secret, get_totp_secret, get_user_totp_pending,
+    get_user_totp_secret, is_totp_enabled, is_user_totp_enabled, render_qr_svg, verify_totp_code,
+    verify_totp_code_for_db,
 };
 pub use webauthn::{
     begin_passkey_login, begin_passkey_registration, complete_passkey_login,

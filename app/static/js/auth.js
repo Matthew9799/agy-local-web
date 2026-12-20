@@ -208,6 +208,16 @@
     });
     $("login-view").classList.remove("hidden");
     $("app-view").classList.add("hidden");
+    $("login-form")?.classList.remove("hidden");
+    $("register-form")?.classList.add("hidden");
+    $("reg-error")?.classList.add("hidden");
+    if ($("btn-toggle-register")) $("btn-toggle-register").textContent = "Create an account";
+    $("login-mode-toggle-wrap")?.classList.add("hidden");
+    api("/api/auth/config").then((cfg) => {
+      const enabled = Boolean(cfg && cfg.registration_enabled);
+      state.registrationEnabled = enabled;
+      $("login-mode-toggle-wrap")?.classList.toggle("hidden", !enabled);
+    }).catch(() => {});
     if (window.PublicKeyCredential) $("btn-passkey-login").classList.remove("hidden");
     $("login-pass")?.focus();
   }

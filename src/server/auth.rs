@@ -18,10 +18,12 @@ use crate::auth::{
     begin_passkey_login, begin_passkey_registration, build_totp_uri, check_login_rate_limit,
     clear_login_failures, complete_passkey_login, complete_passkey_registration,
     create_session_token, extract_session_token, generate_totp_secret, get_client_ip,
-    get_default_username, get_rp_info, get_totp_secret, is_totp_enabled, record_login_failure,
-    render_qr_svg, set_new_password, verify_password, verify_session_token,
-    verify_totp_code_for_db, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS,
+    get_default_username, get_rp_info, get_user_totp_pending, get_user_totp_secret, hash_password,
+    is_registration_enabled, is_user_totp_enabled, record_login_failure, render_qr_svg,
+    set_user_password, verify_password, verify_session_token, verify_totp_code_for_db,
+    SESSION_COOKIE_NAME, SESSION_TTL_SECONDS,
 };
+use crate::db::{normalize_role, normalize_username, ROLE_ROOT, ROLE_USER};
 use crate::util::{env_truthy, lock_unpoison};
 use crate::AppState;
 
@@ -29,9 +31,24 @@ use super::common::{api_err, sess_sid, sess_user, ApiErr, AuthSession};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/auth/config", get(auth_config_handler))
+        .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
         .route("/api/auth/logout", post(logout_handler))
         .route("/api/auth/me", get(auth_me_handler))
+        .route(
+            "/api/admin/users",
+            get(admin_list_users_handler).post(admin_create_user_handler),
+        )
+        .route(
+            "/api/admin/users/:username",
+            axum::routing::patch(admin_update_user_handler).delete(admin_delete_user_handler),
+        )
+        .route(
+            "/api/admin/registration",
+            axum::routing::put(admin_set_registration_handler),
+        )
+        .route("/api/admin/db-status", get(admin_db_status_handler))
         .route("/api/auth/sessions", get(list_sessions_handler))
         .route("/api/auth/sessions/:sid", delete(revoke_session_handler))
         .route(
@@ -185,6 +202,105 @@ fn clear_session_cookie_header(headers: &HeaderMap) -> HeaderValue {
     .unwrap()
 }
 
+fn user_is_root(db: &crate::db::Database, username: &str) -> bool {
+    if db.is_user_root(username) {
+        return true;
+    }
+    // If no user row exists yet for the default env username, treat it as root.
+    let norm = username.trim().to_ascii_lowercase();
+    norm == get_default_username().to_ascii_lowercase() && db.get_user_auth(&norm).is_none()
+}
+
+fn require_root(db: &crate::db::Database, sess: &Value) -> Result<String, ApiErr> {
+    let user = sess_user(sess)?.to_string();
+    if !user_is_root(db, &user) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Root privileges required"));
+    }
+    Ok(user)
+}
+
+async fn auth_config_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "registration_enabled": is_registration_enabled(&st.db),
+    }))
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    display_name: String,
+}
+
+async fn register_handler(
+    State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterReq>,
+) -> Result<Response, ApiErr> {
+    if !is_registration_enabled(&st.db) {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Registration is disabled by the administrator.",
+        ));
+    }
+    let ip = get_client_ip(&headers, &addr.ip().to_string());
+    if let Err(wait) = check_login_rate_limit(&ip) {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many requests. Try again in {wait}s."),
+        ));
+    }
+    let uname = normalize_username(&body.username)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pw_len = body.password.chars().count();
+    if !(8..=1024).contains(&pw_len) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Password must be between 8 and 1024 characters",
+        ));
+    }
+    let pw = body.password.clone();
+    let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let display = body.display_name.trim().to_string();
+    st.db
+        .create_user(&uname, &display, &pw_hash, ROLE_USER)
+        .map_err(|e| {
+            let msg = e.to_string();
+            let status = if msg.contains("already exists") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, msg)
+        })?;
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let (token, _sid) = create_session_token(&st.db, &uname, &ip, ua)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "username": uname,
+            "role": ROLE_USER,
+            "is_root": false,
+            "totp_enabled": false,
+        })),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        set_session_cookie_header(&token, &headers),
+    );
+    Ok(resp)
+}
+
 #[derive(Deserialize)]
 struct LoginReq {
     username: String,
@@ -206,10 +322,11 @@ async fn login_handler(
             format!("Too many failed login attempts. Try again in {wait}s."),
         ));
     }
-    let uname = body.username.trim().to_string();
+    let uname = body.username.trim().to_ascii_lowercase();
     let pw = body.password.clone();
     let db_chk = st.db.clone();
-    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &uname, &pw))
+    let uname_chk = uname.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &uname_chk, &pw))
         .await
         .unwrap_or(false);
     if !pw_ok {
@@ -219,7 +336,7 @@ async fn login_handler(
             "Invalid username or password",
         ));
     }
-    if is_totp_enabled(&st.db) {
+    if is_user_totp_enabled(&st.db, &uname) {
         let code = body.totp_code.as_deref().unwrap_or("").trim();
         if code.is_empty() {
             return Ok((
@@ -228,7 +345,7 @@ async fn login_handler(
             )
                 .into_response());
         }
-        let secret = get_totp_secret(&st.db);
+        let secret = get_user_totp_secret(&st.db, &uname);
         if !verify_totp_code_for_db(&st.db, &secret, code, 1, true) {
             record_login_failure(&ip);
             return Ok((
@@ -239,18 +356,28 @@ async fn login_handler(
         }
     }
     clear_login_failures(&ip);
-    let clean_user = body.username.trim();
+    // Preserve canonical username casing stored in `users` (fallback to trimmed input).
+    let canonical_user = st
+        .db
+        .get_user_auth(&uname)
+        .and_then(|u| u["username"].as_str().map(String::from))
+        .unwrap_or_else(|| body.username.trim().to_string());
+    st.db.update_user_last_login(&canonical_user);
     let ua = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let (token, _sid) = create_session_token(&st.db, clean_user, &ip, ua)
+    let (token, _sid) = create_session_token(&st.db, &canonical_user, &ip, ua)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let is_root = user_is_root(&st.db, &canonical_user);
+    let role = if is_root { ROLE_ROOT } else { ROLE_USER };
     let mut resp = Json(json!({
         "ok": true,
-        "username": clean_user,
-        "totp_enabled": is_totp_enabled(&st.db),
+        "username": canonical_user,
+        "role": role,
+        "is_root": is_root,
+        "totp_enabled": is_user_totp_enabled(&st.db, &canonical_user),
     }))
     .into_response();
     resp.headers_mut().insert(
@@ -280,14 +407,229 @@ async fn auth_me_handler(
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let user = sess_user(&sess)?;
+    let is_root = user_is_root(&st.db, user);
+    let role = if is_root { ROLE_ROOT } else { ROLE_USER };
+    let display_name = st
+        .db
+        .get_user_public(user)
+        .and_then(|u| u["display_name"].as_str().map(String::from))
+        .unwrap_or_default();
     Ok(Json(json!({
         "authenticated": true,
         "username": user,
+        "display_name": display_name,
+        "role": role,
+        "is_root": is_root,
+        "registration_enabled": is_registration_enabled(&st.db),
         "session_id": sess_sid(&sess),
-        "totp_enabled": is_totp_enabled(&st.db),
+        "totp_enabled": is_user_totp_enabled(&st.db, user),
         "gemini_configured": !get_gemini_api_key(&st.db).is_empty(),
         "passkey_count": st.db.list_passkeys(user).len(),
     })))
+}
+
+async fn admin_list_users_handler(
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let _root = require_root(&st.db, &sess)?;
+    Ok(Json(json!({
+        "users": st.db.list_users(),
+        "registration_enabled": is_registration_enabled(&st.db),
+    })))
+}
+
+#[derive(Deserialize)]
+struct AdminCreateUserReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    role: String,
+}
+
+async fn admin_create_user_handler(
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
+    Json(body): Json<AdminCreateUserReq>,
+) -> Result<Response, ApiErr> {
+    let _root = require_root(&st.db, &sess)?;
+    let uname = normalize_username(&body.username)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let role =
+        normalize_role(&body.role).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pw_len = body.password.chars().count();
+    if !(8..=1024).contains(&pw_len) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Password must be between 8 and 1024 characters",
+        ));
+    }
+    let pw = body.password.clone();
+    let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let user = st
+        .db
+        .create_user(&uname, &body.display_name, &pw_hash, role)
+        .map_err(|e| {
+            let msg = e.to_string();
+            let status = if msg.contains("already exists") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, msg)
+        })?;
+    Ok((StatusCode::CREATED, Json(json!({"ok": true, "user": user}))).into_response())
+}
+
+#[derive(Deserialize)]
+struct AdminUpdateUserReq {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    reset_totp: bool,
+}
+
+async fn admin_update_user_handler(
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
+    AxumPath(target): AxumPath<String>,
+    Json(body): Json<AdminUpdateUserReq>,
+) -> Result<Json<Value>, ApiErr> {
+    let actor = require_root(&st.db, &sess)?;
+    let target_norm = target.trim().to_ascii_lowercase();
+    if actor.eq_ignore_ascii_case(&target_norm) {
+        if body.disabled == Some(true) {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "You cannot disable your own account",
+            ));
+        }
+        if let Some(ref r) = body.role {
+            if !r.trim().eq_ignore_ascii_case(ROLE_ROOT) {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "You cannot remove your own root role",
+                ));
+            }
+        }
+    }
+    let pw_hash = if let Some(ref pw) = body.password {
+        if pw.is_empty() {
+            None
+        } else {
+            let pw_len = pw.chars().count();
+            if !(8..=1024).contains(&pw_len) {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "Password must be between 8 and 1024 characters",
+                ));
+            }
+            let pw_c = pw.clone();
+            Some(
+                tokio::task::spawn_blocking(move || hash_password(&pw_c))
+                    .await
+                    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            )
+        }
+    } else {
+        None
+    };
+    let user = st
+        .db
+        .update_user_admin(
+            &target_norm,
+            body.display_name.as_deref(),
+            body.role.as_deref(),
+            body.disabled,
+            pw_hash.as_deref(),
+            body.reset_totp,
+        )
+        .map_err(|e| {
+            let msg = e.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, msg)
+        })?;
+    // Keep legacy password/totp settings synced if root user was edited.
+    if target_norm == get_default_username().to_ascii_lowercase() {
+        if let Some(ref h) = pw_hash {
+            let _ = st.db.set_setting("password_hash", &json!(h));
+        }
+        if body.reset_totp {
+            let _ = st.db.set_setting("totp_enabled", &json!(false));
+            let _ = st.db.delete_setting("totp_secret");
+        }
+    }
+    Ok(Json(json!({"ok": true, "user": user})))
+}
+
+async fn admin_delete_user_handler(
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
+    AxumPath(target): AxumPath<String>,
+) -> Result<Json<Value>, ApiErr> {
+    let actor = require_root(&st.db, &sess)?;
+    let target_norm = target.trim().to_ascii_lowercase();
+    if actor.eq_ignore_ascii_case(&target_norm) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "You cannot delete your own account",
+        ));
+    }
+    let deleted = st.db.delete_user(&target_norm).map_err(|e| {
+        let msg = e.to_string();
+        let status = if msg.contains("not found") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        api_err(status, msg)
+    })?;
+    if !deleted {
+        return Err(api_err(StatusCode::NOT_FOUND, "User not found"));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct RegistrationToggleReq {
+    enabled: bool,
+}
+
+async fn admin_set_registration_handler(
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
+    Json(body): Json<RegistrationToggleReq>,
+) -> Result<Json<Value>, ApiErr> {
+    let _root = require_root(&st.db, &sess)?;
+    st.db
+        .set_setting("allow_user_registration", &json!(body.enabled))
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "registration_enabled": body.enabled,
+    })))
+}
+
+async fn admin_db_status_handler(
+    AuthSession(sess): AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let _root = require_root(&st.db, &sess)?;
+    Ok(Json(st.db.db_status()))
 }
 
 async fn list_sessions_handler(
@@ -375,8 +717,9 @@ async fn change_password_handler(
     }
     clear_login_failures(&ip);
     let new_pw = body.new_password.clone();
+    let user_set = sess_user(&sess)?.to_string();
     let db_set = st.db.clone();
-    tokio::task::spawn_blocking(move || set_new_password(&db_set, &new_pw))
+    tokio::task::spawn_blocking(move || set_user_password(&db_set, &user_set, &new_pw))
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -387,25 +730,29 @@ async fn change_password_handler(
 }
 
 async fn totp_status_handler(
-    _auth: AuthSession,
+    AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"enabled": is_totp_enabled(&st.db)})))
+    let user = sess_user(&sess)?;
+    Ok(Json(json!({"enabled": is_user_totp_enabled(&st.db, user)})))
 }
 
 async fn totp_setup_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    if is_totp_enabled(&st.db) {
+    let user = sess_user(&sess)?;
+    if is_user_totp_enabled(&st.db, user) {
         return Err(api_err(
             StatusCode::CONFLICT,
             "2FA is already enabled; disable it first.",
         ));
     }
-    let user = sess_user(&sess)?;
     let secret = generate_totp_secret();
-    let _ = st.db.set_setting("totp_pending_secret", &json!(secret));
+    let _ = st.db.set_user_totp_pending(user, &secret);
+    if user.eq_ignore_ascii_case(&get_default_username()) {
+        let _ = st.db.set_setting("totp_pending_secret", &json!(secret));
+    }
     let uri = build_totp_uri(user, &secret);
     let qr_svg = render_qr_svg(&uri);
     Ok(Json(
@@ -429,7 +776,8 @@ async fn totp_enable_handler(
     headers: HeaderMap,
     Json(body): Json<TotpCodeReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    if is_totp_enabled(&st.db) {
+    let user_for_check = sess_user(&sess)?.to_string();
+    if is_user_totp_enabled(&st.db, &user_for_check) {
         return Err(api_err(
             StatusCode::CONFLICT,
             "2FA is already enabled; disable it first.",
@@ -449,7 +797,8 @@ async fn totp_enable_handler(
         body.password.clone()
     };
     let db_chk = st.db.clone();
-    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user, &pw))
+    let user_chk = user.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&db_chk, &user_chk, &pw))
         .await
         .unwrap_or(false);
     if !pw_ok {
@@ -459,11 +808,7 @@ async fn totp_enable_handler(
             "Current password required to enable 2FA",
         ));
     }
-    let pending = st
-        .db
-        .get_setting("totp_pending_secret")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
+    let pending = get_user_totp_pending(&st.db, &user);
     if pending.is_empty() {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -478,9 +823,12 @@ async fn totp_enable_handler(
         ));
     }
     clear_login_failures(&ip);
-    let _ = st.db.set_setting("totp_secret", &json!(pending));
-    let _ = st.db.set_setting("totp_enabled", &json!(true));
-    let _ = st.db.delete_setting("totp_pending_secret");
+    let _ = st.db.set_user_totp_enabled(&user, true, &pending);
+    if user.eq_ignore_ascii_case(&get_default_username()) {
+        let _ = st.db.set_setting("totp_secret", &json!(pending));
+        let _ = st.db.set_setting("totp_enabled", &json!(true));
+        let _ = st.db.delete_setting("totp_pending_secret");
+    }
     Ok(Json(
         json!({"ok": true, "enabled": true, "totp_enabled": true}),
     ))
@@ -525,7 +873,7 @@ async fn totp_disable_handler(
         record_login_failure(&ip);
         return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid password"));
     }
-    if is_totp_enabled(&st.db) {
+    if is_user_totp_enabled(&st.db, &user) {
         // v5.5.0 security fix: disabling 2FA requires a valid TOTP code — a
         // stolen session cookie + password alone can no longer strip the
         // second factor (an empty `code` used to silently disable it).
@@ -535,15 +883,18 @@ async fn totp_disable_handler(
                 "2FA code required to disable 2FA",
             ));
         }
-        let sec = get_totp_secret(&st.db);
+        let sec = get_user_totp_secret(&st.db, &user);
         if !verify_totp_code_for_db(&st.db, &sec, &body.code, 1, true) {
             record_login_failure(&ip);
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid 2FA code"));
         }
     }
     clear_login_failures(&ip);
-    let _ = st.db.set_setting("totp_enabled", &json!(false));
-    let _ = st.db.delete_setting("totp_secret");
+    let _ = st.db.set_user_totp_enabled(&user, false, "");
+    if user.eq_ignore_ascii_case(&get_default_username()) {
+        let _ = st.db.set_setting("totp_enabled", &json!(false));
+        let _ = st.db.delete_setting("totp_secret");
+    }
     // v5.5.0 security fix: revoke every OTHER session so a hijacked cookie
     // cannot survive the 2FA teardown.
     let cur = sess_sid(&sess);
@@ -692,7 +1043,16 @@ async fn passkey_login_complete_handler(
         .unwrap_or("");
     let (token, _) = create_session_token(&st.db, &user, &ip, ua)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut resp = Json(json!({"ok": true, "username": user})).into_response();
+    st.db.update_user_last_login(&user);
+    let is_root = user_is_root(&st.db, &user);
+    let role = if is_root { ROLE_ROOT } else { ROLE_USER };
+    let mut resp = Json(json!({
+        "ok": true,
+        "username": user,
+        "role": role,
+        "is_root": is_root,
+    }))
+    .into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
         set_session_cookie_header(&token, &headers),

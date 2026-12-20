@@ -62,6 +62,9 @@ pub fn verify_session_token(db: &Database, token: Option<&str>) -> Option<Value>
     if db_sess["username"].as_str() != Some(tok_user) {
         return None;
     }
+    if db.is_user_disabled(tok_user) {
+        return None;
+    }
     Some(payload)
 }
 

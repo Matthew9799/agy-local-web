@@ -14,6 +14,7 @@ mod schedules;
 mod schema;
 mod settings;
 mod subagents;
+mod users;
 mod workflows;
 
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ pub use crate::util::now_ts;
 pub use agent_state::{
     build_mandatory_notes_block, render_mandatory_notes_block_for, AgentNoteRow, MANDATORY_NOTE_TAG,
 };
+pub use users::{normalize_role, normalize_username, ROLE_ROOT, ROLE_USER};
 
 pub fn hex12() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
@@ -173,17 +175,59 @@ impl Database {
         let Some(pool) = &self.pg_read else {
             return Err(anyhow::anyhow!("pg read-serving not enabled"));
         };
-        let mut guard = pool.take();
+        let pg_sql = pg_translate(sql);
         let owned: Vec<Box<dyn postgres::types::ToSql + Sync>> =
             params.iter().map(pg_read::pg_to_sql_pub).collect();
         let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = owned
             .iter()
             .map(|b| &**b as &(dyn postgres::types::ToSql + Sync))
             .collect();
-        let rows = guard
-            .query(&pg_translate(sql), &refs)
-            .map_err(|e| anyhow::anyhow!("pg query: {e}"))?;
+        let rows = pool.query_with_reconnect(&pg_sql, &refs)?;
         Ok(rows.iter().map(pg_read::pg_row_to_map).collect())
+    }
+
+    /// Best-effort write-through execution against Postgres (used when
+    /// `AGY_PG_READ=1` so mutations are immediately visible to PG reads
+    /// instead of lagging up to one periodic sync interval).
+    pub(super) fn pg_exec_best_effort(&self, sql: &str, params: &[DbValue]) {
+        let Some(pool) = &self.pg_read else {
+            return;
+        };
+        let pg_sql = pg_translate(sql);
+        let owned: Vec<Box<dyn postgres::types::ToSql + Sync>> =
+            params.iter().map(pg_read::pg_to_sql_pub).collect();
+        let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = owned
+            .iter()
+            .map(|b| &**b as &(dyn postgres::types::ToSql + Sync))
+            .collect();
+        if let Err(e) = pool.exec_with_reconnect(&pg_sql, &refs) {
+            tracing::warn!("pg write-through failed (periodic sync will reconcile): {e}");
+        }
+    }
+
+    /// Report live database backend status (for root/admin diagnostics).
+    pub fn db_status(&self) -> Value {
+        let pg_url_configured = std::env::var("AGY_PG_URL")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let pg_read_enabled = self.pg_read_enabled();
+        let pg_reachable = if let Some(pool) = &self.pg_read {
+            pool.query_with_reconnect("SELECT 1", &[]).is_ok()
+        } else {
+            false
+        };
+        serde_json::json!({
+            "primary": "sqlite",
+            "sqlite_path": self.db_path.display().to_string(),
+            "pg_url_configured": pg_url_configured,
+            "pg_read_enabled": pg_read_enabled,
+            "pg_reachable": pg_reachable,
+            "pg_sync_secs": std::env::var("AGY_PG_SYNC_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| n >= 60)
+                .unwrap_or(300),
+        })
     }
 
     /// First row of `pg_query`, or Err when the result is empty.

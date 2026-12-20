@@ -24,7 +24,16 @@ fn is_encrypted_setting_key(key: &str) -> bool {
             | "totp_pending_secret"
             | "vapid_keys"
             | "push_subscriptions"
-    )
+    ) || key.starts_with("user_totp:")
+        || key.starts_with("user_totp_pending:")
+}
+
+pub(super) fn encrypt_user_secret(db: &Database, aad_key: &str, plaintext: &str) -> Result<String> {
+    encrypt_setting_value(db, aad_key, plaintext)
+}
+
+pub(super) fn decrypt_user_secret(db: &Database, aad_key: &str, raw: String) -> Option<String> {
+    decrypt_setting_value(db, aad_key, raw)
 }
 
 fn derive_settings_cipher(db: &Database) -> Option<Aes256Gcm> {
