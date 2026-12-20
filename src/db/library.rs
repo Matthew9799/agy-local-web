@@ -7,6 +7,16 @@ use super::{hex10, hex12, now_ts, Database};
 
 impl Database {
     pub fn list_personas(&self) -> Vec<Value> {
+        // v5.13.0: serve from Postgres replica when enabled; fall back
+        // to SQLite on any PG error. Writes always stay on SQLite.
+        if self.pg_read_enabled() {
+            if let Ok(rows) = self.pg_query(
+                "SELECT * FROM personas ORDER BY is_builtin DESC, created_at ASC",
+                &[],
+            ) {
+                return rows.into_iter().map(Value::Object).collect();
+            }
+        }
         let conn = self.conn();
         let Ok(mut stmt) =
             conn.prepare("SELECT * FROM personas ORDER BY is_builtin DESC, created_at ASC")
@@ -20,6 +30,13 @@ impl Database {
     }
 
     pub fn get_persona(&self, pid: &str) -> Option<Value> {
+        if self.pg_read_enabled() {
+            if let Ok(row) =
+                self.pg_query_one("SELECT * FROM personas WHERE id = ?1", &[pid.into()])
+            {
+                return Some(Value::Object(row));
+            }
+        }
         let conn = self.conn();
         conn.query_row(
             "SELECT * FROM personas WHERE id = ?1",
@@ -56,6 +73,14 @@ impl Database {
     }
 
     pub fn list_templates(&self) -> Vec<Value> {
+        if self.pg_read_enabled() {
+            if let Ok(rows) = self.pg_query(
+                "SELECT * FROM templates ORDER BY is_builtin DESC, created_at ASC",
+                &[],
+            ) {
+                return rows.into_iter().map(Value::Object).collect();
+            }
+        }
         let conn = self.conn();
         let Ok(mut stmt) =
             conn.prepare("SELECT * FROM templates ORDER BY is_builtin DESC, created_at ASC")
@@ -95,6 +120,21 @@ impl Database {
     }
 
     pub fn list_artifacts(&self, conversation_id: Option<&str>) -> Vec<Value> {
+        if self.pg_read_enabled() {
+            let pg_result = match conversation_id {
+                Some(cid) => self.pg_query(
+                    "SELECT * FROM artifacts WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 100",
+                    &[cid.into()],
+                ),
+                None => self.pg_query(
+                    "SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 100",
+                    &[],
+                ),
+            };
+            if let Ok(rows) = pg_result {
+                return rows.into_iter().map(Value::Object).collect();
+            }
+        }
         let conn = self.conn();
         if let Some(cid) = conversation_id {
             let Ok(mut stmt) = conn.prepare("SELECT * FROM artifacts WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 100") else {

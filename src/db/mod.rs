@@ -7,6 +7,7 @@ mod conversations;
 mod library;
 mod messages;
 pub mod pg_migrate;
+pub mod pg_read;
 mod recovery;
 mod row_map;
 mod schedules;
@@ -25,6 +26,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::util::lock_unpoison;
+use pg_read::{pg_translate, DbValue, PgReadPool};
 
 pub use crate::util::now_ts;
 
@@ -49,6 +51,11 @@ pub struct Database {
     db_path: PathBuf,
     db_dir: PathBuf,
     session_cache: Mutex<HashMap<String, SessionCacheEntry>>,
+    /// Postgres read-serving pool (v5.13.0). `Some` only when
+    /// `AGY_PG_READ=1` and `AGY_PG_URL` connects successfully at
+    /// startup; otherwise all reads stay on SQLite. Writes always
+    /// stay on SQLite; PG read errors fall back to SQLite.
+    pg_read: Option<PgReadPool>,
 }
 
 /// Cached session row plus cache-write instant (read TTL) and the instant this
@@ -87,6 +94,7 @@ impl Database {
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf(),
             session_cache: Mutex::new(HashMap::new()),
+            pg_read: None,
         };
         // Fail fast on a corrupt database instead of starting and then
         // failing every save with "database disk image is malformed".
@@ -115,6 +123,22 @@ impl Database {
                 }
             }
         }
+        // v5.13.0: PG read-serving. When AGY_PG_READ=1 and AGY_PG_URL
+        // connects, serve the read-only library methods (personas,
+        // templates, artifacts) from Postgres; any error falls back
+        // to SQLite. Writes always stay on SQLite.
+        if pg_read::pg_read_env_enabled() {
+            if let Ok(url) = std::env::var("AGY_PG_URL") {
+                if !url.trim().is_empty() {
+                    match PgReadPool::connect(&url) {
+                        Ok(pool) => db.pg_read = Some(pool),
+                        Err(e) => tracing::warn!(
+                            "pg read-serving disabled (connect failed, SQLite only): {e}"
+                        ),
+                    }
+                }
+            }
+        }
         Ok(db)
     }
 
@@ -131,6 +155,47 @@ impl Database {
 
     pub(super) fn session_cache(&self) -> MutexGuard<'_, HashMap<String, SessionCacheEntry>> {
         lock_unpoison(&self.session_cache)
+    }
+
+    /// True when a Postgres read pool is live (v5.13.0).
+    pub fn pg_read_enabled(&self) -> bool {
+        self.pg_read.is_some()
+    }
+
+    /// Run a read-only query against the Postgres replica, returning
+    /// decoded rows as JSON maps. Err on any connect/query/decode
+    /// failure — callers fall back to the SQLite read path.
+    pub(super) fn pg_query(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Vec<serde_json::Map<String, Value>>> {
+        let Some(pool) = &self.pg_read else {
+            return Err(anyhow::anyhow!("pg read-serving not enabled"));
+        };
+        let mut guard = pool.take();
+        let owned: Vec<Box<dyn postgres::types::ToSql + Sync>> =
+            params.iter().map(pg_read::pg_to_sql_pub).collect();
+        let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = owned
+            .iter()
+            .map(|b| &**b as &(dyn postgres::types::ToSql + Sync))
+            .collect();
+        let rows = guard
+            .query(&pg_translate(sql), &refs)
+            .map_err(|e| anyhow::anyhow!("pg query: {e}"))?;
+        Ok(rows.iter().map(pg_read::pg_row_to_map).collect())
+    }
+
+    /// First row of `pg_query`, or Err when the result is empty.
+    pub(super) fn pg_query_one(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<serde_json::Map<String, Value>> {
+        self.pg_query(sql, params)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("pg query returned no rows"))
     }
 
     pub fn db_path(&self) -> &Path {

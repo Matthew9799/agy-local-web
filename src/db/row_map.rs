@@ -44,8 +44,11 @@ pub(super) fn row_to_object(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(Value::Object(row_to_map(row)?))
 }
 
-pub(super) fn row_to_conv(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+/// Map-based row shaping shared by the SQLite (`Row`) and Postgres
+/// (`pg_row_to_map`) read paths. `row_to_*` wrappers below delegate
+/// here so both engines produce identical JSON.
+#[allow(clippy::needless_pass_by_value)]
+pub(super) fn map_to_conv(mut map: serde_json::Map<String, Value>) -> Value {
     let as_bool = |m: &serde_json::Map<String, Value>, k: &str, def: bool| -> bool {
         m.get(k)
             .and_then(|v| v.as_i64().map(|n| n != 0).or_else(|| v.as_bool()))
@@ -89,11 +92,14 @@ pub(super) fn row_to_conv(row: &Row<'_>) -> rusqlite::Result<Value> {
             json!([])
         },
     );
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
-pub(super) fn row_to_msg(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+pub(super) fn row_to_conv(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(map_to_conv(row_to_map(row)?))
+}
+
+pub(super) fn map_to_msg(mut map: serde_json::Map<String, Value>) -> Value {
     let tools_raw = map
         .remove("tools_json")
         .and_then(|v| v.as_str().map(String::from))
@@ -118,11 +124,18 @@ pub(super) fn row_to_msg(row: &Row<'_>) -> rusqlite::Result<Value> {
         "segments".to_string(),
         serde_json::from_str(&seg_raw).unwrap_or_else(|_| json!([])),
     );
-    Ok(Value::Object(map))
+    Value::Object(map)
+}
+
+pub(super) fn row_to_msg(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(map_to_msg(row_to_map(row)?))
 }
 
 pub(super) fn row_to_passkey(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+    Ok(map_to_passkey(row_to_map(row)?))
+}
+
+pub(super) fn map_to_passkey(mut map: serde_json::Map<String, Value>) -> Value {
     let raw = map
         .remove("transports_json")
         .and_then(|v| v.as_str().map(String::from))
@@ -131,11 +144,14 @@ pub(super) fn row_to_passkey(row: &Row<'_>) -> rusqlite::Result<Value> {
         "transports".to_string(),
         serde_json::from_str(&raw).unwrap_or_else(|_| json!([])),
     );
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
 pub(super) fn row_to_wf_template(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+    Ok(map_to_wf_template(row_to_map(row)?))
+}
+
+pub(super) fn map_to_wf_template(mut map: serde_json::Map<String, Value>) -> Value {
     let raw = map
         .remove("steps_json")
         .and_then(|v| v.as_str().map(String::from))
@@ -144,7 +160,7 @@ pub(super) fn row_to_wf_template(row: &Row<'_>) -> rusqlite::Result<Value> {
         "steps".to_string(),
         serde_json::from_str(&raw).unwrap_or_else(|_| json!([])),
     );
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
 fn normalize_bool_field(map: &mut serde_json::Map<String, Value>, key: &str, default: bool) {
@@ -158,7 +174,10 @@ fn normalize_bool_field(map: &mut serde_json::Map<String, Value>, key: &str, def
 }
 
 pub(super) fn row_to_schedule(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+    Ok(map_to_schedule(row_to_map(row)?))
+}
+
+pub(super) fn map_to_schedule(mut map: serde_json::Map<String, Value>) -> Value {
     normalize_bool_field(&mut map, "enabled", true);
     let raw = map
         .get("steps_json")
@@ -169,11 +188,14 @@ pub(super) fn row_to_schedule(row: &Row<'_>) -> rusqlite::Result<Value> {
         "steps".to_string(),
         serde_json::from_str(&raw).unwrap_or_else(|_| json!([])),
     );
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
 pub(super) fn row_to_workflow_step(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+    Ok(map_to_workflow_step(row_to_map(row)?))
+}
+
+pub(super) fn map_to_workflow_step(mut map: serde_json::Map<String, Value>) -> Value {
     normalize_bool_field(&mut map, "use_subagent", false);
     normalize_bool_field(&mut map, "read_only", false);
     let raw = map
@@ -185,13 +207,16 @@ pub(super) fn row_to_workflow_step(row: &Row<'_>) -> rusqlite::Result<Value> {
         "depends_on".to_string(),
         serde_json::from_str(&raw).unwrap_or_else(|_| json!([])),
     );
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
 pub(super) fn row_to_subagent_run(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut map = row_to_map(row)?;
+    Ok(map_to_subagent_run(row_to_map(row)?))
+}
+
+pub(super) fn map_to_subagent_run(mut map: serde_json::Map<String, Value>) -> Value {
     normalize_bool_field(&mut map, "read_only", false);
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
 pub(super) struct SqlUpdateBuilder {

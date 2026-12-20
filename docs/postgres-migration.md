@@ -1,4 +1,4 @@
-# Postgres Migration (v5.12.0)
+# Postgres Migration (v5.13.0)
 
 ## What shipped
 
@@ -13,6 +13,13 @@
   (`AGY_PG_SYNC_SECS`, min 60) in a background task. Both are
   **non-fatal**: a failure only logs `postgres replica sync failed
   (continuing on SQLite)` and the app keeps serving from SQLite.
+- **PG read-serving** (`src/db/pg_read.rs`, v5.13.0): when
+  `AGY_PG_READ=1` and `AGY_PG_URL` connects, the read-only library
+  methods (`list_personas`, `get_persona`, `list_templates`,
+  `list_artifacts`) are served from Postgres with a small client pool;
+  any PG error falls back to SQLite. Writes always stay on SQLite.
+  Row shaping is shared via the map-based `map_to_*` mappers in
+  `src/db/row_map.rs` so both engines produce identical JSON.
 - **CLI** (`agy-pg-migrate`): `agy-pg-migrate <sqlite-path> <postgres-url>`
   for manual / one-off syncs; exits non-zero on any failure.
 - **Compose** (`docker-compose.yml`): a `postgres:16-alpine` service with
