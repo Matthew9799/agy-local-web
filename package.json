@@ -1,6 +1,6 @@
 {
   "name": "agy-local-web",
-  "version": "5.15.2",
+  "version": "5.16.0",
   "description": "Self-hosted agentic web console for local and cloud LLM providers with a Rust backend and zero-build vanilla JS/CSS PWA frontend.",
   "private": true,
   "main": "index.js",

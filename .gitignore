@@ -14,3 +14,7 @@ __pycache__/
 node_modules/
 coverage/
 app/static/BUILD_ID
+# Serena runtime state (project.yml is versioned; cache/memories are not)
+.serena/cache/
+.serena/memories/
+.serena/project.local.yml

@@ -306,6 +306,35 @@ pub fn seed_defaults() -> Vec<Value> {
             "source": "builtin",
         })));
     }
+    // Serena code-intelligence sidecar (streamable-HTTP). Seeded only when
+    // AGY_ENABLE_SERENA is set (the serena compose profile); the app container
+    // reaches it via host.docker.internal (host-network sidecar binding
+    // 127.0.0.1:9121). Disabled by default so a missing sidecar never blocks
+    // discovery; enable it in Settings -> MCP or via AGY_ENABLE_SERENA.
+    if env_truthy("AGY_ENABLE_SERENA") {
+        let url = std::env::var("AGY_SERENA_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "http://{}:9121/mcp",
+                    if in_docker() {
+                        "host.docker.internal"
+                    } else {
+                        "127.0.0.1"
+                    }
+                )
+            });
+        items.push(normalize_server(&json!({
+            "id": "serena",
+            "name": "Serena (Code Intelligence)",
+            "transport": "http",
+            "url": url,
+            "description": "Symbol-aware navigation: find_symbol, find_referencing_symbols, get_symbols_overview, get_diagnostics_for_file (Rust + Python)",
+            "enabled": true,
+            "source": "builtin",
+        })));
+    }
     if env_truthy("AGY_ENABLE_OVERSEERR")
         || std::env::var("AGY_OVERSEERR_URL")
             .map(|s| !s.trim().is_empty())
