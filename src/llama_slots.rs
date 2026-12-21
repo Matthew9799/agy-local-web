@@ -586,40 +586,41 @@ async fn slot_action(
     parsed
 }
 
-/// The static, conversation-independent prefix of the system prompt: the
-/// identity line plus any globally-static sections. Deliberately excludes
-/// per-conversation content (resume note, reflection notes, mandatory-notes
-/// block, workspace) so the baked prefix stays valid for every conversation
-/// of this deployment. The first real turn still prefix-matches against it
-/// and only evaluates the per-conversation tail + the user message.
+/// The full, conversation-independent system prompt sent on a new default
+/// conversation (including all policy blocks, mandatory notes, skills, default
+/// persona, subagent configuration, and `COMPACTION_PROTOCOL`, while excluding
+/// per-conversation resume/reflection notes). Hashing and baking the entire
+/// prompt ensures any edit triggers a re-bake and gives a full KV prefix hit.
 fn static_system_prefix(db: &Database) -> String {
-    let mut sections =
-        vec!["You are Antigravity, an autonomous coding and operations agent.".to_string()];
-    if let Some(pid) = db
-        .get_setting("default_persona_id")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Some(p) = db.get_persona(&pid) {
-            if let Some(sp) = p["instructions"]
-                .as_str()
-                .or_else(|| p["system_prompt"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sections.push(sp.to_string());
-            }
-        }
-    }
-    sections.join("\n\n")
+    crate::agent::build_golden_system_prompt(db)
 }
 
-/// SHA-256 (hex) of the static prefix the golden slot must be baked from.
-/// Recomputed on every turn start; a mismatch against the stored hash means
-/// the on-disk golden file is stale (persona changed, first run, …).
+/// SHA-256 (hex) of the full static system prompt PLUS the enabled MCP server
+/// definitions and tool-set settings the golden slot must be baked from.
+/// Recomputed on every turn start / status poll (pure DB read — never spawns
+/// MCP subprocesses); a mismatch against the stored hash means the saved
+/// golden slot is stale (prompt edit, persona change, mandatory-notes/skills/
+/// subagent/MCP change, first run, …).
 pub fn golden_prefix_hash(db: &Database) -> String {
     let mut h = Sha256::new();
     h.update(static_system_prefix(db).as_bytes());
+    h.update(b"\n--tools-config--\n");
+    let mcp_enabled: Vec<Value> = crate::mcp::list_servers(db)
+        .into_iter()
+        .filter(|s| s["enabled"].as_bool().unwrap_or(false))
+        .map(|s| {
+            json!({
+                "id": s["id"],
+                "transport": s["transport"],
+                "command": s["command"],
+                "args": s["args"],
+                "url": s["url"],
+            })
+        })
+        .collect();
+    if let Ok(bytes) = serde_json::to_vec(&mcp_enabled) {
+        h.update(&bytes);
+    }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -629,13 +630,19 @@ fn stored_golden_hash(db: &Database) -> String {
         .unwrap_or_default()
 }
 
-/// True when the golden slot file is missing or was baked from a different
-/// static prefix (persona edit / toggle flip / first run). The blocking
-/// startup path re-bakes in this case; the non-blocking path defers to the
-/// normal first-prefill.
+/// True when a golden slot file is known to exist — either locally under
+/// `slot_cache_dir(db)` (co-located server) or recorded as saved on a remote
+/// llama-server via `SETTING_KEY_GOLDEN_HASH`.
+fn golden_file_known(db: &Database) -> bool {
+    slot_cache_dir(db).join(GOLDEN_SLOT_FILENAME).is_file() || !stored_golden_hash(db).is_empty()
+}
+
+/// True when the golden slot is missing or was baked from a different system
+/// prompt (persona edit / mandatory notes / skills / toggle flip / first run).
+/// The blocking startup path re-bakes in this case; the non-blocking path
+/// defers to the normal first-prefill.
 pub fn golden_stale(db: &Database) -> bool {
-    let path = slot_cache_dir(db).join(GOLDEN_SLOT_FILENAME);
-    if !path.is_file() {
+    if !golden_file_known(db) {
         return true;
     }
     stored_golden_hash(db) != golden_prefix_hash(db)
@@ -711,6 +718,33 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     if prefix.trim().is_empty() {
         return json!({"ok": false, "skipped": true});
     }
+    // Include the exact built-in + enabled MCP tool schemas so llama-server's
+    // chat template renders and caches BOTH the full system prompt AND the
+    // full tool definitions (which live inside the system block on models
+    // like Muse-Glimmer / Llama / Qwen).
+    let mcp_tools = crate::mcp::discover_enabled_mcp_tools(client, db, &[]).await;
+    let max_p = db
+        .get_setting("subagents_max_parallel")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(2)
+        .clamp(0, 8) as usize;
+    let allow_subagents = max_p > 0
+        && db
+            .get_setting("native_subagents_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let orchestrator_only = allow_subagents
+        && db
+            .get_setting("subagents_orchestrator_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let tool_schemas = crate::tools::builtin_tool_schemas(
+        false,
+        allow_subagents,
+        true,
+        orchestrator_only,
+        &mcp_tools,
+    );
     let base = up["base_url"].as_str().unwrap_or("").trim_end_matches('/');
     let chat_url = format!("{base}/chat/completions");
     let (validated_url, addrs) =
@@ -741,6 +775,9 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         "cache_prompt": true,
         "stream": false,
     });
+    if !tool_schemas.is_empty() {
+        body["tools"] = json!(tool_schemas);
+    }
     if let Some(m) = up["model"]
         .as_str()
         .map(str::trim)
@@ -765,11 +802,17 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     let resp_raw = crate::util::read_response_text_capped(resp, 64 * 1024).await;
     let resp_json = serde_json::from_str::<Value>(&resp_raw).ok();
     let returned_slot = resp_json.as_ref().and_then(|v| v["id_slot"].as_u64());
-    if returned_slot != Some(0) {
-        return json!({
-            "ok": false,
-            "error": format!("warm prefill slot mismatch (got {returned_slot:?}, expected Some(0))")
-        });
+    // OpenAI-compat /v1/chat/completions omits `id_slot` on current llama.cpp
+    // builds (e.g. b13517); reject only an explicit mismatch, and rely on the
+    // /slots idle + n_prompt_tokens verification below to confirm slot 0 holds
+    // the exact baked prompt.
+    if let Some(s) = returned_slot {
+        if s != 0 {
+            return json!({
+                "ok": false,
+                "error": format!("warm prefill slot mismatch (got Some({s}), expected Some(0))")
+            });
+        }
     }
     let Some(expected_pt) = resp_json
         .as_ref()
@@ -836,6 +879,8 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
                 }),
             );
             let _ = db.set_setting(SETTING_KEY_GOLDEN_HASH, &json!(hash));
+            set_phase(GoldenPhase::Idle);
+            clear_progress(db);
             tracing::info!(
                 n_saved = v["n_saved"].as_u64().unwrap_or(0),
                 "golden system-prompt slot baked to disk"
@@ -884,43 +929,43 @@ async fn ensure_golden_prefill_inner(
     root: &str,
     hash: &str,
 ) -> Option<Value> {
-    let dir = slot_cache_dir(db);
     let (api_key, extra_headers) = upstream_auth(up);
     let (_, has_save_path) = probe_slot_support_opt(client, root, &api_key, &extra_headers).await?;
     if !has_save_path {
         return None;
     }
-    let golden_path = dir.join(GOLDEN_SLOT_FILENAME);
-    let has_file = tokio::fs::metadata(&golden_path)
+    let stale = golden_stale(db);
+    if !stale && golden_file_known(db) {
+        // File is known (local or saved on remote llama-server) and hash matches:
+        // restore into slot 0 so this boot's first request hits a warm KV prefix.
+        if let Some(restored) = slot_action(
+            client,
+            root,
+            0,
+            "restore",
+            GOLDEN_SLOT_FILENAME,
+            &api_key,
+            &extra_headers,
+        )
         .await
-        .map(|m| m.is_file())
-        .unwrap_or(false);
-    if !has_file || golden_stale(db) {
-        // First run (or the static prefix changed): bake it now.
-        let baked = bake_golden_slot(db, client).await;
-        return if baked["ok"].as_bool().unwrap_or(false) {
-            Some(baked)
+        {
+            let n = restored["n_restored"].as_u64().unwrap_or(0);
+            if n > 0 {
+                set_golden_ready(root, hash);
+                return Some(restored);
+            }
+            tracing::warn!("golden restore rejected (non-blocking); re-baking: {restored}");
         } else {
-            None
-        };
+            tracing::warn!("golden restore request failed (non-blocking); re-baking");
+        }
     }
-    // File exists and is fresh: restore into slot 0 so this boot's first
-    // request hits a warm KV prefix instead of re-prefilling the static prompt.
-    let restored = slot_action(
-        client,
-        root,
-        0,
-        "restore",
-        GOLDEN_SLOT_FILENAME,
-        &api_key,
-        &extra_headers,
-    )
-    .await?;
-    let n = restored["n_restored"].as_u64().unwrap_or(0);
-    if n > 0 {
-        set_golden_ready(root, hash);
+    // First run, hash drift, or missing/invalid remote file: bake it now.
+    let baked = bake_golden_slot(db, client).await;
+    if baked["ok"].as_bool().unwrap_or(false) {
+        Some(baked)
+    } else {
+        None
     }
-    (n > 0).then_some(restored)
 }
 
 /// How long the blocking path waits for the engine's slot endpoint to come
@@ -1046,12 +1091,7 @@ async fn run_blocking_golden(
     }
 
     // Phase 2: restore (fast path) or bake (first run / stale hash).
-    let dir = slot_cache_dir(db);
-    let golden_path = dir.join(GOLDEN_SLOT_FILENAME);
-    let has_file = tokio::fs::metadata(&golden_path)
-        .await
-        .map(|m| m.is_file())
-        .unwrap_or(false);
+    let has_file = golden_file_known(db);
     let stale = golden_stale(db);
     if has_file && !stale {
         set_phase(GoldenPhase::Restoring);
@@ -1431,8 +1471,9 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
         }
     }
     let dir_for_fs = dir.clone();
+    let stored_hash = stored_golden_hash(db);
     let (golden_file_present, conv_files) = tokio::task::spawn_blocking(move || {
-        let gf = dir_for_fs.join(GOLDEN_SLOT_FILENAME).is_file();
+        let gf = dir_for_fs.join(GOLDEN_SLOT_FILENAME).is_file() || !stored_hash.is_empty();
         let cf = std::fs::read_dir(&dir_for_fs)
             .map(|rd| {
                 rd.flatten()

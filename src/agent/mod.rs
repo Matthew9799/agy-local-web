@@ -46,7 +46,9 @@ pub use loop_detector::{
     LOOP_DETECTION_WINDOW, LOOP_RESTART_NOTICE, LOOP_SCAN_INTERVAL_CHARS, LOOP_SENTENCE_REPEATS,
     LOOP_SENTENCE_SIMILARITY,
 };
-pub use prompt::{COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER};
+pub use prompt::{
+    build_golden_system_prompt, COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER,
+};
 pub use sanitize::{
     clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup, floor_char_boundary,
     format_clean_chat_title, parse_chat_meta_tag, strip_chat_meta_tags,

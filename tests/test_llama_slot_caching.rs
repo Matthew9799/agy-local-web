@@ -397,3 +397,278 @@ fn test_status_payload_exposes_golden_fields() {
         "golden_phase must be a known enum value, got {phase}"
     );
 }
+
+#[test]
+fn test_golden_prefix_hash_covers_full_system_prompt() {
+    let (_dir, mgr) = open_mgr();
+    let h_base = llama_slots::golden_prefix_hash(&mgr.db);
+
+    // 1. Adding a mandatory note changes the full system prompt hash.
+    mgr.db
+        .agent_note_memory_upsert(
+            "n-golden",
+            "Golden Rule",
+            "Always run tests before shipping.",
+            "general",
+            "[\"mandatory\"]",
+        )
+        .expect("insert mandatory note");
+    let h_note = llama_slots::golden_prefix_hash(&mgr.db);
+    assert_ne!(
+        h_base, h_note,
+        "mandatory note change must invalidate golden prefix hash"
+    );
+
+    // 2. Toggling mandatory notes OFF restores the original hash.
+    let _ = mgr
+        .db
+        .set_setting("mandatory_notes_enabled", &serde_json::json!(false));
+    assert_eq!(
+        h_base,
+        llama_slots::golden_prefix_hash(&mgr.db),
+        "disabling mandatory notes must match baseline hash"
+    );
+
+    // 3. Toggling native subagents ON changes the full system prompt hash.
+    let _ = mgr
+        .db
+        .set_setting("subagents_max_parallel", &serde_json::json!(2));
+    let _ = mgr
+        .db
+        .set_setting("native_subagents_enabled", &serde_json::json!(true));
+    let h_sub = llama_slots::golden_prefix_hash(&mgr.db);
+    assert_ne!(
+        h_base, h_sub,
+        "enabling native subagents must invalidate golden prefix hash"
+    );
+
+    // 4. Enabling an MCP server changes the golden prefix hash.
+    let _ = mgr.db.set_setting(
+        "mcp_registry",
+        &serde_json::json!([
+            {
+                "id": "demo_mcp",
+                "name": "Demo MCP",
+                "transport": "http",
+                "url": "http://127.0.0.1:9999/mcp",
+                "enabled": true,
+            }
+        ]),
+    );
+    let h_mcp = llama_slots::golden_prefix_hash(&mgr.db);
+    assert_ne!(
+        h_sub, h_mcp,
+        "enabling an MCP server must invalidate golden prefix hash"
+    );
+
+    // 5. The golden prompt matches build_system_prompt + COMPACTION_PROTOCOL byte-for-byte.
+    let conv = serde_json::json!({"persona_id": "", "reasoning_level": "medium"});
+    let ws = agy_local_web::config::get_default_workspace();
+    let mut expected = mgr.build_system_prompt("", &conv, &ws, false, "");
+    expected.push_str("\n\n");
+    expected.push_str(agy_local_web::agent::COMPACTION_PROTOCOL);
+    assert_eq!(
+        agy_local_web::agent::build_golden_system_prompt(&mgr.db),
+        expected,
+        "golden system prompt must match runtime system prompt byte-for-byte"
+    );
+}
+
+#[test]
+fn test_golden_stale_works_for_remote_server_without_local_file() {
+    let (_dir, mgr) = open_mgr();
+    // No local file and no stored hash -> stale.
+    assert!(llama_slots::golden_stale(&mgr.db));
+
+    // Record the matching hash (simulating a successful save on a remote llama-server)
+    // with NO local .bin file present -> NOT stale.
+    let _ = mgr.db.set_setting(
+        "llama_golden_prefix_hash",
+        &serde_json::json!(llama_slots::golden_prefix_hash(&mgr.db)),
+    );
+    assert!(
+        !llama_slots::golden_stale(&mgr.db),
+        "remote golden slot with matching stored hash must not be stale"
+    );
+
+    // Mutate the prompt -> stale again!
+    let _ = mgr
+        .db
+        .set_setting("subagents_max_parallel", &serde_json::json!(3));
+    let _ = mgr
+        .db
+        .set_setting("native_subagents_enabled", &serde_json::json!(true));
+    assert!(
+        llama_slots::golden_stale(&mgr.db),
+        "prompt drift must mark remote golden slot stale"
+    );
+}
+
+/// Live end-to-end test against a running llama.cpp server (ignored by default).
+/// Run with:
+///   AGY_LIVE_LLAMA_URL=http://192.168.2.128:1234/v1 \
+///   AGY_LIVE_LLAMA_KEY=CHANGE_ME \
+///   cargo test --locked --test test_llama_slot_caching test_live_golden_slot_lifecycle -- --ignored --nocapture
+#[test]
+#[ignore]
+fn test_live_golden_slot_lifecycle() {
+    let base_url = std::env::var("AGY_LIVE_LLAMA_URL").expect("AGY_LIVE_LLAMA_URL required");
+    let api_key = std::env::var("AGY_LIVE_LLAMA_KEY").unwrap_or_default();
+    let root = base_url
+        .trim()
+        .trim_end_matches('/')
+        .strip_suffix("/v1")
+        .unwrap_or(base_url.trim().trim_end_matches('/'))
+        .to_string();
+
+    let (_dir, mgr) = open_mgr();
+    let _ = mgr.db.set_setting(
+        "llm_connection",
+        &serde_json::json!({
+            "type": "llama_cpp",
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": "auto",
+        }),
+    );
+    agy_local_web::config::invalidate_config_cache();
+    llama_slots::reset_golden_ready();
+
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let auth_hdr = if api_key.is_empty() {
+            None
+        } else {
+            Some(format!("Bearer {api_key}"))
+        };
+
+        // 1. Bake full system prompt directly via Rust bake_golden_slot.
+        let h_base = llama_slots::golden_prefix_hash(&mgr.db);
+        let baked = llama_slots::bake_golden_slot(&mgr.db, &mgr.http).await;
+        println!("LIVE BAKE: {baked}");
+        assert_eq!(baked["ok"].as_bool(), Some(true), "bake failed: {baked}");
+        let n_saved = baked["n_saved"].as_u64().expect("n_saved");
+        assert!(
+            n_saved > 5000,
+            "expected full system prompt + built-in tools (>5000 tokens), got {n_saved}"
+        );
+        assert_eq!(baked["hash"].as_str(), Some(h_base.as_str()));
+        assert_eq!(llama_slots::golden_phase(), llama_slots::GoldenPhase::Idle);
+
+        // 2. Verify remote staleness is FALSE even though local .bin does not exist.
+        assert!(
+            !llama_slots::slot_cache_dir(&mgr.db)
+                .join(llama_slots::GOLDEN_SLOT_FILENAME)
+                .is_file(),
+            "test expects no local golden file"
+        );
+        assert!(
+            !llama_slots::golden_stale(&mgr.db),
+            "after bake, remote golden slot must not be stale"
+        );
+
+        // 3. Simulate app restart + cold llama-server slot erase, then ensure restores.
+        llama_slots::reset_golden_ready();
+        let mut erase_req = mgr.http.post(format!("{root}/slots/0?action=erase"));
+        if let Some(ref h) = auth_hdr {
+            erase_req = erase_req.header("Authorization", h);
+        }
+        let erase_resp = erase_req.send().await.expect("erase");
+        assert!(erase_resp.status().is_success(), "erase failed");
+
+        let ensured = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        println!("LIVE RESTORE: {ensured}");
+        assert_eq!(
+            ensured["ok"].as_bool(),
+            Some(true),
+            "restore failed: {ensured}"
+        );
+        assert_eq!(
+            ensured["restored"].as_bool(),
+            Some(true),
+            "expected fast restore path, got {ensured}"
+        );
+        assert_eq!(ensured["n_restored"].as_u64(), Some(n_saved));
+
+        // 4. Send a real conversation turn with the exact full system prompt + tools and verify KV cache hit.
+        let full_sys = agy_local_web::agent::build_golden_system_prompt(&mgr.db);
+        let tools = agy_local_web::tools::builtin_tool_schemas(false, false, true, false, &[]);
+        let mut chat_req = mgr
+            .http
+            .post(format!(
+                "{}/chat/completions",
+                base_url.trim_end_matches('/')
+            ))
+            .json(&serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": full_sys},
+                    {"role": "user", "content": "Reply with the single word OK."},
+                ],
+                "tools": tools,
+                "max_tokens": 4,
+                "id_slot": 0,
+                "cache_prompt": true,
+                "stream": false,
+            }));
+        if let Some(ref h) = auth_hdr {
+            chat_req = chat_req.header("Authorization", h);
+        }
+        let chat_json: serde_json::Value = chat_req
+            .send()
+            .await
+            .expect("chat")
+            .json()
+            .await
+            .expect("chat json");
+        let cached = chat_json["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        let prompt_tokens = chat_json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        println!("LIVE WARM TURN: cached={cached}/{prompt_tokens} (n_saved={n_saved})");
+        assert!(
+            cached + 32 >= n_saved,
+            "expected near-100% KV cache hit: cached={cached}, n_saved={n_saved}, prompt_tokens={prompt_tokens}"
+        );
+
+        // 5. Mutate system prompt (add mandatory note) -> stale -> auto re-bake with new hash & more tokens.
+        mgr.db
+            .agent_note_memory_upsert(
+                "live-test-rule",
+                "Live Test Rule",
+                "Always verify live golden slot rebaking after a system prompt hash change.",
+                "general",
+                "[\"mandatory\"]",
+            )
+            .expect("insert mandatory note");
+        let h_new = llama_slots::golden_prefix_hash(&mgr.db);
+        assert_ne!(h_base, h_new, "hash must change after prompt edit");
+        assert!(
+            llama_slots::golden_stale(&mgr.db),
+            "must be stale after prompt edit"
+        );
+        let rebaked = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        println!("LIVE REBAKE: {rebaked}");
+        assert_eq!(
+            rebaked["ok"].as_bool(),
+            Some(true),
+            "rebake failed: {rebaked}"
+        );
+        assert_ne!(
+            rebaked["restored"].as_bool(),
+            Some(true),
+            "stale hash must re-bake, not restore"
+        );
+        assert_eq!(rebaked["hash"].as_str(), Some(h_new.as_str()));
+        let n_saved_new = rebaked["n_saved"].as_u64().expect("n_saved_new");
+        assert!(
+            n_saved_new > n_saved,
+            "expected more tokens after adding mandatory note: {n_saved_new} vs {n_saved}"
+        );
+        assert!(!llama_slots::golden_stale(&mgr.db));
+
+        // 6. Calling ensure again while warm is an immediate no-op.
+        let noop = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        println!("LIVE NOOP: {noop}");
+        assert_eq!(noop["skipped"].as_bool(), Some(true));
+    });
+}
