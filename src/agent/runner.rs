@@ -1184,6 +1184,19 @@ impl AgentManager {
                 compaction_limit,
             )
         };
+        if is_first_user_msg && allow_ai_title && subagent_run_id.is_empty() {
+            if let Some(last) = messages.last_mut() {
+                if last["role"].as_str() == Some("user") {
+                    if let Some(text) = last["content"].as_str() {
+                        if !text.contains("<chat_meta_instruction>") {
+                            last["content"] = json!(format!(
+                                "{text}\n\n<chat_meta_instruction>Start your very first output (before any prose or tool call) with this single metadata line — the app strips it immediately before display, so it is not preamble: [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]</chat_meta_instruction>"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let is_gemini = upstream["type"].as_str() == Some("gemini");
         let base_url = upstream["base_url"]
             .as_str()
@@ -1316,8 +1329,8 @@ impl AgentManager {
         let turn_context_native = turn_status["context_native"].as_i64().unwrap_or(0);
         let turn_reasoning_opts =
             super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
-        // Cache resolved caps under the key `context_bookkeeping_completion` checks so
-        // bookkeeping matches stream_openai_step byte-for-byte.
+        // Cache resolved caps under the key `one_shot_completion` checks so
+        // compaction matches stream_openai_step's reasoning configuration.
         if !is_gemini {
             let root = crate::engines::root_url_from_base(&base_url);
             let ckey = crate::strata::reasoning_caps_cache_key(
@@ -1355,6 +1368,7 @@ impl AgentManager {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
             meta_from_llm: false,
+            meta_summary: String::new(),
             content_loop_reported: false,
         };
 
@@ -1879,21 +1893,12 @@ impl AgentManager {
             }
         }
 
-        // Keep the LLM sidebar summary fresh after every completed top-level
-        // turn (background, deduped per conversation, best-effort). The very
-        // first turn MUST produce a summary (the sidebar contract: summary is
-        // the first metadata updated after message one), so force generation
-        // even if a stale summary exists; later turns only backfill blanks.
-        // (v5.5.10: now produced IN-CONTEXT by `send_turn_push`'s bookkeeping call —
-        // a standalone one-shot here would evict the conversation's KV prefix.)
-        let _ = is_first_user_msg;
-
         // v5.5.8 context hygiene: shrink stale tool results at the TURN BOUNDARY
         // (never mid-stream — see context_hygiene module docs) and persist the
         // shrunk transcript as the new canonical prefix so the next turn starts
-        // smaller with zero extra eviction. The post-turn reflection one-shot runs
-        // as a separate short request, so it cannot touch the conversation KV prefix.
-        let mut push_messages: Option<Vec<Value>> = None;
+        // smaller with zero extra eviction. No post-turn LLM calls are spawned
+        // after the final turn finishes (metadata is emitted inline via
+        // `[[CHAT_META: ...]]` during the first turn).
         if final_transcript_saved {
             let clearing_enabled = self
                 .db
@@ -1903,58 +1908,21 @@ impl AgentManager {
             if clearing_enabled {
                 let shrunk = context_hygiene::clear_stale_tool_results(self, cid, &messages);
                 self.save_live_transcript(cid, &shrunk);
-                push_messages = Some(shrunk);
             } else {
                 self.save_live_transcript(cid, &messages);
-            }
-            if context_hygiene::reflection_enabled(self) && !final_content.trim().is_empty() {
-                // Curate from the turn's actual tool trajectory, not the final
-                // reply text: lessons should be about what was DONE.
-                let trajectory =
-                    context_hygiene::build_turn_trajectory_digest(&messages, &final_content);
-                let reflection_upstream = upstream.clone();
-                let this = self.clone();
-                let cid_r = cid.to_string();
-                tokio::spawn(async move {
-                    let prompt = context_hygiene::build_reflection_prompt(&trajectory);
-                    if let Some(reply) = this
-                        .one_shot_completion(&reflection_upstream, &prompt, 256)
-                        .await
-                    {
-                        if let Some(lesson) = context_hygiene::parse_reflection_reply(&reply) {
-                            context_hygiene::store_reflection_note(&this, &cid_r, &lesson);
-                        }
-                    }
-                });
             }
         } else if subagent_run_id.is_empty() && final_status != "done" {
             self.invalidate_live_transcript(cid);
         }
 
-        let need_post_turn_bookkeeping =
-            !meta_ctx.meta_from_llm || !crate::push::list_subscriptions(&self.db).is_empty();
         if subagent_run_id.is_empty()
             && final_status == "done"
             && !final_content.is_empty()
             && !interrupted_for_queue
             && !self.has_queued_prompt(cid)
-            && need_post_turn_bookkeeping
         {
-            // Same fixed tool set as the last streamed step: tools render ahead
-            // of the messages, so any difference invalidates the KV prefix.
-            // Hard-capped at 15s so slow bookkeeping can never lag turn completion.
-            let msgs_for_push = push_messages.as_deref().unwrap_or(&messages);
-            tokio::select! {
-                _ = wait_turn_cancel(turn) => {}
-                res = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    self.send_turn_push(cid, &final_content, &upstream, msgs_for_push, &tool_schemas),
-                ) => {
-                    if res.is_err() {
-                        tracing::warn!("send_turn_push timed out after 15s for {cid}; finishing turn immediately");
-                    }
-                }
-            }
+            self.send_turn_done_push(cid, &final_content, &meta_ctx.meta_summary)
+                .await;
         }
 
         let next_queued = {

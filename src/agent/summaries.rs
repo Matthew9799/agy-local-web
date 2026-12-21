@@ -18,7 +18,6 @@ use super::llm::get_gemini_api_key;
 use super::sanitize::{
     clean_push_text, format_clean_chat_title, strip_chat_meta_tags, strip_thinking_blocks,
 };
-use super::transcript::build_bookkeeping_messages;
 use super::AgentManager;
 
 fn usage_log_path() -> std::path::PathBuf {
@@ -28,119 +27,6 @@ fn usage_log_path() -> std::path::PathBuf {
 }
 
 impl AgentManager {
-    pub fn schedule_conversation_summary(self: &Arc<Self>, cid: &str) {
-        self.schedule_conversation_summary_with_force(cid, false);
-    }
-
-    /// Schedule an LLM sidebar-summary generation for `cid` in the background
-    /// (title untouched). Deduplicated per conversation via `summary_inflight`.
-    /// Defers while a turn is in flight OR a helper LLM call is already running
-    /// so the helper never resets the Strata KV slot (this race is what made
-    /// summaries inconsistently land). Gives up quietly once a summary exists.
-    pub fn schedule_conversation_llm_summary(self: &Arc<Self>, cid: &str) {
-        self.schedule_conversation_llm_summary_inner(cid, false);
-    }
-
-    /// `force` bypasses the "give up once a summary exists" early return so
-    /// callers can refresh an existing sidebar summary (first-turn summary,
-    /// post-turn keep-fresh). Retry/deferral logic is identical.
-    pub fn schedule_conversation_llm_summary_inner(self: &Arc<Self>, cid: &str, force: bool) {
-        let this = self.clone();
-        let cid_s = cid.to_string();
-        tokio::spawn(async move {
-            struct SumInflightGuard {
-                mgr: Arc<AgentManager>,
-                key: String,
-            }
-            impl Drop for SumInflightGuard {
-                fn drop(&mut self) {
-                    lock_unpoison(&self.mgr.summary_inflight).remove(&self.key);
-                }
-            }
-            let key = format!("sum:{cid_s}");
-            let mut attempts = 0u8;
-            loop {
-                {
-                    let mut inflight = lock_unpoison(&this.summary_inflight);
-                    if !inflight.insert(key.clone()) {
-                        return;
-                    }
-                }
-                let _guard = SumInflightGuard {
-                    mgr: this.clone(),
-                    key: key.clone(),
-                };
-                let has_summary = this
-                    .db
-                    .get_conversation(&cid_s)
-                    .and_then(|c| c["summary"].as_str().map(str::to_string))
-                    .unwrap_or_default();
-                if !has_summary.is_empty() && !force {
-                    return;
-                }
-                let busy = this.is_running(&cid_s)
-                    || this
-                        .helper_llm_inflight
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        > 0;
-                if !busy {
-                    let _ = this.generate_conversation_summary(&cid_s).await;
-                    return;
-                }
-                drop(_guard);
-                attempts += 1;
-                if attempts >= 8 {
-                    tracing::debug!("schedule_conversation_llm_summary: giving up after {attempts} deferrals for {cid_s}");
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            }
-        });
-    }
-
-    pub fn schedule_conversation_summary_with_force(self: &Arc<Self>, cid: &str, force: bool) {
-        if !force {
-            let Some(c) = self.db.get_conversation(cid) else {
-                return;
-            };
-            let existing_title = c["title"].as_str().unwrap_or("");
-            let is_generic = existing_title.is_empty()
-                || existing_title == "New Chat"
-                || existing_title.starts_with("Chat ");
-            if !is_generic {
-                tracing::debug!(
-                    "schedule_conversation_summary: title already set once; never re-updating"
-                );
-                return;
-            }
-        }
-
-        {
-            let mut inflight = lock_unpoison(&self.summary_inflight);
-            if !inflight.insert(cid.to_string()) {
-                return;
-            }
-        }
-        struct SummaryInflightGuard {
-            mgr: Arc<AgentManager>,
-            cid: String,
-        }
-        impl Drop for SummaryInflightGuard {
-            fn drop(&mut self) {
-                lock_unpoison(&self.mgr.summary_inflight).remove(&self.cid);
-            }
-        }
-        let this = self.clone();
-        let cid_s = cid.to_string();
-        tokio::spawn(async move {
-            let _guard = SummaryInflightGuard {
-                mgr: this.clone(),
-                cid: cid_s.clone(),
-            };
-            let _ = this.refresh_conversation_summary(&cid_s, force).await;
-        });
-    }
-
     /// Build the upstream for background helper LLM calls (sidebar summaries,
     /// title refreshes). Helper calls must ride the SAME route as normal turns:
     /// the configured lms2/lms proxy, which injects the real upstream
@@ -248,107 +134,6 @@ impl AgentManager {
         json!({"ok": true, "title": new_title, "summary": "", "conversation": updated})
     }
 
-    /// LLM-driven sidebar summary: generates a short one-line conversation
-    /// summary from the transcript and persists it to `conversations.summary`
-    /// with a live SSE push. Retries once when the model returns nothing
-    /// parseable so summaries land consistently even on flaky helper calls.
-    pub async fn generate_conversation_summary(&self, cid: &str) -> Value {
-        let Some(conv) = self.db.get_conversation(cid) else {
-            return json!({"ok": false, "error": "Conversation not found"});
-        };
-        let msgs = self.db.get_messages(cid);
-        if msgs.is_empty() {
-            return json!({"ok": true, "summary": "", "conversation": conv});
-        }
-        let transcript = conversation_summary_transcript(&msgs, 10, 800);
-        let mut cfg = load_config_cached(&self.db);
-        if conv["backend"].as_str() == Some("gemini")
-            && cfg["provider"]["type"].as_str() != Some("gemini")
-        {
-            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
-                p.insert("type".to_string(), json!("gemini"));
-                p.insert("api_key".to_string(), json!(get_gemini_api_key(&self.db)));
-                let gm = conv["model"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
-                    .unwrap_or("gemini-2.5-flash");
-                p.insert("model".to_string(), json!(gm));
-            }
-        } else if let Some(m) = conv["model"]
-            .as_str()
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        {
-            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
-                p.insert("model".to_string(), json!(m));
-            }
-        }
-        let upstream = self.helper_upstream(&cfg).await;
-        let prompt = format!(
-            "Summarize this conversation in ONE short, concrete line (8-16 words) suitable for a sidebar preview.\n\
-             Rules:\n\
-             - Capture what was asked and the main outcome or current state.\n\
-             - Preserve key identifiers (filenames, services, errors, tools).\n\
-             - No markdown fences, no filler preamble, no quotes around the whole summary.\n\
-             Respond with ONLY a valid JSON object matching this exact schema:\n\
-             {{\"summary\": \"<short one-line summary>\"}}\n\n{transcript}"
-        );
-        let mut summary = String::new();
-        let mut llm_reachable = false;
-        for attempt in 0..2 {
-            if let Some(raw) = self.one_shot_completion(&upstream, &prompt, 96).await {
-                llm_reachable = true;
-                let cleaned = strip_chat_meta_tags(&raw);
-                let json_summary = serde_json::from_str::<Value>(cleaned.trim())
-                    .ok()
-                    .and_then(|v| {
-                        v.get("summary")
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                let cand = if !json_summary.trim().is_empty() {
-                    json_summary
-                } else {
-                    let (t, s) = parse_title_and_summary(&cleaned);
-                    if !s.is_empty() {
-                        s
-                    } else if !t.is_empty() {
-                        t
-                    } else {
-                        parse_json_or_text_title(&cleaned)
-                    }
-                };
-                let cand = clean_push_text(&cand, 120);
-                if !cand.is_empty() {
-                    summary = cand;
-                    break;
-                }
-            }
-            if attempt == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-        }
-        if summary.is_empty() {
-            // Only bail out to backfill when the helper LLM route itself is
-            // down; when the route answers but the model returned nothing
-            // parseable, a snippet still beats a blank sidebar.
-            if !llm_reachable {
-                tracing::warn!("generate_conversation_summary: helper LLM unreachable for {cid}; leaving summary blank for the next-turn backfill");
-                return json!({"ok": false, "error": "helper LLM unreachable", "conversation": conv});
-            }
-            tracing::warn!("generate_conversation_summary: LLM produced nothing usable for {cid}; using fallback snippet");
-            summary = fallback_conversation_summary(&conv, &msgs);
-        }
-        let mut updates = serde_json::Map::new();
-        updates.insert("summary".to_string(), json!(summary.clone()));
-        let updated = self.db.update_conversation_fields(cid, &updates);
-        if let Some(turn) = self.get_live_turn(cid) {
-            let mut g = lock_unpoison(&turn);
-            g.emit("summary", json!({"summary": summary.clone()}));
-        }
-        json!({"ok": true, "summary": summary, "conversation": updated.unwrap_or(conv)})
-    }
-
     pub(super) fn apply_live_chat_meta(
         &self,
         cid: &str,
@@ -389,113 +174,30 @@ impl AgentManager {
         .await;
     }
 
-    pub(super) async fn send_turn_push(
+    pub(super) async fn send_turn_done_push(
         &self,
         cid: &str,
         reply_text: &str,
-        upstream: &Value,
-        turn_messages: &[Value],
-        tools: &[Value],
+        inline_summary: &str,
     ) {
         let subs = list_subscriptions(&self.db);
+        if subs.is_empty() {
+            return;
+        }
         let conv = self.db.get_conversation(cid);
         let conv_title = conv
             .as_ref()
             .and_then(|c| c["title"].as_str().map(str::to_string))
             .unwrap_or_else(|| "Antigravity".to_string());
-        let fallback = fallback_push_summary(reply_text);
-
-        let mut ctx_messages = build_bookkeeping_messages(turn_messages, reply_text);
-        if ctx_messages.is_empty() {
-            tracing::warn!("send_turn_push: empty turn transcript; using fallback snippet");
-            self.dispatch_turn_done_push(cid, &conv_title, &fallback)
-                .await;
-            return;
-        }
-
-        // IN-CONTEXT bookkeeping: the ask is appended to the exact live transcript
-        // (byte-identical prefix => KV cache hit, only the ask is prefilled). One
-        // call yields the sidebar title, sidebar summary and push text. The ask and
-        // reply are persisted as a hidden message pair so the next turn continues
-        // from the same prefix. Never replace this with a standalone one-shot
-        // request: that evicts the engine's KV slot for the conversation.
-        let (summary, llm_evaluated) = match self
-            .context_bookkeeping_completion(cid, &ctx_messages, tools, upstream, 256)
-            .await
-        {
-            Some(raw) => {
-                let (title, side, push) = parse_bookkeeping_reply(&raw);
-                let push = clean_push_text(&push, 140);
-                self.apply_bookkeeping_meta(cid, conv.as_ref(), &title, &side);
-                ctx_messages.push(json!({"role": "assistant", "content": raw.trim()}));
-                if push.is_empty() {
-                    tracing::warn!("send_turn_push empty after clean; using fallback");
-                    (fallback, true)
-                } else {
-                    tracing::info!("send_turn_push in-context LLM summary: {}", push);
-                    (push, true)
-                }
-            }
-            None => {
-                tracing::warn!("send_turn_push fell back to snippet summary");
-                (fallback, false)
+        let body = {
+            let s = clean_push_text(inline_summary, 140);
+            if !s.is_empty() {
+                s
+            } else {
+                fallback_push_summary(reply_text)
             }
         };
-
-        if llm_evaluated {
-            self.save_live_transcript(cid, &ctx_messages);
-        }
-
-        let _ = self.db.add_message_with_flags(
-            cid,
-            "assistant",
-            &summary,
-            "",
-            &json!([]),
-            &json!({}),
-            &json!([]),
-            "done",
-            true,
-        );
-
-        if !subs.is_empty() {
-            self.dispatch_turn_done_push(cid, &conv_title, &summary)
-                .await;
-        }
-    }
-
-    /// Apply the title/summary produced by the in-context bookkeeping call.
-    /// Title only replaces generic/auto titles; the sidebar summary always refreshes.
-    fn apply_bookkeeping_meta(&self, cid: &str, conv: Option<&Value>, title: &str, side: &str) {
-        let existing = conv.and_then(|c| c["title"].as_str()).unwrap_or("");
-        let is_generic =
-            existing.is_empty() || existing == "New Chat" || existing.starts_with("Chat ");
-        let first_user_prompt_title = self
-            .db
-            .get_messages(cid)
-            .iter()
-            .filter(|m| m["role"].as_str() == Some("user"))
-            .count()
-            <= 1;
-        let t = if !title.is_empty() && (is_generic || first_user_prompt_title) {
-            title
-        } else {
-            ""
-        };
-        if let Some(turn) = self.get_live_turn(cid) {
-            self.apply_live_chat_meta(cid, &turn, t, side);
-        } else {
-            let mut updates = serde_json::Map::new();
-            if !t.is_empty() {
-                updates.insert("title".to_string(), json!(t));
-            }
-            if !side.is_empty() {
-                updates.insert("summary".to_string(), json!(side));
-            }
-            if !updates.is_empty() {
-                let _ = self.db.update_conversation_fields(cid, &updates);
-            }
-        }
+        self.dispatch_turn_done_push(cid, &conv_title, &body).await;
     }
 
     pub async fn context_usage(&self, cid: &str) -> Value {
@@ -819,26 +521,4 @@ pub fn fallback_conversation_summary(conv: &Value, messages: &[Value]) -> String
 
 pub fn format_sse(event: &str, data: &Value) -> String {
     format!("event: {event}\ndata: {}\n\n", data)
-}
-
-/// Parse the in-context bookkeeping reply into (title, sidebar summary, push text).
-/// Falls back to treating a non-JSON reply as the push sentence.
-pub fn parse_bookkeeping_reply(raw: &str) -> (String, String, String) {
-    let cleaned = strip_thinking_blocks(&strip_chat_meta_tags(raw));
-    let t = cleaned.trim();
-    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
-        if b > a {
-            if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
-                let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
-                let title = format_clean_chat_title(g("title"));
-                let side = clean_push_text(g("summary"), 140);
-                let mut push = clean_push_text(g("push"), 140);
-                if push.is_empty() {
-                    push = side.clone();
-                }
-                return (title, side, push);
-            }
-        }
-    }
-    (String::new(), String::new(), clean_push_text(t, 140))
 }

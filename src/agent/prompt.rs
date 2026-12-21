@@ -294,7 +294,7 @@ fn build_system_prompt_for_db(
              - NEVER emit `[[PLAN: ...]]`, `[[STEPS: ...]]`, or inline bracketed plan status banners in chat prose — plan state belongs exclusively in `update_steps` tool calls.\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
-             Your chat text is a final deliverable, not a running commentary. The app already streams all tool calls, commands, and task-card progress live, so mid-task chat is redundant overhead and wasted compute. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat by default: emit ZERO assistant text (`content` completely empty) on every tool-calling step. Do NOT emit visible prose, preambles (\"Let me check...\", \"Now I'll...\"), status updates, progress narration, `[[CHAT_TITLE: ...]]`, or speculative answers alongside or between tool calls. A brief step header (a few words, e.g. a Title-Case label of the current step) is the only permitted mid-task text — use it sparingly and never as narration.\n\
+             Your chat text is a final deliverable, not a running commentary. The app already streams all tool calls, commands, and task-card progress live, so mid-task chat is redundant overhead and wasted compute. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat by default: emit ZERO assistant text (`content` completely empty) on every tool-calling step (except for the single first-turn `[[CHAT_META: ...]]` line required by `<output_hygiene>`). Do NOT emit visible prose, preambles (\"Let me check...\", \"Now I'll...\"), status updates, progress narration, `[[CHAT_TITLE: ...]]`, or speculative answers alongside or between tool calls. A brief step header (a few words, e.g. a Title-Case label of the current step) is the only permitted mid-task text — use it sparingly and never as narration.\n\
              - Emit your ONE user-facing chat response only on the FINAL turn — the closing message after the LAST tool result, once zero tool calls remain, every plan step is `done` (or `skipped`/`failed`), and the ask is fully completed and verified. No chat text goes out earlier in the turn.\n\
              - Default to emitting ZERO assistant text alongside tool calls; only a brief step header (see above) is permitted mid-task, and it must be emitted at most once per step. Never repeat a header or status line you already emitted — the activity stream and task card already show progress, so a silent turn is not a broken turn.\n\
              - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
@@ -372,10 +372,10 @@ fn build_system_prompt_for_db(
             );
         sections.push(
                 "<output_hygiene>\n\
-                 On the VERY FIRST response of a brand-new conversation (when no prior assistant message exists), emit ONE concise metadata line as the very first output before any prose or tool calls:\n\
-                 `[[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]`\n\
-                 The app strips this line immediately and uses it to label the sidebar live — zero extra latency or follow-up calls.\n\
-                 Do NOT emit `[[CHAT_META: ...]]` on subsequent turns, and NEVER emit `[[CHAT_TITLE]]`, `[[PLAN: ...]]`, `[[STEPS: ...]]`, or any other `[[...]]` metadata header tags anywhere in your response.\n\
+                 REQUIRED on the VERY FIRST response of a brand-new conversation (when no prior assistant message exists, even before any tool call and even under no-preamble rules): emit this single bare metadata line (no backticks, no quotes around the brackets) as your very first output:\n\
+                 [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]\n\
+                 The app strips this line immediately before display and uses it to label the sidebar live — zero extra latency or post-turn calls.\n\
+                 Do NOT emit [[CHAT_META: ...]] on subsequent turns, and NEVER emit [[CHAT_TITLE]], [[PLAN: ...]], [[STEPS: ...]], or any other [[...]] metadata header tags anywhere in your response.\n\
                  </output_hygiene>"
                     .to_string(),
             );

@@ -1721,13 +1721,24 @@ fn test_stream_meta_parser_split_chunks_and_plain_passthrough() {
     }
     assert!(tagged.finish().is_empty());
 
-    // Legacy [[CHAT_META: ...]] also still parses & strips cleanly without emitting description
+    // [[CHAT_META: ...]] parses both title & summary and strips cleanly (including optional backticks)
     let mut legacy = StreamMetaParser::new(true);
     let (lm, lv) = legacy.push(
-        "[[CHAT_META: title=\"web server access troubleshooting\" | summary=\"Ignored\"]]\nOK",
+        "[[CHAT_META: title=\"web server access troubleshooting\" | summary=\"Checked nginx logs and fixed 502 error\"]]\nOK",
     );
-    assert_eq!(lm.unwrap().0, "Web Server Access Troubleshooting");
+    let (lm_title, lm_summary) = lm.unwrap();
+    assert_eq!(lm_title, "Web Server Access Troubleshooting");
+    assert_eq!(lm_summary, "Checked nginx logs and fixed 502 error");
     assert_eq!(lv, "OK");
+
+    let mut backticked = StreamMetaParser::new(true);
+    let (bm1, bv1) = backticked.push("`[[CHAT_META: ");
+    assert!(bm1.is_none() && bv1.is_empty());
+    let (bm2, bv2) = backticked.push("title=\u{201c}docker health check\u{201d} | summary=\u{201c}Verified all containers running\u{201d}]]`\nAll good.");
+    let (bm_title, bm_summary) = bm2.unwrap();
+    assert_eq!(bm_title, "Docker Health Check");
+    assert_eq!(bm_summary, "Verified all containers running");
+    assert_eq!(bv2, "All good.");
 
     // Malformed / short bracket is flushed cleanly on finish
     let mut short = StreamMetaParser::new(true);
@@ -2039,6 +2050,128 @@ async fn test_streamed_chat_meta_updates_title_and_summary_live() {
         json!("Install Sportarr Docker Container")
     );
     assert_eq!(conv_after["summary"], json!(""));
+}
+
+#[tokio::test]
+async fn test_zero_post_turn_llm_calls_even_with_push_and_reflection() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_instruction = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls_c = calls.clone();
+    let saw_c = saw_instruction.clone();
+    let mock_llm = common::start_mock_http(move |path, body| {
+        if path.ends_with("/chat/completions") {
+            let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if body.contains("<chat_meta_instruction>") {
+                saw_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            assert!(
+                !body.contains("[BOOKKEEPING]"),
+                "post-turn [BOOKKEEPING] LLM call must never happen"
+            );
+            assert!(
+                !body.contains("memory curator"),
+                "post-turn reflection LLM call must never happen"
+            );
+            let c1 = json!({"choices": [{"index": 0, "delta": {"content": "[[CHAT_META: title=\"docker container check\" | summary=\"All 33 Docker containers healthy\"]]\n"}}]}).to_string();
+            let c2 = json!({
+                "choices": [{"index": 0, "delta": {"content": "Everything is healthy."}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8}
+            })
+            .to_string();
+            let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+            assert_eq!(n, 0, "expected exactly one /chat/completions call, got {}", n + 1);
+            (200, "text/event-stream", sse)
+        } else {
+            (
+                200,
+                "application/json",
+                json!({"data": [{"id": "mock-model"}]}).to_string(),
+            )
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    env.db
+        .set_setting("agent_reflection_enabled", &json!(true))
+        .unwrap();
+    env.db
+        .set_setting(
+            "push_subscriptions",
+            &json!([{
+                "endpoint": "http://127.0.0.1:9/dead-push-endpoint",
+                "keys": {"auth": "AAAAAAAAAAAAAAAAAAAAAA", "p256dh": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}
+            }]),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_queued, handle) = env.manager.start_or_queue(&cid, "check my docker status");
+    let turn = env
+        .manager
+        .get_live_turn(&cid)
+        .expect("expected active live turn");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "must not issue any LLM call after the final turn"
+    );
+    assert!(
+        saw_instruction.load(std::sync::atomic::Ordering::SeqCst),
+        "first-turn request must include <chat_meta_instruction>"
+    );
+
+    let events = turn.lock().unwrap().history.clone();
+    assert!(events
+        .iter()
+        .any(|(k, v)| k == "title" && v["title"] == "Docker Container Check"));
+    assert!(events
+        .iter()
+        .any(|(k, v)| k == "summary" && v["summary"] == "All 33 Docker containers healthy"));
+
+    let msgs = env.db.get_messages(&cid);
+    assert_eq!(msgs.len(), 2, "must not persist hidden bookkeeping message");
+    assert_eq!(msgs[0]["content"], json!("check my docker status"));
+    assert_eq!(msgs[1]["content"], json!("Everything is healthy."));
+
+    let conv_after = env.db.get_conversation(&cid).unwrap();
+    assert_eq!(conv_after["title"], json!("Docker Container Check"));
+    assert_eq!(
+        conv_after["summary"],
+        json!("All 33 Docker containers healthy")
+    );
 }
 
 #[test]
@@ -3464,31 +3597,28 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
 }
 #[tokio::test]
 async fn test_first_turn_llm_summary_lands_even_with_stale_summary() {
-    // Sidebar contract: the LLM summary is the FIRST metadata updated after the
-    // first message. Regression: schedule_conversation_llm_summary bailed out
-    // whenever any summary already existed, and the post-turn scheduler only
-    // ran once — so a stale/generic summary from an earlier attempt could stick
-    // forever and fresh conversations could end up with no summary at all.
+    // Sidebar contract: on the first turn, inline `[[CHAT_META: ...]]` updates
+    // the summary even if a stale summary already existed, with ZERO post-turn
+    // helper LLM calls.
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
 
-    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen_c = seen.clone();
+    let helper_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let helper_c = helper_calls.clone();
     let mock_llm = common::start_mock_http(move |path, body| {
         if path.ends_with("/chat/completions") && !body.contains("\"stream\":false") {
             let c = json!({
-                "choices": [{"index": 0, "delta": {"content": "Verified mocked streaming turn."}}],
+                "choices": [{"index": 0, "delta": {"content": "[[CHAT_META: title=\"Say Hello\" | summary=\"Fresh Sidebar Summary\"]]\nVerified mocked streaming turn."}}],
                 "usage": {"prompt_tokens": 8, "completion_tokens": 6}
             });
             let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
             (200, "text/event-stream", sse)
         } else if path.ends_with("/chat/completions") {
-            // Helper one-shot (bookkeeping / summary) call.
-            seen_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            helper_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             (
-                200,
+                500,
                 "application/json",
-                json!({"choices": [{"message": {"content": "{\"title\": \"Say Hello\", \"summary\": \"Fresh Sidebar Summary\", \"push\": \"Said hello.\"}"}}]}).to_string(),
+                json!({"error": "post-turn helper call must not happen"}).to_string(),
             )
         } else {
             (
@@ -3537,22 +3667,19 @@ async fn test_first_turn_llm_summary_lands_even_with_stale_summary() {
         h.await.unwrap();
     }
 
-    // Wait for the background post-turn summary scheduler to run.
-    let mut summary = String::new();
-    for _ in 0..60 {
-        summary = env
-            .db
-            .get_conversation(&cid)
-            .and_then(|c| c["summary"].as_str().map(str::to_string))
-            .unwrap_or_default();
-        if summary == "Fresh Sidebar Summary" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let summary = env
+        .db
+        .get_conversation(&cid)
+        .and_then(|c| c["summary"].as_str().map(str::to_string))
+        .unwrap_or_default();
     assert_eq!(
         summary, "Fresh Sidebar Summary",
-        "first-turn summary must be regenerated, not skipped due to stale summary"
+        "first-turn inline CHAT_META summary must overwrite stale summary"
+    );
+    assert_eq!(
+        helper_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "must not issue any post-turn helper LLM call"
     );
 }
 

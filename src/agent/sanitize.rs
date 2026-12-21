@@ -157,12 +157,29 @@ impl StreamMetaParser {
                 return (parsed_meta, String::new());
             }
 
+            // Tolerate a model wrapping the metadata tag in a single backtick
+            // (e.g. `` `[[CHAT_META: ...]]` ``) without interfering with normal
+            // inline code spans.
+            let has_leading_bt = trimmed.starts_with('`');
+            let candidate = if has_leading_bt {
+                &trimmed[1..]
+            } else {
+                trimmed
+            };
+            if has_leading_bt && candidate.is_empty() {
+                if self.buf.len() < 48 {
+                    return (parsed_meta, String::new());
+                }
+                self.decided = true;
+                return (parsed_meta, std::mem::take(&mut self.buf));
+            }
+
             let max_prefix_chars = STREAM_META_PREFIXES
                 .iter()
                 .map(|(p, _, _)| p.len())
                 .max()
                 .unwrap_or(13);
-            let low_head: String = trimmed
+            let low_head: String = candidate
                 .chars()
                 .take(max_prefix_chars)
                 .map(|c| c.to_ascii_lowercase())
@@ -182,19 +199,24 @@ impl StreamMetaParser {
                 return (parsed_meta, std::mem::take(&mut self.buf));
             };
 
-            let prefix_byte_len: usize = trimmed
+            let prefix_byte_len: usize = candidate
                 .chars()
                 .take(prefix.len())
                 .map(|c| c.len_utf8())
                 .sum();
             if prefix.ends_with("]]") {
-                let after = &trimmed[prefix_byte_len..];
+                let mut after = &candidate[prefix_byte_len..];
+                if has_leading_bt {
+                    if let Some(stripped) = after.strip_prefix('`') {
+                        after = stripped;
+                    }
+                }
                 self.buf = after.trim_start_matches(['\r', '\n']).to_string();
                 self.stripped_any = true;
                 continue;
             }
-            if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
-                let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
+            if let Some(rel_end) = candidate[prefix_byte_len..].find("]]") {
+                let inner = &candidate[prefix_byte_len..prefix_byte_len + rel_end];
                 match kind {
                     MetaTagKind::Title if parsed_meta.is_none() => {
                         parsed_meta = Some((format_clean_chat_title(inner), String::new()));
@@ -205,7 +227,12 @@ impl StreamMetaParser {
                     }
                     MetaTagKind::Title | MetaTagKind::Meta | MetaTagKind::Strip => {}
                 }
-                let after = &trimmed[prefix_byte_len + rel_end + 2..];
+                let mut after = &candidate[prefix_byte_len + rel_end + 2..];
+                if has_leading_bt {
+                    if let Some(stripped) = after.strip_prefix('`') {
+                        after = stripped;
+                    }
+                }
                 self.buf = after.trim_start_matches(['\r', '\n']).to_string();
                 self.stripped_any = true;
                 continue;
@@ -359,16 +386,13 @@ pub fn parse_chat_meta_tag(raw: &str) -> (String, String) {
     let mut title = String::new();
     let mut summary = String::new();
     let extract_val = |s: &str| -> String {
-        let t = s.trim();
-        let unq = if ((t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('\'') && t.ends_with('\'')))
-            && t.len() >= 2
-        {
-            &t[1..t.len() - 1]
-        } else {
-            t
-        };
-        clean_push_text(unq, 140)
+        let t = s.trim().trim_matches(|c| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'
+            )
+        });
+        clean_push_text(t, 140)
     };
     for part in raw.split('|') {
         let p = part.trim();

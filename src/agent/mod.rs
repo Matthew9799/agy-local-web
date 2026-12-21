@@ -86,7 +86,6 @@ pub struct AgentManager {
     pub(super) workflows_running: Mutex<HashSet<String>>,
     pub(super) workflows_cancelled: Mutex<HashSet<String>>,
     pub(super) term_lru: Mutex<HashMap<String, String>>,
-    pub(super) summary_inflight: Mutex<HashSet<String>>,
     /// v5.3.7: conversation -> timestamp the turn was first observed `done`,
     /// used by sweep_finished_turns() to evict finished LiveTurns after a
     /// retention window.
@@ -140,7 +139,6 @@ impl AgentManager {
             workflows_running: Mutex::new(HashSet::new()),
             workflows_cancelled: Mutex::new(HashSet::new()),
             term_lru: Mutex::new(HashMap::new()),
-            summary_inflight: Mutex::new(HashSet::new()),
             turn_done_since: Mutex::new(HashMap::new()),
             cancel_tombstones: Mutex::new(HashMap::new()),
             last_activity_ts: Mutex::new(now_ts()),

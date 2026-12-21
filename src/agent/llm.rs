@@ -197,6 +197,7 @@ pub(super) struct StreamStepMetaCtx {
     pub enabled: bool,
     pub allow_ai_title: bool,
     pub meta_from_llm: bool,
+    pub meta_summary: String,
     /// v5.10.12: visible-content loop already reported this step (mirrors the
     /// `loop_reported` flag used for thinking deltas).
     pub content_loop_reported: bool,
@@ -799,6 +800,9 @@ impl AgentManager {
             if (!eff_title.is_empty() || !m_summary.is_empty()) && !meta_ctx.meta_from_llm {
                 self.apply_live_chat_meta(cid, turn, eff_title, &m_summary);
                 meta_ctx.meta_from_llm = true;
+                if !m_summary.is_empty() {
+                    meta_ctx.meta_summary = m_summary;
+                }
             }
         }
         if !visible.is_empty() {
@@ -1623,169 +1627,6 @@ impl AgentManager {
         if cleaned.is_empty() {
             tracing::warn!(
                 "one_shot_completion returned empty visible content (model={})",
-                model
-            );
-            None
-        } else {
-            Some(cleaned)
-        }
-    }
-
-    pub(super) async fn context_bookkeeping_completion(
-        &self,
-        cid: &str,
-        messages: &[Value],
-        tools: &[Value],
-        upstream: &Value,
-        max_tokens: i64,
-    ) -> Option<String> {
-        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
-        let api_key = upstream["api_key"].as_str().unwrap_or("");
-        let model = upstream["model"].as_str().unwrap_or("default");
-        let budget = max_tokens.max(1);
-
-        if upstream["type"].as_str() == Some("gemini") {
-            let eff_key = if api_key.trim().is_empty() {
-                get_gemini_api_key(&self.db)
-            } else {
-                api_key.to_string()
-            };
-            if eff_key.trim().is_empty() {
-                return None;
-            }
-            let mut body = build_gemini_payload(messages, tools);
-            body["generationConfig"] = json!({"maxOutputTokens": budget, "temperature": 0.2});
-            let safe_model = sanitize_gemini_model_id(model).ok()?;
-            let url = format!(
-                "{}/v1beta/models/{safe_model}:generateContent",
-                crate::engines::gemini_api_base_url()
-            );
-            let (validated_url, addrs) =
-                crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
-                    .await
-                    .ok()?;
-            let is_ip_host = validated_url
-                .host_str()
-                .map(|h| {
-                    h.trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok()
-                })
-                .unwrap_or(false);
-            if !is_ip_host && addrs.is_empty() {
-                tracing::warn!("context_bookkeeping_completion Gemini DNS resolution failed");
-                return None;
-            }
-            let gem_client = crate::util::build_pinned_client(
-                &validated_url,
-                &addrs,
-                Duration::from_secs(5),
-                Some(Duration::from_secs(15)),
-            )
-            .ok()?;
-            let resp = gem_client
-                .post(validated_url.as_str())
-                .header("x-goog-api-key", eff_key.trim())
-                .json(&body)
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                tracing::warn!(
-                    "context_bookkeeping_completion Gemini HTTP {}",
-                    resp.status()
-                );
-                return None;
-            }
-            let raw = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
-            let v: Value = serde_json::from_str(&raw).ok()?;
-            return parse_gemini_candidate_text(&v);
-        }
-
-        let base_url = upstream["base_url"]
-            .as_str()
-            .unwrap_or("")
-            .trim_end_matches('/');
-        if base_url.is_empty() {
-            tracing::warn!("context_bookkeeping_completion skipped: empty base_url");
-            return None;
-        }
-        let url = format!("{base_url}/chat/completions");
-        let (validated_url, addrs) =
-            crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
-                .await
-                .ok()?;
-        let is_ip_host = validated_url
-            .host_str()
-            .map(|h| {
-                h.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok()
-            })
-            .unwrap_or(false);
-        if !is_ip_host && addrs.is_empty() {
-            tracing::warn!("context_bookkeeping_completion DNS resolution failed");
-            return None;
-        }
-        let bk_client = crate::util::build_pinned_client(
-            &validated_url,
-            &addrs,
-            Duration::from_secs(5),
-            Some(Duration::from_secs(15)),
-        )
-        .ok()?;
-        let mut body =
-            super::transcript::build_bookkeeping_request_body(model, messages, tools, max_tokens);
-        // Keep KV-cache prefix byte-identical to stream_openai_step by forwarding the
-        // conversation's resolved reasoning options when cached caps report native support.
-        if let Some(conv) = self.db.get_conversation(cid) {
-            let rlevel = conv["reasoning_level"].as_str().unwrap_or("medium");
-            let root = crate::engines::root_url_from_base(base_url);
-            if let Some(caps) = crate::cache::cache_get(&crate::strata::reasoning_caps_cache_key(
-                &root,
-                crate::strata::effective_api_key(api_key),
-            )) {
-                if let Some(ropts) = resolve_reasoning_opts(rlevel, &caps) {
-                    apply_reasoning_opts(&mut body, &ropts);
-                }
-            }
-        }
-        let extra_hdrs_map = crate::util::json_string_map(&upstream["extra_headers"]);
-        let eff_key = crate::strata::effective_api_key(api_key);
-        let mut req = bk_client.post(validated_url.as_str()).json(&body);
-        if let Some(k) = eff_key {
-            req = req.bearer_auth(k);
-        }
-        req = crate::strata::apply_validated_extra_headers(req, &extra_hdrs_map, eff_key.is_some());
-        let resp = match req.timeout(Duration::from_secs(15)).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(
-                    "context_bookkeeping_completion request failed: {}",
-                    e.without_url()
-                );
-                return None;
-            }
-        };
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let err_txt = crate::util::read_response_text_capped(resp, 4096).await;
-            tracing::warn!(
-                "context_bookkeeping_completion HTTP {} (cid={}): {}",
-                st,
-                cid,
-                truncate_chars(&err_txt, 200)
-            );
-            return None;
-        }
-        let body_txt = crate::util::read_response_text_capped(resp, 4 * 1024 * 1024).await;
-        let v: Value = serde_json::from_str(&body_txt).ok()?;
-        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
-        let cleaned = strip_thinking_blocks(raw);
-        if cleaned.is_empty() {
-            tracing::warn!(
-                "context_bookkeeping_completion returned empty visible content (model={})",
                 model
             );
             None
