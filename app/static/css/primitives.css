@@ -214,7 +214,10 @@ input[type="checkbox"]:checked:disabled {
   font-weight: 700;
   letter-spacing: 0.4px;
   text-transform: uppercase;
-  padding: 3px 9px;
+  /* The cluster has no right padding, so the pill's right edge is flush
+     with the cluster border. Right padding keeps the label clear of the
+     shared edge while the pill's right border coincides with it. */
+  padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid transparent;
   cursor: default;

@@ -293,7 +293,12 @@ body.sidebar-resizing * { pointer-events: none; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  /* No right padding: the Review/Auto pill's right edge must sit flush
+     against the cluster's curved white border, so the pill is the last
+     element inside the pill and its border-right coincides with the
+     cluster's border-right. Left padding still insets the status dot
+     from the cluster's left curve (v5.17.1). */
+  padding: 3px 0 3px 9px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.07);
