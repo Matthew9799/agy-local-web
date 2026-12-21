@@ -1931,8 +1931,8 @@ impl AgentManager {
             self.invalidate_live_transcript(cid);
         }
 
-        let need_post_turn_bookkeeping = !meta_ctx.meta_from_llm
-            || !crate::push::list_subscriptions(&self.db).is_empty();
+        let need_post_turn_bookkeeping =
+            !meta_ctx.meta_from_llm || !crate::push::list_subscriptions(&self.db).is_empty();
         if subagent_run_id.is_empty()
             && final_status == "done"
             && !final_content.is_empty()
