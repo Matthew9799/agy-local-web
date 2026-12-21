@@ -1190,7 +1190,7 @@ impl AgentManager {
                     if let Some(text) = last["content"].as_str() {
                         if !text.contains("<chat_meta_instruction>") {
                             last["content"] = json!(format!(
-                                "{text}\n\n<chat_meta_instruction>Start your very first output (before any prose or tool call) with this single metadata line — the app strips it immediately before display, so it is not preamble: [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]</chat_meta_instruction>"
+                                "{text}\n\n<chat_meta_instruction>Start your very first visible output (outside <think>, before any prose or tool call) with this single metadata line — the app strips it immediately before display, so it is not preamble: [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]</chat_meta_instruction>"
                             ));
                         }
                     }
@@ -1369,6 +1369,7 @@ impl AgentManager {
             allow_ai_title,
             meta_from_llm: false,
             meta_summary: String::new(),
+            thought_meta_buf: String::new(),
             content_loop_reported: false,
         };
 

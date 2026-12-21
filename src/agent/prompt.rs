@@ -372,7 +372,7 @@ fn build_system_prompt_for_db(
             );
         sections.push(
                 "<output_hygiene>\n\
-                 REQUIRED on the VERY FIRST response of a brand-new conversation (when no prior assistant message exists, even before any tool call and even under no-preamble rules): emit this single bare metadata line (no backticks, no quotes around the brackets) as your very first output:\n\
+                 REQUIRED on the VERY FIRST response of a brand-new conversation (when no prior assistant message exists, even before any tool call and even under no-preamble rules): emit this single bare metadata line (no backticks, no quotes around the brackets, outside `<think>`) as your very first visible output:\n\
                  [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]\n\
                  The app strips this line immediately before display and uses it to label the sidebar live — zero extra latency or post-turn calls.\n\
                  Do NOT emit [[CHAT_META: ...]] on subsequent turns, and NEVER emit [[CHAT_TITLE]], [[PLAN: ...]], [[STEPS: ...]], or any other [[...]] metadata header tags anywhere in your response.\n\

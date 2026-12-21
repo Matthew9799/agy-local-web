@@ -2174,6 +2174,76 @@ async fn test_zero_post_turn_llm_calls_even_with_push_and_reflection() {
     );
 }
 
+#[tokio::test]
+async fn test_chat_meta_in_reasoning_content_updates_title_and_summary() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+
+    let mock_llm = common::start_mock_http(|path, _body| {
+        if path.ends_with("/chat/completions") {
+            let c1 = json!({"choices": [{"index": 0, "delta": {"reasoning_content": "[[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short>\"]]\n"}}]}).to_string();
+            let c2 = json!({"choices": [{"index": 0, "delta": {"reasoning_content": "[[CHAT_META: title=\"octopus quick facts\" | summary=\"Three quick facts about octopuses\"]]\nThinking..."}}]}).to_string();
+            let c3 = json!({
+                "choices": [{"index": 0, "delta": {"content": "Octopuses have three hearts."}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8}
+            })
+            .to_string();
+            let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n");
+            (200, "text/event-stream", sse)
+        } else {
+            (
+                200,
+                "application/json",
+                json!({"data": [{"id": "mock-model"}]}).to_string(),
+            )
+        }
+    })
+    .await;
+
+    env.db
+        .set_setting(
+            "llm_connection",
+            &json!({"type": "llama_cpp", "base_url": format!("{mock_llm}/v1"), "model": "mock-model"}),
+        )
+        .unwrap();
+    agy_local_web::config::invalidate_config_cache();
+
+    let conv = env
+        .db
+        .create_conversation(
+            "New Chat",
+            env.dir.path().to_str().unwrap(),
+            "auto",
+            "auto",
+            "mock-model",
+            "",
+            false,
+            true,
+            false,
+            false,
+            &[],
+            "medium",
+        )
+        .unwrap();
+    let cid = conv["id"].as_str().unwrap().to_string();
+
+    let (_, handle) = env
+        .manager
+        .start_or_queue(&cid, "Tell me 3 quick facts about octopuses.");
+    if let Some(h) = handle {
+        h.await.unwrap();
+    }
+
+    let conv_after = env.db.get_conversation(&cid).unwrap();
+    assert_eq!(conv_after["title"], json!("Octopus Quick Facts"));
+    assert_eq!(
+        conv_after["summary"],
+        json!("Three quick facts about octopuses")
+    );
+    let msgs = env.db.get_messages(&cid);
+    assert_eq!(msgs[1]["content"], json!("Octopuses have three hearts."));
+}
+
 #[test]
 fn test_extract_leaked_tool_calls_recovers_large_xml_and_json_calls() {
     // 1. Complete multi-kilobyte XML <tool_call> with Edits array containing newlines, quotes, and XML tags inside code

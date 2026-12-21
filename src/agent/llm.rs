@@ -198,6 +198,9 @@ pub(super) struct StreamStepMetaCtx {
     pub allow_ai_title: bool,
     pub meta_from_llm: bool,
     pub meta_summary: String,
+    /// Rolling buffer of early reasoning deltas so `[[CHAT_META: ...]]` emitted
+    /// inside `<think>`/`reasoning_content` still updates sidebar metadata live.
+    pub thought_meta_buf: String,
     /// v5.10.12: visible-content loop already reported this step (mirrors the
     /// `loop_reported` flag used for thinking deltas).
     pub content_loop_reported: bool,
@@ -525,15 +528,26 @@ fn parse_openai_sse_payload(
     {
         if !rc.is_empty() {
             mgr.push_thought_delta(cid, turn, rc, loop_reported);
+            mgr.try_extract_thought_meta(cid, turn, meta_ctx, rc);
         }
     }
     if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
         if !c.is_empty() {
+            let mut thought_buf = String::new();
+            let capture_thought = meta_ctx.enabled && !meta_ctx.meta_from_llm;
             think_splitter.push(
                 c,
-                |t| mgr.push_thought_delta(cid, turn, t, loop_reported),
+                |t| {
+                    mgr.push_thought_delta(cid, turn, t, loop_reported);
+                    if capture_thought {
+                        thought_buf.push_str(t);
+                    }
+                },
                 |vis| mgr.apply_stream_text_chunk(cid, turn, meta_ctx, meta_parser, vis, text),
             );
+            if !thought_buf.is_empty() {
+                mgr.try_extract_thought_meta(cid, turn, meta_ctx, &thought_buf);
+            }
         }
     }
     if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
@@ -711,6 +725,70 @@ impl AgentManager {
                 Self::report_loop_detected(&mut g, cid, &info);
                 *reported = true;
             }
+        }
+    }
+
+    /// Fallback extractor for models that emit `[[CHAT_META: title="..." | summary="..."]]`
+    /// inside `reasoning_content` / `<think>` instead of visible `content`.
+    /// Ignores template placeholders containing `<`/`>` and fires at most once per turn.
+    pub(super) fn try_extract_thought_meta(
+        &self,
+        cid: &str,
+        turn: &Arc<Mutex<LiveTurn>>,
+        meta_ctx: &mut StreamStepMetaCtx,
+        delta: &str,
+    ) {
+        const MAX_THOUGHT_META_BUF: usize = 4096;
+        if !meta_ctx.enabled || meta_ctx.meta_from_llm || delta.is_empty() {
+            return;
+        }
+        if meta_ctx.thought_meta_buf.len() >= MAX_THOUGHT_META_BUF {
+            return;
+        }
+        meta_ctx.thought_meta_buf.push_str(delta);
+        if meta_ctx.thought_meta_buf.len() > MAX_THOUGHT_META_BUF {
+            let end = super::sanitize::floor_char_boundary(
+                &meta_ctx.thought_meta_buf,
+                MAX_THOUGHT_META_BUF,
+            );
+            meta_ctx.thought_meta_buf.truncate(end);
+        }
+        let low = meta_ctx.thought_meta_buf.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = low[search_from..].find("[[chat_meta:") {
+            let start = search_from + rel + "[[chat_meta:".len();
+            let Some(end_rel) = low[start..].find("]]") else {
+                break;
+            };
+            let end = start + end_rel;
+            let inner = &meta_ctx.thought_meta_buf[start..end];
+            let (raw_title, raw_summary) = super::sanitize::parse_chat_meta_tag(inner);
+            let is_placeholder = |s: &str| s.contains('<') || s.contains('>');
+            let title = if !raw_title.is_empty() && !is_placeholder(&raw_title) {
+                super::sanitize::format_clean_chat_title(&raw_title)
+            } else {
+                String::new()
+            };
+            let summary = if !raw_summary.is_empty() && !is_placeholder(&raw_summary) {
+                raw_summary
+            } else {
+                String::new()
+            };
+            let eff_title = if !title.is_empty() && meta_ctx.allow_ai_title {
+                title.as_str()
+            } else {
+                ""
+            };
+            if !eff_title.is_empty() || !summary.is_empty() {
+                self.apply_live_chat_meta(cid, turn, eff_title, &summary);
+                meta_ctx.meta_from_llm = true;
+                if !summary.is_empty() {
+                    meta_ctx.meta_summary = summary;
+                }
+                meta_ctx.thought_meta_buf.clear();
+                return;
+            }
+            search_from = end + 2;
         }
     }
 
