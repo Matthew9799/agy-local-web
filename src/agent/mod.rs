@@ -40,6 +40,7 @@ pub use live_turn::{LiveTurn, LiveTurnOverlay, PendingApproval, PendingQuestion}
 
 pub type SubagentCancelEntry = (Arc<AtomicBool>, Arc<Notify>);
 pub use llm::get_gemini_api_key;
+pub use llm::{apply_reasoning_opts, resolve_reasoning_opts, ReasoningRequestOpts};
 pub use loop_detector::{
     loop_detection_enabled, LoopScanInfo, ThinkingLoopDetector, LOOP_DETECTION_COOLDOWN_SECS,
     LOOP_DETECTION_MAX_CYCLE, LOOP_DETECTION_MIN_CYCLE, LOOP_DETECTION_THRESHOLD,

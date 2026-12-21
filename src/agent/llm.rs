@@ -57,15 +57,12 @@ impl Drop for HelperLlmGuard<'_> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct ReasoningRequestOpts {
+pub struct ReasoningRequestOpts {
     pub reasoning_effort: Option<String>,
     pub enable_thinking: Option<bool>,
 }
 
-pub(super) fn resolve_reasoning_opts(
-    conv_level: &str,
-    caps: &Value,
-) -> Option<ReasoningRequestOpts> {
+pub fn resolve_reasoning_opts(conv_level: &str, caps: &Value) -> Option<ReasoningRequestOpts> {
     let level = conv_level.trim().to_ascii_lowercase();
     if level.is_empty() {
         return None;
@@ -137,7 +134,7 @@ pub(super) fn resolve_reasoning_opts(
     None
 }
 
-pub(super) fn apply_reasoning_opts(body: &mut Value, opts: &ReasoningRequestOpts) {
+pub fn apply_reasoning_opts(body: &mut Value, opts: &ReasoningRequestOpts) {
     if let Some(ref eff) = opts.reasoning_effort {
         body["reasoning_effort"] = json!(eff);
     }
@@ -865,6 +862,7 @@ impl AgentManager {
         turn: &Arc<Mutex<LiveTurn>>,
         meta_ctx: &mut StreamStepMetaCtx,
         reasoning_opts: Option<&ReasoningRequestOpts>,
+        pin_slot_zero: bool,
     ) -> Result<StepOutcome, String> {
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let (validated_url, addrs) =
@@ -906,6 +904,18 @@ impl AgentManager {
                 body["tools"] = json!(tools);
                 body["tool_choice"] = json!("auto");
                 body["parallel_tool_calls"] = json!(true);
+            }
+            if pin_slot_zero {
+                // llama.cpp golden-prefill: keep every step of a non-subagent
+                // turn on slot 0 (the slot the golden prefix was restored
+                // into) and ask the server to reuse the cached prefix. Without
+                // this, the first turn's unpinned request can land on a slot
+                // the golden restore did not warm, paying a full re-prefill
+                // even when the prefix was baked. `cache_prompt` is the
+                // server default, but set it explicitly so the intent is
+                // unambiguous and survives a server-side default change.
+                body["id_slot"] = json!(0);
+                body["cache_prompt"] = json!(true);
             }
             if with_reasoning {
                 if let Some(opts) = reasoning_opts {

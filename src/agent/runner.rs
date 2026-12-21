@@ -1457,6 +1457,12 @@ impl AgentManager {
                 )
                 .await
             } else {
+                // Pin llama.cpp turns to slot 0 (the golden-prefill slot)
+                // and ask for prefix reuse. Subagent runs share the same
+                // single-slot server, so pinning them would evict the parent
+                // conversation's warm prefix; leave them unpinned.
+                let pin_slot_zero =
+                    upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty();
                 self.stream_openai_step(
                     cid,
                     &base_url,
@@ -1468,6 +1474,7 @@ impl AgentManager {
                     turn,
                     &mut meta_ctx,
                     turn_reasoning_opts.as_ref(),
+                    pin_slot_zero,
                 )
                 .await
             };

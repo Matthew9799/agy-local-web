@@ -504,6 +504,75 @@ fn test_golden_stale_works_for_remote_server_without_local_file() {
     );
 }
 
+/// The bake must send the same `reasoning_effort` / `chat_template_kwargs`
+/// the first real turn will, or the rendered prefix diverges and the
+/// restored golden slot never hits (measured live 2026-12-21: `cache_n`
+/// 155 -> 0 when reasoning fields were added). This pins the shared
+/// resolver's output for the default ("medium") level against caps parsed
+/// from a real llama-server `/props` shape.
+#[test]
+fn test_golden_bake_reasoning_opts_match_chat_path() {
+    let props = serde_json::json!({
+        "chat_template": "{% if enable_thinking %}{% endif %}{% if reasoning_effort is defined %}{% endif %}",
+        "chat_template_caps": {
+            "reasoning_effort_levels": ["low", "medium", "high"],
+            "reasoning_effort_rejected": []
+        }
+    });
+    let caps = agy_local_web::engines::parse_reasoning_caps_from_props(&props);
+    let opts = agy_local_web::agent::resolve_reasoning_opts("medium", &caps)
+        .expect("medium must resolve on a thinking-toggle template");
+    let mut body = serde_json::json!({"messages": []});
+    agy_local_web::agent::apply_reasoning_opts(&mut body, &opts);
+    assert_eq!(body["reasoning_effort"], serde_json::json!("medium"));
+    assert_eq!(
+        body["chat_template_kwargs"],
+        serde_json::json!({"enable_thinking": true}),
+        "bake and chat must emit identical reasoning fields"
+    );
+}
+
+/// A stored hash alone is not a local golden file: only an actual
+/// `slot_cache/agy_golden_system.bin` counts as `golden_local_file_present`.
+/// This is the distinction that lets a server restart that wipes
+/// `--slot-save-path` be detected instead of silently trusted.
+#[test]
+fn test_golden_local_file_present_requires_actual_file() {
+    let (_dir, mgr) = open_mgr();
+    assert!(!llama_slots::golden_local_file_present(&mgr.db));
+    let _ = mgr.db.set_setting(
+        "llama_golden_prefix_hash",
+        &serde_json::json!(llama_slots::golden_prefix_hash(&mgr.db)),
+    );
+    assert!(
+        !llama_slots::golden_local_file_present(&mgr.db),
+        "stored hash alone must not claim a local golden file"
+    );
+    let dir = llama_slots::slot_cache_dir(&mgr.db);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join(llama_slots::GOLDEN_SLOT_FILENAME), b"kv").expect("write");
+    assert!(llama_slots::golden_local_file_present(&mgr.db));
+}
+
+/// `slot_cache_status` must surface the local-copy distinction so the UI can
+/// tell "baked on the server" apart from "recoverable from local disk".
+#[test]
+fn test_status_payload_exposes_golden_local_file_present() {
+    let (_dir, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let status = rt.block_on(llama_slots::slot_cache_status(&mgr.db, &mgr.http));
+    assert_eq!(
+        status["golden_local_file_present"].as_bool(),
+        Some(false),
+        "no local golden file in a fresh tempdir, got {status}"
+    );
+    let dir = llama_slots::slot_cache_dir(&mgr.db);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join(llama_slots::GOLDEN_SLOT_FILENAME), b"kv").expect("write");
+    let status2 = rt.block_on(llama_slots::slot_cache_status(&mgr.db, &mgr.http));
+    assert_eq!(status2["golden_local_file_present"].as_bool(), Some(true));
+}
+
 /// Live end-to-end test against a running llama.cpp server (ignored by default).
 /// Run with:
 ///   AGY_LIVE_LLAMA_URL=http://192.168.2.128:1234/v1 \
@@ -591,25 +660,39 @@ fn test_live_golden_slot_lifecycle() {
         assert_eq!(ensured["n_restored"].as_u64(), Some(n_saved));
 
         // 4. Send a real conversation turn with the exact full system prompt + tools and verify KV cache hit.
+        // The warm turn must use the same reasoning fields the bake now sends
+        // (resolved from /props for the default "medium" level) — a request
+        // without them renders a different prefix and misses the cache.
         let full_sys = agy_local_web::agent::build_golden_system_prompt(&mgr.db);
         let tools = agy_local_web::tools::builtin_tool_schemas(false, false, true, false, &[]);
+        let caps = agy_local_web::strata::probe_reasoning_capabilities_with_headers(
+            &mgr.http,
+            &base_url,
+            if api_key.is_empty() { None } else { Some(api_key.as_str()) },
+            &std::collections::BTreeMap::new(),
+        )
+        .await;
+        let mut warm_body = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": full_sys},
+                {"role": "user", "content": "Reply with the single word OK."},
+            ],
+            "tools": tools,
+            "max_tokens": 4,
+            "id_slot": 0,
+            "cache_prompt": true,
+            "stream": false,
+        });
+        if let Some(opts) = agy_local_web::agent::resolve_reasoning_opts("medium", &caps) {
+            agy_local_web::agent::apply_reasoning_opts(&mut warm_body, &opts);
+        }
         let mut chat_req = mgr
             .http
             .post(format!(
                 "{}/chat/completions",
                 base_url.trim_end_matches('/')
             ))
-            .json(&serde_json::json!({
-                "messages": [
-                    {"role": "system", "content": full_sys},
-                    {"role": "user", "content": "Reply with the single word OK."},
-                ],
-                "tools": tools,
-                "max_tokens": 4,
-                "id_slot": 0,
-                "cache_prompt": true,
-                "stream": false,
-            }));
+            .json(&warm_body);
         if let Some(ref h) = auth_hdr {
             chat_req = chat_req.header("Authorization", h);
         }

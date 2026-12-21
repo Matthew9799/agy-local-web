@@ -601,6 +601,15 @@ fn static_system_prefix(db: &Database) -> String {
 /// MCP subprocesses); a mismatch against the stored hash means the saved
 /// golden slot is stale (prompt edit, persona change, mandatory-notes/skills/
 /// subagent/MCP change, first run, …).
+///
+/// The hash is a pure function of the DB, so it cannot include the
+/// server-reported reasoning caps used to pick the bake request's
+/// `reasoning_effort` / `chat_template_kwargs`. That is safe: the bake is
+/// only trusted when `golden_ready_for`/`golden_stale` agree, and the
+/// restore path falls back to a re-bake whenever the server rejects the
+/// restore (see `ensure_golden_prefill_inner` / `run_blocking_golden`).
+/// A model/template swap therefore self-heals via the re-bake on the next
+/// turn even if the hash still matches.
 pub fn golden_prefix_hash(db: &Database) -> String {
     let mut h = Sha256::new();
     h.update(static_system_prefix(db).as_bytes());
@@ -628,6 +637,94 @@ fn stored_golden_hash(db: &Database) -> String {
     db.get_setting(SETTING_KEY_GOLDEN_HASH)
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+/// True when a golden slot file is known to exist — either locally under
+/// `slot_cache_dir(db)` (co-located server) or recorded as saved on a remote
+/// llama-server via `SETTING_KEY_GOLDEN_HASH`.
+/// Resolve the reasoning options the golden bake must send so the baked
+/// rendered prefix is byte-identical to the one the first real turn renders.
+///
+/// The chat path resolves these from the server's `/props` template caps
+/// (`runner.rs` via `resolve_reasoning_opts`); baking without them renders a
+/// different token sequence (measured live 2026-12-21: `cache_n` 155 -> 0
+/// when `reasoning_effort`/`chat_template_kwargs` were added), so the
+/// restored golden slot never hit on the first turn. The bake therefore
+/// probes `/props` with the same auth as the chat path and resolves the
+/// default conversation's level ("medium", matching
+/// `build_golden_system_prompt`). Best-effort: a failed probe yields `None`
+/// and the bake proceeds unadorned, exactly as before.
+async fn golden_bake_reasoning_opts(
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<crate::agent::ReasoningRequestOpts> {
+    let props = fetch_props_sleep_skip(root, api_key, extra_headers).await?;
+    let caps = crate::engines::parse_reasoning_caps_from_props(&props);
+    crate::agent::resolve_reasoning_opts("medium", &caps)
+}
+
+/// Apply the bake's reasoning options to the warm-up request body, using the
+/// exact same field names/values the chat path uses (`llm::apply_reasoning_opts`).
+fn apply_golden_bake_reasoning_opts(
+    body: &mut Value,
+    opts: &Option<crate::agent::ReasoningRequestOpts>,
+) {
+    if let Some(o) = opts.as_ref() {
+        crate::agent::apply_reasoning_opts(body, o);
+    }
+}
+
+/// True when the app holds a local copy of the baked golden slot file
+/// (written by [`download_golden_slot_local`] after a successful bake).
+/// Only a local file can be re-uploaded to a server whose `--slot-save-path`
+/// was wiped; a stored hash alone proves nothing about the server's disk.
+pub fn golden_local_file_present(db: &Database) -> bool {
+    slot_cache_dir(db).join(GOLDEN_SLOT_FILENAME).is_file()
+}
+
+/// Best-effort: fetch the golden slot file the server just wrote under its
+/// `--slot-save-path` and keep a local copy in `slot_cache_dir`, so a server
+/// restart that wipes the save directory can be repaired from the app's own
+/// disk instead of relying on a stored hash alone.
+///
+/// llama-server has no file-download or upload route for saved slots
+/// (verified live 2026-12-21 against b13517: candidate GET paths 404, and
+/// there is no `action=upload`), so this currently has nothing safe to fetch
+/// and returns whether a local copy already exists. The hook is kept so a
+/// future llama-server download endpoint can be wired in without changing
+/// callers. Returns `true` when a local copy exists afterwards.
+async fn download_golden_slot_local(
+    db: &Database,
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    // No upstream file-download route exists for saved slots (verified live
+    // 2026-12-21 against b13517: candidate GET paths 404, no action=upload),
+    // so there is nothing safe to fetch here. Keep the local-copy hook so a
+    // future llama-server download endpoint can be wired in without changing
+    // callers.
+    let _ = (root, api_key, extra_headers);
+    golden_local_file_present(db)
+}
+
+/// Record a successful bake. The `llama_golden_last_saved` blob is written
+/// only by this helper so the hash recorded here always matches the file
+/// the server just wrote.
+fn record_golden_baked(db: &Database, root: &str, n_saved: &Value) {
+    let hash = golden_prefix_hash(db);
+    set_golden_ready(root, &hash);
+    let _ = db.set_setting(
+        "llama_golden_last_saved",
+        &json!({
+            "filename": GOLDEN_SLOT_FILENAME,
+            "n_saved": n_saved,
+            "hash": hash,
+            "ts": now_secs_f64(),
+        }),
+    );
+    let _ = db.set_setting(SETTING_KEY_GOLDEN_HASH, &json!(hash));
 }
 
 /// True when a golden slot file is known to exist — either locally under
@@ -775,6 +872,12 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         "cache_prompt": true,
         "stream": false,
     });
+    // Bake with the same reasoning options the first real turn will send, so
+    // the rendered (tokenized) prefix matches byte-for-byte. Without this the
+    // restored golden slot renders differently and the first turn re-prefills
+    // the whole prefix (see `golden_bake_reasoning_opts`).
+    let bake_opts = golden_bake_reasoning_opts(&root, &api_key, &extra_headers).await;
+    apply_golden_bake_reasoning_opts(&mut body, &bake_opts);
     if !tool_schemas.is_empty() {
         body["tools"] = json!(tool_schemas);
     }
@@ -867,25 +970,20 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     .await
     {
         Some(v) if v["n_saved"].as_u64().unwrap_or(0) > 0 => {
-            let hash = golden_prefix_hash(db);
-            set_golden_ready(&root, &hash);
-            let _ = db.set_setting(
-                "llama_golden_last_saved",
-                &json!({
-                    "filename": GOLDEN_SLOT_FILENAME,
-                    "n_saved": v["n_saved"],
-                    "hash": hash,
-                    "ts": now_secs_f64(),
-                }),
-            );
-            let _ = db.set_setting(SETTING_KEY_GOLDEN_HASH, &json!(hash));
+            // The server wrote the golden file under its --slot-save-path. Try
+            // to keep a local copy too, so a server restart that wipes the
+            // save dir can be repaired from the app's own disk instead of
+            // relying on a stored hash alone. Best-effort: the remote file is
+            // authoritative for restore; the local copy is a safety net.
+            let _ = download_golden_slot_local(db, &root, &api_key, &extra_headers).await;
+            record_golden_baked(db, &root, &v["n_saved"]);
             set_phase(GoldenPhase::Idle);
             clear_progress(db);
             tracing::info!(
                 n_saved = v["n_saved"].as_u64().unwrap_or(0),
                 "golden system-prompt slot baked to disk"
             );
-            json!({"ok": true, "n_saved": v["n_saved"], "filename": GOLDEN_SLOT_FILENAME, "hash": hash})
+            json!({"ok": true, "n_saved": v["n_saved"], "filename": GOLDEN_SLOT_FILENAME, "hash": golden_prefix_hash(db)})
         }
         _ => json!({"ok": false, "error": "slot save rejected by server"}),
     }
@@ -1472,23 +1570,25 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
     }
     let dir_for_fs = dir.clone();
     let stored_hash = stored_golden_hash(db);
-    let (golden_file_present, conv_files) = tokio::task::spawn_blocking(move || {
-        let gf = dir_for_fs.join(GOLDEN_SLOT_FILENAME).is_file() || !stored_hash.is_empty();
-        let cf = std::fs::read_dir(&dir_for_fs)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .starts_with(CONV_SLOT_PREFIX)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        (gf, cf)
-    })
-    .await
-    .unwrap_or((false, 0));
+    let (golden_file_present, golden_local_present, conv_files) =
+        tokio::task::spawn_blocking(move || {
+            let gf = dir_for_fs.join(GOLDEN_SLOT_FILENAME).is_file() || !stored_hash.is_empty();
+            let gl = dir_for_fs.join(GOLDEN_SLOT_FILENAME).is_file();
+            let cf = std::fs::read_dir(&dir_for_fs)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(CONV_SLOT_PREFIX)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            (gf, gl, cf)
+        })
+        .await
+        .unwrap_or((false, false, 0));
     let prefix_hash = golden_prefix_hash(db);
     let last_saved = db
         .get_setting("llama_golden_last_saved")
@@ -1500,6 +1600,7 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
         "cram_mib": db.get_setting(SETTING_KEY_CRAM_MIB).and_then(|v| v.as_i64()).unwrap_or(4096),
         "slot_cache_dir": dir.to_string_lossy(),
         "golden_file_present": golden_file_present,
+        "golden_local_file_present": golden_local_present,
         "golden_ready_this_run": golden_ready_for(db, &root, &prefix_hash),
         "golden_stale": golden_stale(db),
         "golden_prefix_hash": prefix_hash,
