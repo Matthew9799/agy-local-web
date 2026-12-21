@@ -2552,6 +2552,15 @@ fn test_build_live_segments_excludes_text_segment_v5_10_13() {
 }
 
 #[test]
+fn test_live_turn_step_text_started_defaults_false_v5_17_3() {
+    // v5.17.3 sticky: a fresh turn must start with the per-step burst flag
+    // unset so the first visible chunk of the first step replaces (not
+    // appends to) any prior overlay content.
+    let turn = LiveTurn::new("c1", 1, "p", false);
+    assert!(!turn.step_text_started);
+}
+
+#[test]
 fn test_thinking_loop_scan_due_gate_v5_6_9() {
     // scan_due() gates the hot-path rescan: false until LOOP_SCAN_INTERVAL_CHARS
     // have arrived since the last scan, true after, and reset by scan().

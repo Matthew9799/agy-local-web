@@ -802,6 +802,17 @@ impl AgentManager {
         if !visible.is_empty() {
             text.push_str(&visible);
             let mut g = lock_unpoison(turn);
+            // v5.17.3 sticky: `LiveTurn::content` mirrors the client's
+            // visible burst. The first text chunk of a NEW step replaces
+            // the previous burst, so reset the overlay before appending
+            // this step's first chunk; later chunks of the same step
+            // append. `text` (the per-step StepOutcome) is untouched.
+            // Steps that emit no text never reach here, so the previous
+            // burst stays in the overlay (and on screen) — sticky.
+            if !g.step_text_started {
+                g.content.clear();
+                g.step_text_started = true;
+            }
             g.content.push_str(&visible);
             g.emit("text", json!({"delta": visible}));
             // v5.10.12: visible content gets its own loop detection — the
@@ -828,6 +839,13 @@ impl AgentManager {
         if !rem.is_empty() {
             text.push_str(&rem);
             let mut g = lock_unpoison(turn);
+            // v5.17.3 sticky: same first-chunk reset as
+            // apply_stream_text_chunk — a step whose only visible text is
+            // a buffered meta tail still replaces the previous burst.
+            if !g.step_text_started {
+                g.content.clear();
+                g.step_text_started = true;
+            }
             g.content.push_str(&rem);
             g.emit("text", json!({"delta": rem}));
             Self::feed_content_loop_detector_locked(&mut g, cid, &rem, content_loop_reported);
@@ -1130,16 +1148,12 @@ impl AgentManager {
             })
             .collect();
 
-        // v5.17.0: a step that invoked tools replaces the previously shown
-        // text. `LiveTurn::content` is the display-only live overlay, so
-        // reset it here; the next step's text starts a fresh burst. The
-        // transcript keeps each step's own text (process_step_tool_calls),
-        // and `last_step_text` still feeds the persisted final reply.
-        // A cancelled step may still hold unflushed text, so only reset
-        // when the step actually produced tool calls.
-        if !tool_calls.is_empty() {
-            lock_unpoison(turn).content.clear();
-        }
+        // v5.17.3 sticky: no end-of-step reset here. `LiveTurn::content`
+        // keeps the last burst until the next step's first visible chunk
+        // replaces it in apply_stream_text_chunk (per-step
+        // `step_text_started` reset in the runner loop), so a tool-only
+        // step leaves the previous burst in the overlay — and on screen.
+        // `last_step_text` still feeds the persisted final reply.
 
         Ok(StepOutcome {
             text,
@@ -1414,11 +1428,9 @@ impl AgentManager {
             }
         }
 
-        // v5.17.0: a step that invoked tools replaces the previously shown
-        // text (same reset as stream_openai_step).
-        if !tool_calls.is_empty() {
-            lock_unpoison(turn).content.clear();
-        }
+        // v5.17.3 sticky: same as stream_openai_step — no end-of-step
+        // reset; `LiveTurn::content` keeps the last burst until the next
+        // step's first visible chunk replaces it.
 
         Ok(StepOutcome {
             text,

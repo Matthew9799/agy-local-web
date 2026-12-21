@@ -1438,6 +1438,12 @@ impl AgentManager {
             // MCP schemas up front), so every step sends byte-identical tools —
             // the KV cache prefix stays valid across steps and turns.
             *lock_unpoison(&self.last_active_cid) = cid.to_string();
+            // v5.17.3 sticky: arm the per-step burst reset so the first
+            // visible chunk of this step replaces the previous burst in
+            // LiveTurn::content (see apply_stream_text_chunk). A step that
+            // emits no text leaves the flag unset and the previous burst
+            // intact.
+            lock_unpoison(turn).step_text_started = false;
             let step_out = if is_gemini {
                 self.stream_gemini_step(
                     cid,

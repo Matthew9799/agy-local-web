@@ -4,6 +4,10 @@
  * narration, then the final reply). Only the latest burst may be visible
  * live, and the final burst is what persists. Deltas within one burst still
  * accumulate so a single response still types out normally.
+ *
+ * v5.17.3 sticky: the last burst must SURVIVE tool calls and text-less
+ * steps. It disappears only when a new text delta arrives; a turn that
+ * ends (done) after tool calls with no final text must keep the burst.
  */
 
 import test from "node:test";
@@ -102,6 +106,108 @@ test("deltas within a single burst accumulate (single response still types out)"
     const tl = wrap.querySelector(":scope > .msg-timeline");
     assert.ok(tl.textContent.includes("Hello world"), "both deltas of one burst must be present");
     assert.equal(tl.querySelectorAll(":scope > .md-body").length, 1, "one burst renders as one body");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("sticky: text burst survives tool calls when the next step produces no text", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({ conversations: [CONV.conversation] }),
+      "GET /api/conversations/c1": jsonRoute(CONV),
+      "POST /api/conversations/c1/chat": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([
+          ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+          ["text", { delta: "Working on it now." }],
+          ["tool_call", { id: "t1", name: "read_file", args: { AbsolutePath: "/workspace/app/main.py" } }],
+          ["tool_result", { id: "t1", name: "read_file", status: "done", result: "ok" }],
+          ["done", { message_id: "a1" }],
+        ]),
+      }),
+    },
+  });
+  try {
+    const doc = await driveChat(ctx, "do the work");
+    const wrap = doc.querySelector("#messages .msg-assistant");
+    const tl = wrap.querySelector(":scope > .msg-timeline");
+    assert.ok(
+      tl.textContent.includes("Working on it now."),
+      "sticky burst must remain visible after tool calls with no following text",
+    );
+    const bodies = tl.querySelectorAll(":scope > .md-body");
+    assert.equal(bodies.length, 1, "exactly one text body may remain in the timeline");
+    assert.ok(bodies[0].textContent.includes("Working on it now."), "the remaining body is the sticky burst");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("sticky: a second tool-only step does not blank the burst either", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({ conversations: [CONV.conversation] }),
+      "GET /api/conversations/c1": jsonRoute(CONV),
+      "POST /api/conversations/c1/chat": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([
+          ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+          ["text", { delta: "First status update." }],
+          ["tool_call", { id: "t1", name: "read_file", args: { AbsolutePath: "/workspace/a.py" } }],
+          ["tool_result", { id: "t1", name: "read_file", status: "done", result: "ok" }],
+          ["tool_call", { id: "t2", name: "run_command", args: { CommandLine: "ls" } }],
+          ["tool_result", { id: "t2", name: "run_command", status: "done", result: "ok" }],
+          ["done", { message_id: "a1" }],
+        ]),
+      }),
+    },
+  });
+  try {
+    const doc = await driveChat(ctx, "run two tools");
+    const wrap = doc.querySelector("#messages .msg-assistant");
+    const tl = wrap.querySelector(":scope > .msg-timeline");
+    assert.ok(tl.textContent.includes("First status update."), "burst must survive two tool-only steps");
+    assert.equal(tl.querySelectorAll(":scope > .md-body").length, 1, "one text body only");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("sticky: content_sync with empty content does not blank a sticky burst", async () => {
+  const ctx = mountApp({
+    authed: true,
+    initialCid: "c1",
+    routes: {
+      "GET /api/conversations": jsonRoute({ conversations: [CONV.conversation] }),
+      "GET /api/conversations/c1": jsonRoute(CONV),
+      "POST /api/conversations/c1/chat": () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: sseBody([
+          ["start", { user_message_id: "u1", assistant_message_id: "a1" }],
+          ["text", { delta: "Sticky reply." }],
+          ["tool_call", { id: "t1", name: "read_file", args: { AbsolutePath: "/workspace/app/main.py" } }],
+          ["content_sync", { content: "" }],
+          ["done", { message_id: "a1" }],
+        ]),
+      }),
+    },
+  });
+  try {
+    const doc = await driveChat(ctx, "sync please");
+    const wrap = doc.querySelector("#messages .msg-assistant");
+    const tl = wrap.querySelector(":scope > .msg-timeline");
+    assert.ok(tl.textContent.includes("Sticky reply."), "empty content_sync must not blank the sticky burst");
   } finally {
     ctx.cleanup();
   }

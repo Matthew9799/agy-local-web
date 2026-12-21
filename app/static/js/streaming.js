@@ -895,8 +895,12 @@
     const flushTextRender = (finalize = false) => {
       if (textRenderTimer) { clearTimeout(textRenderTimer); textRenderTimer = null; }
       if (!activeTextEl || !activeTextEl.isConnected) return;
-      const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
-      if (!lastSeg || lastSeg.type !== "text") return;
+      // v5.17.3 sticky: the burst may no longer be the LAST segment (a tool
+      // segment was appended after it by appendToolNode). Render the segment
+      // activeTextEl belongs to, not segments.at(-1) — otherwise the
+      // finalize on a tool_call would silently skip the sticky burst.
+      const lastSeg = [...asstMsg.segments].reverse().find((s) => s.type === "text");
+      if (!lastSeg) return;
       if (finalize) {
         activeTextEl.dataset.frozenCount = "0";
         activeTextEl.innerHTML = renderMarkdown(lastSeg.text, false);
@@ -928,13 +932,21 @@
       scrollToBottom(false);
     };
 
-    // v5.17.0: replace-on-burst text streaming. Each LLM step emits its own
-    // text burst (pre-tool narration, then the final reply). A new burst must
-    // REPLACE the previously shown text instead of accumulating behind it:
-    // only the latest burst is ever displayed live, and the final burst is
-    // what persists. Deltas within one burst still accumulate, so a single
-    // response still types out normally. A burst ends at the first
+    // v5.17.0 + v5.17.3 sticky-last-burst text streaming. Each LLM step
+    // emits its own text burst (pre-tool narration, then the final reply).
+    // A new burst REPLACES the previously shown text instead of
+    // accumulating behind it: only the latest burst is displayed live.
+    // Deltas within one burst still accumulate, so a single response still
+    // types out normally. A burst ends at the first
     // tool_call / tool_result / done / error / cancelled frame.
+    // v5.17.3: the last burst is STICKY. Ending a burst (tool call, tool
+    // result, terminal frame) only closes it for the next delta — it never
+    // removes the segment or DOM node. The text disappears only when a NEW
+    // text delta arrives, so a step that produces no text (tool-only step,
+    // silent step) leaves the previous burst visible instead of blanking
+    // the row. The server mirrors this (LiveTurn::content is only reset
+    // when a step actually emits text — see llm.rs), so refresh/reconnect
+    // replays stay consistent.
     let textBurstOpen = false;
     const closeTextBurst = () => { textBurstOpen = false; };
 
@@ -942,8 +954,31 @@
       const tl = getTimeline();
       if (!tl) return;
       const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
+      // v5.17.3 sticky: the visible burst may be an EARLIER segment (a tool
+      // segment was appended after it by appendToolNode). Locate it by the
+      // still-connected activeTextEl, not by segments.at(-1).
+      const stickySeg = !textBurstOpen
+        ? [...asstMsg.segments].reverse().find((s) => s.type === "text")
+        : null;
       if (textBurstOpen && lastSeg && lastSeg.type === "text" && activeTextEl && activeTextEl.parentElement === tl) {
         lastSeg.text += delta;
+      } else if (!textBurstOpen && stickySeg && activeTextEl && activeTextEl.isConnected && activeTextEl.parentElement === tl) {
+        // New burst: the first delta after a closed burst replaces the
+        // sticky one. Remove its DOM node and segment, then start fresh
+        // below (fall through to the new-burst branch).
+        activeTextEl.remove();
+        asstMsg.segments.splice(asstMsg.segments.indexOf(stickySeg), 1);
+        activeTextEl = null;
+        asstMsg.segments.push({ type: "text", text: delta });
+        activeTextEl = document.createElement("div");
+        activeTextEl.className = "md-body";
+        activeTextEl.dataset.frozenCount = "0";
+        tl.appendChild(activeTextEl);
+        textBurstOpen = true;
+        if (!textRenderTimer) {
+          textRenderTimer = setTimeout(() => flushTextRender(false), 40);
+        }
+        return;
       } else if (lastSeg && lastSeg.type === "text" && activeTextEl && !activeTextEl.isConnected) {
         // v5.10.13: the live row was re-rendered from a snapshot (refresh /
         // reconnect) and activeTextEl points at a detached node. Re-attach
@@ -966,22 +1001,13 @@
         }
         return;
       } else {
-        // New burst: drop the previous burst's text segment AND its DOM node
-        // so only the latest burst is ever shown. The server's LiveTurn
-        // content keeps the same replacement semantics (reset on each
-        // tool_call), so refresh/reconnect replays stay consistent.
-        // The previous burst's DOM node is the only one that can be
-        // removed here: when the row was re-rendered, the fresh timeline's
-        // last .md-body already holds the burst, and dropping it would
-        // lose the text the user is currently looking at.
-        if (lastSeg && lastSeg.type === "text" && activeTextEl && activeTextEl.isConnected && activeTextEl.parentElement === tl) {
-          activeTextEl.remove();
-          asstMsg.segments.pop();
-        } else if (lastSeg && lastSeg.type === "text") {
-          // A text segment exists but its element is gone (e.g. a
-          // content_sync cleared it): drop the stale segment, start fresh.
-          asstMsg.segments.pop();
-        }
+        // New burst: no open burst and no sticky burst handled above (first
+        // delta of the turn, or the previous burst's element was detached).
+        // Drop any stale text segment so only the latest burst is shown.
+        // This branch only runs when a new delta actually arrives, so the
+        // previous burst stays visible (sticky) through text-less steps.
+        const staleSeg = [...asstMsg.segments].reverse().find((s) => s.type === "text");
+        if (staleSeg) asstMsg.segments.splice(asstMsg.segments.indexOf(staleSeg), 1);
         asstMsg.segments.push({ type: "text", text: delta });
         activeTextEl = document.createElement("div");
         activeTextEl.className = "md-body";
@@ -996,20 +1022,18 @@
 
     const appendToolNode = (tool) => {
       flushTextRender(true);
-      // v5.17.0: the text burst that preceded this tool call is superseded
-      // by the next burst. Drop its segment (and its already-finalized DOM
-      // node) now, so only the latest burst is ever shown — even if the
-      // next step produces no text at all.
-      const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
-      if (lastSeg && lastSeg.type === "text") {
-        if (activeTextEl && activeTextEl.isConnected) activeTextEl.remove();
-        asstMsg.segments.pop();
-      }
+      // v5.17.3 sticky: do NOT drop the preceding text burst here. The
+      // tool_call frame only closes the burst (closeTextBurst in the event
+      // handler); the burst stays on screen until the next text delta
+      // arrives and replaces it in appendTextDelta. Dropping it here made
+      // tool-only / text-less steps blank the row. Keep activeTextEl
+      // pointing at the (still-connected) burst node so a later delta can
+      // finalize/remove it; flushTextRender(true) above already rendered
+      // the burst's final markdown.
       const actDet = ensureLiveActivity();
       const actList = actDet && actDet.querySelector(":scope > .agy-act-list");
       const target = actList || getTimeline();
       if (!target) return;
-      activeTextEl = null;
       asstMsg.segments.push({ type: "tool", tool_id: tool.id });
       const tmp = document.createElement("div");
       tmp.innerHTML = buildToolCardHtml(tool, asstMsg.id || "").trim();
@@ -1252,27 +1276,37 @@
               if (!textBurstOpen) {
                 // New burst: the displayed text is the burst, not the
                 // accumulation. Reset the mirror so the next render shows
-                // only this burst (v5.17.0).
+                // only this burst (v5.17.0). This only fires on an actual
+                // delta, so text-less steps leave asstMsg.content (and the
+                // visible burst) untouched (v5.17.3 sticky).
                 asstMsg.content = "";
               }
               asstMsg.content += delta;
               appendTextDelta(delta);
             }
           } else if (evName === "content_sync" && typeof payload.content === "string") {
-            asstMsg.content = payload.content;
-            const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
-            if (lastSeg && lastSeg.type === "text") {
-              lastSeg.text = String(lastSeg.text || "").replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "").trimEnd();
-              if (!lastSeg.text && activeTextEl && activeTextEl.isConnected) {
+            // Server-authoritative scrub of the CURRENT burst (leaked
+            // tool-call markup stripped from LiveTurn::content). The burst
+            // is the only text segment; locate it even if a tool segment
+            // followed it. When the synced content is empty (the whole burst
+            // was markup), drop the burst; otherwise re-render the scrubbed
+            // text. v5.17.3: an empty sync must not blank a burst that
+            // still has visible text — only scrub when the synced content
+            // differs from what is currently shown.
+            const syncSeg = [...asstMsg.segments].reverse().find((s) => s.type === "text");
+            if (syncSeg && payload.content !== asstMsg.content && payload.content) {
+              syncSeg.text = String(payload.content || "").trimEnd();
+              if (!syncSeg.text && activeTextEl && activeTextEl.isConnected) {
                 activeTextEl.remove();
                 activeTextEl = null;
-                asstMsg.segments.pop();
+                asstMsg.segments.splice(asstMsg.segments.indexOf(syncSeg), 1);
               } else if (activeTextEl && activeTextEl.isConnected) {
                 activeTextEl.dataset.frozenCount = "0";
                 activeTextEl.innerHTML = "";
                 flushTextRender(false);
               }
             }
+            if (payload.content) asstMsg.content = payload.content;
           } else if (evName === "tool_call") {
             // A tool call ends the current text burst (v5.17.0): the next
             // text delta starts a fresh burst that replaces the prior one.

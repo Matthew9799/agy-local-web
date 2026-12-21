@@ -18,11 +18,11 @@ Follow these steps whenever you modify frontend assets under `app/static/`.
 
 ## 2. Sync Asset Lists & Cache Version (If Adding/Renaming Files or Bumping `?v=`)
 
-If you add, rename, or remove a JS/CSS file, or bump the cache version (`?v=92` / `agy-local-v92`):
+If you add, rename, or remove a JS/CSS file, or bump the cache version (`?v=93` / `agy-local-v93`):
 
 1. Update `<link rel="stylesheet">` / `<script src="..." defer>` entries in `app/static/index.html` (maintaining dependency order: `core.js` first, `app.js` last).
 2. Update `CACHE` and `SHELL` in `app/static/sw.js` to match identically.
-3. Update `CSS_MODULES`, `JS_MODULES`, and `test_ui_assets_cache_version_bumped_to_92` in `tests/test_ui.py` to match.
+3. Update `CSS_MODULES`, `JS_MODULES`, and `test_ui_assets_cache_version_bumped_to_93` in `tests/test_ui.py` to match.
 
 ## 3. Satisfy the Static E2E Coverage Gate
 
