@@ -372,8 +372,10 @@ fn build_system_prompt_for_db(
             );
         sections.push(
                 "<output_hygiene>\n\
-                 Conversation titles, summaries, and task-card state are managed automatically out-of-band by the app.\n\
-                 NEVER emit `[[CHAT_TITLE]]`, `[[CHAT_TITLE: ...]]`, `[[CHAT_META: ...]]`, `[[PLAN: ...]]`, `[[STEPS: ...]]`, or any `[[...]]` metadata header tags anywhere in your response.\n\
+                 On the VERY FIRST response of a brand-new conversation (when no prior assistant message exists), emit ONE concise metadata line as the very first output before any prose or tool calls:\n\
+                 `[[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]`\n\
+                 The app strips this line immediately and uses it to label the sidebar live — zero extra latency or follow-up calls.\n\
+                 Do NOT emit `[[CHAT_META: ...]]` on subsequent turns, and NEVER emit `[[CHAT_TITLE]]`, `[[PLAN: ...]]`, `[[STEPS: ...]]`, or any other `[[...]]` metadata header tags anywhere in your response.\n\
                  </output_hygiene>"
                     .to_string(),
             );

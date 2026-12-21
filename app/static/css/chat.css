@@ -346,3 +346,52 @@
 }
 
 /* Keep live reconnect/compaction banners visible when active (never hidden by !important). */
+
+/* SSE reconnect loading overlay shown on page refresh while reattaching to a live stream */
+.sse-reconnect-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 14, 24, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  padding: 20px;
+}
+.sse-reconnect-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 240px;
+  max-width: 340px;
+  padding: 22px 26px;
+  border-radius: 16px;
+  background: rgba(19, 25, 40, 0.92);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  text-align: center;
+}
+.sse-reconnect-spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 2.5px solid rgba(148, 163, 184, 0.25);
+  border-top-color: #60a5fa;
+  animation: agySseSpin 0.85s linear infinite;
+}
+.sse-reconnect-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e5e7eb;
+}
+.sse-reconnect-sub {
+  font-size: 12px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+@keyframes agySseSpin {
+  to { transform: rotate(360deg); }
+}

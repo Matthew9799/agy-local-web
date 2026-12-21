@@ -790,9 +790,14 @@ impl AgentManager {
         text: &mut String,
     ) {
         let (parsed_meta, visible) = meta_parser.push(raw_chunk);
-        if let Some((m_title, _)) = parsed_meta {
-            if !m_title.is_empty() && meta_ctx.allow_ai_title && !meta_ctx.meta_from_llm {
-                self.apply_live_chat_meta(cid, turn, &m_title, "");
+        if let Some((m_title, m_summary)) = parsed_meta {
+            let eff_title = if !m_title.is_empty() && meta_ctx.allow_ai_title {
+                m_title.as_str()
+            } else {
+                ""
+            };
+            if (!eff_title.is_empty() || !m_summary.is_empty()) && !meta_ctx.meta_from_llm {
+                self.apply_live_chat_meta(cid, turn, eff_title, &m_summary);
                 meta_ctx.meta_from_llm = true;
             }
         }
@@ -1674,15 +1679,15 @@ impl AgentManager {
             let gem_client = crate::util::build_pinned_client(
                 &validated_url,
                 &addrs,
-                Duration::from_secs(10),
-                Some(Duration::from_secs(60)),
+                Duration::from_secs(5),
+                Some(Duration::from_secs(15)),
             )
             .ok()?;
             let resp = gem_client
                 .post(validated_url.as_str())
                 .header("x-goog-api-key", eff_key.trim())
                 .json(&body)
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(15))
                 .send()
                 .await
                 .ok()?;
@@ -1726,8 +1731,8 @@ impl AgentManager {
         let bk_client = crate::util::build_pinned_client(
             &validated_url,
             &addrs,
-            Duration::from_secs(10),
-            Some(Duration::from_secs(120)),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(15)),
         )
         .ok()?;
         let mut body =
@@ -1753,7 +1758,7 @@ impl AgentManager {
             req = req.bearer_auth(k);
         }
         req = crate::strata::apply_validated_extra_headers(req, &extra_hdrs_map, eff_key.is_some());
-        let resp = match req.timeout(Duration::from_secs(120)).send().await {
+        let resp = match req.timeout(Duration::from_secs(15)).send().await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(

@@ -200,8 +200,8 @@ impl StreamMetaParser {
                         parsed_meta = Some((format_clean_chat_title(inner), String::new()));
                     }
                     MetaTagKind::Meta if parsed_meta.is_none() => {
-                        let (t, _) = parse_chat_meta_tag(inner);
-                        parsed_meta = Some((format_clean_chat_title(&t), String::new()));
+                        let (t, s) = parse_chat_meta_tag(inner);
+                        parsed_meta = Some((format_clean_chat_title(&t), s));
                     }
                     MetaTagKind::Title | MetaTagKind::Meta | MetaTagKind::Strip => {}
                 }

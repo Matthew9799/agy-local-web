@@ -162,6 +162,7 @@
     if (typeof Agy.stopApprovalHeartbeat === "function") Agy.stopApprovalHeartbeat();
     if (typeof Agy.stopStartupProgress === "function") Agy.stopStartupProgress();
     if (typeof Agy.stopCompactionProgress === "function") Agy.stopCompactionProgress(false);
+    if (typeof Agy.hideSseReconnectOverlay === "function") Agy.hideSseReconnectOverlay();
     if (typeof Agy.stopLogStream === "function") Agy.stopLogStream();
     if (state.abortController) { try { state.abortController.abort(); } catch {} state.abortController = null; }
     if (typeof Agy.setStreamingUi === "function") Agy.setStreamingUi(false);

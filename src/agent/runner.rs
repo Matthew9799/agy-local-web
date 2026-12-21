@@ -1931,18 +1931,29 @@ impl AgentManager {
             self.invalidate_live_transcript(cid);
         }
 
+        let need_post_turn_bookkeeping = !meta_ctx.meta_from_llm
+            || !crate::push::list_subscriptions(&self.db).is_empty();
         if subagent_run_id.is_empty()
             && final_status == "done"
             && !final_content.is_empty()
             && !interrupted_for_queue
             && !self.has_queued_prompt(cid)
+            && need_post_turn_bookkeeping
         {
             // Same fixed tool set as the last streamed step: tools render ahead
             // of the messages, so any difference invalidates the KV prefix.
+            // Hard-capped at 15s so slow bookkeeping can never lag turn completion.
             let msgs_for_push = push_messages.as_deref().unwrap_or(&messages);
             tokio::select! {
                 _ = wait_turn_cancel(turn) => {}
-                _ = self.send_turn_push(cid, &final_content, &upstream, msgs_for_push, &tool_schemas) => {}
+                res = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    self.send_turn_push(cid, &final_content, &upstream, msgs_for_push, &tool_schemas),
+                ) => {
+                    if res.is_err() {
+                        tracing::warn!("send_turn_push timed out after 15s for {cid}; finishing turn immediately");
+                    }
+                }
             }
         }
 

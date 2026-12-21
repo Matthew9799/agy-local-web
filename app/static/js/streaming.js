@@ -1475,6 +1475,20 @@
     return terminalEvent;
   }
 
+  function showSseReconnectOverlay(title = "Reconnecting to live turn…", subtitle = "Restoring the active SSE stream and syncing conversation state.") {
+    const el = $("sse-reconnect-overlay");
+    if (!el) return;
+    const tEl = $("sse-reconnect-title");
+    const sEl = $("sse-reconnect-sub");
+    if (tEl && title) tEl.textContent = title;
+    if (sEl && subtitle) sEl.textContent = subtitle;
+    el.classList.remove("hidden");
+  }
+
+  function hideSseReconnectOverlay() {
+    $("sse-reconnect-overlay")?.classList.add("hidden");
+  }
+
   let _reconnectCid = null;
   async function reconnectLiveTurn(cid, existingRow = null) {
     if (!cid) return;
@@ -1484,6 +1498,10 @@
       state.abortController = null;
     }
     _reconnectCid = cid;
+    showSseReconnectOverlay(
+      "Reconnecting to live turn…",
+      "Restoring the active SSE stream and syncing conversation state."
+    );
     let asstMsg = state.messages[state.messages.length - 1];
     let asstRow = existingRow;
     if (!asstMsg || asstMsg.role !== "assistant") {
@@ -1514,11 +1532,16 @@
     try {
       for (let attempt = 0; attempt < 3 && !term && !ac.signal.aborted; attempt++) {
         if (attempt > 0) {
+          showSseReconnectOverlay(
+            "Reconnecting to live stream…",
+            `Attempt ${attempt + 1} of 3 — waiting for the server stream…`
+          );
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
         }
         let resetArmed = false;
         const resetOnFirstFrame = () => {
+          hideSseReconnectOverlay();
           if (resetArmed) return null;
           resetArmed = true;
           asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
@@ -1613,6 +1636,7 @@
     } catch (e) {
       if (e.name !== "AbortError") showToast(e.message);
     } finally {
+      hideSseReconnectOverlay();
       if (_reconnectCid === cid && !handingOffToQueue) _reconnectCid = null;
       if (state.abortController === ac && !handingOffToQueue) {
         state.abortController = null;
@@ -1653,5 +1677,7 @@
     patchLiveSubagentsPanel,
     consumeSseResponse,
     reconnectLiveTurn,
+    showSseReconnectOverlay,
+    hideSseReconnectOverlay,
   });
 })();
