@@ -279,7 +279,9 @@ body.sidebar-resizing * { pointer-events: none; }
   justify-content: space-between;
   gap: 8px;
   min-height: 52px;
-  padding: 0 12px;
+  /* Match `.messages` horizontal padding (14px) so the status cluster's
+     right edge lines up with the chat content edge (v5.17.0). */
+  padding: 0 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   background: #000000;
   flex-shrink: 0;

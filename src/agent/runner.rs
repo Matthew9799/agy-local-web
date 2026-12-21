@@ -1757,20 +1757,30 @@ impl AgentManager {
             if !loop_error.is_empty() && g.content.is_empty() {
                 g.content = format!("Error: {loop_error}");
             }
-            if !g.content.is_empty() && contains_leaked_meta_tag(&g.content) {
-                let cleaned = strip_chat_meta_tags(&g.content);
-                if cleaned != g.content {
+            // v5.17.0: the persisted reply is the final text burst, not the
+            // concatenation of every step's narration. Prefer the last
+            // step's text; fall back to the live overlay only when no final
+            // step produced text.
+            let mut final_content = if !last_step_text.trim().is_empty() {
+                last_step_text.clone()
+            } else {
+                g.content.clone()
+            };
+            if !final_content.is_empty() && contains_leaked_meta_tag(&final_content) {
+                let cleaned = strip_chat_meta_tags(&final_content);
+                if cleaned != final_content {
                     tracing::info!(
                         "stripped leaked CHAT_TITLE/CHAT_META/PLAN tag from final content"
                     );
-                    g.content = cleaned;
+                    final_content = cleaned;
+                    g.content = final_content.clone();
                     let synced = g.content.clone();
                     g.emit("content_sync", json!({"content": synced}));
                 }
             }
             let segments = g.build_live_segments();
             (
-                g.content.clone(),
+                final_content,
                 g.thinking.clone(),
                 g.tools.clone(),
                 segments,

@@ -20,7 +20,9 @@
   .sidebar-resizer { display: none; }
   .sidebar-header { padding-top: calc(12px + env(safe-area-inset-top)); }
   .topbar {
-    padding: calc(8px + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left));
+    /* Match `.messages` horizontal padding (10px at this breakpoint) so
+       the status cluster's right edge lines up with the chat edge. */
+    padding: calc(8px + env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 8px max(10px, env(safe-area-inset-left));
     gap: 6px;
   }
   .topbar-actions { gap: 3px; }

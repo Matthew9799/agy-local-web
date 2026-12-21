@@ -1118,7 +1118,7 @@ impl AgentManager {
 
         let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
         indices.sort_unstable();
-        let tool_calls = indices
+        let tool_calls: Vec<Value> = indices
             .into_iter()
             .map(|idx| {
                 let (id, name, args) = tool_acc.remove(&idx).unwrap();
@@ -1129,6 +1129,17 @@ impl AgentManager {
                 })
             })
             .collect();
+
+        // v5.17.0: a step that invoked tools replaces the previously shown
+        // text. `LiveTurn::content` is the display-only live overlay, so
+        // reset it here; the next step's text starts a fresh burst. The
+        // transcript keeps each step's own text (process_step_tool_calls),
+        // and `last_step_text` still feeds the persisted final reply.
+        // A cancelled step may still hold unflushed text, so only reset
+        // when the step actually produced tool calls.
+        if !tool_calls.is_empty() {
+            lock_unpoison(turn).content.clear();
+        }
 
         Ok(StepOutcome {
             text,
@@ -1401,6 +1412,12 @@ impl AgentManager {
                     Self::report_loop_detected(&mut g, cid, &info);
                 }
             }
+        }
+
+        // v5.17.0: a step that invoked tools replaces the previously shown
+        // text (same reset as stream_openai_step).
+        if !tool_calls.is_empty() {
+            lock_unpoison(turn).content.clear();
         }
 
         Ok(StepOutcome {

@@ -928,11 +928,21 @@
       scrollToBottom(false);
     };
 
+    // v5.17.0: replace-on-burst text streaming. Each LLM step emits its own
+    // text burst (pre-tool narration, then the final reply). A new burst must
+    // REPLACE the previously shown text instead of accumulating behind it:
+    // only the latest burst is ever displayed live, and the final burst is
+    // what persists. Deltas within one burst still accumulate, so a single
+    // response still types out normally. A burst ends at the first
+    // tool_call / tool_result / done / error / cancelled frame.
+    let textBurstOpen = false;
+    const closeTextBurst = () => { textBurstOpen = false; };
+
     const appendTextDelta = (delta) => {
       const tl = getTimeline();
       if (!tl) return;
       const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
-      if (lastSeg && lastSeg.type === "text" && activeTextEl && activeTextEl.parentElement === tl) {
+      if (textBurstOpen && lastSeg && lastSeg.type === "text" && activeTextEl && activeTextEl.parentElement === tl) {
         lastSeg.text += delta;
       } else if (lastSeg && lastSeg.type === "text" && activeTextEl && !activeTextEl.isConnected) {
         // v5.10.13: the live row was re-rendered from a snapshot (refresh /
@@ -950,13 +960,35 @@
         }
         activeTextEl.dataset.frozenCount = "0";
         if (!activeTextEl.isConnected) tl.appendChild(activeTextEl);
+        textBurstOpen = true;
+        if (!textRenderTimer) {
+          textRenderTimer = setTimeout(() => flushTextRender(false), 40);
+        }
+        return;
       } else {
+        // New burst: drop the previous burst's text segment AND its DOM node
+        // so only the latest burst is ever shown. The server's LiveTurn
+        // content keeps the same replacement semantics (reset on each
+        // tool_call), so refresh/reconnect replays stay consistent.
+        // The previous burst's DOM node is the only one that can be
+        // removed here: when the row was re-rendered, the fresh timeline's
+        // last .md-body already holds the burst, and dropping it would
+        // lose the text the user is currently looking at.
+        if (lastSeg && lastSeg.type === "text" && activeTextEl && activeTextEl.isConnected && activeTextEl.parentElement === tl) {
+          activeTextEl.remove();
+          asstMsg.segments.pop();
+        } else if (lastSeg && lastSeg.type === "text") {
+          // A text segment exists but its element is gone (e.g. a
+          // content_sync cleared it): drop the stale segment, start fresh.
+          asstMsg.segments.pop();
+        }
         asstMsg.segments.push({ type: "text", text: delta });
         activeTextEl = document.createElement("div");
         activeTextEl.className = "md-body";
         activeTextEl.dataset.frozenCount = "0";
         tl.appendChild(activeTextEl);
       }
+      textBurstOpen = true;
       if (!textRenderTimer) {
         textRenderTimer = setTimeout(() => flushTextRender(false), 40);
       }
@@ -964,6 +996,15 @@
 
     const appendToolNode = (tool) => {
       flushTextRender(true);
+      // v5.17.0: the text burst that preceded this tool call is superseded
+      // by the next burst. Drop its segment (and its already-finalized DOM
+      // node) now, so only the latest burst is ever shown — even if the
+      // next step produces no text at all.
+      const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
+      if (lastSeg && lastSeg.type === "text") {
+        if (activeTextEl && activeTextEl.isConnected) activeTextEl.remove();
+        asstMsg.segments.pop();
+      }
       const actDet = ensureLiveActivity();
       const actList = actDet && actDet.querySelector(":scope > .agy-act-list");
       const target = actList || getTimeline();
@@ -1208,6 +1249,12 @@
             }
             const delta = payload.delta || "";
             if (delta) {
+              if (!textBurstOpen) {
+                // New burst: the displayed text is the burst, not the
+                // accumulation. Reset the mirror so the next render shows
+                // only this burst (v5.17.0).
+                asstMsg.content = "";
+              }
               asstMsg.content += delta;
               appendTextDelta(delta);
             }
@@ -1227,6 +1274,9 @@
               }
             }
           } else if (evName === "tool_call") {
+            // A tool call ends the current text burst (v5.17.0): the next
+            // text delta starts a fresh burst that replaces the prior one.
+            closeTextBurst();
             const isStepsTool = String(payload.name || "").toLowerCase() === "update_steps";
             if (!asstMsg.tools.some((t) => t.id === payload.id)) {
               asstMsg.tools.push(payload);
@@ -1249,6 +1299,7 @@
               }
             }
           } else if (evName === "tool_result") {
+            closeTextBurst();
             const isStepsTool = String(payload.name || "").toLowerCase() === "update_steps";
             let idx = payload.id ? asstMsg.tools.findIndex((t) => t.id === payload.id) : -1;
             if (idx < 0) {
@@ -1321,6 +1372,7 @@
             asstMsg.usage = { ...payload, source: payload.source || (payload.estimated ? "estimate" : "usage_log") };
             if (isActiveConv()) updateContextPillFromMessages();
           } else if (evName === "done") {
+            closeTextBurst();
             terminalEvent = "done";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "done"; patchToolNode(t); }
@@ -1336,6 +1388,7 @@
             }, 1200);
             return false;
           } else if (evName === "error") {
+            closeTextBurst();
             terminalEvent = "error";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "error"; patchToolNode(t); }
@@ -1347,6 +1400,7 @@
             if (isActiveConv()) showToast(payload.message || "Stream error", 4500);
             return false;
           } else if (evName === "cancelled") {
+            closeTextBurst();
             terminalEvent = "cancelled";
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "cancelled"; patchToolNode(t); }
