@@ -682,6 +682,7 @@ impl AgentManager {
             );
         } else {
             *upstream = get_provider_upstream(&load_cfg);
+            crate::llama_slots::reset_golden_ready();
         }
     }
 
@@ -1017,15 +1018,22 @@ impl AgentManager {
         // bake usually completes before the user's message is even sent; this
         // path is the server-side guarantee (and covers re-bakes after a
         // stale prefix hash, e.g. MCP list or persona changes).
+        let reasoning_level = conv["reasoning_level"]
+            .as_str()
+            .unwrap_or("medium")
+            .to_string();
         if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
             if crate::llama_slots::golden_blocking_enabled(&self.db) {
                 loop {
                     if lock_unpoison(turn).cancelled {
                         break;
                     }
-                    let mut waited = std::pin::pin!(
-                        crate::llama_slots::ensure_golden_prefill_blocking(&self.db, &self.http)
-                    );
+                    let mut waited =
+                        std::pin::pin!(crate::llama_slots::ensure_golden_prefill_blocking_for(
+                            &self.db,
+                            &self.http,
+                            &reasoning_level,
+                        ));
                     let retry_in_flight = loop {
                         tokio::select! {
                             _ = wait_turn_cancel(turn) => {
@@ -1064,7 +1072,12 @@ impl AgentManager {
                     }
                 }
             } else {
-                crate::llama_slots::ensure_golden_prefill(&self.db, &self.http).await;
+                crate::llama_slots::ensure_golden_prefill_for(
+                    &self.db,
+                    &self.http,
+                    &reasoning_level,
+                )
+                .await;
             }
             if lock_unpoison(turn).cancelled {
                 self.finish_turn_cancelled_early(
@@ -1215,10 +1228,6 @@ impl AgentManager {
         }
         let extra_headers = upstream["extra_headers"].clone();
         let mut model_id = upstream["model"].as_str().unwrap_or("default").to_string();
-        let reasoning_level = conv["reasoning_level"]
-            .as_str()
-            .unwrap_or("medium")
-            .to_string();
         let gkey_for_status = super::llm::get_gemini_api_key(&self.db);
         let turn_status =
             crate::providers::get_unified_status(&self.http, &cfg, &gkey_for_status).await;
@@ -1529,6 +1538,20 @@ impl AgentManager {
                 }
             }
 
+            if step_iter == 1
+                && upstream["type"].as_str() == Some("llama_cpp")
+                && subagent_run_id.is_empty()
+                && !read_only
+                && selected_mcp_ids.is_empty()
+                && step.prompt_tokens >= 1024
+                && system_prompt
+                    == crate::agent::build_golden_system_prompt_for(&self.db, &reasoning_level)
+            {
+                crate::llama_slots::record_golden_turn_cache_result(
+                    step.prompt_tokens,
+                    step.cache_n,
+                );
+            }
             total_prompt_tokens += step.prompt_tokens;
             total_completion_tokens += step.completion_tokens;
             if step.prompt_tokens > 0 {

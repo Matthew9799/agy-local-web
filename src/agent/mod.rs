@@ -48,7 +48,8 @@ pub use loop_detector::{
     LOOP_SENTENCE_SIMILARITY,
 };
 pub use prompt::{
-    build_golden_system_prompt, COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER,
+    build_golden_system_prompt, build_golden_system_prompt_for, COMPACTION_PROTOCOL,
+    COMPACT_MARKER, INITIAL_REQUEST_MARKER,
 };
 pub use sanitize::{
     clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup, floor_char_boundary,

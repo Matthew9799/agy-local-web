@@ -755,3 +755,200 @@ fn test_live_golden_slot_lifecycle() {
         assert_eq!(noop["skipped"].as_bool(), Some(true));
     });
 }
+
+#[test]
+fn test_golden_level_filenames_and_hashes() {
+    let (_dir, mgr) = open_mgr();
+    assert_eq!(llama_slots::normalize_golden_level(""), "medium");
+    assert_eq!(llama_slots::normalize_golden_level("MEDIUM"), "medium");
+    assert_eq!(llama_slots::normalize_golden_level("XHigh"), "xhigh");
+    assert_eq!(llama_slots::normalize_golden_level("bogus"), "medium");
+
+    assert_eq!(
+        llama_slots::golden_slot_filename_for("medium"),
+        llama_slots::GOLDEN_SLOT_FILENAME
+    );
+    assert_eq!(
+        llama_slots::golden_slot_filename_for("xhigh"),
+        "agy_golden_system_xhigh.bin"
+    );
+    assert_eq!(
+        llama_slots::golden_prefix_hash_for(&mgr.db, "medium"),
+        llama_slots::golden_prefix_hash(&mgr.db)
+    );
+    assert_ne!(
+        llama_slots::golden_prefix_hash_for(&mgr.db, "xhigh"),
+        llama_slots::golden_prefix_hash(&mgr.db),
+        "different reasoning_level must produce a distinct golden prefix hash"
+    );
+}
+
+#[test]
+fn test_golden_self_healing_detects_erased_slot_and_misses() {
+    use axum::{
+        extract::Query,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let slot_tokens = Arc::new(AtomicUsize::new(22_000));
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let save_calls = Arc::new(AtomicUsize::new(0));
+
+        let st_tok = slot_tokens.clone();
+        let st_res = restore_calls.clone();
+        let st_sav = save_calls.clone();
+        let st_tok_post = slot_tokens.clone();
+        let st_tok_chat = slot_tokens.clone();
+
+        let app = Router::new()
+            .route(
+                "/props",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "endpoint_slots": true,
+                        "is_sleeping": false,
+                        "chat_template_caps": {
+                            "reasoning_effort_levels": ["low", "medium", "high", "xhigh"]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/slots",
+                get(move || {
+                    let n = st_tok.load(Ordering::SeqCst);
+                    async move {
+                        Json(serde_json::json!([{
+                            "id": 0,
+                            "is_processing": false,
+                            "n_prompt_tokens": n,
+                            "slot_save_path": "/tmp/mock_slots"
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/slots/0",
+                post(move |Query(q): Query<HashMap<String, String>>| {
+                    let res_c = st_res.clone();
+                    let sav_c = st_sav.clone();
+                    let tok_c = st_tok_post.clone();
+                    async move {
+                        match q.get("action").map(String::as_str) {
+                            Some("restore") => {
+                                res_c.fetch_add(1, Ordering::SeqCst);
+                                tok_c.store(22_000, Ordering::SeqCst);
+                                Json(serde_json::json!({"n_restored": 22000}))
+                            }
+                            Some("save") => {
+                                sav_c.fetch_add(1, Ordering::SeqCst);
+                                Json(serde_json::json!({"n_saved": 22000}))
+                            }
+                            _ => Json(serde_json::json!({"ok": true})),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let tok_c = st_tok_chat.clone();
+                    async move {
+                        tok_c.store(22_000, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "id_slot": 0,
+                            "usage": {"prompt_tokens": 22000, "completion_tokens": 1}
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let _ = mgr.db.set_setting(
+            "llm_connection",
+            &serde_json::json!({
+                "type": "llama_cpp",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "auto"
+            }),
+        );
+        agy_local_web::config::invalidate_config_cache();
+        llama_slots::reset_golden_ready();
+
+        // 1. First ensure bakes slot 0.
+        let r1 = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        assert_eq!(r1["ok"].as_bool(), Some(true), "initial bake failed: {r1}");
+        assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+
+        // 2. While slot 0 stays populated, ensure skips without restore/save.
+        let r2 = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        assert_eq!(r2["skipped"].as_bool(), Some(true), "expected skip: {r2}");
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Simulate llama-server restart / slot erase (n_prompt_tokens = 0).
+        slot_tokens.store(0, Ordering::SeqCst);
+        let r3 = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        assert_eq!(
+            r3["restored"].as_bool(),
+            Some(true),
+            "erased slot 0 must trigger automatic restore: {r3}"
+        );
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+
+        // 4. First cache miss while slot looks full -> schedules fast restore.
+        llama_slots::record_golden_turn_cache_result(22_000, 0);
+        assert_eq!(llama_slots::golden_recovery_pending(), (true, false, 1));
+        let r4 = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        assert_eq!(
+            r4["restored"].as_bool(),
+            Some(true),
+            "miss #1 must restore: {r4}"
+        );
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 2);
+
+        // 5. Second consecutive miss -> schedules full re-bake.
+        llama_slots::record_golden_turn_cache_result(22_000, 0);
+        assert_eq!(llama_slots::golden_recovery_pending(), (false, true, 2));
+        let r5 = llama_slots::ensure_golden_prefill_blocking(&mgr.db, &mgr.http).await;
+        assert_eq!(r5["ok"].as_bool(), Some(true), "miss #2 must rebake: {r5}");
+        assert_ne!(r5["restored"].as_bool(), Some(true));
+        assert_eq!(save_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(llama_slots::golden_recovery_pending(), (false, false, 0));
+
+        // 6. Switching to a different reasoning_level restores/bakes its own slot.
+        let r6 = llama_slots::ensure_golden_prefill_blocking_for(&mgr.db, &mgr.http, "xhigh").await;
+        assert_eq!(r6["ok"].as_bool(), Some(true), "xhigh bake failed: {r6}");
+        assert_eq!(r6["filename"].as_str(), Some("agy_golden_system_xhigh.bin"));
+        assert_eq!(save_calls.load(Ordering::SeqCst), 3);
+
+        // 7. Switching back to medium restores the canonical file without re-baking.
+        let r7 =
+            llama_slots::ensure_golden_prefill_blocking_for(&mgr.db, &mgr.http, "medium").await;
+        assert_eq!(
+            r7["restored"].as_bool(),
+            Some(true),
+            "medium restore failed: {r7}"
+        );
+        assert_eq!(
+            r7["filename"].as_str(),
+            Some(llama_slots::GOLDEN_SLOT_FILENAME)
+        );
+        assert_eq!(save_calls.load(Ordering::SeqCst), 3);
+
+        server.abort();
+    });
+}

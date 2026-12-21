@@ -70,6 +70,13 @@ impl AgentManager {
 /// for a new default conversation: `build_system_prompt` + `\n\n` +
 /// `COMPACTION_PROTOCOL`, excluding per-conversation resume/reflection notes).
 pub fn build_golden_system_prompt(db: &Database) -> String {
+    build_golden_system_prompt_for(db, "medium")
+}
+
+/// Variant of [`build_golden_system_prompt`] parameterized by reasoning level
+/// so per-level golden slots match the exact `<reasoning_effort>` section that
+/// the first real turn sends.
+pub fn build_golden_system_prompt_for(db: &Database, reasoning_level: &str) -> String {
     let default_persona = db
         .get_setting("default_persona_id")
         .and_then(|v| v.as_str().map(str::to_string))
@@ -77,7 +84,7 @@ pub fn build_golden_system_prompt(db: &Database) -> String {
     let workspace = crate::config::get_default_workspace();
     let conv = json!({
         "persona_id": default_persona,
-        "reasoning_level": "medium",
+        "reasoning_level": reasoning_level,
     });
     let mut prompt = build_system_prompt_for_db(db, "", &conv, &workspace, false, "", "");
     prompt.push_str("\n\n");

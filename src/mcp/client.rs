@@ -28,7 +28,7 @@ struct RawToolMeta {
     params: Value,
 }
 
-const MCP_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+const MCP_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(300);
 const MCP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_MCP_MSG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MCP_DESC_CHARS: usize = 1024;
@@ -505,6 +505,19 @@ pub async fn discover_enabled_mcp_tools(
     db: &Database,
     extra_ids: &[String],
 ) -> Vec<McpToolSpec> {
+    discover_enabled_mcp_tools_checked(client, db, extra_ids)
+        .await
+        .0
+}
+
+/// Like [`discover_enabled_mcp_tools`], also returning how many enabled MCP
+/// servers failed their discovery probe on this call so the golden-prefill
+/// bake can avoid recording a clean hash from a partial tool inventory.
+pub async fn discover_enabled_mcp_tools_checked(
+    client: &reqwest::Client,
+    db: &Database,
+    extra_ids: &[String],
+) -> (Vec<McpToolSpec>, usize) {
     let extra_set: HashSet<&str> = extra_ids.iter().map(|s| s.as_str()).collect();
     let servers: Vec<Value> = list_servers(db)
         .into_iter()
@@ -522,11 +535,12 @@ pub async fn discover_enabled_mcp_tools(
         })
         .collect();
     if servers.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let mut per_server_raw: Vec<Option<Vec<RawToolMeta>>> = vec![None; servers.len()];
     let mut to_probe: Vec<(usize, String, String, Value)> = Vec::new();
+    let mut failed_enabled = 0usize;
     {
         let cache = lock_unpoison(mcp_discovery_cache());
         for (idx, srv) in servers.iter().enumerate() {
@@ -540,6 +554,9 @@ pub async fn discover_enabled_mcp_tools(
                 };
                 if cached_fp == &fp && ts.elapsed() < ttl {
                     per_server_raw[idx] = Some(metas.clone());
+                    if !*ok && srv["enabled"].as_bool().unwrap_or(false) && metas.is_empty() {
+                        failed_enabled += 1;
+                    }
                     continue;
                 }
             }
@@ -554,11 +571,33 @@ pub async fn discover_enabled_mcp_tools(
         let results = futures_util::future::join_all(probe_futs).await;
         let mut cache = lock_unpoison(mcp_discovery_cache());
         let now = Instant::now();
-        for ((idx, sid, fp, _), res_opt) in to_probe.into_iter().zip(results) {
-            if let Some(metas) = res_opt {
+        for ((idx, sid, fp, srv), res_opt) in to_probe.into_iter().zip(results) {
+            if let Some(mut metas) = res_opt {
+                metas.sort_by(|a, b| a.remote_name.cmp(&b.remote_name));
                 cache.insert(sid, (now, true, fp, metas.clone()));
                 per_server_raw[idx] = Some(metas);
+            } else if let Some((_, _, prev_fp, prev_metas)) = cache.get(&sid).cloned() {
+                if prev_fp == fp && !prev_metas.is_empty() {
+                    // Preserve last-known-good tool schemas across transient
+                    // probe failures so a single MCP hiccup never drops tools
+                    // and blows away the LLM KV-cache prefix.
+                    tracing::warn!(
+                        server = %sid,
+                        "MCP discovery probe failed; retaining {} cached tool schema(s) to preserve KV prefix",
+                        prev_metas.len()
+                    );
+                    cache.insert(sid, (now, false, fp, prev_metas.clone()));
+                    per_server_raw[idx] = Some(prev_metas);
+                } else {
+                    if srv["enabled"].as_bool().unwrap_or(false) {
+                        failed_enabled += 1;
+                    }
+                    cache.insert(sid, (now, false, fp, Vec::new()));
+                }
             } else {
+                if srv["enabled"].as_bool().unwrap_or(false) {
+                    failed_enabled += 1;
+                }
                 cache.insert(sid, (now, false, fp, Vec::new()));
             }
         }
@@ -653,7 +692,7 @@ pub async fn discover_enabled_mcp_tools(
             });
         }
     }
-    specs
+    (specs, failed_enabled)
 }
 
 pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: Value) -> String {

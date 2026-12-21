@@ -224,30 +224,150 @@ impl Drop for BusyGuard {
     }
 }
 
-/// Per-process marker: `(root_url, prefix_hash)` for which the golden slot
-/// has been baked or restored this run.
-static GOLDEN_READY_STATE: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Per-process marker: `(root_url, prefix_hash, n_saved)` for which the golden
+/// slot has been baked or restored this run.
+static GOLDEN_READY_STATE: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
+
+/// Set after a matching golden turn gets `cache_n == 0` once: next turn forces
+/// a fast `action=restore` of the saved golden slot even if slot 0 looks
+/// non-empty (e.g. another client's long prompt or evicted `-cram` entry).
+static GOLDEN_FORCE_RESTORE: AtomicBool = AtomicBool::new(false);
+
+/// Set after a matching golden turn misses even after a restore: next turn
+/// forces a full re-bake so a stale/corrupted saved slot self-heals.
+static GOLDEN_FORCE_REBAKE: AtomicBool = AtomicBool::new(false);
+
+/// Consecutive cache misses observed on matching golden turns since last hit.
+static GOLDEN_CONSECUTIVE_MISSES: AtomicU8 = AtomicU8::new(0);
+
+/// Tolerance when checking whether slot 0 still holds at least the golden
+/// prefix token count (`n_prompt_tokens + TOL >= expected_n_saved`).
+const SLOT_WARM_TOLERANCE_TOKENS: u64 = 64;
 
 /// True when any golden slot has been baked/restored in this process.
 pub fn golden_ready_this_run() -> bool {
     lock_unpoison(&GOLDEN_READY_STATE).is_some()
 }
 
-/// Clear the in-process golden readiness marker (e.g. after provider change or
-/// server restart).
+/// Clear the in-process golden readiness marker (e.g. after provider change,
+/// model load/unload, or server restart).
 pub fn reset_golden_ready() {
     *lock_unpoison(&GOLDEN_READY_STATE) = None;
+    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+    GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
+    GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
 }
 
-fn set_golden_ready(root: &str, prefix_hash: &str) {
-    *lock_unpoison(&GOLDEN_READY_STATE) = Some((root.to_string(), prefix_hash.to_string()));
+fn set_golden_ready(root: &str, prefix_hash: &str, n_saved: u64) {
+    *lock_unpoison(&GOLDEN_READY_STATE) =
+        Some((root.to_string(), prefix_hash.to_string(), n_saved));
+}
+
+fn golden_ready_n_saved(root: &str, prefix_hash: &str) -> Option<u64> {
+    lock_unpoison(&GOLDEN_READY_STATE)
+        .as_ref()
+        .and_then(|(r, h, n)| (r == root && h == prefix_hash).then_some(*n))
 }
 
 fn golden_ready_for(db: &Database, root: &str, prefix_hash: &str) -> bool {
+    golden_ready_for_level(db, root, prefix_hash, "medium")
+}
+
+fn golden_ready_for_level(db: &Database, root: &str, prefix_hash: &str, level: &str) -> bool {
     let matches = lock_unpoison(&GOLDEN_READY_STATE)
         .as_ref()
-        .is_some_and(|(r, h)| r == root && h == prefix_hash);
-    matches && !golden_stale(db)
+        .is_some_and(|(r, h, _)| r == root && h == prefix_hash);
+    matches && !golden_stale_for(db, level)
+}
+
+/// Normalize a conversation's reasoning level to a safe golden-slot key.
+/// Empty/unknown values map to `"medium"` (the default golden slot).
+pub fn normalize_golden_level(level: &str) -> String {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => "none".to_string(),
+        "minimal" => "minimal".to_string(),
+        "low" => "low".to_string(),
+        "high" => "high".to_string(),
+        "xhigh" => "xhigh".to_string(),
+        "max" => "max".to_string(),
+        _ => "medium".to_string(),
+    }
+}
+
+/// Saved-slot filename for a given reasoning level. `"medium"` keeps the
+/// canonical `agy_golden_system.bin` name for backward compatibility.
+pub fn golden_slot_filename_for(level: &str) -> String {
+    let l = normalize_golden_level(level);
+    if l == "medium" {
+        GOLDEN_SLOT_FILENAME.to_string()
+    } else {
+        format!("agy_golden_system_{l}.bin")
+    }
+}
+
+fn golden_hash_setting_key_for(level: &str) -> String {
+    let l = normalize_golden_level(level);
+    if l == "medium" {
+        SETTING_KEY_GOLDEN_HASH.to_string()
+    } else {
+        format!("{SETTING_KEY_GOLDEN_HASH}:{l}")
+    }
+}
+
+fn golden_last_saved_key_for(level: &str) -> String {
+    let l = normalize_golden_level(level);
+    if l == "medium" {
+        "llama_golden_last_saved".to_string()
+    } else {
+        format!("llama_golden_last_saved:{l}")
+    }
+}
+
+/// Record the observed KV cache result of a first-step turn whose system
+/// prompt matched the golden prompt byte-for-byte. Self-heals when slot 0 was
+/// replaced by an unrelated prompt (miss #1 -> force restore on next turn) or
+/// when the saved golden file itself stopped matching the server (miss #2 ->
+/// force full re-bake on next turn).
+pub fn record_golden_turn_cache_result(prompt_tokens: i64, cache_n: i64) {
+    if cache_n > 0 {
+        GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
+        GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+        return;
+    }
+    if prompt_tokens < 1024 || !golden_ready_this_run() {
+        return;
+    }
+    let misses = GOLDEN_CONSECUTIVE_MISSES
+        .fetch_add(1, Ordering::SeqCst)
+        .saturating_add(1);
+    if misses == 1 {
+        GOLDEN_FORCE_RESTORE.store(true, Ordering::SeqCst);
+        tracing::warn!(
+            prompt_tokens,
+            cache_n,
+            "golden prefill cache miss on default turn; scheduling slot 0 restore for next turn"
+        );
+    } else {
+        GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+        GOLDEN_FORCE_REBAKE.store(true, Ordering::SeqCst);
+        *lock_unpoison(&GOLDEN_READY_STATE) = None;
+        tracing::warn!(
+            prompt_tokens,
+            cache_n,
+            misses,
+            "golden prefill missed consecutively; scheduling full re-bake for next turn"
+        );
+    }
+}
+
+/// Test/diagnostic accessor: true when the next golden check will force a
+/// restore or re-bake due to observed cache misses.
+pub fn golden_recovery_pending() -> (bool, bool, u8) {
+    (
+        GOLDEN_FORCE_RESTORE.load(Ordering::SeqCst),
+        GOLDEN_FORCE_REBAKE.load(Ordering::SeqCst),
+        GOLDEN_CONSECUTIVE_MISSES.load(Ordering::SeqCst),
+    )
 }
 
 fn now_secs_f64() -> f64 {
@@ -591,28 +711,20 @@ async fn slot_action(
 /// persona, subagent configuration, and `COMPACTION_PROTOCOL`, while excluding
 /// per-conversation resume/reflection notes). Hashing and baking the entire
 /// prompt ensures any edit triggers a re-bake and gives a full KV prefix hit.
-fn static_system_prefix(db: &Database) -> String {
-    crate::agent::build_golden_system_prompt(db)
+fn static_system_prefix_for(db: &Database, level: &str) -> String {
+    crate::agent::build_golden_system_prompt_for(db, &normalize_golden_level(level))
 }
 
-/// SHA-256 (hex) of the full static system prompt PLUS the enabled MCP server
-/// definitions and tool-set settings the golden slot must be baked from.
-/// Recomputed on every turn start / status poll (pure DB read — never spawns
-/// MCP subprocesses); a mismatch against the stored hash means the saved
-/// golden slot is stale (prompt edit, persona change, mandatory-notes/skills/
-/// subagent/MCP change, first run, …).
-///
-/// The hash is a pure function of the DB, so it cannot include the
-/// server-reported reasoning caps used to pick the bake request's
-/// `reasoning_effort` / `chat_template_kwargs`. That is safe: the bake is
-/// only trusted when `golden_ready_for`/`golden_stale` agree, and the
-/// restore path falls back to a re-bake whenever the server rejects the
-/// restore (see `ensure_golden_prefill_inner` / `run_blocking_golden`).
-/// A model/template swap therefore self-heals via the re-bake on the next
-/// turn even if the hash still matches.
 pub fn golden_prefix_hash(db: &Database) -> String {
+    golden_prefix_hash_for(db, "medium")
+}
+
+/// Variant of [`golden_prefix_hash`] parameterized by reasoning level.
+/// For `"medium"` the output is byte-identical to [`golden_prefix_hash`].
+pub fn golden_prefix_hash_for(db: &Database, level: &str) -> String {
+    let norm = normalize_golden_level(level);
     let mut h = Sha256::new();
-    h.update(static_system_prefix(db).as_bytes());
+    h.update(static_system_prefix_for(db, &norm).as_bytes());
     h.update(b"\n--tools-config--\n");
     let mcp_enabled: Vec<Value> = crate::mcp::list_servers(db)
         .into_iter()
@@ -633,10 +745,14 @@ pub fn golden_prefix_hash(db: &Database) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn stored_golden_hash(db: &Database) -> String {
-    db.get_setting(SETTING_KEY_GOLDEN_HASH)
+fn stored_golden_hash_for(db: &Database, level: &str) -> String {
+    db.get_setting(&golden_hash_setting_key_for(level))
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+fn stored_golden_hash(db: &Database) -> String {
+    stored_golden_hash_for(db, "medium")
 }
 
 /// True when a golden slot file is known to exist — either locally under
@@ -658,10 +774,11 @@ async fn golden_bake_reasoning_opts(
     root: &str,
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
+    level: &str,
 ) -> Option<crate::agent::ReasoningRequestOpts> {
     let props = fetch_props_sleep_skip(root, api_key, extra_headers).await?;
     let caps = crate::engines::parse_reasoning_caps_from_props(&props);
-    crate::agent::resolve_reasoning_opts("medium", &caps)
+    crate::agent::resolve_reasoning_opts(&normalize_golden_level(level), &caps)
 }
 
 /// Apply the bake's reasoning options to the warm-up request body, using the
@@ -712,26 +829,89 @@ async fn download_golden_slot_local(
 /// Record a successful bake. The `llama_golden_last_saved` blob is written
 /// only by this helper so the hash recorded here always matches the file
 /// the server just wrote.
-fn record_golden_baked(db: &Database, root: &str, n_saved: &Value) {
-    let hash = golden_prefix_hash(db);
-    set_golden_ready(root, &hash);
+fn record_golden_baked_for(db: &Database, root: &str, level: &str, n_saved: &Value) {
+    let norm = normalize_golden_level(level);
+    let hash = golden_prefix_hash_for(db, &norm);
+    let filename = golden_slot_filename_for(&norm);
+    let n_u64 = n_saved.as_u64().unwrap_or(0);
+    set_golden_ready(root, &hash, n_u64);
+    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+    GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
+    GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
     let _ = db.set_setting(
-        "llama_golden_last_saved",
+        &golden_last_saved_key_for(&norm),
         &json!({
-            "filename": GOLDEN_SLOT_FILENAME,
+            "filename": filename,
             "n_saved": n_saved,
             "hash": hash,
+            "reasoning_level": norm,
             "ts": now_secs_f64(),
         }),
     );
-    let _ = db.set_setting(SETTING_KEY_GOLDEN_HASH, &json!(hash));
+    let _ = db.set_setting(&golden_hash_setting_key_for(&norm), &json!(hash));
+}
+
+fn known_golden_n_saved(db: &Database, root: &str, hash: &str, level: &str) -> u64 {
+    if let Some(n) = golden_ready_n_saved(root, hash) {
+        if n > 0 {
+            return n;
+        }
+    }
+    db.get_setting(&golden_last_saved_key_for(level))
+        .filter(|v| v["hash"].as_str() == Some(hash))
+        .and_then(|v| v["n_saved"].as_u64())
+        .unwrap_or(0)
+}
+
+/// Fast liveness check against `GET {root}/slots` to detect whether slot 0 was
+/// erased, restarted, or overwritten with a shorter unrelated prompt since the
+/// golden slot was marked ready. Returns:
+/// - `Some(true)` if slot 0 is idle and holds fewer tokens than the golden prefix;
+/// - `Some(false)` if slot 0 is busy or already holds at least the golden length;
+/// - `None` if `/slots` could not be read (caller fails soft without blocking).
+async fn slot_0_needs_restore(
+    root: &str,
+    expected_n: u64,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<bool> {
+    if expected_n == 0 {
+        return None;
+    }
+    let (code, val_opt) = send_json_capped(
+        &format!("{root}/slots"),
+        reqwest::Method::GET,
+        api_key,
+        extra_headers,
+        None,
+        Duration::from_secs(2),
+        2 * 1024 * 1024,
+    )
+    .await?;
+    if !(200..300).contains(&code) {
+        return None;
+    }
+    let s0 = val_opt?
+        .as_array()?
+        .iter()
+        .find(|s| s["id"].as_u64() == Some(0))
+        .cloned()?;
+    if s0["is_processing"].as_bool() == Some(true) {
+        return Some(false);
+    }
+    let n_pt = s0["n_prompt_tokens"].as_u64()?;
+    let min_expected = expected_n.saturating_sub(SLOT_WARM_TOLERANCE_TOKENS);
+    Some(n_pt < min_expected)
 }
 
 /// True when a golden slot file is known to exist — either locally under
 /// `slot_cache_dir(db)` (co-located server) or recorded as saved on a remote
 /// llama-server via `SETTING_KEY_GOLDEN_HASH`.
-fn golden_file_known(db: &Database) -> bool {
-    slot_cache_dir(db).join(GOLDEN_SLOT_FILENAME).is_file() || !stored_golden_hash(db).is_empty()
+fn golden_file_known_for(db: &Database, level: &str) -> bool {
+    slot_cache_dir(db)
+        .join(golden_slot_filename_for(level))
+        .is_file()
+        || !stored_golden_hash_for(db, level).is_empty()
 }
 
 /// True when the golden slot is missing or was baked from a different system
@@ -739,10 +919,14 @@ fn golden_file_known(db: &Database) -> bool {
 /// The blocking startup path re-bakes in this case; the non-blocking path
 /// defers to the normal first-prefill.
 pub fn golden_stale(db: &Database) -> bool {
-    if !golden_file_known(db) {
+    golden_stale_for(db, "medium")
+}
+
+pub fn golden_stale_for(db: &Database, level: &str) -> bool {
+    if !golden_file_known_for(db, level) {
         return true;
     }
-    stored_golden_hash(db) != golden_prefix_hash(db)
+    stored_golden_hash_for(db, level) != golden_prefix_hash_for(db, level)
 }
 
 /// Blocking-golden setting (default ON): the UI blocks chat submission until
@@ -757,6 +941,12 @@ pub fn golden_blocking_enabled(db: &Database) -> bool {
 /// completion (max_tokens=1, cache_prompt=true), then persist the slot KV to
 /// `<slot-cache-dir>/agy_golden_system.bin`. Idempotent; safe to re-run.
 pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value {
+    bake_golden_slot_for(db, client, "medium").await
+}
+
+pub async fn bake_golden_slot_for(db: &Database, client: &reqwest::Client, level: &str) -> Value {
+    let norm_level = normalize_golden_level(level);
+    let filename = golden_slot_filename_for(&norm_level);
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
         return json!({"ok": false, "skipped": true});
@@ -811,7 +1001,7 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         return json!({"ok": false, "skipped": true, "reason": "slot 0 is currently busy"});
     }
 
-    let prefix = static_system_prefix(db);
+    let prefix = static_system_prefix_for(db, &norm_level);
     if prefix.trim().is_empty() {
         return json!({"ok": false, "skipped": true});
     }
@@ -819,7 +1009,19 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     // chat template renders and caches BOTH the full system prompt AND the
     // full tool definitions (which live inside the system block on models
     // like Muse-Glimmer / Llama / Qwen).
-    let mcp_tools = crate::mcp::discover_enabled_mcp_tools(client, db, &[]).await;
+    let (mcp_tools, failed_mcp) =
+        crate::mcp::discover_enabled_mcp_tools_checked(client, db, &[]).await;
+    if failed_mcp > 0 {
+        tracing::warn!(
+            failed_mcp,
+            "enabled MCP server(s) failed discovery during golden bake; deferring bake to avoid partial tool prefix"
+        );
+        return json!({
+            "ok": false,
+            "skipped": true,
+            "reason": format!("{failed_mcp} enabled MCP server(s) unreachable during golden bake")
+        });
+    }
     let max_p = db
         .get_setting("subagents_max_parallel")
         .and_then(|v| v.as_i64())
@@ -876,10 +1078,12 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
     // the rendered (tokenized) prefix matches byte-for-byte. Without this the
     // restored golden slot renders differently and the first turn re-prefills
     // the whole prefix (see `golden_bake_reasoning_opts`).
-    let bake_opts = golden_bake_reasoning_opts(&root, &api_key, &extra_headers).await;
+    let bake_opts = golden_bake_reasoning_opts(&root, &api_key, &extra_headers, &norm_level).await;
     apply_golden_bake_reasoning_opts(&mut body, &bake_opts);
     if !tool_schemas.is_empty() {
         body["tools"] = json!(tool_schemas);
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(true);
     }
     if let Some(m) = up["model"]
         .as_str()
@@ -963,7 +1167,7 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
         &root,
         0,
         "save",
-        GOLDEN_SLOT_FILENAME,
+        &filename,
         &api_key,
         &extra_headers,
     )
@@ -976,14 +1180,17 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
             // relying on a stored hash alone. Best-effort: the remote file is
             // authoritative for restore; the local copy is a safety net.
             let _ = download_golden_slot_local(db, &root, &api_key, &extra_headers).await;
-            record_golden_baked(db, &root, &v["n_saved"]);
+            record_golden_baked_for(db, &root, &norm_level, &v["n_saved"]);
             set_phase(GoldenPhase::Idle);
             clear_progress(db);
+            let h_now = golden_prefix_hash_for(db, &norm_level);
             tracing::info!(
                 n_saved = v["n_saved"].as_u64().unwrap_or(0),
+                reasoning_level = %norm_level,
+                filename = %filename,
                 "golden system-prompt slot baked to disk"
             );
-            json!({"ok": true, "n_saved": v["n_saved"], "filename": GOLDEN_SLOT_FILENAME, "hash": golden_prefix_hash(db)})
+            json!({"ok": true, "n_saved": v["n_saved"], "filename": filename, "hash": h_now, "reasoning_level": norm_level})
         }
         _ => json!({"ok": false, "error": "slot save rejected by server"}),
     }
@@ -994,6 +1201,11 @@ pub async fn bake_golden_slot(db: &Database, client: &reqwest::Client) -> Value 
 /// very first run. Best-effort and non-blocking: any failure degrades
 /// silently to the normal first-prefill path.
 pub async fn ensure_golden_prefill(db: &Database, client: &reqwest::Client) {
+    ensure_golden_prefill_for(db, client, "medium").await;
+}
+
+pub async fn ensure_golden_prefill_for(db: &Database, client: &reqwest::Client, level: &str) {
+    let norm_level = normalize_golden_level(level);
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
         return;
@@ -1003,37 +1215,54 @@ pub async fn ensure_golden_prefill(db: &Database, client: &reqwest::Client) {
     if root.is_empty() {
         return;
     }
-    let hash = golden_prefix_hash(db);
-    if golden_ready_for(db, &root, &hash) {
-        return;
+    let hash = golden_prefix_hash_for(db, &norm_level);
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let force_rebake = GOLDEN_FORCE_REBAKE.load(Ordering::SeqCst);
+    let force_restore = GOLDEN_FORCE_RESTORE.load(Ordering::SeqCst);
+    if golden_ready_for_level(db, &root, &hash, &norm_level) && !force_rebake && !force_restore {
+        let expected_n = known_golden_n_saved(db, &root, &hash, &norm_level);
+        if slot_0_needs_restore(&root, expected_n, &api_key, &extra_headers).await != Some(true) {
+            return;
+        }
+        tracing::info!(
+            expected_n,
+            reasoning_level = %norm_level,
+            "slot 0 lost golden prefix (empty/short); restoring"
+        );
     }
     let Some(_guard) = BusyGuard::acquire(&GOLDEN_RESTORE_BUSY, false) else {
         return;
     };
-    let result = ensure_golden_prefill_inner(db, client, &up, &root, &hash).await;
+    let result = ensure_golden_prefill_inner_for(db, client, &up, &root, &hash, &norm_level).await;
     match result {
         Some(v) => tracing::info!(
             n_restored = v["n_restored"].as_u64().unwrap_or(0),
+            reasoning_level = %norm_level,
             "golden system-prompt slot ready (instant startup prefill)"
         ),
         None => tracing::debug!("golden prefill skipped or unavailable"),
     }
 }
 
-async fn ensure_golden_prefill_inner(
+async fn ensure_golden_prefill_inner_for(
     db: &Database,
     client: &reqwest::Client,
     up: &Value,
     root: &str,
     hash: &str,
+    level: &str,
 ) -> Option<Value> {
+    let norm_level = normalize_golden_level(level);
+    let filename = golden_slot_filename_for(&norm_level);
     let (api_key, extra_headers) = upstream_auth(up);
     let (_, has_save_path) = probe_slot_support_opt(client, root, &api_key, &extra_headers).await?;
     if !has_save_path {
         return None;
     }
-    let stale = golden_stale(db);
-    if !stale && golden_file_known(db) {
+    let force_rebake = GOLDEN_FORCE_REBAKE.swap(false, Ordering::SeqCst);
+    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+    let stale = golden_stale_for(db, &norm_level);
+    if !force_rebake && !stale && golden_file_known_for(db, &norm_level) {
         // File is known (local or saved on remote llama-server) and hash matches:
         // restore into slot 0 so this boot's first request hits a warm KV prefix.
         if let Some(restored) = slot_action(
@@ -1041,7 +1270,7 @@ async fn ensure_golden_prefill_inner(
             root,
             0,
             "restore",
-            GOLDEN_SLOT_FILENAME,
+            &filename,
             &api_key,
             &extra_headers,
         )
@@ -1049,7 +1278,7 @@ async fn ensure_golden_prefill_inner(
         {
             let n = restored["n_restored"].as_u64().unwrap_or(0);
             if n > 0 {
-                set_golden_ready(root, hash);
+                set_golden_ready(root, hash, n);
                 return Some(restored);
             }
             tracing::warn!("golden restore rejected (non-blocking); re-baking: {restored}");
@@ -1057,8 +1286,8 @@ async fn ensure_golden_prefill_inner(
             tracing::warn!("golden restore request failed (non-blocking); re-baking");
         }
     }
-    // First run, hash drift, or missing/invalid remote file: bake it now.
-    let baked = bake_golden_slot(db, client).await;
+    // First run, hash drift, forced re-bake, or missing/invalid remote file: bake it now.
+    let baked = bake_golden_slot_for(db, client, &norm_level).await;
     if baked["ok"].as_bool().unwrap_or(false) {
         Some(baked)
     } else {
@@ -1082,6 +1311,15 @@ const BLOCKING_HEALTH_WAIT_SECS: u64 = 90;
 /// - feature/toggle OFF or non-llama.cpp provider → immediate idle no-op;
 /// - success → phase=idle + hash persisted (next turn skips everything).
 pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Client) -> Value {
+    ensure_golden_prefill_blocking_for(db, client, "medium").await
+}
+
+pub async fn ensure_golden_prefill_blocking_for(
+    db: &Database,
+    client: &reqwest::Client,
+    level: &str,
+) -> Value {
+    let norm_level = normalize_golden_level(level);
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) || !golden_enabled(db) {
         return json!({"ok": true, "skipped": true, "reason": "golden prefill disabled"});
@@ -1091,9 +1329,26 @@ pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Cli
     if root.is_empty() {
         return json!({"ok": true, "skipped": true, "reason": "no provider endpoint"});
     }
-    let hash = golden_prefix_hash(db);
-    if golden_ready_for(db, &root, &hash) {
-        return json!({"ok": true, "skipped": true, "reason": "already warm this run"});
+    let hash = golden_prefix_hash_for(db, &norm_level);
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let force_rebake = GOLDEN_FORCE_REBAKE.load(Ordering::SeqCst);
+    let force_restore = GOLDEN_FORCE_RESTORE.load(Ordering::SeqCst);
+    let mut needs_slot_restore = force_restore;
+    if golden_ready_for_level(db, &root, &hash, &norm_level) && !force_rebake && !force_restore {
+        let expected_n = known_golden_n_saved(db, &root, &hash, &norm_level);
+        match slot_0_needs_restore(&root, expected_n, &api_key, &extra_headers).await {
+            Some(true) => {
+                tracing::info!(
+                    expected_n,
+                    reasoning_level = %norm_level,
+                    "slot 0 lost golden prefix (empty/short); triggering fast restore"
+                );
+                needs_slot_restore = true;
+            }
+            _ => {
+                return json!({"ok": true, "skipped": true, "reason": "already warm this run"});
+            }
+        }
     }
     let Some(mut guard) = BusyGuard::acquire(&GOLDEN_RESTORE_BUSY, true) else {
         // Another bake/restore is already running (startup task or parallel
@@ -1105,20 +1360,36 @@ pub async fn ensure_golden_prefill_blocking(db: &Database, client: &reqwest::Cli
             "progress": golden_progress(db),
         });
     };
-    let (api_key, extra_headers) = upstream_auth(&up);
-    let result = run_blocking_golden(db, client, &root, &hash, &api_key, &extra_headers).await;
+    let result = run_blocking_golden_for(
+        db,
+        client,
+        &root,
+        &hash,
+        &norm_level,
+        &api_key,
+        &extra_headers,
+        needs_slot_restore,
+    )
+    .await;
     guard.disarm_phase_reset();
     result
 }
 
-async fn run_blocking_golden(
+#[allow(clippy::too_many_arguments)]
+async fn run_blocking_golden_for(
     db: &Database,
     client: &reqwest::Client,
     root: &str,
     hash: &str,
+    level: &str,
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
+    _triggered_by_slot_check: bool,
 ) -> Value {
+    let norm_level = normalize_golden_level(level);
+    let filename = golden_slot_filename_for(&norm_level);
+    let force_rebake = GOLDEN_FORCE_REBAKE.swap(false, Ordering::SeqCst);
+    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
     // Phase 1: wait for the engine to answer /slots (it may still be loading
     // the model when the app boots). Polling /slots directly is the readiness
     // signal this whole feature depends on.
@@ -1188,10 +1459,10 @@ async fn run_blocking_golden(
         return json!({"ok": false, "error": err});
     }
 
-    // Phase 2: restore (fast path) or bake (first run / stale hash).
-    let has_file = golden_file_known(db);
-    let stale = golden_stale(db);
-    if has_file && !stale {
+    // Phase 2: restore (fast path) or bake (first run / stale hash / forced re-bake).
+    let has_file = golden_file_known_for(db, &norm_level);
+    let stale = golden_stale_for(db, &norm_level);
+    if !force_rebake && has_file && !stale {
         set_phase(GoldenPhase::Restoring);
         write_progress(
             db,
@@ -1205,19 +1476,24 @@ async fn run_blocking_golden(
             root,
             0,
             "restore",
-            GOLDEN_SLOT_FILENAME,
+            &filename,
             api_key,
             extra_headers,
         )
         .await
         {
             Some(v) if v["n_restored"].as_u64().unwrap_or(0) > 0 => {
-                set_golden_ready(root, hash);
+                let n = v["n_restored"].as_u64().unwrap_or(0);
+                set_golden_ready(root, hash, n);
                 set_phase(GoldenPhase::Idle);
                 clear_progress(db);
-                let n = v["n_restored"].as_u64().unwrap_or(0);
-                tracing::info!(n_restored = n, "golden slot restored (blocking path)");
-                return json!({"ok": true, "n_restored": n, "restored": true});
+                tracing::info!(
+                    n_restored = n,
+                    reasoning_level = %norm_level,
+                    filename = %filename,
+                    "golden slot restored (blocking path)"
+                );
+                return json!({"ok": true, "n_restored": n, "restored": true, "filename": filename, "reasoning_level": norm_level});
             }
             Some(v) => {
                 // Restore rejected (e.g. file/model mismatch): fall through to
@@ -1242,15 +1518,16 @@ async fn run_blocking_golden(
         },
         "",
     );
-    let baked = bake_golden_slot(db, client).await;
+    let baked = bake_golden_slot_for(db, client, &norm_level).await;
     if baked["ok"].as_bool().unwrap_or(false) {
         set_phase(GoldenPhase::Idle);
         clear_progress(db);
-        tracing::info!("golden slot baked (blocking path)");
+        tracing::info!(reasoning_level = %norm_level, "golden slot baked (blocking path)");
         return baked;
     }
     let err = baked["error"]
         .as_str()
+        .or_else(|| baked["reason"].as_str())
         .unwrap_or("golden bake failed")
         .to_string();
     set_phase(GoldenPhase::Failed);

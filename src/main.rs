@@ -281,6 +281,9 @@ async fn async_main() {
                     {
                         mgr_c.touch_activity();
                         agy_local_web::strata::probe_clear();
+                        if res["ok"].as_bool() == Some(true) {
+                            agy_local_web::llama_slots::reset_golden_ready();
+                        }
                     }
                 }
             }
