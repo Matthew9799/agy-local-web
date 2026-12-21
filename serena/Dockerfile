@@ -36,10 +36,17 @@ RUN rustc --version && cargo --version && serena --version
 
 ENV PATH="/root/.local/bin:/usr/local/cargo/bin:${PATH}"
 
-# Persistent streamable-HTTP server, loopback bind only inside the container.
-# docker-compose uses --network host so the host reaches it directly at
-# http://127.0.0.1:9121/mcp (a published -p port does NOT work: the server
-# binds loopback in its own netns and bridge-forwarded traffic never matches).
+# Persistent streamable-HTTP server bound to all interfaces (0.0.0.0) so the
+# agy-local-web app container can reach it via host.docker.internal:9121.
+# docker-compose uses --network host, so the host still reaches it at
+# http://127.0.0.1:9121/mcp as well. (Loopback-only binding broke the app
+# container: host.docker.internal resolves to the host gateway, not loopback.)
 # Dashboard disabled (headless).
+# --project /proj auto-activates the repo (mounted at /proj, see
+# docker-compose.yml) and registers it in serena_config.yml on first run;
+# without it the server starts with an empty project registry and
+# activate_project() fails for host paths like /home/matt/agy-local-web,
+# which do not exist inside this container.
 CMD ["serena", "start-mcp-server", "--transport", "streamable-http", "--port", "9121", \
-     "--host", "127.0.0.1", "--agent-interface", "tools", "--open-web-dashboard", "False"]
+     "--host", "0.0.0.0", "--agent-interface", "tools", "--open-web-dashboard", "False", \
+     "--project", "/proj"]

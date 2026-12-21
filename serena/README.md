@@ -19,6 +19,14 @@ never matches forwarded traffic. The agent reaches it at
 via `http://host.docker.internal:9121/mcp` (the `serena` MCP registry entry
 is seeded only when `AGY_ENABLE_SERENA` is set).
 
+The repo is mounted at `/proj` and auto-activated at startup via
+`--project /proj` in the Dockerfile CMD (which also registers it in
+`serena_config.yml` in the persistent `serena-home` volume on first run).
+`activate_project` only accepts paths that exist inside the container, so
+always use `/proj` or the project name `agy-local-web` — never the host
+path `/home/matt/agy-local-web`, which does not exist in the container and
+returns `ProjectNotFoundError: Existing project names: []`.
+
 Project config lives in `.serena/project.yml` (versioned): `rust` first,
 `python` (pyright) second, `ls_workspace_folders: [./src, ./tests]`,
 explicit ignores for `target/`, `node_modules/`, `.venv/`, `reports/`,
