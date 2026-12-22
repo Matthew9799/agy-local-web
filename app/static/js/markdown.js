@@ -93,13 +93,26 @@
       codeBlocks.push({ lang: (lang || "").toLowerCase(), code });
       return `\n\u0000CODE${idx}\u0000\n`;
     });
-    // Contain any raw unparsed/truncated <tool_call> XML leaked into text
+    // Contain any raw unparsed/truncated <tool_call> or <atem:*> XML leaked into text
     text = text.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/g, (match) => {
       const idx = leakedToolBlocks.length;
       const fnMatch = match.match(/<function=([^>\s]+)/);
       leakedToolBlocks.push({ fn: fnMatch ? fnMatch[1] : "tool", raw: match });
       return `\n\u0000LTOOL${idx}\u0000\n`;
     });
+    text = text.replace(/<atem:function_calls\b[^>]*>[\s\S]*?(?:<\/atem:function_calls>|$)/gi, (match) => {
+      const idx = leakedToolBlocks.length;
+      const fnMatch = match.match(/<atem:invoke\s+name="([^"]+)"/i);
+      leakedToolBlocks.push({ fn: fnMatch ? fnMatch[1] : "tool", raw: match });
+      return `\n\u0000LTOOL${idx}\u0000\n`;
+    });
+    text = text.replace(/(?:<\/?atem:(?:function_calls|invoke|parameter)\b[^>]*>[\s\S]*?<\/atem:(?:function_calls|invoke|parameter)>|<\/?atem:(?:function_calls|invoke|parameter)\b[^>]*>)/gi, (match) => {
+      const idx = leakedToolBlocks.length;
+      const fnMatch = match.match(/name="([^"]+)"/i);
+      leakedToolBlocks.push({ fn: fnMatch ? fnMatch[1] : "tool", raw: match });
+      return `\n\u0000LTOOL${idx}\u0000\n`;
+    });
+    text = text.replace(/<\|eot\|>/g, "");
 
     const lines = text.split("\n");
     const out = [];

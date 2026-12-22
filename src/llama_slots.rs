@@ -877,6 +877,23 @@ async fn probe_slot_save_action(
             return Some(b);
         }
     }
+    // CRITICAL: never send `action=restore` (even for a nonexistent filename)
+    // while a conversation KV cache is active on slot 0 — some llama.cpp builds
+    // reset slot 0's KV cache on any restore request, causing a 0% cache hit
+    // every time the probe cache expires.
+    if active_slot_conversation().is_some() {
+        record_slot_event(
+            "cap_probe",
+            "skipped (active_slot_conversation set; assuming supported)",
+        );
+        crate::cache::cache_set(&ckey, json!({"supported": true}), 86_400.0);
+        return Some(true);
+    }
+    record_slot_event("cap_probe", "sending __agy_capprobe_missing.bin");
+    tracing::info!(
+        root = %root,
+        "kv_diag: running one-time slot-save capability probe"
+    );
     let url = format!("{root}/slots/0?action=restore");
     let (code, _) = send_json_capped(
         &url,
@@ -893,7 +910,12 @@ async fn probe_slot_save_action(
         404 | 405 | 501 => false,
         _ => return None,
     };
-    crate::cache::cache_set(&ckey, json!({"supported": supported}), 300.0);
+    let ttl = if supported { 86_400.0 } else { 300.0 };
+    crate::cache::cache_set(&ckey, json!({"supported": supported}), ttl);
+    record_slot_event(
+        "cap_probe",
+        format!("code={code} supported={supported} ttl={ttl}"),
+    );
     Some(supported)
 }
 

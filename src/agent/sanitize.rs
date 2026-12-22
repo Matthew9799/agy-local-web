@@ -16,7 +16,76 @@ pub fn floor_char_boundary(s: &str, pos: usize) -> usize {
 /// True when `text` contains a (possibly partial) leaked tool-call XML fragment.
 pub fn contains_leaked_tool_markup(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    low.contains("tool_call") || low.contains("<function=") || low.contains("<parameter=")
+    low.contains("tool_call")
+        || low.contains("<function=")
+        || low.contains("<parameter=")
+        || low.contains("<atem:function_calls")
+        || low.contains("</atem:function_calls")
+        || low.contains("<atem:invoke")
+        || low.contains("</atem:invoke")
+        || low.contains("<atem:parameter")
+        || low.contains("</atem:parameter")
+        || low.contains("<|eot|>")
+}
+
+/// Remove leaked `<atem:function_calls>...</atem:function_calls>` blocks,
+/// orphaned `<atem:...>`/`</atem:...>` tool tags, and trailing `<|eot|>` tokens
+/// outside fenced code blocks.
+pub fn strip_leaked_atem_outside_fences(raw: &str) -> String {
+    static BLOCK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static TAG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let block_re = BLOCK_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<atem:function_calls\b[^>]*>.*?(?:</atem:function_calls>|$)")
+            .unwrap()
+    });
+    let tag_re = TAG_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)</?atem:(?:function_calls|invoke|parameter)\b[^>]*>|<\|eot\|>")
+            .unwrap()
+    });
+    let mut out = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    let mut fence_ch = '`';
+    let mut fence_len = 0usize;
+    let mut seg = String::new();
+    let flush = |buf: &mut String, dest: &mut String| {
+        if buf.is_empty() {
+            return;
+        }
+        let s = block_re.replace_all(buf, "");
+        let s = tag_re.replace_all(&s, "");
+        dest.push_str(&s);
+        buf.clear();
+    };
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let lead = trimmed.chars().next();
+        if matches!(lead, Some('`') | Some('~')) {
+            let fc = lead.unwrap();
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= 3 {
+                if !in_fence {
+                    flush(&mut seg, &mut out);
+                    in_fence = true;
+                    fence_ch = fc;
+                    fence_len = count;
+                    out.push_str(line);
+                    continue;
+                } else if fc == fence_ch && count >= fence_len && trimmed[count..].trim().is_empty()
+                {
+                    in_fence = false;
+                    out.push_str(line);
+                    continue;
+                }
+            }
+        }
+        if in_fence {
+            out.push_str(line);
+        } else {
+            seg.push_str(line);
+        }
+    }
+    flush(&mut seg, &mut out);
+    out.trim().to_string()
 }
 
 pub fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
@@ -31,10 +100,18 @@ pub fn strip_leaked_tool_call_from_turn(g: &mut LiveTurn) {
         g.content.truncate(pos);
         let trimmed_len = floor_char_boundary(g.content.trim_end(), g.content.trim_end().len());
         g.content.truncate(trimmed_len);
+    } else if let Some(pos) = low.rfind("<atem:function_calls") {
+        let pos = floor_char_boundary(&g.content, pos);
+        g.content.truncate(pos);
+        let trimmed_len = floor_char_boundary(g.content.trim_end(), g.content.trim_end().len());
+        g.content.truncate(trimmed_len);
+    }
+    if contains_leaked_tool_markup(&g.content) {
+        g.content = strip_leaked_atem_outside_fences(&g.content);
     }
 }
 
-/// Remove COMPLETE leaked `<tool_call>...</tool_call>` blocks from accumulated turn content.
+/// Remove COMPLETE leaked `<tool_call>...</tool_call>` and `<atem:...>` blocks from accumulated turn content.
 pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
     let mut content = std::mem::take(&mut g.content);
     loop {
@@ -54,6 +131,11 @@ pub fn strip_complete_leaked_calls_from_turn(g: &mut LiveTurn) {
             break;
         }
         content.drain(open..end);
+    }
+    if content.to_ascii_lowercase().contains("atem:")
+        || content.to_ascii_lowercase().contains("<|eot|>")
+    {
+        content = strip_leaked_atem_outside_fences(&content);
     }
     let trimmed_end = floor_char_boundary(content.trim_end(), content.trim_end().len());
     content.truncate(trimmed_end);
@@ -460,4 +542,21 @@ pub fn clean_push_text(raw: &str, max_len: usize) -> String {
     let mut s = truncate_chars(trimmed, max_len.saturating_sub(1));
     s.push('…');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_leaked_atem_preserves_fenced_code() {
+        let raw = "Before\n</atem:parameter>\n<atem:parameter name=\"content\"></atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>\n```xml\n<atem:parameter name=\"keep\">x</atem:parameter>\n```\nAfter";
+        assert!(contains_leaked_tool_markup(raw));
+        let out = strip_leaked_atem_outside_fences(raw);
+        assert!(!out.contains("</atem:invoke>"));
+        assert!(!out.contains("<|eot|>"));
+        assert!(out.contains("Before"));
+        assert!(out.contains("After"));
+        assert!(out.contains(r#"<atem:parameter name="keep">x</atem:parameter>"#));
+    }
 }

@@ -1697,6 +1697,8 @@ impl AgentManager {
             }
 
             if step_iter == 1
+                && is_first_user_msg
+                && !has_prior_transcript
                 && upstream["type"].as_str() == Some("llama_cpp")
                 && subagent_run_id.is_empty()
                 && !read_only
@@ -1866,10 +1868,14 @@ impl AgentManager {
                 }
             } else if !step.text.is_empty() {
                 let low = step.text.to_ascii_lowercase();
-                if low.contains("<tool_call>") && low.contains("</tool_call>") {
+                if (low.contains("<tool_call>") && low.contains("</tool_call>"))
+                    || low.contains("atem:")
+                    || low.contains("<|eot|>")
+                {
                     let mut g = lock_unpoison(turn);
                     strip_complete_leaked_calls_from_turn(&mut g);
                     let synced = g.content.clone();
+                    step.text = synced.clone();
                     g.emit("content_sync", json!({"content": synced}));
                 }
             }
@@ -2056,11 +2062,21 @@ impl AgentManager {
             } else {
                 g.content.clone()
             };
-            if !final_content.is_empty() && contains_leaked_meta_tag(&final_content) {
-                let cleaned = strip_chat_meta_tags(&final_content);
+            if !final_content.is_empty()
+                && (contains_leaked_meta_tag(&final_content)
+                    || crate::agent::contains_leaked_tool_markup(&final_content))
+            {
+                let mut cleaned = if contains_leaked_meta_tag(&final_content) {
+                    strip_chat_meta_tags(&final_content)
+                } else {
+                    final_content.clone()
+                };
+                if crate::agent::contains_leaked_tool_markup(&cleaned) {
+                    cleaned = crate::agent::strip_leaked_atem_outside_fences(&cleaned);
+                }
                 if cleaned != final_content {
                     tracing::info!(
-                        "stripped leaked CHAT_TITLE/CHAT_META/PLAN tag from final content"
+                        "stripped leaked CHAT_TITLE/CHAT_META/PLAN or atem tool markup from final content"
                     );
                     final_content = cleaned;
                     g.content = final_content.clone();

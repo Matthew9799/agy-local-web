@@ -344,8 +344,26 @@ pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
     let low = outside.to_ascii_lowercase();
     let has_tc = low.contains("<tool_call>");
     let has_fn_param = low.contains("<function=") && low.contains("<parameter=");
-    if !has_tc && !has_fn_param {
+    let has_atem = low.contains("<atem:invoke")
+        || low.contains("<atem:parameter")
+        || low.contains("</atem:function_calls")
+        || low.contains("<atem:function_calls");
+    if !has_tc && !has_fn_param && !has_atem {
         return None;
+    }
+    if has_atem {
+        static ATEM_FN_RE: OnceLock<Regex> = OnceLock::new();
+        let re =
+            ATEM_FN_RE.get_or_init(|| Regex::new(r#"(?is)<atem:invoke\s+name="([^"]+)""#).unwrap());
+        if let Some(m) = re.captures_iter(&outside).last() {
+            return Some(
+                m.get(1)
+                    .map(|g| g.as_str().trim())
+                    .unwrap_or("tool")
+                    .to_string(),
+            );
+        }
+        return Some("tool".to_string());
     }
     if let Some(m) = detect_fn_re().captures_iter(&outside).last() {
         return Some(
@@ -368,7 +386,7 @@ pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_leaked_tool_calls;
+    use super::{detect_leaked_tool_call, extract_leaked_tool_calls};
 
     #[test]
     fn json_leaked_call_ignores_closing_tag_inside_arguments_string() {
@@ -377,5 +395,16 @@ mod tests {
         assert_eq!(cleaned, "Before  After");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["function"]["name"], "edit_file");
+    }
+
+    #[test]
+    fn detects_leaked_atem_tool_markup() {
+        let input = "</atem:parameter>\n<atem:invoke name=\"search_directory\">\n<atem:parameter name=\"Query\">cache_n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        assert_eq!(
+            detect_leaked_tool_call(input).as_deref(),
+            Some("search_directory")
+        );
+        let fenced = "```xml\n<atem:invoke name=\"search_directory\"></atem:invoke>\n```";
+        assert!(detect_leaked_tool_call(fenced).is_none());
     }
 }
