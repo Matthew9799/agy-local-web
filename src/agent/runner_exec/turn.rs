@@ -1,47 +1,41 @@
-//! Turn execution: `execute_single_turn` (the multi-step LLM loop) and
-//! `process_step_tool_calls`. Split from `runner.rs` (v5.19.0); queue/cancel
-//! state lives in `runner_state.rs`.
+//! Turn execution: `execute_single_turn` (multi-step LLM loop) and `process_step_tool_calls`. Split from `runner_exec.rs` (v5.20.0); queue/cancel state lives in `runner_state.rs`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::task::JoinHandle;
 
 use crate::backups;
 use crate::config::{get_default_workspace, load_config_cached};
 use crate::providers::{clean_model_display_name, get_provider_upstream};
 use crate::tools::{
     builtin_tool_schemas, detect_leaked_tool_call, extract_leaked_tool_calls, finalize_steps,
-    format_plan_status, is_complete_step_status, is_file_modify_tool, needs_approval,
-    truncate_chars, PreShellFileState, TurnShellScope,
+    format_plan_status, is_complete_step_status,
+    truncate_chars, PreShellFileState,
 };
-use crate::util::{lock_unpoison, now_ts};
+use crate::util::lock_unpoison;
 
-use super::context_hygiene;
-use super::live_turn::{wait_turn_cancel, LiveTurn};
-use super::llm::{StepOutcome, StreamStepMetaCtx};
-use super::prompt::COMPACTION_PROTOCOL;
-use super::runner::{DONE_HISTORY_CAP, MAX_TURN_STEPS};
-use super::runner_common::{
-    is_parallel_read_fs_tool, is_plan_bookkeeping_tool, is_tool_error_output,
-    parse_subagent_call_args, ToolStepTrack, TurnRunCtx,
-};
-use super::runner_recovery::{is_context_overflow_error, is_dangling_colon_text, TurnLoopState};
-use super::runner_state::TurnDoneGuard;
-use super::sanitize::{
+use super::super::context_hygiene;
+use super::super::live_turn::{wait_turn_cancel, LiveTurn};
+use super::super::llm::StreamStepMetaCtx;
+use super::super::prompt::COMPACTION_PROTOCOL;
+use super::super::runner::{DONE_HISTORY_CAP, MAX_TURN_STEPS};
+use super::super::runner_common::TurnRunCtx;
+use super::super::runner_recovery::{is_context_overflow_error, is_dangling_colon_text, TurnLoopState};
+use super::super::runner_state::TurnDoneGuard;
+use super::super::sanitize::{
     clean_push_text, contains_leaked_meta_tag, strip_chat_meta_tags,
     strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
 };
-use super::transcript::{
+use super::super::transcript::{
     estimate_messages_tokens, prepare_continuation_messages, sanitize_live_transcript,
 };
-use super::AgentManager;
+use super::super::AgentManager;
 
 impl AgentManager {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn execute_single_turn(
+    pub(in crate::agent) async fn execute_single_turn(
         self: &Arc<Self>,
         cid: &str,
         turn: &Arc<Mutex<LiveTurn>>,
@@ -108,7 +102,7 @@ impl AgentManager {
         let conv_backend = conv["backend"].as_str().unwrap_or("primary");
         let mut cfg = load_config_cached(&self.db);
         if conv_backend == "gemini" && cfg["provider"]["type"].as_str() != Some("gemini") {
-            let gk = super::llm::get_gemini_api_key(&self.db);
+            let gk = super::super::llm::get_gemini_api_key(&self.db);
             if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
                 p.insert("type".to_string(), json!("gemini"));
                 p.insert("api_key".to_string(), json!(gk));
@@ -544,7 +538,7 @@ impl AgentManager {
             .to_string();
         let mut api_key = upstream["api_key"].as_str().unwrap_or("").to_string();
         if is_gemini && (api_key.trim().is_empty() || api_key == "none") {
-            let gk = super::llm::get_gemini_api_key(&self.db);
+            let gk = super::super::llm::get_gemini_api_key(&self.db);
             if !gk.is_empty() {
                 api_key = gk;
             }
@@ -554,7 +548,7 @@ impl AgentManager {
         }
         let extra_headers = upstream["extra_headers"].clone();
         let mut model_id = upstream["model"].as_str().unwrap_or("default").to_string();
-        let gkey_for_status = super::llm::get_gemini_api_key(&self.db);
+        let gkey_for_status = super::super::llm::get_gemini_api_key(&self.db);
         let turn_status =
             crate::providers::get_unified_status(&self.http, &cfg, &gkey_for_status).await;
         if lock_unpoison(turn).cancelled {
@@ -663,7 +657,7 @@ impl AgentManager {
         upstream["model"] = json!(model_id);
         let turn_context_native = turn_status["context_native"].as_i64().unwrap_or(0);
         let turn_reasoning_opts =
-            super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
+            super::super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
         // Cache resolved caps under the key `one_shot_completion` checks so
         // compaction matches stream_openai_step's reasoning configuration.
         if !is_gemini {
@@ -762,7 +756,7 @@ impl AgentManager {
                 }
             }
 
-            let notice_pending = if super::loop_detector::loop_detection_enabled() {
+            let notice_pending = if super::super::loop_detector::loop_detection_enabled() {
                 lock_unpoison(turn).loop_notice_pending
             } else {
                 false
@@ -780,7 +774,7 @@ impl AgentManager {
                         step = step_iter,
                         "injecting LOOP-RECOVERY notice after detected thinking loop"
                     );
-                    messages.push(json!({"role": "user", "content": super::LOOP_RESTART_NOTICE}));
+                    messages.push(json!({"role": "user", "content": super::super::LOOP_RESTART_NOTICE}));
                 }
             }
 
@@ -808,7 +802,7 @@ impl AgentManager {
                 ),
                 None => "none".to_string(),
             };
-            let req_fp = super::kv_diag::build_fingerprint(
+            let req_fp = super::super::kv_diag::build_fingerprint(
                 cid,
                 turn_gen_snap,
                 step_iter,
@@ -824,9 +818,9 @@ impl AgentManager {
             let req_msg_count = req_fp.msg_count;
             let req_msg_bytes = req_fp.total_msg_bytes;
             let prefix_diff = if subagent_run_id.is_empty() {
-                super::kv_diag::record_and_diff_request(req_fp)
+                super::super::kv_diag::record_and_diff_request(req_fp)
             } else {
-                super::kv_diag::PrefixDiff::default()
+                super::super::kv_diag::PrefixDiff::default()
             };
             if prefix_diff.is_mutated() {
                 tracing::error!(
@@ -945,7 +939,7 @@ impl AgentManager {
                 );
             }
             if subagent_run_id.is_empty() {
-                super::kv_diag::record_step_usage(cid, step.prompt_tokens, step.cache_n);
+                super::super::kv_diag::record_step_usage(cid, step.prompt_tokens, step.cache_n);
                 let prev_pt = if step_iter > 1 {
                     last_prompt_tokens
                 } else {
@@ -1559,488 +1553,4 @@ impl AgentManager {
         };
         next_queued
     }
-
-    /// Execute every tool call of one streamed step: pre-launch the parallel-
-    /// safe prefix (read-only FS tools, auto-approved MCP calls, read-only
-    /// subagents), then walk the calls in order — approval-gating mutating
-    /// calls, and recording each result into the live turn and the request
-    /// transcript.
-    pub(super) async fn process_step_tool_calls(
-        self: &Arc<Self>,
-        ctx: &TurnRunCtx<'_>,
-        step: &StepOutcome,
-        messages: &mut Vec<Value>,
-        active_bg_cmds: &mut HashMap<String, String>,
-        bg_shell_states: &mut HashMap<String, PreShellFileState>,
-        steps_since_plan_update: &mut u32,
-    ) {
-        messages.push(json!({
-            "role": "assistant",
-            "content": if step.text.is_empty() { Value::Null } else { json!(step.text) },
-            "tool_calls": step.tool_calls,
-        }));
-
-        // Pre-launch parallel-safe `invoke_subagent` calls when auto-approved (yolo mode or ReadOnly: true),
-        // skipping past non-mutating plan bookkeeping and read-only calls, and stopping before any
-        // mutating, interactive, or approval-required call so ordering guarantees stay intact.
-        let mut prelaunched_subs: HashMap<usize, (String, usize, f64)> = HashMap::new();
-        if ctx.allow_subagents {
-            struct PrelaunchSubCall {
-                idx: usize,
-                tc_id: String,
-                args_val: Value,
-                prompt: String,
-                role: String,
-                model: String,
-                ws: String,
-                read_only: bool,
-            }
-            let mut sub_calls_to_launch: Vec<PrelaunchSubCall> = Vec::new();
-            let sub_needs_approval_global = needs_approval(&ctx.approval_mode, "invoke_subagent");
-            for (idx, tc) in step.tool_calls.iter().enumerate() {
-                let fn_name = tc["function"]["name"].as_str().unwrap_or("");
-                let low = fn_name.to_ascii_lowercase();
-                if low == "invoke_subagent" {
-                    let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                    let Ok(args_val) = serde_json::from_str::<Value>(args_str) else {
-                        continue;
-                    };
-                    let (sub_prompt, sub_role, sub_model, sub_ws, sub_ro) =
-                        parse_subagent_call_args(&args_val, &ctx.workspace);
-                    if sub_needs_approval_global && !sub_ro {
-                        break;
-                    }
-                    if sub_prompt.is_empty() {
-                        continue;
-                    }
-                    let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
-                    sub_calls_to_launch.push(PrelaunchSubCall {
-                        idx,
-                        tc_id,
-                        args_val,
-                        prompt: sub_prompt,
-                        role: sub_role,
-                        model: sub_model,
-                        ws: sub_ws,
-                        read_only: sub_ro,
-                    });
-                } else if is_plan_bookkeeping_tool(&low)
-                    || (!ctx.orchestrator_only
-                        && (is_parallel_read_fs_tool(&low)
-                            || (!ctx.read_only
-                                && ctx.mcp_map.contains_key(fn_name)
-                                && !needs_approval(&ctx.approval_mode, fn_name))))
-                {
-                    continue;
-                } else {
-                    break;
-                }
-            }
-            if !sub_calls_to_launch.is_empty() {
-                let batch_id = if sub_calls_to_launch.len() > 1 {
-                    Uuid::new_v4().simple().to_string()[..12].to_string()
-                } else {
-                    String::new()
-                };
-                for sc in sub_calls_to_launch {
-                    if let Ok(run) = self.launch_subagent(
-                        ctx.cid,
-                        &sc.prompt,
-                        &sc.role,
-                        &batch_id,
-                        &sc.role,
-                        &sc.model,
-                        &sc.ws,
-                        sc.read_only,
-                    ) {
-                        let rid = run["id"].as_str().unwrap_or("").to_string();
-                        let started = now_ts();
-                        let tool_entry_idx = {
-                            let mut g = lock_unpoison(ctx.turn);
-                            g.running_tools += 1;
-                            g.tools.push(json!({
-                                "id": sc.tc_id,
-                                "subagent_run_id": rid,
-                                "name": "invoke_subagent",
-                                "args": sc.args_val,
-                                "status": "running",
-                                "result": "",
-                                "error": "",
-                            }));
-                            let t_idx = g.tools.len() - 1;
-                            let ev_entry = g.tools[t_idx].clone();
-                            g.emit("tool_call", ev_entry);
-                            t_idx
-                        };
-                        prelaunched_subs.insert(sc.idx, (rid, tool_entry_idx, started));
-                    }
-                }
-            }
-        }
-
-        // Pre-spawn parallel-safe non-subagent tool calls when 2+ calls are in the
-        // same step, skipping past plan bookkeeping (`update_steps`/`get_steps`) and stopping
-        // immediately before any mutating or approval-required call so read-after-write
-        // ordering and approval prompts are strictly preserved.
-        type ParallelToolJoin =
-            JoinHandle<(String, String, Option<String>, Option<PreShellFileState>)>;
-        let mut prelaunched_parallel: HashMap<usize, (usize, ParallelToolJoin)> = HashMap::new();
-        if step.tool_calls.len() > 1 && !ctx.orchestrator_only {
-            for (idx, tc) in step.tool_calls.iter().enumerate() {
-                if prelaunched_subs.contains_key(&idx) {
-                    continue;
-                }
-                let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
-                let fn_name = tc["function"]["name"]
-                    .as_str()
-                    .unwrap_or("tool")
-                    .to_string();
-                let low = fn_name.to_ascii_lowercase();
-                if is_plan_bookkeeping_tool(&low) {
-                    continue;
-                }
-                let is_mcp = !ctx.read_only
-                    && ctx.mcp_map.contains_key(&fn_name)
-                    && !needs_approval(&ctx.approval_mode, &fn_name);
-                let is_parallel_fs = is_parallel_read_fs_tool(&low)
-                    || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
-                if !is_mcp && !is_parallel_fs {
-                    break;
-                }
-                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                let Ok(args_val) = (if args_str.trim().is_empty() {
-                    Ok(json!({}))
-                } else {
-                    serde_json::from_str::<Value>(args_str)
-                }) else {
-                    continue;
-                };
-                let tool_entry_idx = {
-                    let mut g = lock_unpoison(ctx.turn);
-                    g.running_tools += 1;
-                    g.tools.push(json!({
-                        "id": tc_id,
-                        "name": fn_name,
-                        "args": args_val,
-                        "status": "running",
-                        "result": "",
-                        "error": "",
-                    }));
-                    let t_idx = g.tools.len() - 1;
-                    let ev_entry = g.tools[t_idx].clone();
-                    g.emit("tool_call", ev_entry);
-                    t_idx
-                };
-                if let Some(mcp_spec) = ctx.mcp_map.get(&fn_name).cloned() {
-                    let http_c = self.http.clone();
-                    let args_c = args_val.clone();
-                    let handle = tokio::spawn(async move {
-                        let out = crate::mcp::call_mcp_tool(&http_c, &mcp_spec, args_c).await;
-                        let err = if is_tool_error_output(&out) {
-                            out.clone()
-                        } else {
-                            String::new()
-                        };
-                        (out, err, None, None)
-                    });
-                    prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
-                } else {
-                    let def_tid = lock_unpoison(&self.term_lru).get(ctx.cid).cloned();
-                    let ws_clone = ctx.workspace.clone();
-                    let pool = self.shell_pool.clone();
-                    let fn_clone = fn_name.clone();
-                    let args_clone = args_val.clone();
-                    let db_dir_clone = self.db.db_dir().to_path_buf();
-                    let allow_outside = ctx.allow_outside_reads;
-                    let read_only = ctx.read_only;
-                    let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
-                    let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
-                    let is_shell_tool = matches!(
-                        fn_name.to_ascii_lowercase().as_str(),
-                        "run_command" | "command_status" | "send_command_input"
-                    );
-                    let turn_scope = if is_shell_tool {
-                        Some(TurnShellScope::new(&pool, &turn_id).with_owner_scope(ctx.cid))
-                    } else {
-                        None
-                    };
-                    let handle = tokio::spawn(async move {
-                        let (out, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
-                            let mut turn_scope = turn_scope;
-                            let pre_shell = if is_run_cmd && !read_only {
-                                let cmd_str = args_clone["CommandLine"]
-                                    .as_str()
-                                    .or_else(|| args_clone["command"].as_str())
-                                    .or_else(|| args_clone["cmd"].as_str())
-                                    .unwrap_or("");
-                                let cwd_opt = args_clone["Cwd"]
-                                    .as_str()
-                                    .or_else(|| args_clone["cwd"].as_str());
-                                Some(crate::tools::capture_pre_shell_state(
-                                    cmd_str, &ws_clone, cwd_opt,
-                                ))
-                            } else {
-                                None
-                            };
-                            let (out, used_tid) =
-                                crate::tools::execute_sync_fs_tool_with_turn_scope(
-                                    &fn_clone,
-                                    &args_clone,
-                                    &ws_clone,
-                                    allow_outside,
-                                    read_only,
-                                    &pool,
-                                    def_tid.as_deref(),
-                                    Some(&db_dir_clone),
-                                    turn_scope.as_mut(),
-                                );
-                            drop(turn_scope);
-                            (out, used_tid, pre_shell)
-                        })
-                        .await
-                        .unwrap_or_else(|e| (format!("Tool panicked: {e}"), None, None));
-                        let err = if is_tool_error_output(&out) {
-                            out.clone()
-                        } else {
-                            String::new()
-                        };
-                        (out, err, used_tid, pre_shell)
-                    });
-                    prelaunched_parallel.insert(idx, (tool_entry_idx, handle));
-                }
-            }
-        }
-
-        let mut step_called_update_steps = false;
-        for (tc_pos, tc) in step.tool_calls.iter().enumerate() {
-            let (is_cancelled, is_steered) = {
-                let g = lock_unpoison(ctx.turn);
-                (g.cancelled, g.interrupted_for_queue)
-            };
-            if is_cancelled || is_steered {
-                let reason = if is_cancelled {
-                    "Cancelled by user."
-                } else {
-                    "Interrupted by queued message."
-                };
-                let remaining_handles: Vec<(usize, ParallelToolJoin)> =
-                    prelaunched_parallel.drain().map(|(_, v)| v).collect();
-                for (_, h) in &remaining_handles {
-                    h.abort();
-                }
-                let remaining_subs: Vec<(String, usize, f64)> =
-                    prelaunched_subs.drain().map(|(_, v)| v).collect();
-                for (rid, _, _) in &remaining_subs {
-                    self.cancel_subagent(rid);
-                }
-                let mut g = lock_unpoison(ctx.turn);
-                for (t_idx, _) in remaining_handles {
-                    g.running_tools = g.running_tools.saturating_sub(1);
-                    if t_idx < g.tools.len() {
-                        g.tools[t_idx]["status"] = json!("error");
-                        g.tools[t_idx]["error"] = json!(reason);
-                        let emitted = g.tools[t_idx].clone();
-                        g.emit("tool_result", emitted);
-                    }
-                }
-                for (_, t_idx, _) in remaining_subs {
-                    g.running_tools = g.running_tools.saturating_sub(1);
-                    if t_idx < g.tools.len() {
-                        g.tools[t_idx]["status"] = json!("error");
-                        g.tools[t_idx]["error"] = json!(reason);
-                        let emitted = g.tools[t_idx].clone();
-                        g.emit("tool_result", emitted);
-                    }
-                }
-                break;
-            }
-            let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
-            let fn_name = tc["function"]["name"]
-                .as_str()
-                .unwrap_or("tool")
-                .to_string();
-            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-            let parsed_args = if args_str.trim().is_empty() {
-                Ok(json!({}))
-            } else {
-                serde_json::from_str::<Value>(args_str)
-            };
-            let (args_val, parse_err) = match parsed_args {
-                Ok(v) => (v, None),
-                Err(e) => (
-                    json!({"_raw_truncated_arguments": truncate_chars(args_str, 400)}),
-                    Some(format!("Error: truncated or invalid JSON arguments for `{fn_name}` ({e}). Retry `{fn_name}` with valid JSON (for large `edit_file` edits, use smaller chunks).")),
-                ),
-            };
-
-            let prelaunched = prelaunched_subs.remove(&tc_pos);
-            let prelaunched_par = prelaunched_parallel.remove(&tc_pos);
-            let tool_entry_idx = if let Some((_, existing_idx, _)) = &prelaunched {
-                *existing_idx
-            } else if let Some((existing_idx, _)) = &prelaunched_par {
-                *existing_idx
-            } else {
-                let mut g = lock_unpoison(ctx.turn);
-                g.running_tools += 1;
-                g.tools.push(json!({
-                    "id": tc_id,
-                    "name": fn_name,
-                    "args": args_val,
-                    "status": "running",
-                    "result": "",
-                    "error": "",
-                }));
-                let idx = g.tools.len() - 1;
-                let ev_entry = g.tools[idx].clone();
-                g.emit("tool_call", ev_entry);
-                idx
-            };
-
-            if !ctx.subagent_run_id.is_empty() {
-                let target_hint = args_val
-                    .get("path")
-                    .or_else(|| args_val.get("Path"))
-                    .or_else(|| args_val.get("file_path"))
-                    .or_else(|| args_val.get("Query"))
-                    .or_else(|| args_val.get("Pattern"))
-                    .or_else(|| args_val.get("toolSummary"))
-                    .or_else(|| args_val.get("CommandLine"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().rsplit('/').next().unwrap_or(s.trim()))
-                    .filter(|s| !s.is_empty())
-                    .map(|s| truncate_chars(s, 36));
-                let stage_msg = match target_hint {
-                    Some(h) => format!("Running {fn_name} ({h})…"),
-                    None => format!("Running {fn_name}…"),
-                };
-                self.update_subagent_stage(ctx.subagent_run_id, &stage_msg);
-            }
-
-            let sub_ro_auto = fn_name.eq_ignore_ascii_case("invoke_subagent")
-                && args_val["ReadOnly"]
-                    .as_bool()
-                    .or_else(|| args_val["read_only"].as_bool())
-                    .unwrap_or(false);
-            let approved = if prelaunched.is_some()
-                || prelaunched_par.is_some()
-                || (ctx.orchestrator_only && !fn_name.eq_ignore_ascii_case("invoke_subagent"))
-                || sub_ro_auto
-            {
-                true
-            } else if parse_err.is_some() {
-                false
-            } else if (ctx.review_file_edits && is_file_modify_tool(&fn_name))
-                || needs_approval(&ctx.approval_mode, &fn_name)
-            {
-                let diff = crate::tools::compute_approval_diff_with_policy(
-                    &fn_name,
-                    &args_val,
-                    &ctx.workspace,
-                    ctx.allow_outside_reads,
-                    Some(self.db.db_dir()),
-                );
-                self.request_approval(ctx.cid, ctx.turn, &fn_name, &args_val, &diff)
-                    .await
-            } else {
-                true
-            };
-
-            let mut tool_err = String::new();
-            let mut sub_meta: Option<(String, u64, f64)> = None;
-            let tool_result = if let Some((rid, _, started)) = prelaunched {
-                let res = self
-                    .wait_for_subagent_run(ctx.turn, &rid, &mut tool_err)
-                    .await;
-                let dur = (now_ts() - started).max(0.0);
-                let toks = self
-                    .db
-                    .subagent_run_get(&rid)
-                    .and_then(|r| r["tokens"].as_u64())
-                    .unwrap_or(0);
-                sub_meta = Some((rid, toks, dur));
-                res
-            } else if let Some((_, handle)) = prelaunched_par {
-                let mut handle = handle;
-                let (out, err, used_tid, pre_shell) = tokio::select! {
-                    _ = wait_turn_cancel(ctx.turn) => {
-                        handle.abort();
-                        let msg = if lock_unpoison(ctx.turn).cancelled {
-                            "Cancelled by user."
-                        } else {
-                            "Interrupted for queued message."
-                        };
-                        (msg.to_string(), msg.to_string(), None, None)
-                    }
-                    res = &mut handle => res.unwrap_or_else(|e| {
-                        (
-                            format!("Error: tool panicked: {e}"),
-                            format!("Tool panicked: {e}"),
-                            None,
-                            None,
-                        )
-                    }),
-                };
-                if let Some(tid) = used_tid {
-                    lock_unpoison(&self.term_lru).insert(ctx.cid.to_string(), tid);
-                }
-                self.handle_shell_tool_post_exec(
-                    ctx,
-                    &fn_name,
-                    &args_val,
-                    &out,
-                    pre_shell,
-                    (active_bg_cmds, bg_shell_states),
-                )
-                .await;
-                tool_err = err;
-                out
-            } else if let Some(perr) = parse_err {
-                tool_err = perr.clone();
-                perr
-            } else if !approved {
-                tool_err = "Tool execution denied by user.".to_string();
-                "Denied by user.".to_string()
-            } else {
-                self.record_pre_write_snapshot_and_backup(ctx, &fn_name, &args_val);
-                let mut track = ToolStepTrack {
-                    active_bg_cmds,
-                    bg_shell_states,
-                    step_called_update_steps: &mut step_called_update_steps,
-                    steps_since_plan_update,
-                    tool_err: &mut tool_err,
-                    tool_entry_idx,
-                    sub_meta: &mut sub_meta,
-                };
-                self.execute_tool_call_item(ctx, &tc_id, &fn_name, &args_val, &mut track)
-                    .await
-            };
-
-            if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
-                self.refresh_turn_file_changes(ctx.turn, &ctx.workspace)
-                    .await;
-            }
-
-            self.finalize_tool_call_entry(
-                ctx,
-                &tc_id,
-                &fn_name,
-                &args_val,
-                tool_entry_idx,
-                tool_result,
-                tool_err,
-                sub_meta,
-                messages,
-            )
-            .await;
-        }
-
-        self.maybe_append_plan_sync_reminder(
-            ctx,
-            step_called_update_steps,
-            steps_since_plan_update,
-            messages,
-        );
-    }
 }
-
-use uuid::Uuid;
