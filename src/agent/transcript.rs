@@ -64,11 +64,21 @@ impl AgentManager {
     /// v5.4.0: invalidate cached & persisted canonical transcript (called on
     /// `/compact`, regenerate, reset, or conversation delete).
     pub fn invalidate_live_transcript(&self, cid: &str) {
-        lock_unpoison(&self.live_transcripts).remove(cid);
+        let had_mem = lock_unpoison(&self.live_transcripts).remove(cid).is_some();
         let _ = self.db.delete_setting(&format!("live_transcript:{cid}"));
         // v5.8.0: one-time cleanup of the removed lazy-loading bookkeeping key.
         // Kept so upgrading clears stale rows left by v5.5.8..v5.7.1.
         let _ = self.db.delete_setting(&format!("deferred_tools:{cid}"));
+        super::kv_diag::clear_conv(cid);
+        crate::llama_slots::record_slot_event(
+            "invalidate_live_transcript",
+            format!("cid={cid} had_mem={had_mem}"),
+        );
+        tracing::warn!(
+            cid = %cid,
+            had_mem,
+            "kv_diag: invalidate_live_transcript called"
+        );
     }
 
     pub(super) async fn perform_compaction(&self, cid: &str, upstream: &Value) {
@@ -191,6 +201,17 @@ impl AgentManager {
             return;
         }
         let old_tokens = estimate_messages_tokens(messages);
+        tracing::warn!(
+            cid = %cid,
+            old_tokens,
+            msg_count = messages.len(),
+            split_at,
+            "kv_diag: compact_turn_messages TRIGGERED (rewriting prefix)"
+        );
+        crate::llama_slots::record_slot_event(
+            "compact_turn_messages",
+            format!("cid={cid} old_tokens={old_tokens} split_at={split_at}"),
+        );
         {
             let mut g = lock_unpoison(turn);
             g.emit(

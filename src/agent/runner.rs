@@ -427,6 +427,7 @@ impl AgentManager {
         self.cancel_turn_inner(cid, false);
         lock_unpoison(&self.cancel_tombstones).remove(cid);
         self.invalidate_live_transcript(cid);
+        super::kv_diag::clear_conv(cid);
         {
             let mut locks = lock_unpoison(&self.conv_locks);
             if locks
@@ -682,7 +683,9 @@ impl AgentManager {
             );
         } else {
             *upstream = get_provider_upstream(&load_cfg);
-            crate::llama_slots::reset_golden_ready();
+            crate::llama_slots::reset_golden_ready_with_reason(
+                "runner::ensure_engine_model_loaded",
+            );
         }
     }
 
@@ -700,8 +703,28 @@ impl AgentManager {
         let prompt = ctx.prompt;
         let assistant_msg_id = &ctx.assistant_msg_id;
         let warm_messages = if ctx.subagent_run_id.is_empty() {
-            self.load_live_transcript(cid)
-                .and_then(|prior| prepare_continuation_messages(&prior, system_prompt, prompt))
+            self.load_live_transcript(cid).and_then(|prior| {
+                let prior_len = prior.len();
+                let prior_sys_sha = prior
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .map(super::kv_diag::short_sha256_str)
+                    .unwrap_or_default();
+                let cur_sys_sha = super::kv_diag::short_sha256_str(system_prompt);
+                let out = prepare_continuation_messages(&prior, system_prompt, prompt);
+                tracing::info!(
+                    fn_name = "build_initial_turn_messages",
+                    cid = %cid,
+                    path = if out.is_some() { "warm_continuation" } else { "warm_rejected" },
+                    prior_len,
+                    out_len = out.as_ref().map(|v| v.len()).unwrap_or(0),
+                    sys_drifted = prior_sys_sha != cur_sys_sha,
+                    prior_sys_sha = %prior_sys_sha,
+                    cur_sys_sha = %cur_sys_sha,
+                    "kv_diag: transcript_source"
+                );
+                out
+            })
         } else {
             None
         };
@@ -710,6 +733,15 @@ impl AgentManager {
         }
 
         let all_db_msgs = self.db.get_messages(cid);
+        tracing::warn!(
+            fn_name = "build_initial_turn_messages",
+            cid = %cid,
+            path = "cold_start",
+            db_msg_count = all_db_msgs.len(),
+            subagent = !ctx.subagent_run_id.is_empty(),
+            sys_sha = %super::kv_diag::short_sha256_str(system_prompt),
+            "kv_diag: transcript_source=COLD_START (no reusable live_transcript)"
+        );
         let plan = plan_cold_start(
             &all_db_msgs,
             prompt,
@@ -1023,10 +1055,29 @@ impl AgentManager {
             .as_str()
             .unwrap_or("medium")
             .to_string();
+        let has_prior_transcript =
+            subagent_run_id.is_empty() && self.load_live_transcript(cid).is_some();
+        let last_active_cid_snap = lock_unpoison(&self.last_active_cid).clone();
+        let turn_gen_snap = self.get_turn_gen(cid);
+        tracing::info!(
+            fn_name = "execute_single_turn",
+            cid = %cid,
+            turn_gen = turn_gen_snap,
+            is_first_user_msg,
+            has_prior_transcript,
+            last_active_cid = %last_active_cid_snap,
+            reasoning_level = %reasoning_level,
+            conn_type = %conn_type,
+            active_slot_conv = ?crate::llama_slots::active_slot_conversation(),
+            golden_ready = crate::llama_slots::golden_ready_this_run(),
+            compaction_limit,
+            "kv_diag: turn_start"
+        );
         if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
             // Tier 2 (per-conversation KV cache): restore this chat's saved slot
             // if available (or keep it if already hot in slot 0). Only fall back
-            // to Tier 1 golden prefill when no valid conversation snapshot exists.
+            // to Tier 1 golden prefill when no valid conversation snapshot exists
+            // AND this is not already the continuing active chat on slot 0.
             let conv_restore = crate::llama_slots::ensure_conversation_slot_restored(
                 &self.db,
                 &self.http,
@@ -1036,7 +1087,30 @@ impl AgentManager {
             .await;
             let conv_warm = conv_restore["restored"].as_bool().unwrap_or(false);
             let slot_busy = conv_restore["busy"].as_bool().unwrap_or(false);
-            if conv_warm || slot_busy {
+            let same_continuing_chat =
+                has_prior_transcript && last_active_cid_snap == cid && !is_first_user_msg;
+            tracing::info!(
+                fn_name = "execute_single_turn",
+                cid = %cid,
+                turn_gen = turn_gen_snap,
+                conv_warm,
+                slot_busy,
+                same_continuing_chat,
+                conv_restore = %conv_restore,
+                "kv_diag: slot_gate"
+            );
+            if conv_warm || slot_busy || same_continuing_chat {
+                if same_continuing_chat && !conv_warm && !slot_busy {
+                    crate::llama_slots::record_slot_event(
+                        "runner_slot_gate",
+                        format!("skip_golden_for_continuing_chat cid={cid}"),
+                    );
+                    tracing::info!(
+                        cid = %cid,
+                        turn_gen = turn_gen_snap,
+                        "kv_diag: skipping golden prefill restore to preserve continuing chat's warm slot 0 KV cache"
+                    );
+                }
                 if conv_warm && crate::llama_slots::golden_blocking_enabled(&self.db) {
                     lock_unpoison(turn).emit(
                         "golden_prefill",
@@ -1488,6 +1562,76 @@ impl AgentManager {
             // emits no text leaves the flag unset and the previous burst
             // intact.
             lock_unpoison(turn).step_text_started = false;
+            // Pin llama.cpp turns to slot 0 (the golden-prefill slot)
+            // and ask for prefix reuse. Subagent runs share the same
+            // single-slot server, so pinning them would evict the parent
+            // conversation's warm prefix; leave them unpinned.
+            let pin_slot_zero = !is_gemini
+                && upstream["type"].as_str() == Some("llama_cpp")
+                && subagent_run_id.is_empty();
+            let reasoning_desc = match turn_reasoning_opts.as_ref() {
+                Some(o) => format!(
+                    "effort={:?},thinking={:?}",
+                    o.reasoning_effort, o.enable_thinking
+                ),
+                None => "none".to_string(),
+            };
+            let req_fp = super::kv_diag::build_fingerprint(
+                cid,
+                turn_gen_snap,
+                step_iter,
+                &model_id,
+                pin_slot_zero,
+                &messages,
+                &tool_schemas,
+                &reasoning_desc,
+            );
+            let req_sys_sha = req_fp.sys_sha.clone();
+            let req_tools_sha = req_fp.tools_sha.clone();
+            let req_tools_count = req_fp.tools_count;
+            let req_msg_count = req_fp.msg_count;
+            let req_msg_bytes = req_fp.total_msg_bytes;
+            let prefix_diff = if subagent_run_id.is_empty() {
+                super::kv_diag::record_and_diff_request(req_fp)
+            } else {
+                super::kv_diag::PrefixDiff::default()
+            };
+            if prefix_diff.is_mutated() {
+                tracing::error!(
+                    fn_name = "execute_single_turn",
+                    cid = %cid,
+                    turn_gen = turn_gen_snap,
+                    step = step_iter,
+                    prev_turn_gen = prefix_diff.prev_turn_gen,
+                    prev_step = prefix_diff.prev_step_iter,
+                    prev_msg_count = prefix_diff.prev_msg_count,
+                    cur_msg_count = req_msg_count,
+                    mutated_fields = ?prefix_diff.mutated_fields,
+                    first_diff_msg_idx = ?prefix_diff.first_diff_msg_idx,
+                    diff_detail = %prefix_diff.diff_detail,
+                    recent_slot_events = ?crate::llama_slots::recent_slot_events(16),
+                    "kv_diag: PREFIX_MUTATED before sending LLM request"
+                );
+            } else if step_iter == 1 {
+                tracing::info!(
+                    fn_name = "execute_single_turn",
+                    cid = %cid,
+                    turn_gen = turn_gen_snap,
+                    step = step_iter,
+                    model_id = %model_id,
+                    pin_slot_zero,
+                    reasoning = %reasoning_desc,
+                    sys_sha = %req_sys_sha,
+                    tools_sha = %req_tools_sha,
+                    tools_count = req_tools_count,
+                    msg_count = req_msg_count,
+                    msg_bytes = req_msg_bytes,
+                    same_cid_as_prev_slot_req = prefix_diff.same_cid_as_prev_slot_req,
+                    prev_slot_cid = %prefix_diff.prev_slot_cid,
+                    prev_prompt_tokens = prefix_diff.prev_prompt_tokens,
+                    "kv_diag: step1_request_prefix"
+                );
+            }
             let step_out = if is_gemini {
                 self.stream_gemini_step(
                     cid,
@@ -1501,12 +1645,6 @@ impl AgentManager {
                 )
                 .await
             } else {
-                // Pin llama.cpp turns to slot 0 (the golden-prefill slot)
-                // and ask for prefix reuse. Subagent runs share the same
-                // single-slot server, so pinning them would evict the parent
-                // conversation's warm prefix; leave them unpinned.
-                let pin_slot_zero =
-                    upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty();
                 self.stream_openai_step(
                     cid,
                     &base_url,
@@ -1571,6 +1709,87 @@ impl AgentManager {
                     step.prompt_tokens,
                     step.cache_n,
                 );
+            }
+            if subagent_run_id.is_empty() {
+                super::kv_diag::record_step_usage(cid, step.prompt_tokens, step.cache_n);
+                let prev_pt = if step_iter > 1 {
+                    last_prompt_tokens
+                } else {
+                    prefix_diff.prev_prompt_tokens
+                };
+                let re_prefilled = (step.prompt_tokens - step.cache_n).max(0);
+                let hit_pct = if step.prompt_tokens > 0 {
+                    (step.cache_n as f64 / step.prompt_tokens as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let unexpected_miss = upstream["type"].as_str() == Some("llama_cpp")
+                    && step.prompt_tokens >= 1024
+                    && (step.cache_n == 0 || (prev_pt > 0 && step.cache_n + 256 < prev_pt));
+                if unexpected_miss {
+                    let live_slot_after = crate::llama_slots::snapshot_slot_0_diag(&self.db).await;
+                    crate::llama_slots::record_slot_event(
+                        "kv_cache_miss",
+                        format!(
+                            "cid={cid} gen={turn_gen_snap} step={step_iter} pt={} cache_n={} prev_pt={prev_pt} mutated={}",
+                            step.prompt_tokens,
+                            step.cache_n,
+                            prefix_diff.is_mutated()
+                        ),
+                    );
+                    tracing::warn!(
+                        fn_name = "execute_single_turn",
+                        cid = %cid,
+                        turn_gen = turn_gen_snap,
+                        step = step_iter,
+                        prompt_tokens = step.prompt_tokens,
+                        cache_n = step.cache_n,
+                        prev_prompt_tokens = prev_pt,
+                        re_prefilled_tokens = re_prefilled,
+                        hit_pct = format!("{hit_pct:.1}%"),
+                        same_cid_as_prev_slot_req = prefix_diff.same_cid_as_prev_slot_req,
+                        prev_slot_cid = %prefix_diff.prev_slot_cid,
+                        prefix_mutated = prefix_diff.is_mutated(),
+                        mutated_fields = ?prefix_diff.mutated_fields,
+                        first_diff_msg_idx = ?prefix_diff.first_diff_msg_idx,
+                        diff_detail = %prefix_diff.diff_detail,
+                        sys_sha = %req_sys_sha,
+                        tools_sha = %req_tools_sha,
+                        reasoning = %reasoning_desc,
+                        live_slot_after = %live_slot_after,
+                        recent_slot_events = ?crate::llama_slots::recent_slot_events(24),
+                        "kv_diag: KV_CACHE_MISS detected"
+                    );
+                } else if step_iter == 1 || re_prefilled >= 2048 {
+                    tracing::info!(
+                        fn_name = "execute_single_turn",
+                        cid = %cid,
+                        turn_gen = turn_gen_snap,
+                        step = step_iter,
+                        prompt_tokens = step.prompt_tokens,
+                        cache_n = step.cache_n,
+                        prev_prompt_tokens = prev_pt,
+                        re_prefilled_tokens = re_prefilled,
+                        hit_pct = format!("{hit_pct:.1}%"),
+                        "kv_diag: step_usage"
+                    );
+                }
+                if prev_pt > 0 && step.prompt_tokens > 0 && step.prompt_tokens + 256 < prev_pt {
+                    tracing::error!(
+                        fn_name = "execute_single_turn",
+                        cid = %cid,
+                        turn_gen = turn_gen_snap,
+                        step = step_iter,
+                        prev_prompt_tokens = prev_pt,
+                        cur_prompt_tokens = step.prompt_tokens,
+                        msg_count = req_msg_count,
+                        prefix_mutated = prefix_diff.is_mutated(),
+                        mutated_fields = ?prefix_diff.mutated_fields,
+                        first_diff_msg_idx = ?prefix_diff.first_diff_msg_idx,
+                        diff_detail = %prefix_diff.diff_detail,
+                        "kv_diag: PROMPT_TOKENS_DROPPED"
+                    );
+                }
             }
             total_prompt_tokens += step.prompt_tokens;
             total_completion_tokens += step.completion_tokens;
@@ -1957,7 +2176,7 @@ impl AgentManager {
             } else {
                 self.save_live_transcript(cid, &messages);
                 if upstream["type"].as_str() == Some("llama_cpp") {
-                    let _ = crate::llama_slots::save_conversation_slot_for(
+                    let save_res = crate::llama_slots::save_conversation_slot_for(
                         &self.db,
                         &self.http,
                         cid,
@@ -1965,6 +2184,11 @@ impl AgentManager {
                         &reasoning_level,
                     )
                     .await;
+                    if save_res["ok"].as_bool() != Some(true) {
+                        let est_n = (last_prompt_tokens + last_completion_tokens).max(0) as u64;
+                        crate::llama_slots::record_slot_0_turn_completed(&self.db, cid, est_n)
+                            .await;
+                    }
                 }
             }
         } else if subagent_run_id.is_empty() && final_status != "done" {

@@ -255,6 +255,33 @@ impl Drop for BusyGuard {
 /// slot has been baked or restored this run.
 static GOLDEN_READY_STATE: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
 
+/// Monotonic llama-server `id_task` observed right after baking/restoring the
+/// golden slot, so idle `n_prompt_tokens: 0` on the same `id_task` is not
+/// misread as "slot 0 lost golden prefix".
+static GOLDEN_READY_TASK_ID: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
+
+/// Bounded chronological ring buffer of recent slot/KV lifecycle events for
+/// root-cause logging whenever a KV cache miss or regeneration occurs.
+const SLOT_EVENT_LOG_CAP: usize = 64;
+static SLOT_EVENT_LOG: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+pub fn record_slot_event(caller: &str, detail: impl AsRef<str>) {
+    let ts = chrono::Utc::now().format("%H:%M:%S%.3f");
+    let line = format!("{ts} [{caller}] {}", detail.as_ref());
+    let mut g = lock_unpoison(&SLOT_EVENT_LOG);
+    if g.len() >= SLOT_EVENT_LOG_CAP {
+        g.pop_front();
+    }
+    g.push_back(line);
+}
+
+pub fn recent_slot_events(limit: usize) -> Vec<String> {
+    let g = lock_unpoison(&SLOT_EVENT_LOG);
+    let n = limit.min(g.len());
+    g.iter().skip(g.len() - n).cloned().collect()
+}
+
 /// Process-wide async mutex serializing real slot 0/N save/restore/erase calls
 /// so concurrent requests (e.g. turn-end save vs UI ensure/restore) never race
 /// and corrupt a saved `.bin` snapshot file.
@@ -278,11 +305,19 @@ pub fn active_slot_conversation() -> Option<(String, String, u64)> {
 fn set_active_slot_conversation(root: &str, cid: &str, n_tokens: u64) {
     *lock_unpoison(&ACTIVE_SLOT_CONV) = Some((root.to_string(), cid.to_string(), n_tokens));
     *lock_unpoison(&ACTIVE_SLOT_TASK_ID) = None;
+    record_slot_event(
+        "set_active_slot_conv",
+        format!("cid={cid} n_tokens={n_tokens}"),
+    );
 }
 
 fn set_active_slot_task_id(root: &str, cid: &str, task_id: u64) {
     if task_id > 0 {
         *lock_unpoison(&ACTIVE_SLOT_TASK_ID) = Some((root.to_string(), cid.to_string(), task_id));
+        record_slot_event(
+            "set_active_slot_task_id",
+            format!("cid={cid} id_task={task_id}"),
+        );
     }
 }
 
@@ -292,9 +327,44 @@ fn active_slot_task_id_for(root: &str, cid: &str) -> Option<u64> {
         .and_then(|(r, c, t)| (r == root && c == cid && *t > 0).then_some(*t))
 }
 
+fn set_golden_task_id(root: &str, prefix_hash: &str, task_id: u64) {
+    if task_id > 0 {
+        *lock_unpoison(&GOLDEN_READY_TASK_ID) =
+            Some((root.to_string(), prefix_hash.to_string(), task_id));
+    }
+}
+
+fn golden_task_id_for(root: &str, prefix_hash: &str) -> Option<u64> {
+    lock_unpoison(&GOLDEN_READY_TASK_ID)
+        .as_ref()
+        .and_then(|(r, h, t)| (r == root && h == prefix_hash && *t > 0).then_some(*t))
+}
+
 pub fn clear_active_slot_conversation() {
-    *lock_unpoison(&ACTIVE_SLOT_CONV) = None;
+    let prev = lock_unpoison(&ACTIVE_SLOT_CONV).take();
     *lock_unpoison(&ACTIVE_SLOT_TASK_ID) = None;
+    if let Some((_, cid, n)) = prev {
+        record_slot_event(
+            "clear_active_slot_conv",
+            format!("prev_cid={cid} prev_n={n}"),
+        );
+    }
+}
+
+/// Clear the in-process golden readiness marker with an explicit caller label
+/// for diagnostics.
+pub fn reset_golden_ready_with_reason(caller: &str) {
+    let had_golden = lock_unpoison(&GOLDEN_READY_STATE).take().is_some();
+    *lock_unpoison(&GOLDEN_READY_TASK_ID) = None;
+    clear_active_slot_conversation();
+    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+    GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
+    GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
+    record_slot_event(
+        "reset_golden_ready",
+        format!("caller={caller} had_golden={had_golden}"),
+    );
+    tracing::info!(caller, had_golden, "kv_diag: reset_golden_ready");
 }
 
 /// Set after a matching golden turn gets `cache_n == 0` once: next turn forces
@@ -321,17 +391,21 @@ pub fn golden_ready_this_run() -> bool {
 /// Clear the in-process golden readiness marker (e.g. after provider change,
 /// model load/unload, or server restart).
 pub fn reset_golden_ready() {
-    *lock_unpoison(&GOLDEN_READY_STATE) = None;
-    clear_active_slot_conversation();
-    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
-    GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
-    GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
+    reset_golden_ready_with_reason("unknown");
 }
 
 fn set_golden_ready(root: &str, prefix_hash: &str, n_saved: u64) {
     clear_active_slot_conversation();
     *lock_unpoison(&GOLDEN_READY_STATE) =
         Some((root.to_string(), prefix_hash.to_string(), n_saved));
+    *lock_unpoison(&GOLDEN_READY_TASK_ID) = None;
+    record_slot_event(
+        "set_golden_ready",
+        format!(
+            "hash={} n_saved={n_saved}",
+            &prefix_hash[..prefix_hash.len().min(12)]
+        ),
+    );
 }
 
 fn golden_ready_n_saved(root: &str, prefix_hash: &str) -> Option<u64> {
@@ -413,6 +487,10 @@ pub fn record_golden_turn_cache_result(prompt_tokens: i64, cache_n: i64) {
         .saturating_add(1);
     if misses == 1 {
         GOLDEN_FORCE_RESTORE.store(true, Ordering::SeqCst);
+        record_slot_event(
+            "golden_cache_miss",
+            format!("miss=1 prompt_tokens={prompt_tokens} cache_n={cache_n} -> force_restore"),
+        );
         tracing::warn!(
             prompt_tokens,
             cache_n,
@@ -422,6 +500,13 @@ pub fn record_golden_turn_cache_result(prompt_tokens: i64, cache_n: i64) {
         GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
         GOLDEN_FORCE_REBAKE.store(true, Ordering::SeqCst);
         *lock_unpoison(&GOLDEN_READY_STATE) = None;
+        *lock_unpoison(&GOLDEN_READY_TASK_ID) = None;
+        record_slot_event(
+            "golden_cache_miss",
+            format!(
+                "miss={misses} prompt_tokens={prompt_tokens} cache_n={cache_n} -> force_rebake"
+            ),
+        );
         tracing::warn!(
             prompt_tokens,
             cache_n,
@@ -474,6 +559,69 @@ fn conv_slot_filename(cid: &str) -> Option<String> {
         return None;
     }
     Some(format!("{CONV_SLOT_PREFIX}{cid}.bin"))
+}
+
+fn conv_slot_alt_filename(cid: &str) -> Option<String> {
+    let _ = conv_slot_filename(cid)?;
+    Some(format!("{CONV_SLOT_PREFIX}{cid}.alt.bin"))
+}
+
+/// Choose the A/B alternating target filename opposite the currently committed
+/// Postgres snapshot so a failed `n_saved: 0, n_written: 92` write never
+/// overwrites or corrupts the last valid snapshot file on disk.
+fn next_conv_slot_filename(db: &Database, cid: &str) -> Option<(String, String)> {
+    let primary = conv_slot_filename(cid)?;
+    let alt = conv_slot_alt_filename(cid)?;
+    let prev = db
+        .kv_snapshot_get(&conv_kv_key(cid))
+        .and_then(|v| v["filename"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    let target = if prev == primary { alt } else { primary };
+    Some((target, prev))
+}
+
+/// Record that `cid` just completed a turn on slot 0 (even if disk snapshot
+/// saving returned `n_saved: 0`). Captures the live `id_task` so subsequent
+/// turns on `cid` do not overwrite slot 0 with `agy_golden_system.bin`.
+pub async fn record_slot_0_turn_completed(db: &Database, cid: &str, n_tokens: u64) {
+    let cfg = load_config_cached(db);
+    if !slot_caching_enabled(db, &cfg) {
+        return;
+    }
+    let up = get_provider_upstream(&cfg);
+    let root = root_url(up["base_url"].as_str().unwrap_or(""));
+    if root.is_empty() {
+        return;
+    }
+    let (api_key, extra_headers) = upstream_auth(&up);
+    let status = slot_0_status_detail(&root, &api_key, &extra_headers).await;
+    set_active_slot_conversation(&root, cid, n_tokens);
+    if let Some(tid) = status.as_ref().and_then(|v| v["id_task"].as_u64()) {
+        set_active_slot_task_id(&root, cid, tid);
+    }
+    tracing::info!(
+        cid = %cid,
+        n_tokens,
+        slot_0 = ?status,
+        "kv_diag: record_slot_0_turn_completed"
+    );
+}
+
+/// Read-only diagnostic summary of live slot 0 state on llama-server.
+pub async fn snapshot_slot_0_diag(db: &Database) -> Value {
+    let cfg = load_config_cached(db);
+    if !slot_caching_enabled(db, &cfg) {
+        return json!({"enabled": false});
+    }
+    let up = get_provider_upstream(&cfg);
+    let root = root_url(up["base_url"].as_str().unwrap_or(""));
+    if root.is_empty() {
+        return json!({"enabled": false, "reason": "empty_root"});
+    }
+    let (api_key, extra_headers) = upstream_auth(&up);
+    slot_0_status_detail(&root, &api_key, &extra_headers)
+        .await
+        .unwrap_or_else(|| json!({"unreachable": true}))
 }
 
 fn root_url(base_url: &str) -> String {
@@ -1003,12 +1151,12 @@ fn known_golden_n_saved(db: &Database, root: &str, hash: &str, level: &str) -> u
         .unwrap_or(0)
 }
 
-/// Snapshot `(is_processing, n_prompt_tokens, id_task)` for slot 0.
-async fn slot_0_status(
+/// Rich read-only diagnostic snapshot of slot 0 fields from `GET {root}/slots`.
+async fn slot_0_status_detail(
     root: &str,
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
-) -> Option<(bool, Option<u64>, Option<u64>)> {
+) -> Option<Value> {
     let (code, val_opt) = send_json_capped(
         &format!("{root}/slots"),
         reqwest::Method::GET,
@@ -1027,6 +1175,24 @@ async fn slot_0_status(
         .as_array()?
         .iter()
         .find(|s| s["id"].as_u64() == Some(0))?;
+    Some(json!({
+        "is_processing": s0["is_processing"],
+        "id_task": s0["id_task"],
+        "n_prompt_tokens": s0["n_prompt_tokens"],
+        "n_prompt_tokens_processed": s0["n_prompt_tokens_processed"],
+        "n_prompt_tokens_cache": s0["n_prompt_tokens_cache"],
+        "n_ctx": s0["n_ctx"],
+        "speculative": s0["speculative"],
+    }))
+}
+
+/// Snapshot `(is_processing, n_prompt_tokens, id_task)` for slot 0.
+async fn slot_0_status(
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<(bool, Option<u64>, Option<u64>)> {
+    let s0 = slot_0_status_detail(root, api_key, extra_headers).await?;
     let is_processing = s0["is_processing"].as_bool() == Some(true);
     let n_pt = s0["n_prompt_tokens"].as_u64();
     let id_task = s0["id_task"].as_u64();
@@ -1045,16 +1211,39 @@ async fn slot_0_needs_restore(
     api_key: &str,
     extra_headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<bool> {
+    slot_0_needs_restore_for_golden(root, "", expected_n, api_key, extra_headers).await
+}
+
+async fn slot_0_needs_restore_for_golden(
+    root: &str,
+    prefix_hash: &str,
+    expected_n: u64,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Option<bool> {
     if expected_n == 0 {
         return None;
     }
-    let (is_processing, n_pt_opt, _) = slot_0_status(root, api_key, extra_headers).await?;
+    let (is_processing, n_pt_opt, id_task_opt) =
+        slot_0_status(root, api_key, extra_headers).await?;
     if is_processing {
         return Some(false);
     }
     let n_pt = n_pt_opt?;
     let min_expected = expected_n.saturating_sub(SLOT_WARM_TOLERANCE_TOKENS);
-    Some(n_pt < min_expected)
+    if n_pt >= min_expected {
+        return Some(false);
+    }
+    if n_pt == 0 && !prefix_hash.is_empty() {
+        if let (Some(recorded_task), Some(cur_task)) =
+            (golden_task_id_for(root, prefix_hash), id_task_opt)
+        {
+            if cur_task == recorded_task {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Conversation-aware slot 0 liveness check. In addition to `n_prompt_tokens`,
@@ -1494,6 +1683,17 @@ async fn ensure_golden_prefill_inner_for(
                 let restore_ms = restored["timings"]["restore_ms"].as_f64();
                 db.kv_snapshot_touch(&golden_kv_key(&norm_level), restore_ms);
                 set_golden_ready(root, hash, n);
+                if let Some((_, _, Some(tid))) = slot_0_status(root, &api_key, &extra_headers).await
+                {
+                    set_golden_task_id(root, hash, tid);
+                }
+                record_slot_event(
+                    "golden_restore_nonblocking",
+                    format!(
+                        "ok n_restored={n} level={norm_level} file={filename} ms={:.1}",
+                        restore_ms.unwrap_or(0.0)
+                    ),
+                );
                 return Some(restored);
             }
             tracing::warn!("golden restore rejected (non-blocking); re-baking: {restored}");
@@ -1551,12 +1751,18 @@ pub async fn ensure_golden_prefill_blocking_for(
     let mut needs_slot_restore = force_restore;
     if golden_ready_for_level(db, &root, &hash, &norm_level) && !force_rebake && !force_restore {
         let expected_n = known_golden_n_saved(db, &root, &hash, &norm_level);
-        match slot_0_needs_restore(&root, expected_n, &api_key, &extra_headers).await {
+        match slot_0_needs_restore_for_golden(&root, &hash, expected_n, &api_key, &extra_headers)
+            .await
+        {
             Some(true) => {
                 tracing::info!(
                     expected_n,
                     reasoning_level = %norm_level,
                     "slot 0 lost golden prefix (empty/short); triggering fast restore"
+                );
+                record_slot_event(
+                    "ensure_golden_blocking",
+                    format!("lost_prefix expected_n={expected_n} level={norm_level}"),
                 );
                 needs_slot_restore = true;
             }
@@ -1714,8 +1920,18 @@ async fn run_blocking_golden_for(
                 let restore_ms = v["timings"]["restore_ms"].as_f64();
                 db.kv_snapshot_touch(&golden_kv_key(&norm_level), restore_ms);
                 set_golden_ready(root, hash, n);
+                if let Some((_, _, Some(tid))) = slot_0_status(root, api_key, extra_headers).await {
+                    set_golden_task_id(root, hash, tid);
+                }
                 set_phase(GoldenPhase::Idle);
                 clear_progress(db);
+                record_slot_event(
+                    "golden_restore_blocking",
+                    format!(
+                        "ok n_restored={n} level={norm_level} file={filename} ms={:.1}",
+                        restore_ms.unwrap_or(0.0)
+                    ),
+                );
                 tracing::info!(
                     n_restored = n,
                     restore_ms = restore_ms.unwrap_or(0.0),
@@ -1787,7 +2003,7 @@ pub async fn save_conversation_slot_for(
     slot_id: u32,
     reasoning_level: &str,
 ) -> Value {
-    let Some(filename) = conv_slot_filename(cid) else {
+    let Some((filename, prev_filename)) = next_conv_slot_filename(db, cid) else {
         return json!({"ok": false, "skipped": true, "error": "invalid conversation id"});
     };
     let norm_level = normalize_golden_level(reasoning_level);
@@ -1810,22 +2026,22 @@ pub async fn save_conversation_slot_for(
         return json!({"ok": false, "skipped": true, "reason": "no --slot-save-path"});
     }
     let slot_id = slot_id.min(n_slots.saturating_sub(1) as u32);
-    let pre_task_id = if slot_id == 0 {
-        match slot_0_status(&root, &api_key, &extra_headers).await {
-            Some((true, _, _)) => {
-                tracing::warn!(
-                    cid = %cid,
-                    slot = slot_id,
-                    "slot 0 is still processing; skipping conversation KV snapshot save"
-                );
-                return json!({"ok": false, "skipped": true, "reason": "slot 0 is busy"});
-            }
-            Some((_, _, task_id)) => task_id,
-            None => None,
-        }
+    let pre_slot = if slot_id == 0 {
+        slot_0_status_detail(&root, &api_key, &extra_headers).await
     } else {
         None
     };
+    if pre_slot.as_ref().and_then(|v| v["is_processing"].as_bool()) == Some(true) {
+        tracing::warn!(
+            cid = %cid,
+            slot = slot_id,
+            pre_slot = ?pre_slot,
+            "slot 0 is still processing; skipping conversation KV snapshot save"
+        );
+        record_slot_event("save_conv", format!("skipped_busy cid={cid}"));
+        return json!({"ok": false, "skipped": true, "reason": "slot 0 is busy"});
+    }
+    let pre_task_id = pre_slot.as_ref().and_then(|v| v["id_task"].as_u64());
     match slot_action(
         client,
         &root,
@@ -1875,12 +2091,21 @@ pub async fn save_conversation_slot_for(
             if let Some(tid) = pre_task_id {
                 set_active_slot_task_id(&root, cid, tid);
             }
+            record_slot_event(
+                "save_conv",
+                format!(
+                    "ok cid={cid} file={filename} prev={prev_filename} n_saved={n_saved} bytes={n_bytes} ms={save_ms:.1} id_task={pre_task_id:?}"
+                ),
+            );
             tracing::info!(
                 cid = %cid,
                 slot = slot_id,
+                filename = %filename,
+                prev_filename = %prev_filename,
                 n_saved,
                 n_bytes,
                 save_ms,
+                pre_slot = ?pre_slot,
                 "conversation KV cache snapshot saved & indexed in DB"
             );
             json!({
@@ -1889,17 +2114,26 @@ pub async fn save_conversation_slot_for(
                 "n_written": n_bytes,
                 "save_ms": save_ms,
                 "filename": filename,
+                "prev_filename": prev_filename,
             })
         }
         other => {
+            record_slot_event(
+                "save_conv",
+                format!(
+                    "FAIL cid={cid} file={filename} kept_prev={prev_filename} id_task={pre_task_id:?} resp={other:?}"
+                ),
+            );
             tracing::warn!(
                 cid = %cid,
                 slot = slot_id,
                 filename = %filename,
+                kept_prev_filename = %prev_filename,
+                pre_slot = ?pre_slot,
                 resp = ?other,
-                "conversation KV cache snapshot save failed"
+                "conversation KV cache snapshot save failed; previous valid snapshot preserved"
             );
-            json!({"ok": false, "error": "slot save rejected"})
+            json!({"ok": false, "error": "slot save rejected", "kept_prev_filename": prev_filename})
         }
     }
 }
@@ -1945,12 +2179,30 @@ pub async fn ensure_conversation_slot_restored(
                 == Some(false)
             {
                 db.kv_snapshot_touch(&conv_kv_key(cid), None);
+                record_slot_event(
+                    "conv_restore",
+                    format!("already_warm cid={cid} n_tokens={expected_n}"),
+                );
+                tracing::info!(
+                    cid = %cid,
+                    expected_n,
+                    "kv_diag: conversation already warm in slot 0 (skipping restore)"
+                );
                 return json!({
                     "restored": true,
                     "already_warm": true,
                     "n_tokens": expected_n,
                 });
             }
+            record_slot_event(
+                "conv_restore",
+                format!("active_slot_lost cid={cid} expected_n={expected_n}"),
+            );
+            tracing::warn!(
+                cid = %cid,
+                expected_n,
+                "kv_diag: active_slot_conversation reported lost on /slots check; clearing"
+            );
             clear_active_slot_conversation();
         }
     }
@@ -2034,16 +2286,27 @@ pub async fn ensure_conversation_slot_restored(
             let n_read = v["n_read"].as_i64().unwrap_or(0);
             let restore_ms = v["timings"]["restore_ms"].as_f64();
             *lock_unpoison(&GOLDEN_READY_STATE) = None;
+            *lock_unpoison(&GOLDEN_READY_TASK_ID) = None;
             set_active_slot_conversation(&root, cid, n_restored);
-            if let Some((_, _, Some(tid))) = slot_0_status(&root, &api_key, &extra_headers).await {
+            let post_slot = slot_0_status_detail(&root, &api_key, &extra_headers).await;
+            if let Some(tid) = post_slot.as_ref().and_then(|s| s["id_task"].as_u64()) {
                 set_active_slot_task_id(&root, cid, tid);
             }
             db.kv_snapshot_touch(&key, restore_ms);
+            record_slot_event(
+                "conv_restore",
+                format!(
+                    "ok cid={cid} file={filename} n_restored={n_restored} n_read={n_read} ms={:.1}",
+                    restore_ms.unwrap_or(0.0)
+                ),
+            );
             tracing::info!(
                 cid = %cid,
+                filename = %filename,
                 n_restored,
                 n_read,
                 restore_ms = restore_ms.unwrap_or(0.0),
+                post_slot = ?post_slot,
                 "conversation KV cache restored into slot 0"
             );
             json!({
@@ -2056,6 +2319,10 @@ pub async fn ensure_conversation_slot_restored(
             })
         }
         other => {
+            record_slot_event(
+                "conv_restore",
+                format!("FAIL cid={cid} file={filename} resp={other:?}"),
+            );
             tracing::warn!(
                 cid = %cid,
                 filename = %filename,
@@ -2076,8 +2343,12 @@ pub async fn clear_conversation_slots(db: &Database, cid: &str) {
     };
     let dir = slot_cache_dir(db);
     let _ = tokio::fs::remove_file(dir.join(filename)).await;
+    if let Some(alt) = conv_slot_alt_filename(cid) {
+        let _ = tokio::fs::remove_file(dir.join(alt)).await;
+    }
     let _ = db.delete_setting(&format!("llama_conv_slot:{cid}"));
     db.kv_snapshot_delete(&conv_kv_key(cid));
+    record_slot_event("clear_conv_slots", format!("cid={cid}"));
     if active_slot_conversation()
         .as_ref()
         .is_some_and(|(_, active_cid, _)| active_cid == cid)
@@ -2103,6 +2374,12 @@ pub async fn purge_expired_kv_snapshots(db: &Database) -> usize {
     for (cid, filename) in expired {
         if !filename.is_empty() && !filename.contains(['/', '\\']) {
             let _ = tokio::fs::remove_file(dir.join(filename)).await;
+        }
+        if let Some(alt) = conv_slot_alt_filename(&cid) {
+            let _ = tokio::fs::remove_file(dir.join(alt)).await;
+        }
+        if let Some(primary) = conv_slot_filename(&cid) {
+            let _ = tokio::fs::remove_file(dir.join(primary)).await;
         }
         let _ = db.delete_setting(&format!("llama_conv_slot:{cid}"));
         if active_slot_conversation()

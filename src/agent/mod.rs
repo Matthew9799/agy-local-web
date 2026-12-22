@@ -17,6 +17,7 @@ mod transcript;
 mod workflows_bridge;
 
 pub mod context_hygiene;
+pub mod kv_diag;
 
 pub use context_hygiene::{
     build_reflection_prompt, clear_stale_tool_results, parse_reflection_reply, reflection_enabled,

@@ -1395,3 +1395,159 @@ fn slot_task_id_prevents_redundant_restore_and_busy_slot_blocks_clobber() {
         server.abort();
     });
 }
+
+#[test]
+fn ab_snapshot_filenames_preserve_last_good_snapshot_on_zero_save() {
+    let (_tmp, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+
+    rt.block_on(async {
+        use axum::{
+            extract::{Query, State},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Mutex,
+        };
+
+        let n_saved_next = Arc::new(AtomicU64::new(50_000));
+        let saved_files = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        #[derive(Clone)]
+        struct St {
+            n_saved_next: Arc<AtomicU64>,
+            saved_files: Arc<Mutex<Vec<String>>>,
+        }
+
+        let st = St {
+            n_saved_next: n_saved_next.clone(),
+            saved_files: saved_files.clone(),
+        };
+
+        let app = Router::new()
+            .route(
+                "/props",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "endpoint_slots": true,
+                        "is_sleeping": false,
+                        "model_alias": "muse-glimmer-1.5",
+                        "model_path": "C:\\Models\\Muse.gguf",
+                    }))
+                }),
+            )
+            .route(
+                "/slots",
+                get(|| async {
+                    Json(serde_json::json!([{
+                        "id": 0,
+                        "is_processing": false,
+                        "n_prompt_tokens": 0,
+                        "id_task": 20001,
+                    }]))
+                }),
+            )
+            .route(
+                "/slots/0",
+                post(
+                    |State(st): State<St>,
+                     Query(q): Query<HashMap<String, String>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let fname = body["filename"].as_str().unwrap_or("").to_string();
+                        match q.get("action").map(String::as_str) {
+                            Some("save") => {
+                                st.saved_files.lock().unwrap().push(fname.clone());
+                                let n = st.n_saved_next.load(Ordering::SeqCst);
+                                Json(serde_json::json!({
+                                    "id_slot": 0,
+                                    "filename": fname,
+                                    "n_saved": n,
+                                    "n_written": if n > 0 { n * 1000 } else { 92 },
+                                    "timings": {"save_ms": 50.0},
+                                }))
+                            }
+                            Some("restore") => Json(serde_json::json!({"n_restored": 0})),
+                            _ => Json(serde_json::json!({"ok": false})),
+                        }
+                    },
+                ),
+            )
+            .with_state(st);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let _ = mgr.db.set_setting(
+            "llm_connection",
+            &serde_json::json!({
+                "type": "llama_cpp",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "muse-glimmer-1.5"
+            }),
+        );
+        agy_local_web::config::invalidate_config_cache();
+        llama_slots::reset_golden_ready_with_reason("test_ab");
+
+        // 1. First save succeeds into primary filename.
+        let r1 = llama_slots::save_conversation_slot_for(&mgr.db, &mgr.http, "chatAB", 0, "medium")
+            .await;
+        assert_eq!(r1["ok"].as_bool(), Some(true));
+        assert_eq!(r1["filename"].as_str(), Some("agy_conv_chatAB.bin"));
+
+        // 2. Second save fails with n_saved=0, n_written=92 -> must write to .alt.bin
+        //    and MUST leave the DB row pointing at the valid primary file!
+        n_saved_next.store(0, Ordering::SeqCst);
+        let r2 = llama_slots::save_conversation_slot_for(&mgr.db, &mgr.http, "chatAB", 0, "medium")
+            .await;
+        assert_eq!(r2["ok"].as_bool(), Some(false));
+        assert_eq!(
+            r2["kept_prev_filename"].as_str(),
+            Some("agy_conv_chatAB.bin")
+        );
+        let row_after_fail = mgr
+            .db
+            .kv_snapshot_get(&llama_slots::conv_kv_key("chatAB"))
+            .expect("row preserved");
+        assert_eq!(
+            row_after_fail["filename"].as_str(),
+            Some("agy_conv_chatAB.bin")
+        );
+        assert_eq!(row_after_fail["n_tokens"].as_i64(), Some(50_000));
+
+        // 3. Third save succeeds -> alternates into .alt.bin and updates DB row.
+        n_saved_next.store(75_000, Ordering::SeqCst);
+        let r3 = llama_slots::save_conversation_slot_for(&mgr.db, &mgr.http, "chatAB", 0, "medium")
+            .await;
+        assert_eq!(r3["ok"].as_bool(), Some(true));
+        assert_eq!(r3["filename"].as_str(), Some("agy_conv_chatAB.alt.bin"));
+        let row_after_ok = mgr
+            .db
+            .kv_snapshot_get(&llama_slots::conv_kv_key("chatAB"))
+            .expect("row updated");
+        assert_eq!(
+            row_after_ok["filename"].as_str(),
+            Some("agy_conv_chatAB.alt.bin")
+        );
+        assert_eq!(row_after_ok["n_tokens"].as_i64(), Some(75_000));
+
+        let files = saved_files.lock().unwrap().clone();
+        assert_eq!(
+            files,
+            vec![
+                "agy_conv_chatAB.bin",
+                "agy_conv_chatAB.alt.bin",
+                "agy_conv_chatAB.alt.bin",
+            ]
+        );
+
+        server.abort();
+    });
+}

@@ -269,7 +269,7 @@ async fn strata_load_handler(
         crate::engines::load_engine_model(&st.http, &cfg, req_model, &Value::Object(opts)).await;
     crate::strata::probe_clear();
     if res["ok"].as_bool() == Some(true) {
-        crate::llama_slots::reset_golden_ready();
+        crate::llama_slots::reset_golden_ready_with_reason("proxy::strata_load_handler");
     }
     if let Some(obj) = res.as_object_mut() {
         let model_val = obj.get("model").cloned().unwrap_or_else(|| json!("ready"));
@@ -290,7 +290,7 @@ async fn strata_unload_handler(
     let res = crate::engines::unload_engine_model(&st.http, &cfg, req_model, &b).await;
     crate::strata::probe_clear();
     if res["ok"].as_bool() == Some(true) {
-        crate::llama_slots::reset_golden_ready();
+        crate::llama_slots::reset_golden_ready_with_reason("proxy::strata_unload_handler");
     }
     Ok(Json(res))
 }

@@ -1260,13 +1260,16 @@ async fn llama_slots_bake_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.manager.active_turns_count() > 0 {
+    let active_turns = st.manager.active_turns_count();
+    if active_turns > 0 {
+        llama_slots::record_slot_event("http_bake", format!("skipped active_turns={active_turns}"));
         return Ok(Json(json!({
             "ok": false,
             "skipped": true,
             "reason": "turn currently active"
         })));
     }
+    llama_slots::record_slot_event("http_bake", "executing");
     let res = llama_slots::bake_golden_slot(&st.db, &st.http).await;
     Ok(Json(res))
 }
@@ -1282,20 +1285,39 @@ async fn llama_slots_ensure_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    if st.manager.active_turns_count() > 0 {
+    let active_turns = st.manager.active_turns_count();
+    if active_turns > 0 {
+        llama_slots::record_slot_event(
+            "http_ensure",
+            format!("skipped active_turns={active_turns}"),
+        );
+        tracing::info!(
+            active_turns,
+            "kv_diag: /api/llama-slots/ensure skipped (turn active)"
+        );
         return Ok(Json(json!({
             "ok": true,
             "skipped": true,
             "reason": "turn currently active"
         })));
     }
-    if llama_slots::active_slot_conversation().is_some() {
+    if let Some((_, active_cid, n_tok)) = llama_slots::active_slot_conversation() {
+        llama_slots::record_slot_event(
+            "http_ensure",
+            format!("skipped active_conv={active_cid} n_tok={n_tok}"),
+        );
+        tracing::info!(
+            active_cid = %active_cid,
+            n_tok,
+            "kv_diag: /api/llama-slots/ensure skipped (conversation active in slot 0)"
+        );
         return Ok(Json(json!({
             "ok": true,
             "skipped": true,
             "reason": "conversation KV cache active in slot 0"
         })));
     }
+    llama_slots::record_slot_event("http_ensure", "executing");
     let res = llama_slots::ensure_golden_prefill_blocking(&st.db, &st.http).await;
     Ok(Json(res))
 }
