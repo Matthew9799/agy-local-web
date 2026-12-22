@@ -68,6 +68,17 @@
   display: flex;
   justify-content: center;
 }
+/* Mermaid emits the rendered SVG at its intrinsic layout width, with an inline
+   style="max-width: <intrinsic>px" (useMaxWidth default). That cap pins the
+   diagram to ~1/4 of the chat column and centering cannot fix it. Stretch the
+   SVG to the wrapper's full width; !important is required to override the
+   inline style. The viewBox scales proportionally, so height follows width. */
+.mermaid-wrap svg {
+  width: 100% !important;
+  max-width: none !important;
+  height: auto !important;
+  display: block;
+}
 
 .md-chart-block {
   position: relative;

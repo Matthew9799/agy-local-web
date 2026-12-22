@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { mountApp } from "./helpers.mjs";
 
 const okJson = (obj, status = 200) => ({
@@ -172,6 +174,22 @@ test("renderMarkdown keeps mermaid detection and non-chart languages as code blo
     const textBlock = renderMarkdown("```text\ngraph TD; A-->B;\n```");
     assert.ok(textBlock.includes("language-text") || textBlock.includes(">text<"), "text lang stays code");
     assert.ok(!textBlock.includes("mermaid-wrap"));
+  } finally {
+    await flushAndCleanup(ctx);
+  }
+});
+
+test("mermaid diagrams render full chat width, overriding the inline max-width cap", async () => {
+  const ctx = mountApp({ authed: true });
+  try {
+    const css = fs.readFileSync(path.resolve("app/static/css/markdown.css"), "utf-8");
+    // Mermaid caps the SVG with an inline style="max-width: <intrinsic>px";
+    // the wrapper must stretch the SVG to 100% of the chat column. The
+    // !important declarations are required to beat the inline style.
+    assert.match(css, /\.mermaid-wrap\s+svg\s*\{[^}]*width:\s*100% !important[^}]*max-width:\s*none !important[^}]*height:\s*auto !important/s,
+      "mermaid SVG must stretch to full wrapper width");
+    const { renderMarkdown } = ctx.window.Agy;
+    assert.ok(renderMarkdown("```mermaid\ngraph TD; A-->B;\n```").includes("mermaid-wrap"));
   } finally {
     await flushAndCleanup(ctx);
   }
