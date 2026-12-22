@@ -281,7 +281,7 @@ impl Database {
         let changed = self.with_client(move |c| {
             c.execute(
                 "UPDATE passkeys SET sign_count = $1, last_used_at = $2
-                 WHERE id = $3 AND (($1 = 0 AND sign_count = 0) OR sign_count < $1)",
+                 WHERE id = $3 AND (($1::BIGINT = 0 AND sign_count = 0) OR sign_count < $1::BIGINT)",
                 &[&sign_count, &now, &cid],
             )
             .map_err(|e| anyhow!("pg update_passkey_usage: {e}"))
