@@ -1220,3 +1220,178 @@ fn test_conversation_kv_snapshot_roundtrip_and_two_week_purge() {
         server.abort();
     });
 }
+
+#[test]
+fn slot_task_id_prevents_redundant_restore_and_busy_slot_blocks_clobber() {
+    let (_tmp, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+
+    rt.block_on(async {
+        use axum::{
+            extract::{Query, State},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let slot_tokens = Arc::new(AtomicU64::new(42_000));
+        let slot_task_id = Arc::new(AtomicU64::new(10119));
+        let slot_busy = Arc::new(AtomicBool::new(false));
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let save_calls = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct St {
+            slot_tokens: Arc<AtomicU64>,
+            slot_task_id: Arc<AtomicU64>,
+            slot_busy: Arc<AtomicBool>,
+            restore_calls: Arc<AtomicUsize>,
+            save_calls: Arc<AtomicUsize>,
+        }
+
+        let state = St {
+            slot_tokens: slot_tokens.clone(),
+            slot_task_id: slot_task_id.clone(),
+            slot_busy: slot_busy.clone(),
+            restore_calls: restore_calls.clone(),
+            save_calls: save_calls.clone(),
+        };
+
+        let app = Router::new()
+            .route(
+                "/props",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "endpoint_slots": true,
+                        "is_sleeping": false,
+                        "model_alias": "muse-glimmer-1.5",
+                        "model_path": "C:\\Models\\Muse.gguf",
+                    }))
+                }),
+            )
+            .route(
+                "/slots",
+                get(|State(st): State<St>| async move {
+                    Json(serde_json::json!([{
+                        "id": 0,
+                        "is_processing": st.slot_busy.load(Ordering::SeqCst),
+                        "n_prompt_tokens": st.slot_tokens.load(Ordering::SeqCst),
+                        "id_task": st.slot_task_id.load(Ordering::SeqCst),
+                    }]))
+                }),
+            )
+            .route(
+                "/slots/0",
+                post(
+                    |State(st): State<St>,
+                     Query(q): Query<HashMap<String, String>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let fname = body["filename"].as_str().unwrap_or("").to_string();
+                        match q.get("action").map(String::as_str) {
+                            Some("save") => {
+                                st.save_calls.fetch_add(1, Ordering::SeqCst);
+                                let n = st.slot_tokens.load(Ordering::SeqCst);
+                                Json(serde_json::json!({
+                                    "id_slot": 0,
+                                    "filename": fname,
+                                    "n_saved": n,
+                                    "n_written": n * 1000,
+                                    "timings": {"save_ms": 100.0},
+                                }))
+                            }
+                            Some("restore") => {
+                                if fname == "__agy_capprobe_missing.bin" {
+                                    return Json(serde_json::json!({"n_restored": 0}));
+                                }
+                                st.restore_calls.fetch_add(1, Ordering::SeqCst);
+                                Json(serde_json::json!({
+                                    "id_slot": 0,
+                                    "filename": fname,
+                                    "n_restored": 42_000,
+                                    "n_read": 42_000_000,
+                                    "timings": {"restore_ms": 120.0},
+                                }))
+                            }
+                            _ => Json(serde_json::json!({"ok": false})),
+                        }
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let _ = mgr.db.set_setting(
+            "llm_connection",
+            &serde_json::json!({
+                "type": "llama_cpp",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "muse-glimmer-1.5"
+            }),
+        );
+        agy_local_web::config::invalidate_config_cache();
+        llama_slots::reset_golden_ready();
+
+        // Save chatIdle while id_task = 10119.
+        let saved =
+            llama_slots::save_conversation_slot_for(&mgr.db, &mgr.http, "chatIdle", 0, "medium")
+                .await;
+        assert_eq!(saved["ok"].as_bool(), Some(true));
+        assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate llama.cpp b13517+ zeroing n_prompt_tokens while idle on the SAME id_task.
+        slot_tokens.store(0, Ordering::SeqCst);
+        let warm = llama_slots::ensure_conversation_slot_restored(
+            &mgr.db, &mgr.http, "chatIdle", "medium",
+        )
+        .await;
+        assert_eq!(warm["restored"].as_bool(), Some(true));
+        assert_eq!(warm["already_warm"].as_bool(), Some(true));
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+
+        // If another task ran on slot 0 (id_task changed), restore MUST happen.
+        slot_task_id.store(10120, Ordering::SeqCst);
+        let restored = llama_slots::ensure_conversation_slot_restored(
+            &mgr.db, &mgr.http, "chatIdle", "medium",
+        )
+        .await;
+        assert_eq!(restored["restored"].as_bool(), Some(true));
+        assert_eq!(restored["already_warm"].as_bool(), Some(false));
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+
+        // While slot 0 is busy processing, save & restore must skip instead of clobbering.
+        slot_busy.store(true, Ordering::SeqCst);
+        let skip_save =
+            llama_slots::save_conversation_slot_for(&mgr.db, &mgr.http, "chatIdle", 0, "medium")
+                .await;
+        assert_eq!(skip_save["skipped"].as_bool(), Some(true));
+        assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+
+        llama_slots::clear_active_slot_conversation();
+        let skip_restore = llama_slots::ensure_conversation_slot_restored(
+            &mgr.db, &mgr.http, "chatIdle", "medium",
+        )
+        .await;
+        assert_eq!(skip_restore["busy"].as_bool(), Some(true));
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+
+        let hash = llama_slots::golden_prefix_hash_for(&mgr.db, "medium");
+        let _ = mgr
+            .db
+            .set_setting("llama_golden_prefix_hash", &serde_json::json!(hash));
+        let skip_golden =
+            llama_slots::ensure_golden_prefill_blocking_for(&mgr.db, &mgr.http, "medium").await;
+        assert_eq!(skip_golden["skipped"].as_bool(), Some(true));
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    });
+}

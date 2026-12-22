@@ -760,9 +760,10 @@ impl AgentManager {
                 Some("cancelled"),
             );
         }
-        if subagent_run_id.is_empty() {
-            self.invalidate_live_transcript(cid);
-        }
+        // PREFIX INVARIANT: cancelling before any LLM step started never
+        // modified `live_transcript:{cid}`; preserve prior committed turns so
+        // the next prompt continues seamlessly instead of cold-starting.
+        let _ = (cid, subagent_run_id);
         let mut g = lock_unpoison(turn);
         g.emit(
             "cancelled",
@@ -1034,8 +1035,9 @@ impl AgentManager {
             )
             .await;
             let conv_warm = conv_restore["restored"].as_bool().unwrap_or(false);
-            if conv_warm {
-                if crate::llama_slots::golden_blocking_enabled(&self.db) {
+            let slot_busy = conv_restore["busy"].as_bool().unwrap_or(false);
+            if conv_warm || slot_busy {
+                if conv_warm && crate::llama_slots::golden_blocking_enabled(&self.db) {
                     lock_unpoison(turn).emit(
                         "golden_prefill",
                         json!({"done": true, "ok": true, "result": conv_restore}),
@@ -1899,11 +1901,10 @@ impl AgentManager {
         );
 
         let interrupted_for_queue = lock_unpoison(turn).interrupted_for_queue;
-        // Persist the canonical transcript once at the turn boundary, ALWAYS
-        // running the hygiene pass (clear stale tool results) first — the
-        // shrunk array becomes the new canonical prefix. `save_live_transcript`
-        // also sanitizes trailing dangling tool_calls, which the hygiene path
-        // relies on; doing both in one write avoids the double-persist race.
+        // Persist the canonical transcript once at the turn boundary.
+        // Tool-result clearing is opt-in (OFF by default) to preserve the
+        // historical KV prefix verbatim. `save_live_transcript` also sanitizes
+        // trailing dangling tool_calls; doing both in one write avoids races.
         let final_transcript_saved =
             subagent_run_id.is_empty() && final_status == "done" && !interrupted_for_queue;
         if final_transcript_saved {
@@ -1967,7 +1968,14 @@ impl AgentManager {
                 }
             }
         } else if subagent_run_id.is_empty() && final_status != "done" {
-            self.invalidate_live_transcript(cid);
+            // PREFIX INVARIANT: a cancelled or errored turn did NOT commit to
+            // `live_transcript:{cid}`; leave the prior committed transcript
+            // intact so the next prompt never rewrites earlier context.
+            tracing::debug!(
+                cid = %cid,
+                status = %final_status,
+                "preserving existing live_transcript after non-done turn"
+            );
         }
 
         if subagent_run_id.is_empty()

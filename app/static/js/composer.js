@@ -345,7 +345,8 @@
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
     const activeBackend = activeConv?.backend || $("backend-select")?.value || "primary";
     const isLlama = activeBackend !== "gemini" && (state.connection?.type || "") === "llama_cpp";
-    if (isLlama && ls.enabled && ls.golden_blocking && !ls.golden_ready_this_run) {
+    const hasPriorMsgs = Array.isArray(state.messages) && state.messages.length > 0;
+    if (isLlama && ls.enabled && ls.golden_blocking && !ls.golden_ready_this_run && !hasPriorMsgs && !ls.active_slot_conversation) {
       _preSendInFlight = true;
       try {
         await Agy.runGoldenPrefillEnsure?.({ label: "Preparing cached system prompt…" });

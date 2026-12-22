@@ -1294,7 +1294,14 @@
     // streaming.js fix), but the ensure endpoint would still poll /slots for 90s
     // against a dead server. Gate on the status probe's server_slots field.
     Agy.refreshGoldenPrefillPanel?.();
-    if (cfgData?.connection?.type === "llama_cpp" && cfgData?.llama_slots?.enabled && cfgData.llama_slots.golden_blocking && cfgData.llama_slots.server_slots != null) {
+    if (
+      cfgData?.connection?.type === "llama_cpp" &&
+      cfgData?.llama_slots?.enabled &&
+      cfgData.llama_slots.golden_blocking &&
+      cfgData.llama_slots.server_slots != null &&
+      !cfgData.llama_slots.active_slot_conversation &&
+      !cfgData.llama_slots.golden_ready_this_run
+    ) {
       Agy.runGoldenPrefillEnsure?.({ silent: true });
     }
     if (state._llamaSlotsTimer) clearInterval(state._llamaSlotsTimer);

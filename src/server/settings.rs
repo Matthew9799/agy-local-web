@@ -1260,6 +1260,13 @@ async fn llama_slots_bake_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    if st.manager.active_turns_count() > 0 {
+        return Ok(Json(json!({
+            "ok": false,
+            "skipped": true,
+            "reason": "turn currently active"
+        })));
+    }
     let res = llama_slots::bake_golden_slot(&st.db, &st.http).await;
     Ok(Json(res))
 }
@@ -1275,6 +1282,20 @@ async fn llama_slots_ensure_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    if st.manager.active_turns_count() > 0 {
+        return Ok(Json(json!({
+            "ok": true,
+            "skipped": true,
+            "reason": "turn currently active"
+        })));
+    }
+    if llama_slots::active_slot_conversation().is_some() {
+        return Ok(Json(json!({
+            "ok": true,
+            "skipped": true,
+            "reason": "conversation KV cache active in slot 0"
+        })));
+    }
     let res = llama_slots::ensure_golden_prefill_blocking(&st.db, &st.http).await;
     Ok(Json(res))
 }
