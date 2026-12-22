@@ -1,18 +1,19 @@
 //! Shell execution: persistent terminals, background tasks, and command execution.
-use std::collections::HashMap;
+use super::guards::{
+    detect_shell_file_crud, kill_pgid_or_pid, BG_OUTPUT_CAP, MAX_PERSISTENT_TERMS,
+};
+use super::scope::{PersistentTerm, ShellPool, TurnShellScope};
+use crate::config::{get_default_workspace, get_host_user, host_exec_available};
+use crate::tools::truncate_chars;
+use crate::util::lock_unpoison;
+use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use serde_json::Value;
 use uuid::Uuid;
-use crate::config::{get_default_workspace, get_host_user, host_exec_available};
-use crate::util::lock_unpoison;
-use crate::tools::truncate_chars;
-use super::guards::{detect_shell_file_crud, mask_quoted_and_heredocs, BG_OUTPUT_CAP, MAX_PERSISTENT_TERMS, kill_pgid_or_pid};
-use super::scope::{PersistentTerm, ShellPool, TurnShellScope};
 const MAX_BG_TASKS: usize = 128;
 
 /// Shell-quote a single argument safely for `/bin/bash`.

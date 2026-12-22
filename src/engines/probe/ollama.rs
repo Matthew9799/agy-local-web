@@ -10,14 +10,9 @@ use crate::cache::{cache_get, cache_set};
 use crate::providers::clean_model_display_name;
 use crate::strata::{effective_api_key, http_json_with_headers};
 
-use super::super::caps::{
-    empty_caps_value, pick_default_level,
-    sort_reasoning_levels,
-};
+use super::super::caps::{empty_caps_value, pick_default_level, sort_reasoning_levels};
+use super::super::{model_matches, root_url_from_base, v1_url_from_base};
 use super::common::{base_status_envelope, finalize_auth_error};
-use super::super::{
-    model_matches, root_url_from_base, v1_url_from_base,
-};
 
 async fn fetch_ollama_show_cached(
     client: &reqwest::Client,

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
-use crate::tools::{is_file_modify_tool, needs_approval, truncate_chars, PreShellFileState, TurnShellScope};
+use crate::tools::{
+    is_file_modify_tool, needs_approval, truncate_chars, PreShellFileState, TurnShellScope,
+};
 use crate::util::{lock_unpoison, now_ts};
 
 use super::super::live_turn::wait_turn_cancel;
@@ -20,7 +22,7 @@ use super::super::AgentManager;
 use uuid::Uuid;
 
 impl AgentManager {
-/// Execute every tool call of one streamed step: pre-launch the parallel-
+    /// Execute every tool call of one streamed step: pre-launch the parallel-
     /// safe prefix (read-only FS tools, auto-approved MCP calls, read-only
     /// subagents), then walk the calls in order — approval-gating mutating
     /// calls, and recording each result into the live turn and the request

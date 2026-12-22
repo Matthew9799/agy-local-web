@@ -13,14 +13,14 @@ use super::super::live_turn::{wait_turn_cancel, LiveTurn};
 use super::super::sanitize::StreamMetaParser;
 use super::super::AgentManager;
 use super::gemini::build_gemini_payload;
+use super::gemini::sanitize_gemini_model_id;
 use super::gemini_sse::parse_gemini_sse_payload;
 use super::reasoning::{build_gemini_thinking_config, StepOutcome, StreamStepMetaCtx};
 use super::sse::{read_error_body_capped, REQUEST_SEND_TIMEOUT_SECS};
-use super::gemini::sanitize_gemini_model_id;
-
 
 impl AgentManager {
-pub(in crate::agent) async fn stream_gemini_step(
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::agent) async fn stream_gemini_step(
         &self,
         cid: &str,
         model: &str,
@@ -294,5 +294,5 @@ pub(in crate::agent) async fn stream_gemini_step(
             predicted_per_second: None,
             finish_reason,
         })
-}
+    }
 }

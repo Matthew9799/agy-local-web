@@ -1,18 +1,19 @@
 //! Canonical KV-cache transcript persistence, cold-start resume history, and compaction state builders.
-use super::bookkeeping::{sanitize_live_transcript, is_pinned_root_message};
-use super::resume::{is_framework_injected_user_message, build_resume_history, extract_preserved_user_messages, build_compaction_digest, rebuild_compacted_messages_with_users};
+use super::bookkeeping::{is_pinned_root_message, sanitize_live_transcript};
+use super::resume::{
+    build_compaction_digest, build_resume_history, extract_preserved_user_messages,
+    is_framework_injected_user_message, rebuild_compacted_messages_with_users,
+};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::db::Database;
+use super::super::live_turn::LiveTurn;
+use super::super::AgentManager;
 use crate::tools::truncate_chars;
 use crate::util::{lock_unpoison, now_ts};
-use super::super::live_turn::LiveTurn;
-use super::super::prompt::{INITIAL_REQUEST_MARKER, PUSH_SUMMARY_BOOKKEEPING_ASK};
-use super::super::AgentManager;
 
 impl AgentManager {
     fn insert_live_transcript(&self, cid: &str, messages: Vec<Value>) {
@@ -271,7 +272,7 @@ impl AgentManager {
     }
 }
 
-pub(in crate::agent) fn estimate_messages_tokens(messages: &[Value]) -> usize {
+pub(crate) fn estimate_messages_tokens(messages: &[Value]) -> usize {
     let chars: usize = messages
         .iter()
         .map(|m| {
@@ -288,4 +289,3 @@ pub(in crate::agent) fn estimate_messages_tokens(messages: &[Value]) -> usize {
         .sum();
     (chars as f64 / 3.5) as usize
 }
-

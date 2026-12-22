@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 
 use crate::db::Database;
 
-
 pub fn get_gemini_api_key(db: &Database) -> String {
     if let Some(cfg) = db.get_setting("llm_connection") {
         if cfg["type"].as_str() == Some("gemini") {
@@ -132,7 +131,10 @@ pub fn apply_reasoning_opts(body: &mut Value, opts: &ReasoningRequestOpts) {
     }
 }
 
-pub(in crate::agent) fn build_gemini_thinking_config(model: &str, reasoning_level: &str) -> Option<Value> {
+pub(in crate::agent) fn build_gemini_thinking_config(
+    model: &str,
+    reasoning_level: &str,
+) -> Option<Value> {
     let m = model.trim().to_ascii_lowercase();
     let lvl = reasoning_level.trim().to_ascii_lowercase();
     if lvl.is_empty() {

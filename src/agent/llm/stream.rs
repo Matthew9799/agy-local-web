@@ -14,9 +14,10 @@ use super::super::live_turn::{wait_turn_cancel, LiveTurn};
 use super::super::sanitize::StreamMetaParser;
 use super::super::AgentManager;
 use super::openai::parse_openai_sse_payload;
-use super::reasoning::{apply_reasoning_opts, ReasoningRequestOpts, StepOutcome, StreamStepMetaCtx};
+use super::reasoning::{
+    apply_reasoning_opts, ReasoningRequestOpts, StepOutcome, StreamStepMetaCtx,
+};
 use super::sse::{read_error_body_capped, ThinkTagSplitter, REQUEST_SEND_TIMEOUT_SECS};
-
 
 impl AgentManager {
     pub(in crate::agent) fn push_thought_delta(
@@ -582,5 +583,4 @@ impl AgentManager {
             finish_reason,
         })
     }
-
 }

@@ -1,13 +1,7 @@
-use super::urls::{REASONING_ORDER, PROBE_CACHE_TTL, no_redirect_client, strata_upstream_resolved, auth_fingerprint, apply_validated_extra_headers};
 use super::reasoning::effective_api_key;
-use std::net::{SocketAddr, UdpSocket};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use super::urls::{apply_validated_extra_headers, no_redirect_client};
+use serde_json::Value;
 use std::time::Duration;
-use anyhow::Result;
-use regex::Regex;
-use serde_json::{json, Value};
-use crate::cache::{cache_delete, cache_get, cache_set};
 pub async fn http_json_with_headers(
     _client: &reqwest::Client,
     url: &str,
@@ -142,6 +136,3 @@ pub async fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
     }
     false
 }
-
-const MAX_WOL_BROADCASTS: usize = 16;
-

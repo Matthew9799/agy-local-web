@@ -9,12 +9,13 @@ use crate::providers::clean_model_display_name;
 use crate::strata::{effective_api_key, http_json_with_headers};
 
 use super::super::caps::urlencode_query_value;
-use super::common::{base_status_envelope, finalize_auth_error};
 use super::super::{
-    extract_llama_engine_options,
-    model_matches, parse_reasoning_caps_from_props, root_url_from_base, v1_url_from_base,
+    extract_llama_engine_options, model_matches, parse_reasoning_caps_from_props,
+    root_url_from_base, v1_url_from_base,
 };
+use super::common::{base_status_envelope, finalize_auth_error};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_llama_cpp(
     client: &reqwest::Client,
     label: &str,

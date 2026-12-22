@@ -1,23 +1,6 @@
 //! Shell quoting, host-namespace wrapping, persistent terminals, and background command pool.
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-
-use serde_json::Value;
-use uuid::Uuid;
-
-use crate::config::{get_default_workspace, get_host_user, host_exec_available};
-use crate::util::lock_unpoison;
-
-use crate::tools::truncate_chars;
-
 pub(crate) const BG_OUTPUT_CAP: usize = 120_000;
-const MAX_BG_TASKS: usize = 128;
 pub(crate) const MAX_PERSISTENT_TERMS: usize = 32;
 
 /// v5.5.3: hard enforcement of the file-CRUD policy — detect shell commands that

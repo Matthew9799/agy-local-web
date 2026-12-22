@@ -10,7 +10,6 @@ use crate::tools::truncate_chars;
 
 use super::super::live_turn::{wait_turn_cancel, LiveTurn};
 
-
 pub(in crate::agent) const MAX_TOOL_ARGS_BYTES: usize = 4 * 1024 * 1024;
 pub(in crate::agent) const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 pub(in crate::agent) const ERROR_BODY_TIMEOUT_SECS: u64 = 15;
@@ -62,7 +61,6 @@ pub(in crate::agent) async fn read_error_body_capped(
 /// Incremental `<think>` / `</think>` tag splitter safe across arbitrary SSE
 /// chunk boundaries. ASCII case-insensitive; byte indices match UTF-8 offsets
 /// because `to_ascii_lowercase()` never changes byte lengths.
-
 pub(in crate::agent) struct ThinkTagSplitter {
     in_think: bool,
     buf: String,
@@ -131,7 +129,11 @@ impl ThinkTagSplitter {
         }
     }
 
-    pub(in crate::agent) fn flush(&mut self, mut on_thought: impl FnMut(&str), mut on_visible: impl FnMut(&str)) {
+    pub(in crate::agent) fn flush(
+        &mut self,
+        mut on_thought: impl FnMut(&str),
+        mut on_visible: impl FnMut(&str),
+    ) {
         if self.buf.is_empty() {
             return;
         }

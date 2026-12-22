@@ -32,7 +32,10 @@ pub(super) fn routes() -> axum::Router<crate::AppState> {
             "/api/settings/profiles/:pid",
             axum::routing::delete(profiles::delete_profile_handler),
         )
-        .route("/api/config", axum::routing::get(config::get_config_handler))
+        .route(
+            "/api/config",
+            axum::routing::get(config::get_config_handler),
+        )
         .route(
             "/api/llama-slots/status",
             axum::routing::get(config::llama_slots_status_handler),
@@ -47,8 +50,7 @@ pub(super) fn routes() -> axum::Router<crate::AppState> {
         )
         .route(
             "/api/settings",
-            axum::routing::get(config::get_settings_handler)
-                .patch(config::patch_settings_handler),
+            axum::routing::get(config::get_settings_handler).patch(config::patch_settings_handler),
         )
         .route(
             "/api/settings/auto-resume",
@@ -67,7 +69,10 @@ pub(super) fn routes() -> axum::Router<crate::AppState> {
             "/api/push/unsubscribe",
             axum::routing::post(push::push_unsubscribe_handler),
         )
-        .route("/api/push/test", axum::routing::post(push::push_test_handler))
+        .route(
+            "/api/push/test",
+            axum::routing::post(push::push_test_handler),
+        )
         .route(
             "/api/mcp/servers",
             axum::routing::get(mcp::list_mcp_handler).post(mcp::add_mcp_handler),
@@ -76,7 +81,10 @@ pub(super) fn routes() -> axum::Router<crate::AppState> {
             "/api/mcp/servers/:sid",
             axum::routing::patch(mcp::patch_mcp_handler).delete(mcp::delete_mcp_handler),
         )
-        .route("/api/mcp/import-json", axum::routing::post(mcp::import_mcp_handler))
+        .route(
+            "/api/mcp/import-json",
+            axum::routing::post(mcp::import_mcp_handler),
+        )
         .route(
             "/api/mcp/scan-dirs",
             axum::routing::put(mcp::set_mcp_scan_dirs_handler),
@@ -90,7 +98,9 @@ pub use redact::validate_mutable_settings_keys_for_test;
 mod tests {
     use serde_json::json;
 
-    use super::redact::{redact_connection_secrets, redact_profile, validate_mutable_settings_keys};
+    use super::redact::{
+        redact_connection_secrets, redact_profile, validate_mutable_settings_keys,
+    };
 
     #[test]
     fn mutable_settings_allowlist_blocks_internal_keys() {

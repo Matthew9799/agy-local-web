@@ -11,8 +11,7 @@ use crate::config::{get_default_workspace, load_config_cached};
 use crate::providers::{clean_model_display_name, get_provider_upstream};
 use crate::tools::{
     builtin_tool_schemas, detect_leaked_tool_call, extract_leaked_tool_calls, finalize_steps,
-    format_plan_status, is_complete_step_status,
-    truncate_chars, PreShellFileState,
+    format_plan_status, is_complete_step_status, truncate_chars, PreShellFileState,
 };
 use crate::util::lock_unpoison;
 
@@ -22,7 +21,9 @@ use super::super::llm::StreamStepMetaCtx;
 use super::super::prompt::COMPACTION_PROTOCOL;
 use super::super::runner::{DONE_HISTORY_CAP, MAX_TURN_STEPS};
 use super::super::runner_common::TurnRunCtx;
-use super::super::runner_recovery::{is_context_overflow_error, is_dangling_colon_text, TurnLoopState};
+use super::super::runner_recovery::{
+    is_context_overflow_error, is_dangling_colon_text, TurnLoopState,
+};
 use super::super::runner_state::TurnDoneGuard;
 use super::super::sanitize::{
     clean_push_text, contains_leaked_meta_tag, strip_chat_meta_tags,
@@ -774,7 +775,9 @@ impl AgentManager {
                         step = step_iter,
                         "injecting LOOP-RECOVERY notice after detected thinking loop"
                     );
-                    messages.push(json!({"role": "user", "content": super::super::LOOP_RESTART_NOTICE}));
+                    messages.push(
+                        json!({"role": "user", "content": super::super::LOOP_RESTART_NOTICE}),
+                    );
                 }
             }
 

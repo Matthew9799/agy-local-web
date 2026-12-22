@@ -1,9 +1,8 @@
-use std::collections::HashSet;
+use crate::agent::prompt::INITIAL_REQUEST_MARKER;
 use crate::db::Database;
-use crate::util::{lock_unpoison, now_ts};
-use serde_json::{json, Value};
 use crate::tools::truncate_chars;
-use crate::agent::prompt::{INITIAL_REQUEST_MARKER, PUSH_SUMMARY_BOOKKEEPING_ASK};
+use serde_json::{json, Value};
+use std::collections::HashSet;
 fn estimate_msg_chars(m: &Value) -> usize {
     let mut n = 12;
     if let Some(tools) = m["tools"].as_array() {
@@ -683,4 +682,3 @@ pub fn build_resume_history_capped(
     let est_toks = ((full.len() as f64) / chars_per_tok) as usize;
     (full, count, est_toks)
 }
-

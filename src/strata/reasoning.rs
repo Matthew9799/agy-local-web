@@ -1,12 +1,6 @@
-use super::urls::{REASONING_ORDER, PROBE_CACHE_TTL};
-use std::net::{SocketAddr, UdpSocket};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
-use anyhow::Result;
+use super::urls::REASONING_ORDER;
 use regex::Regex;
-use serde_json::{json, Value};
-use crate::cache::{cache_delete, cache_get, cache_set};
+use std::sync::OnceLock;
 pub fn parse_reasoning_levels_from_template(chat_template: &str) -> (Vec<String>, String) {
     if chat_template.trim().is_empty() {
         return (Vec::new(), String::new());
@@ -117,4 +111,3 @@ pub fn is_placeholder_api_key(key: &str) -> bool {
 pub fn key_is_usable(key: &str) -> bool {
     effective_api_key(key).is_some()
 }
-

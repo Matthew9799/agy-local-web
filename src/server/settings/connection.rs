@@ -1,33 +1,23 @@
 //! LLM connection/profile settings, application configuration, Web Push, and MCP registry routes. Split from `settings.rs` (v5.20.0).
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get, patch, post, put};
-use axum::{Json, Router};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
+use super::redact::{
+    redact_connection_secrets, redact_extra_headers, restore_masked_headers, MASKED_SECRET,
+};
+use super::validate::{
+    effective_connection_origin, proxy_url_origin_unchanged, validate_outbound_url,
+    validate_strata_host,
+};
 use crate::agent::get_gemini_api_key;
-use crate::config::{
-    get_default_workspace, get_default_workspaces, host_exec_available, invalidate_config_cache,
-    load_config, provider_presets,
-};
-use crate::llama_slots;
-use crate::mcp::{
-    delete_server, get_scan_dirs, import_mcp_json_config, invalidate_mcp_discovery_cache,
-    list_servers, save_servers, scan_directories, set_scan_dirs, upsert_server,
-};
+use crate::config::{invalidate_config_cache, load_config, provider_presets};
 use crate::providers::get_provider_upstream;
-use crate::push::{add_subscription, get_public_key, remove_subscription, send_push};
-use crate::strata::{resolve_proxy_url, strata_base_url};
-use crate::util::{env_truthy, validate_outbound_url_resolved};
 use crate::AppState;
-use super::redact::{redact_connection_secrets, redact_profile, redact_extra_headers, restore_masked_headers, MASKED_SECRET};
-use super::validate::{validate_setting_value, validate_strata_host, validate_outbound_url, effective_connection_origin, proxy_url_origin_unchanged, format_origin_tuple};
 
-use super::super::common::{
-    api_err, auth_is_root, origin_host_from_headers, ApiErr, AuthSession, RequireRoot,
-};
+use super::super::common::{api_err, ApiErr, RequireRoot};
 
 pub(in crate::server) fn build_connection_view(cfg: &Value) -> Value {
     let up = get_provider_upstream(cfg);

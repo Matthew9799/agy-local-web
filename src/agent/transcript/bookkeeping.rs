@@ -1,6 +1,6 @@
-use serde_json::{json, Value};
-use crate::agent::prompt::{PUSH_SUMMARY_BOOKKEEPING_ASK, INITIAL_REQUEST_MARKER};
 use super::resume::is_framework_injected_user_message;
+use crate::agent::prompt::{INITIAL_REQUEST_MARKER, PUSH_SUMMARY_BOOKKEEPING_ASK};
+use serde_json::{json, Value};
 /// v5.3.9: build the push-summary bookkeeping transcript.
 pub fn build_bookkeeping_messages(turn_messages: &[Value], final_reply: &str) -> Vec<Value> {
     if turn_messages.is_empty() {

@@ -6,11 +6,10 @@ use serde_json::{json, Value};
 
 use crate::strata::effective_api_key;
 
+use super::super::{fetch_gemini_models_live, gemini_api_base_url};
 use super::common::{base_status_envelope, finalize_auth_error};
-use super::super::{
-    fetch_gemini_models_live, gemini_api_base_url,
-};
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::engines) async fn probe_gemini(
     client: &reqwest::Client,
     label: &str,

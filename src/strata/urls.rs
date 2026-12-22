@@ -1,14 +1,10 @@
 use super::reasoning::effective_api_key;
-use std::net::{SocketAddr, UdpSocket};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::Result;
-use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::cache::{cache_delete, cache_get, cache_set};
+use crate::cache::cache_delete;
 
 pub(crate) const REASONING_ORDER: &[&str] = &[
     "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -246,4 +242,3 @@ pub fn probe_clear() {
         cache_delete(prefix);
     }
 }
-

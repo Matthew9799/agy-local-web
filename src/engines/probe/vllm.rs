@@ -9,12 +9,13 @@ use crate::providers::clean_model_display_name;
 use crate::strata::{effective_api_key, http_json_with_headers};
 
 use super::super::caps::heuristic_reasoning_caps_for_model;
-use super::common::{base_status_envelope, finalize_auth_error};
 use super::super::{
-    extract_context_from_openai_item, fetch_vllm_metrics_cached,
-    model_matches, root_url_from_base, v1_url_from_base,
+    extract_context_from_openai_item, fetch_vllm_metrics_cached, model_matches, root_url_from_base,
+    v1_url_from_base,
 };
+use super::common::{base_status_envelope, finalize_auth_error};
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::engines) async fn probe_vllm(
     client: &reqwest::Client,
     label: &str,

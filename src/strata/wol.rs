@@ -1,13 +1,10 @@
 const MAX_WOL_BROADCASTS: usize = 16;
-use super::urls::{probe_clear, strata_base_url};
+use super::urls::probe_clear;
+use anyhow::Result;
+use serde_json::{json, Value};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::Duration;
-use anyhow::Result;
-use regex::Regex;
-use serde_json::{json, Value};
-use crate::cache::{cache_delete, cache_get, cache_set};
 fn validate_wol_mac(mac: &str) -> Result<([u8; 6], String)> {
     if !mac.bytes().all(|b| {
         b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'-') || b.is_ascii_whitespace()
@@ -174,4 +171,3 @@ pub async fn send_wol(cfg: &Value) -> Result<Value> {
 pub(crate) fn empty_reasoning_caps() -> Value {
     json!({"reasoning_levels": [], "default_reasoning_level": "", "native_reasoning_effort": false})
 }
-

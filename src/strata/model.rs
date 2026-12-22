@@ -1,14 +1,9 @@
-use super::urls::{strata_base_url, no_redirect_client, strata_upstream_resolved};
-use super::reasoning::{effective_api_key, is_placeholder_api_key};
 use super::http::{http_json_with_headers, tcp_reachable};
-use std::net::{SocketAddr, UdpSocket};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
+use super::reasoning::is_placeholder_api_key;
+use super::urls::{strata_base_url, strata_upstream_resolved};
 use anyhow::Result;
-use regex::Regex;
 use serde_json::{json, Value};
-use crate::cache::{cache_delete, cache_get, cache_set};
+use std::time::Duration;
 pub async fn llama_cpp_ensure_loaded(client: &reqwest::Client, cfg: &Value) -> Value {
     crate::engines::load_engine_model(client, cfg, None, &json!({})).await
 }

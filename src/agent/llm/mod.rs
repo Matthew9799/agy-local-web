@@ -2,8 +2,8 @@
 
 mod gemini;
 mod gemini_sse;
-mod openai;
 mod oneshot;
+mod openai;
 mod reasoning;
 mod sse;
 mod stream;

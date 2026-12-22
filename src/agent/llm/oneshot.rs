@@ -8,13 +8,12 @@ use crate::tools::truncate_chars;
 
 use super::super::sanitize::strip_thinking_blocks;
 use super::super::AgentManager;
+use super::gemini::{parse_gemini_candidate_text, sanitize_gemini_model_id};
 use super::reasoning::get_gemini_api_key;
 use super::reasoning::HelperLlmGuard;
-use super::gemini::{parse_gemini_candidate_text, sanitize_gemini_model_id};
-
 
 impl AgentManager {
-pub async fn one_shot_completion(
+    pub async fn one_shot_completion(
         &self,
         upstream: &Value,
         prompt: &str,
@@ -185,5 +184,5 @@ pub async fn one_shot_completion(
         } else {
             Some(cleaned)
         }
-}
+    }
 }

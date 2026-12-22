@@ -1,15 +1,12 @@
-use super::wol::empty_reasoning_caps;
-use super::urls::{probe_key, strata_base_url, REASONING_ORDER, PROBE_CACHE_TTL, no_redirect_client, strata_upstream_resolved, auth_fingerprint, apply_validated_extra_headers, root_url_preserving_scheme};
 use super::http::{http_json_with_headers, tcp_reachable};
 use super::reasoning::effective_api_key;
-use std::net::{SocketAddr, UdpSocket};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
-use anyhow::Result;
-use regex::Regex;
+use super::urls::{
+    auth_fingerprint, probe_key, root_url_preserving_scheme, strata_upstream_resolved,
+    PROBE_CACHE_TTL,
+};
+use super::wol::empty_reasoning_caps;
+use crate::cache::{cache_get, cache_set};
 use serde_json::{json, Value};
-use crate::cache::{cache_delete, cache_get, cache_set};
 pub fn reasoning_caps_cache_key(root: &str, api_key: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -386,4 +383,3 @@ pub(crate) async fn get_strata_live_context_direct(client: &reqwest::Client, cfg
     }
     out
 }
-

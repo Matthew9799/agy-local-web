@@ -4,14 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-
 use super::super::live_turn::LiveTurn;
 use super::super::sanitize::StreamMetaParser;
 use super::super::AgentManager;
 use super::reasoning::StreamStepMetaCtx;
 use super::sse::{format_inband_sse_error, MAX_TOOL_ARGS_BYTES};
 
-
+#[allow(clippy::too_many_arguments)]
 pub(in crate::agent) fn parse_gemini_sse_payload(
     mgr: &AgentManager,
     cid: &str,

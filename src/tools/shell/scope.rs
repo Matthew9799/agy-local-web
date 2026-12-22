@@ -1,10 +1,10 @@
 //! Persistent-terminal scope tracking for a single agent turn.
+use crate::tools::shell::exec::BgCmdState;
+use crate::util::lock_unpoison;
 use std::collections::HashMap;
 use std::process::{Child, ChildStdin};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use crate::util::lock_unpoison;
-use crate::tools::shell::exec::BgCmdState;
 
 pub struct PersistentTerm {
     pub child: Child,

@@ -9,15 +9,13 @@ use crate::providers::clean_model_display_name;
 use crate::strata::{effective_api_key, http_json_with_headers};
 
 use super::super::caps::{
-    heuristic_reasoning_caps_for_model, pick_default_level,
-    sort_reasoning_levels,
+    heuristic_reasoning_caps_for_model, pick_default_level, sort_reasoning_levels,
 };
-use super::openai::probe_openai_compat;
+use super::super::{model_matches, root_url_from_base, v1_url_from_base};
 use super::common::{base_status_envelope, finalize_auth_error};
-use super::super::{
-    model_matches, root_url_from_base, v1_url_from_base,
-};
+use super::openai::probe_openai_compat;
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::engines) async fn probe_lm_studio(
     client: &reqwest::Client,
     label: &str,

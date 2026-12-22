@@ -4,9 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-
 use super::super::sanitize::strip_thinking_blocks;
-
 
 pub(in crate::agent) fn parse_gemini_candidate_text(v: &Value) -> Option<String> {
     let parts = v["candidates"][0]["content"]["parts"].as_array()?;

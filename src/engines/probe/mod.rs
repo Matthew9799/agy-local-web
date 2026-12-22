@@ -10,8 +10,8 @@ mod ollama;
 mod openai;
 mod vllm;
 
-pub(crate) use llama::probe_llama_cpp;
 pub(in crate::engines) use gemini::probe_gemini;
+pub(crate) use llama::probe_llama_cpp;
 pub(in crate::engines) use lm_studio::probe_lm_studio;
 pub(in crate::engines) use ollama::probe_ollama;
 pub(in crate::engines) use openai::probe_openai_compat;

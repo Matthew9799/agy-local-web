@@ -4,7 +4,6 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-
 use super::super::auth_error_message;
 
 pub(in crate::engines) fn base_status_envelope(
