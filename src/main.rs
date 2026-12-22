@@ -366,6 +366,7 @@ async fn async_main() {
                 }
                 agy_local_web::llama_slots::sweep_idle_conversation_slots(&st_c.db, &st_c.http)
                     .await;
+                agy_local_web::llama_slots::purge_expired_kv_snapshots(&st_c.db).await;
             }
         }));
     }

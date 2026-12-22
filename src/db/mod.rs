@@ -4,6 +4,7 @@ mod agent_state;
 mod auth;
 mod backup;
 mod conversations;
+mod kv_cache;
 mod library;
 mod messages;
 pub mod pg_pool;
@@ -31,6 +32,7 @@ pub use crate::util::now_ts;
 pub use agent_state::{
     build_mandatory_notes_block, render_mandatory_notes_block_for, AgentNoteRow, MANDATORY_NOTE_TAG,
 };
+pub use kv_cache::KvSnapshotInput;
 pub use pg_pool::sanitize_schema_name;
 pub use schema::pg_schema_ddl;
 pub use users::{normalize_role, normalize_username, ROLE_ROOT, ROLE_USER};

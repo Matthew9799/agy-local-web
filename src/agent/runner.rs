@@ -1023,7 +1023,25 @@ impl AgentManager {
             .unwrap_or("medium")
             .to_string();
         if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
-            if crate::llama_slots::golden_blocking_enabled(&self.db) {
+            // Tier 2 (per-conversation KV cache): restore this chat's saved slot
+            // if available (or keep it if already hot in slot 0). Only fall back
+            // to Tier 1 golden prefill when no valid conversation snapshot exists.
+            let conv_restore = crate::llama_slots::ensure_conversation_slot_restored(
+                &self.db,
+                &self.http,
+                cid,
+                &reasoning_level,
+            )
+            .await;
+            let conv_warm = conv_restore["restored"].as_bool().unwrap_or(false);
+            if conv_warm {
+                if crate::llama_slots::golden_blocking_enabled(&self.db) {
+                    lock_unpoison(turn).emit(
+                        "golden_prefill",
+                        json!({"done": true, "ok": true, "result": conv_restore}),
+                    );
+                }
+            } else if crate::llama_slots::golden_blocking_enabled(&self.db) {
                 loop {
                     if lock_unpoison(turn).cancelled {
                         break;
@@ -1932,8 +1950,21 @@ impl AgentManager {
             if clearing_enabled {
                 let shrunk = context_hygiene::clear_stale_tool_results(self, cid, &messages);
                 self.save_live_transcript(cid, &shrunk);
+                if upstream["type"].as_str() == Some("llama_cpp") {
+                    crate::llama_slots::clear_conversation_slots(&self.db, cid).await;
+                }
             } else {
                 self.save_live_transcript(cid, &messages);
+                if upstream["type"].as_str() == Some("llama_cpp") {
+                    let _ = crate::llama_slots::save_conversation_slot_for(
+                        &self.db,
+                        &self.http,
+                        cid,
+                        0,
+                        &reasoning_level,
+                    )
+                    .await;
+                }
             }
         } else if subagent_run_id.is_empty() && final_status != "done" {
             self.invalidate_live_transcript(cid);

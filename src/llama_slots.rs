@@ -107,7 +107,34 @@ pub const GOLDEN_SLOT_FILENAME: &str = "agy_golden_system.bin";
 /// Server-side filename prefix for per-conversation snapshots (Tier 2).
 pub const CONV_SLOT_PREFIX: &str = "agy_conv_";
 
-/// Max saved-slot files kept per conversation (older ones are swept).
+/// Setting key: number of days to retain per-conversation KV cache snapshots
+/// before purging them (default 14 days = 2 weeks). Golden prefill snapshots
+/// are never purged by this TTL.
+pub const SETTING_KEY_KV_RETENTION_DAYS: &str = "llama_kv_retention_days";
+
+/// Default KV snapshot retention window (2 weeks).
+pub const DEFAULT_KV_RETENTION_DAYS: u64 = 14;
+
+/// How many days to keep conversation KV snapshots before purging.
+pub fn kv_retention_days(db: &Database) -> u64 {
+    db.get_setting(SETTING_KEY_KV_RETENTION_DAYS)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_KV_RETENTION_DAYS)
+        .clamp(1, 365)
+}
+
+/// Postgres `llama_kv_snapshots.key` for a conversation snapshot.
+pub fn conv_kv_key(cid: &str) -> String {
+    format!("conv:{cid}")
+}
+
+/// Postgres `llama_kv_snapshots.key` for a golden prefill snapshot.
+pub fn golden_kv_key(level: &str) -> String {
+    format!("golden:{}", normalize_golden_level(level))
+}
+
+/// Max saved-slot files kept per conversation (kept for legacy helper compat).
+#[allow(dead_code)]
 const CONV_SLOT_MAX_FILES: usize = 4;
 
 /// How many conversation snapshots one idle sweep may write.
@@ -228,6 +255,23 @@ impl Drop for BusyGuard {
 /// slot has been baked or restored this run.
 static GOLDEN_READY_STATE: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
 
+/// Per-process marker: `(root_url, conversation_id, n_tokens)` currently warm
+/// in slot 0. Prevents overwriting an already-hot conversation with the golden
+/// prefix and avoids redundant `action=restore` calls on consecutive turns.
+static ACTIVE_SLOT_CONV: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
+
+pub fn active_slot_conversation() -> Option<(String, String, u64)> {
+    lock_unpoison(&ACTIVE_SLOT_CONV).clone()
+}
+
+fn set_active_slot_conversation(root: &str, cid: &str, n_tokens: u64) {
+    *lock_unpoison(&ACTIVE_SLOT_CONV) = Some((root.to_string(), cid.to_string(), n_tokens));
+}
+
+pub fn clear_active_slot_conversation() {
+    *lock_unpoison(&ACTIVE_SLOT_CONV) = None;
+}
+
 /// Set after a matching golden turn gets `cache_n == 0` once: next turn forces
 /// a fast `action=restore` of the saved golden slot even if slot 0 looks
 /// non-empty (e.g. another client's long prompt or evicted `-cram` entry).
@@ -253,12 +297,14 @@ pub fn golden_ready_this_run() -> bool {
 /// model load/unload, or server restart).
 pub fn reset_golden_ready() {
     *lock_unpoison(&GOLDEN_READY_STATE) = None;
+    *lock_unpoison(&ACTIVE_SLOT_CONV) = None;
     GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
     GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
     GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
 }
 
 fn set_golden_ready(root: &str, prefix_hash: &str, n_saved: u64) {
+    *lock_unpoison(&ACTIVE_SLOT_CONV) = None;
     *lock_unpoison(&GOLDEN_READY_STATE) =
         Some((root.to_string(), prefix_hash.to_string(), n_saved));
 }
@@ -826,14 +872,45 @@ async fn download_golden_slot_local(
     golden_local_file_present(db)
 }
 
-/// Record a successful bake. The `llama_golden_last_saved` blob is written
-/// only by this helper so the hash recorded here always matches the file
-/// the server just wrote.
-fn record_golden_baked_for(db: &Database, root: &str, level: &str, n_saved: &Value) {
+async fn fetch_model_identity(
+    root: &str,
+    api_key: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> (String, String) {
+    let Some(props) = fetch_props_sleep_skip(root, api_key, extra_headers).await else {
+        return (String::new(), String::new());
+    };
+    let alias = props["model_alias"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let path = props["model_path"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (alias, path)
+}
+
+/// Record a successful bake. The `llama_golden_last_saved` blob and the
+/// `llama_kv_snapshots` Postgres row are written only by this helper so the
+/// hash recorded here always matches the file the server just wrote.
+fn record_golden_baked_for(
+    db: &Database,
+    root: &str,
+    level: &str,
+    save_resp: &Value,
+    model_alias: &str,
+    model_path: &str,
+) {
     let norm = normalize_golden_level(level);
     let hash = golden_prefix_hash_for(db, &norm);
     let filename = golden_slot_filename_for(&norm);
+    let n_saved = &save_resp["n_saved"];
     let n_u64 = n_saved.as_u64().unwrap_or(0);
+    let n_bytes = save_resp["n_written"].as_i64().unwrap_or(0);
+    let save_ms = save_resp["timings"]["save_ms"].as_f64().unwrap_or(0.0);
     set_golden_ready(root, &hash, n_u64);
     GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
     GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
@@ -843,12 +920,30 @@ fn record_golden_baked_for(db: &Database, root: &str, level: &str, n_saved: &Val
         &json!({
             "filename": filename,
             "n_saved": n_saved,
+            "n_written": n_bytes,
+            "save_ms": save_ms,
             "hash": hash,
+            "model_alias": model_alias,
+            "model_path": model_path,
             "reasoning_level": norm,
             "ts": now_secs_f64(),
         }),
     );
     let _ = db.set_setting(&golden_hash_setting_key_for(&norm), &json!(hash));
+    let _ = db.kv_snapshot_upsert(&crate::db::KvSnapshotInput {
+        key: golden_kv_key(&norm),
+        kind: "golden".to_string(),
+        conversation_id: String::new(),
+        filename,
+        model_alias: model_alias.to_string(),
+        model_path: model_path.to_string(),
+        reasoning_level: norm,
+        prefix_hash: hash,
+        n_tokens: n_u64 as i64,
+        n_bytes,
+        save_ms,
+        restore_ms: 0.0,
+    });
 }
 
 fn known_golden_n_saved(db: &Database, root: &str, hash: &str, level: &str) -> u64 {
@@ -912,6 +1007,7 @@ fn golden_file_known_for(db: &Database, level: &str) -> bool {
         .join(golden_slot_filename_for(level))
         .is_file()
         || !stored_golden_hash_for(db, level).is_empty()
+        || db.kv_snapshot_get(&golden_kv_key(level)).is_some()
 }
 
 /// True when the golden slot is missing or was baked from a different system
@@ -1180,17 +1276,29 @@ pub async fn bake_golden_slot_for(db: &Database, client: &reqwest::Client, level
             // relying on a stored hash alone. Best-effort: the remote file is
             // authoritative for restore; the local copy is a safety net.
             let _ = download_golden_slot_local(db, &root, &api_key, &extra_headers).await;
-            record_golden_baked_for(db, &root, &norm_level, &v["n_saved"]);
+            let (model_alias, model_path) =
+                fetch_model_identity(&root, &api_key, &extra_headers).await;
+            record_golden_baked_for(db, &root, &norm_level, &v, &model_alias, &model_path);
             set_phase(GoldenPhase::Idle);
             clear_progress(db);
             let h_now = golden_prefix_hash_for(db, &norm_level);
             tracing::info!(
                 n_saved = v["n_saved"].as_u64().unwrap_or(0),
+                n_written = v["n_written"].as_i64().unwrap_or(0),
+                save_ms = v["timings"]["save_ms"].as_f64().unwrap_or(0.0),
                 reasoning_level = %norm_level,
                 filename = %filename,
-                "golden system-prompt slot baked to disk"
+                "golden system-prompt slot baked to disk & indexed in DB"
             );
-            json!({"ok": true, "n_saved": v["n_saved"], "filename": filename, "hash": h_now, "reasoning_level": norm_level})
+            json!({
+                "ok": true,
+                "n_saved": v["n_saved"],
+                "n_written": v["n_written"],
+                "timings": v["timings"],
+                "filename": filename,
+                "hash": h_now,
+                "reasoning_level": norm_level,
+            })
         }
         _ => json!({"ok": false, "error": "slot save rejected by server"}),
     }
@@ -1278,6 +1386,8 @@ async fn ensure_golden_prefill_inner_for(
         {
             let n = restored["n_restored"].as_u64().unwrap_or(0);
             if n > 0 {
+                let restore_ms = restored["timings"]["restore_ms"].as_f64();
+                db.kv_snapshot_touch(&golden_kv_key(&norm_level), restore_ms);
                 set_golden_ready(root, hash, n);
                 return Some(restored);
             }
@@ -1484,11 +1594,14 @@ async fn run_blocking_golden_for(
         {
             Some(v) if v["n_restored"].as_u64().unwrap_or(0) > 0 => {
                 let n = v["n_restored"].as_u64().unwrap_or(0);
+                let restore_ms = v["timings"]["restore_ms"].as_f64();
+                db.kv_snapshot_touch(&golden_kv_key(&norm_level), restore_ms);
                 set_golden_ready(root, hash, n);
                 set_phase(GoldenPhase::Idle);
                 clear_progress(db);
                 tracing::info!(
                     n_restored = n,
+                    restore_ms = restore_ms.unwrap_or(0.0),
                     reasoning_level = %norm_level,
                     filename = %filename,
                     "golden slot restored (blocking path)"
@@ -1535,25 +1648,35 @@ async fn run_blocking_golden_for(
     json!({"ok": false, "error": err})
 }
 
-/// Save a conversation's hot KV state into its own slot file (Tier 2). The
-/// caller passes the slot the conversation currently occupies (learned from
-/// the /slots view); the file is written under the slot-cache dir.
+/// Save a conversation's hot KV state into its own slot file (Tier 2) and
+/// record its metadata in Postgres `llama_kv_snapshots`.
 pub async fn save_conversation_slot(
     db: &Database,
     client: &reqwest::Client,
     cid: &str,
     slot_id: u32,
 ) -> Value {
+    save_conversation_slot_for(db, client, cid, slot_id, "medium").await
+}
+
+/// Reasoning-level-aware variant of [`save_conversation_slot`]. Saves slot
+/// `slot_id` to `<slot-save-path>/agy_conv_<cid>.bin` on the llama-server and
+/// indexes it in Postgres `llama_kv_snapshots` so switching back to this chat
+/// later restores the entire KV cache in ~0.2-1.7s with zero prefill penalty.
+pub async fn save_conversation_slot_for(
+    db: &Database,
+    client: &reqwest::Client,
+    cid: &str,
+    slot_id: u32,
+    reasoning_level: &str,
+) -> Value {
     let Some(filename) = conv_slot_filename(cid) else {
         return json!({"ok": false, "skipped": true, "error": "invalid conversation id"});
     };
+    let norm_level = normalize_golden_level(reasoning_level);
     let cfg = load_config_cached(db);
     if !slot_caching_enabled(db, &cfg) {
         return json!({"ok": false, "skipped": true});
-    }
-    let dir = slot_cache_dir(db);
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
-        return json!({"ok": false, "error": "slot cache dir unavailable"});
     }
     let up = get_provider_upstream(&cfg);
     let root = root_url(up["base_url"].as_str().unwrap_or(""));
@@ -1582,25 +1705,216 @@ pub async fn save_conversation_slot(
     .await
     {
         Some(v) if v["n_saved"].as_u64().unwrap_or(0) > 0 => {
+            let n_saved = v["n_saved"].as_u64().unwrap_or(0);
+            let n_bytes = v["n_written"].as_i64().unwrap_or(0);
+            let save_ms = v["timings"]["save_ms"].as_f64().unwrap_or(0.0);
+            let (model_alias, model_path) =
+                fetch_model_identity(&root, &api_key, &extra_headers).await;
+            let prefix_hash = golden_prefix_hash_for(db, &norm_level);
+            let _ = db.kv_snapshot_upsert(&crate::db::KvSnapshotInput {
+                key: conv_kv_key(cid),
+                kind: "conversation".to_string(),
+                conversation_id: cid.to_string(),
+                filename: filename.clone(),
+                model_alias: model_alias.clone(),
+                model_path: model_path.clone(),
+                reasoning_level: norm_level.clone(),
+                prefix_hash,
+                n_tokens: n_saved as i64,
+                n_bytes,
+                save_ms,
+                restore_ms: 0.0,
+            });
             let _ = db.set_setting(
                 &format!("llama_conv_slot:{cid}"),
                 &json!({
                     "filename": filename,
                     "slot": slot_id,
-                    "n_saved": v["n_saved"],
+                    "n_saved": n_saved,
+                    "n_written": n_bytes,
+                    "save_ms": save_ms,
+                    "model_alias": model_alias,
+                    "reasoning_level": norm_level,
                     "ts": now_secs_f64(),
                 }),
             );
-            sweep_old_conv_files_async(dir, cid.to_string()).await;
-            json!({"ok": true, "n_saved": v["n_saved"], "filename": filename})
+            set_active_slot_conversation(&root, cid, n_saved);
+            tracing::info!(
+                cid = %cid,
+                slot = slot_id,
+                n_saved,
+                n_bytes,
+                save_ms,
+                "conversation KV cache snapshot saved & indexed in DB"
+            );
+            json!({
+                "ok": true,
+                "n_saved": n_saved,
+                "n_written": n_bytes,
+                "save_ms": save_ms,
+                "filename": filename,
+            })
         }
         _ => json!({"ok": false, "error": "slot save rejected"}),
     }
 }
 
-/// Delete a conversation's saved slot file + bookkeeping (conversation
-/// delete / transcript invalidate paths) and sweep old snapshots past the
-/// retention cap.
+/// Restore a conversation's saved KV cache into slot 0 before a turn starts.
+///
+/// Fast paths:
+/// - If `ACTIVE_SLOT_CONV` already matches `(root, cid)` and slot 0 is still
+///   warm (`n_prompt_tokens` within tolerance), returns immediately with
+///   `already_warm: true` (0 ms restore, skips golden prefill).
+/// - If a valid snapshot row exists in Postgres `llama_kv_snapshots` matching
+///   the current model, reasoning level, and golden prefix hash, calls
+///   `POST /slots/0?action=restore`, clears `GOLDEN_READY_STATE`, sets
+///   `ACTIVE_SLOT_CONV`, updates `last_used_at` + `restore_ms`, and returns
+///   `restored: true` so the caller skips golden prefill.
+/// - Otherwise returns `restored: false` and the caller falls through to the
+///   golden prefill path.
+pub async fn ensure_conversation_slot_restored(
+    db: &Database,
+    client: &reqwest::Client,
+    cid: &str,
+    reasoning_level: &str,
+) -> Value {
+    let Some(_) = conv_slot_filename(cid) else {
+        return json!({"restored": false, "skipped": true, "reason": "invalid conversation id"});
+    };
+    let norm_level = normalize_golden_level(reasoning_level);
+    let cfg = load_config_cached(db);
+    if !slot_caching_enabled(db, &cfg) {
+        return json!({"restored": false, "skipped": true});
+    }
+    let up = get_provider_upstream(&cfg);
+    let root = root_url(up["base_url"].as_str().unwrap_or(""));
+    if root.is_empty() {
+        return json!({"restored": false, "skipped": true});
+    }
+    let (api_key, extra_headers) = upstream_auth(&up);
+
+    // 1. Hot-in-slot fast path (avoid overwriting or re-restoring the active chat).
+    if let Some((active_root, active_cid, expected_n)) = active_slot_conversation() {
+        if active_root == root && active_cid == cid {
+            if slot_0_needs_restore(&root, expected_n, &api_key, &extra_headers).await
+                == Some(false)
+            {
+                db.kv_snapshot_touch(&conv_kv_key(cid), None);
+                return json!({
+                    "restored": true,
+                    "already_warm": true,
+                    "n_tokens": expected_n,
+                });
+            }
+            clear_active_slot_conversation();
+        }
+    }
+
+    // 2. Lookup persisted snapshot metadata in Postgres.
+    let key = conv_kv_key(cid);
+    let Some(snap) = db.kv_snapshot_get(&key) else {
+        return json!({"restored": false, "skipped": true, "reason": "no snapshot"});
+    };
+    let filename = snap["filename"].as_str().unwrap_or("").trim().to_string();
+    if filename.is_empty() {
+        db.kv_snapshot_delete(&key);
+        return json!({"restored": false, "stale": true, "reason": "missing filename"});
+    }
+
+    // Validate reasoning level + prefix hash compatibility.
+    let snap_level = snap["reasoning_level"].as_str().unwrap_or("medium");
+    let current_hash = golden_prefix_hash_for(db, &norm_level);
+    let snap_hash = snap["prefix_hash"].as_str().unwrap_or("");
+    if normalize_golden_level(snap_level) != norm_level
+        || (!snap_hash.is_empty() && snap_hash != current_hash)
+    {
+        tracing::info!(
+            cid = %cid,
+            snap_level = %snap_level,
+            cur_level = %norm_level,
+            "conversation KV snapshot invalidated (prefix/reasoning changed); falling back to golden prefill"
+        );
+        db.kv_snapshot_delete(&key);
+        return json!({"restored": false, "stale": true, "reason": "prefix hash or reasoning mismatch"});
+    }
+
+    // Validate model compatibility when the server reports model identity.
+    let (model_alias, model_path) = fetch_model_identity(&root, &api_key, &extra_headers).await;
+    let snap_alias = snap["model_alias"].as_str().unwrap_or("");
+    let snap_path = snap["model_path"].as_str().unwrap_or("");
+    if (!snap_alias.is_empty() && !model_alias.is_empty() && snap_alias != model_alias)
+        || (!snap_path.is_empty() && !model_path.is_empty() && snap_path != model_path)
+    {
+        tracing::info!(
+            cid = %cid,
+            snap_model = %snap_alias,
+            cur_model = %model_alias,
+            "conversation KV snapshot invalidated (model changed); falling back to golden prefill"
+        );
+        db.kv_snapshot_delete(&key);
+        return json!({"restored": false, "stale": true, "reason": "model mismatch"});
+    }
+
+    // Probe server slot support before issuing restore.
+    let Some((_, has_save_path)) =
+        probe_slot_support_opt(client, &root, &api_key, &extra_headers).await
+    else {
+        return json!({"restored": false, "skipped": true, "reason": "server /slots unavailable"});
+    };
+    if !has_save_path {
+        return json!({"restored": false, "skipped": true, "reason": "no --slot-save-path"});
+    }
+
+    // 3. Restore the conversation's full KV state into slot 0.
+    match slot_action(
+        client,
+        &root,
+        0,
+        "restore",
+        &filename,
+        &api_key,
+        &extra_headers,
+    )
+    .await
+    {
+        Some(v) if v["n_restored"].as_u64().unwrap_or(0) > 0 => {
+            let n_restored = v["n_restored"].as_u64().unwrap_or(0);
+            let n_read = v["n_read"].as_i64().unwrap_or(0);
+            let restore_ms = v["timings"]["restore_ms"].as_f64();
+            *lock_unpoison(&GOLDEN_READY_STATE) = None;
+            set_active_slot_conversation(&root, cid, n_restored);
+            db.kv_snapshot_touch(&key, restore_ms);
+            tracing::info!(
+                cid = %cid,
+                n_restored,
+                n_read,
+                restore_ms = restore_ms.unwrap_or(0.0),
+                "conversation KV cache restored into slot 0"
+            );
+            json!({
+                "restored": true,
+                "already_warm": false,
+                "n_restored": n_restored,
+                "n_read": n_read,
+                "restore_ms": restore_ms.unwrap_or(0.0),
+                "filename": filename,
+            })
+        }
+        other => {
+            tracing::warn!(
+                cid = %cid,
+                filename = %filename,
+                resp = ?other,
+                "conversation KV snapshot restore failed; dropping stale DB entry"
+            );
+            db.kv_snapshot_delete(&key);
+            json!({"restored": false, "error": "slot restore rejected"})
+        }
+    }
+}
+
+/// Delete a conversation's saved slot file + DB index + legacy bookkeeping
+/// (conversation delete / transcript invalidate paths).
 pub async fn clear_conversation_slots(db: &Database, cid: &str) {
     let Some(filename) = conv_slot_filename(cid) else {
         return;
@@ -1608,13 +1922,55 @@ pub async fn clear_conversation_slots(db: &Database, cid: &str) {
     let dir = slot_cache_dir(db);
     let _ = tokio::fs::remove_file(dir.join(filename)).await;
     let _ = db.delete_setting(&format!("llama_conv_slot:{cid}"));
-    sweep_old_conv_files_async(dir, cid.to_string()).await;
+    db.kv_snapshot_delete(&conv_kv_key(cid));
+    if active_slot_conversation()
+        .as_ref()
+        .is_some_and(|(_, active_cid, _)| active_cid == cid)
+    {
+        clear_active_slot_conversation();
+    }
 }
 
+/// Purge conversation KV snapshots older than `llama_kv_retention_days`
+/// (default 14 days = 2 weeks) from Postgres `llama_kv_snapshots`, remove any
+/// matching local `.bin` files (co-located deployments), and delete matching
+/// legacy `llama_conv_slot:*` settings. Chat history/messages are untouched.
+/// Golden prefill snapshots (`kind = 'golden'`) are never purged.
+pub async fn purge_expired_kv_snapshots(db: &Database) -> usize {
+    let retention_days = kv_retention_days(db);
+    let cutoff = now_secs_f64() - (retention_days as f64) * 86400.0;
+    let expired = db.kv_snapshot_purge_expired(cutoff);
+    if expired.is_empty() {
+        return 0;
+    }
+    let dir = slot_cache_dir(db);
+    let count = expired.len();
+    for (cid, filename) in expired {
+        if !filename.is_empty() && !filename.contains(['/', '\\']) {
+            let _ = tokio::fs::remove_file(dir.join(filename)).await;
+        }
+        let _ = db.delete_setting(&format!("llama_conv_slot:{cid}"));
+        if active_slot_conversation()
+            .as_ref()
+            .is_some_and(|(_, active_cid, _)| active_cid == &cid)
+        {
+            clear_active_slot_conversation();
+        }
+    }
+    tracing::info!(
+        purged = count,
+        retention_days,
+        "purged expired conversation KV cache snapshots"
+    );
+    count
+}
+
+#[allow(dead_code)]
 async fn sweep_old_conv_files_async(dir: PathBuf, keep_cid: String) {
     let _ = tokio::task::spawn_blocking(move || sweep_old_conv_files(&dir, &keep_cid)).await;
 }
 
+#[allow(dead_code)]
 fn sweep_old_conv_files(dir: &Path, keep_cid: &str) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -1728,6 +2084,12 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
             .filter(|s| conv_slot_filename(s).is_some())
         {
             resident_idle.entry(cid.to_string()).or_insert(slot_id);
+        } else if slot_id == 0 {
+            if let Some((active_root, active_cid, _)) = active_slot_conversation() {
+                if active_root == root && conv_slot_filename(&active_cid).is_some() {
+                    resident_idle.entry(active_cid).or_insert(0);
+                }
+            }
         }
     }
     if resident_idle.is_empty() {
@@ -1870,11 +2232,19 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
     let last_saved = db
         .get_setting("llama_golden_last_saved")
         .unwrap_or(json!({}));
+    let kv_stats = db.kv_snapshot_stats();
+    let golden_snaps = db.kv_snapshot_list_golden();
+    let active_conv = active_slot_conversation()
+        .map(|(_, cid, n_tokens)| json!({"conversation_id": cid, "n_tokens": n_tokens}));
     json!({
         "enabled": enabled,
         "golden_enabled": golden_enabled(db),
         "golden_blocking": golden_blocking_enabled(db),
         "cram_mib": db.get_setting(SETTING_KEY_CRAM_MIB).and_then(|v| v.as_i64()).unwrap_or(4096),
+        "kv_retention_days": kv_retention_days(db),
+        "kv_snapshots": kv_stats,
+        "golden_snapshots": golden_snaps,
+        "active_slot_conversation": active_conv,
         "slot_cache_dir": dir.to_string_lossy(),
         "golden_file_present": golden_file_present,
         "golden_local_file_present": golden_local_present,

@@ -29,6 +29,7 @@ pub const PG_TABLE_NAMES: &[&str] = &[
     "subagent_runs",
     "agent_notes",
     "file_owners",
+    "llama_kv_snapshots",
 ];
 
 const BUILTIN_PERSONAS: &[(&str, &str, &str)] = &[
@@ -436,6 +437,29 @@ const PG_TABLES: &[PgTable] = &[
         fks: &[],
         extra_constraints: &["UNIQUE(kind, stored_name)"],
     },
+    PgTable {
+        name: "llama_kv_snapshots",
+        pk: "key",
+        cols: &[
+            c("key", "TEXT", ""),
+            c("kind", "TEXT", "NOT NULL DEFAULT 'conversation'"),
+            c("conversation_id", "TEXT", "NOT NULL DEFAULT ''"),
+            c("filename", "TEXT", "NOT NULL DEFAULT ''"),
+            c("model_alias", "TEXT", "NOT NULL DEFAULT ''"),
+            c("model_path", "TEXT", "NOT NULL DEFAULT ''"),
+            c("reasoning_level", "TEXT", "NOT NULL DEFAULT 'medium'"),
+            c("prefix_hash", "TEXT", "NOT NULL DEFAULT ''"),
+            c("n_tokens", "BIGINT", "NOT NULL DEFAULT 0"),
+            c("n_bytes", "BIGINT", "NOT NULL DEFAULT 0"),
+            c("save_ms", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+            c("restore_ms", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+            c("last_used_at", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+            c("created_at", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+            c("updated_at", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+        ],
+        fks: &[],
+        extra_constraints: &[],
+    },
 ];
 
 const PG_INDEXES: &[(&str, &str)] = &[
@@ -466,6 +490,8 @@ const PG_INDEXES: &[(&str, &str)] = &[
     ("idx_subagent_runs_active", "CREATE INDEX IF NOT EXISTS idx_subagent_runs_active ON subagent_runs(parent_conversation_id, status) WHERE status IN ('queued', 'running')"),
     ("idx_agent_notes_updated", "CREATE INDEX IF NOT EXISTS idx_agent_notes_updated ON agent_notes(updated_at DESC)"),
     ("idx_file_owners_owner", "CREATE INDEX IF NOT EXISTS idx_file_owners_owner ON file_owners(owner_username)"),
+    ("idx_llama_kv_kind_used", "CREATE INDEX IF NOT EXISTS idx_llama_kv_kind_used ON llama_kv_snapshots(kind, last_used_at)"),
+    ("idx_llama_kv_conv", "CREATE INDEX IF NOT EXISTS idx_llama_kv_conv ON llama_kv_snapshots(conversation_id) WHERE conversation_id <> ''"),
 ];
 
 fn create_table_sql(t: &PgTable) -> String {
