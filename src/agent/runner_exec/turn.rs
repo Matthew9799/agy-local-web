@@ -1,699 +1,159 @@
-//! Turn execution: `execute_single_turn` (multi-step LLM loop) and `process_step_tool_calls`. Split from `runner_exec.rs` (v5.20.0); queue/cancel state lives in `runner_state.rs`.
+//! Main turn driver: `execute_single_turn` — the multi-step LLM loop.
+//! Setup, request assembly, step handling, KV diagnostics, and finalization
+//! live in sibling modules; this file only sequences them.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use serde_json::{json, Value};
-
-use crate::backups;
-use crate::config::{get_default_workspace, load_config_cached};
-use crate::providers::{clean_model_display_name, get_provider_upstream};
-use crate::tools::{
-    builtin_tool_schemas, detect_leaked_tool_call, extract_leaked_tool_calls, finalize_steps,
-    format_plan_status, is_complete_step_status, truncate_chars, PreShellFileState,
-};
-use crate::util::lock_unpoison;
-
-use super::super::context_hygiene;
-use super::super::live_turn::{wait_turn_cancel, LiveTurn};
 use super::super::llm::StreamStepMetaCtx;
-use super::super::prompt::COMPACTION_PROTOCOL;
-use super::super::runner::{DONE_HISTORY_CAP, MAX_TURN_STEPS};
-use super::super::runner_common::TurnRunCtx;
-use super::super::runner_recovery::{
-    is_context_overflow_error, is_dangling_colon_text, TurnLoopState,
-};
+use super::super::runner_recovery::TurnLoopState;
 use super::super::runner_state::TurnDoneGuard;
-use super::super::sanitize::{
-    clean_push_text, contains_leaked_meta_tag, strip_chat_meta_tags,
-    strip_complete_leaked_calls_from_turn, strip_leaked_tool_call_from_turn,
-};
-use super::super::transcript::{
-    estimate_messages_tokens, prepare_continuation_messages, sanitize_live_transcript,
-};
 use super::super::AgentManager;
+use super::{finalize, setup, step};
 
 impl AgentManager {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::agent) async fn execute_single_turn(
         self: &Arc<Self>,
         cid: &str,
-        turn: &Arc<Mutex<LiveTurn>>,
+        turn: &Arc<Mutex<super::super::live_turn::LiveTurn>>,
         prompt: &str,
         force_compact: bool,
         model_override: Option<&str>,
         read_only: bool,
         subagent_role: &str,
         subagent_run_id: &str,
-    ) -> Option<(String, bool, Arc<Mutex<LiveTurn>>)> {
+    ) -> Option<(String, bool, Arc<Mutex<super::super::live_turn::LiveTurn>>)> {
         let mut done_guard = TurnDoneGuard::new(turn.clone());
         let _conv_lock = self.conv_lock(cid).lock_owned().await;
 
-        // Audit F1: a Stop that raced turn creation pre-cancels the fresh
-        // turn. Short-circuit before any model load / LLM call so the turn
-        // settles as cancelled instead of spending tokens on a stopped turn.
-        if lock_unpoison(turn).cancelled {
-            let mut g = lock_unpoison(turn);
-            g.emit("cancelled", json!({"status": "cancelled"}));
-            g.done = true;
-            g.emit("turn_end", json!({"status": "cancelled"}));
-            done_guard.disarm();
+        if self.preflight_cancelled(turn, &mut done_guard) {
             return None;
         }
-
-        let Some(conv) = self.db.get_conversation(cid) else {
-            let mut g = lock_unpoison(turn);
-            g.emit("error", json!({"message": "Conversation not found"}));
-            g.done = true;
-            g.emit("turn_end", json!({"status": "error"}));
-            done_guard.disarm();
-            return None;
+        let conv = match self.load_conversation(cid, turn, &mut done_guard) {
+            Some(c) => c,
+            None => return None,
         };
+        let policy = self.derive_conversation_policy(&conv, read_only, turn);
+        let provider = self.resolve_provider_config(&conv, model_override);
+        let mut upstream = provider.upstream.clone();
+        let cfg = provider.cfg.clone();
+        let selected_model = provider.selected_model.clone();
+        let display_model = provider.display_model.clone();
+        let provider_label = provider.provider_label.clone();
+        let conn_type = provider.conn_type.clone();
 
-        let workspace = conv["workspace"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(get_default_workspace);
-        let allow_all = conv["allow_all_tools"].as_bool().unwrap_or(false);
-        let review_edits = conv["review_file_edits"].as_bool().unwrap_or(true);
-        let approval_mode = if read_only || allow_all {
-            "yolo".to_string()
-        } else {
-            "standard".to_string()
-        };
-        let review_file_edits = !read_only && review_edits;
+        if self
+            .prepare_engine_load(
+                cid,
+                turn,
+                &cfg,
+                &mut upstream,
+                &selected_model,
+                &display_model,
+                &conn_type,
+                subagent_run_id,
+                &mut done_guard,
+            )
+            .await
         {
-            let mut g = lock_unpoison(turn);
-            g.emit(
-                "approval_mode",
-                json!({
-                    "mode": approval_mode,
-                    "allow_all_tools": allow_all,
-                    "review_file_edits": review_edits,
-                }),
-            );
+            return None;
+        }
+        if self
+            .handle_force_compaction(
+                cid,
+                turn,
+                force_compact,
+                &upstream,
+                subagent_run_id,
+                &mut done_guard,
+            )
+            .await
+        {
+            return None;
         }
 
-        let selected_model = model_override
-            .filter(|s| !s.is_empty())
-            .or_else(|| conv["model"].as_str().filter(|s| !s.is_empty()))
-            .unwrap_or("");
-        let conv_backend = conv["backend"].as_str().unwrap_or("primary");
-        let mut cfg = load_config_cached(&self.db);
-        if conv_backend == "gemini" && cfg["provider"]["type"].as_str() != Some("gemini") {
-            let gk = super::super::llm::get_gemini_api_key(&self.db);
-            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
-                p.insert("type".to_string(), json!("gemini"));
-                p.insert("api_key".to_string(), json!(gk));
-                let gm =
-                    if !selected_model.is_empty() && !selected_model.eq_ignore_ascii_case("auto") {
-                        selected_model
-                    } else {
-                        "gemini-2.5-flash"
-                    };
-                p.insert("model".to_string(), json!(gm));
-            }
-        } else if !selected_model.is_empty() && !selected_model.eq_ignore_ascii_case("auto") {
-            if let Some(p) = cfg.get_mut("provider").and_then(|v| v.as_object_mut()) {
-                p.insert("model".to_string(), json!(selected_model));
-            }
-            if cfg["provider"]["type"].as_str() == Some("strata") {
-                if let Some(s) = cfg.get_mut("strata").and_then(|v| v.as_object_mut()) {
-                    s.insert("model".to_string(), json!(selected_model));
-                }
-            }
-        }
-        let mut upstream = get_provider_upstream(&cfg);
-
-        let conn_type = upstream["type"].as_str().unwrap_or("openai").to_string();
-        let active_model = upstream["model"].as_str().unwrap_or("default").to_string();
-        let display_model = clean_model_display_name(&active_model);
-        let provider_label = upstream["label"].as_str().unwrap_or("Local").to_string();
-
-        let mut user_msg_id = String::new();
         let initial_title = conv["title"].as_str().unwrap_or("").trim().to_string();
         let allow_ai_title = initial_title.is_empty()
             || initial_title == "New Chat"
             || initial_title.starts_with("Chat ");
-        // Hoisted so the turn-boundary summary scheduler knows whether THIS turn
-        // is the conversation's first user message (first turn must always
-        // produce a sidebar summary, even if a stale one exists).
-        let mut is_first_user_msg = false;
-
-        if matches!(
-            conn_type.as_str(),
-            "strata" | "llama_cpp" | "ollama" | "lm_studio" | "vllm"
-        ) {
-            self.ensure_engine_model_loaded(
-                turn,
-                &cfg,
-                &mut upstream,
-                selected_model,
-                &display_model,
-            )
-            .await;
-            if lock_unpoison(turn).cancelled {
-                self.finish_turn_cancelled_early(cid, turn, "", subagent_run_id, &mut done_guard);
-                return None;
-            }
-        }
-
-        if force_compact {
-            lock_unpoison(turn).emit(
-                "compaction",
-                json!({"active": true, "mode": "manual", "detail": "Compacting conversation state…"}),
-            );
-            self.perform_compaction(cid, &upstream).await;
-            lock_unpoison(turn).emit("compaction", json!({"active": false, "mode": "manual"}));
-            if lock_unpoison(turn).cancelled {
-                self.finish_turn_cancelled_early(cid, turn, "", subagent_run_id, &mut done_guard);
-                return None;
-            }
-        }
-
-        if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
-            let is_first = !self
-                .db
-                .get_messages(cid)
-                .iter()
-                .any(|m| m["role"].as_str() == Some("user"));
-            is_first_user_msg = is_first;
-            if let Ok(um) = self.db.add_message(
-                cid,
-                "user",
-                prompt,
-                "",
-                &json!([]),
-                &json!({}),
-                &json!([]),
-                "done",
-            ) {
-                user_msg_id = um["id"].as_str().unwrap_or("").to_string();
-            }
-            if allow_ai_title && is_first {
-                let first_line = prompt.lines().next().unwrap_or(prompt).trim();
-                let auto_title = clean_push_text(first_line, 56);
-                if !auto_title.is_empty() {
-                    let mut upd = serde_json::Map::new();
-                    upd.insert("title".to_string(), json!(auto_title));
-                    let _ = self.db.update_conversation_fields(cid, &upd);
-                    lock_unpoison(turn).emit("title", json!({"title": auto_title}));
-                    // First-message auto title is authoritative: skip the LLM
-                    // summary pass (it can't be used here anyway) so no out-of-band
-                    // generation pass can race the deterministic title with a stale
-                    // LLM title in multi-turn conversations.
-                }
-            }
-            let db = self.db.clone();
-            tokio::task::spawn_blocking(move || {
-                let removed = backups::sweep_backups(&db);
-                if removed > 0 {
-                    tracing::info!(removed, "pruned confirmed stale file backup sets");
-                }
-            });
-        }
-
-        let assistant_msg_id = self
-            .db
-            .add_message(
-                cid,
-                "assistant",
-                "",
-                "",
-                &json!([]),
-                &json!({"model": display_model, "provider": provider_label}),
-                &json!([]),
-                "streaming",
-            )
-            .ok()
-            .and_then(|v| v["id"].as_str().map(str::to_string))
-            .unwrap_or_default();
-
-        let persisted = self.db.plan_steps_get(cid);
-        {
-            let mut g = lock_unpoison(turn);
-            if !persisted.is_empty()
-                && persisted
-                    .iter()
-                    .any(|s| !is_complete_step_status(s["status"].as_str().unwrap_or("")))
-            {
-                g.steps = persisted.clone();
-                g.emit("steps", json!({"steps": persisted}));
-            }
-            g.assistant_msg_id = assistant_msg_id.clone();
-            g.model_label = display_model.clone();
-            g.provider_label = provider_label.clone();
-            g.emit(
-                "start",
-                json!({
-                    "conversation_id": cid,
-                    "user_message_id": user_msg_id,
-                    "assistant_message_id": assistant_msg_id,
-                    "model": display_model,
-                    "provider": provider_label,
-                    "prompt": prompt,
-                }),
-            );
-        }
-
-        let compaction_limit = cfg["agent"]["compaction_token_threshold"]
-            .as_i64()
-            .or_else(|| cfg["provider"]["compaction_token_threshold"].as_i64())
-            .filter(|t| *t >= 4_000)
-            .unwrap_or(96_000) as usize;
-
-        // v5.9.0: golden-prefill gate — before the first request of a boot,
-        // make sure the static system prefix is warm in slot 0 (restore the
-        // baked file or bake it on first run) so the very first turn starts
-        // with a near-100% prefix cache hit instead of a full prefill.
-        //
-        // v5.10.0: when `llama_golden_blocking` is ON (default) the gate is
-        // BLOCKING: the turn waits for the bake/restore to finish (emitting
-        // `golden_prefill` progress events the UI renders as a banner with a
-        // progress bar) instead of racing the first request against a cold
-        // slot. The UI additionally pre-flights this via
-        // /api/llama-slots/ensure before enabling Send, so in practice the
-        // bake usually completes before the user's message is even sent; this
-        // path is the server-side guarantee (and covers re-bakes after a
-        // stale prefix hash, e.g. MCP list or persona changes).
+        let (user_msg_id, is_first_user_msg) =
+            self.persist_user_message(cid, turn, prompt, allow_ai_title, subagent_run_id);
+        let assistant_msg_id = self.create_assistant_message_and_emit_start(
+            cid,
+            turn,
+            &display_model,
+            &provider_label,
+            &user_msg_id,
+            prompt,
+        );
+        let compaction_limit = setup::compaction_limit_from_cfg(&cfg);
         let reasoning_level = conv["reasoning_level"]
             .as_str()
             .unwrap_or("medium")
             .to_string();
         let has_prior_transcript =
             subagent_run_id.is_empty() && self.load_live_transcript(cid).is_some();
-        let last_active_cid_snap = lock_unpoison(&self.last_active_cid).clone();
         let turn_gen_snap = self.get_turn_gen(cid);
-        tracing::info!(
-            fn_name = "execute_single_turn",
-            cid = %cid,
-            turn_gen = turn_gen_snap,
-            is_first_user_msg,
-            has_prior_transcript,
-            last_active_cid = %last_active_cid_snap,
-            reasoning_level = %reasoning_level,
-            conn_type = %conn_type,
-            active_slot_conv = ?crate::llama_slots::active_slot_conversation(),
-            golden_ready = crate::llama_slots::golden_ready_this_run(),
-            compaction_limit,
-            "kv_diag: turn_start"
-        );
-        if upstream["type"].as_str() == Some("llama_cpp") && subagent_run_id.is_empty() {
-            // Tier 2 (per-conversation KV cache): restore this chat's saved slot
-            // if available (or keep it if already hot in slot 0). Only fall back
-            // to Tier 1 golden prefill when no valid conversation snapshot exists
-            // AND this is not already the continuing active chat on slot 0.
-            let conv_restore = crate::llama_slots::ensure_conversation_slot_restored(
-                &self.db,
-                &self.http,
+        if self
+            .await_slot_gate(
                 cid,
+                turn,
+                &cfg,
+                &upstream,
+                &conn_type,
                 &reasoning_level,
-            )
-            .await;
-            let conv_warm = conv_restore["restored"].as_bool().unwrap_or(false);
-            let slot_busy = conv_restore["busy"].as_bool().unwrap_or(false);
-            let same_continuing_chat =
-                has_prior_transcript && last_active_cid_snap == cid && !is_first_user_msg;
-            tracing::info!(
-                fn_name = "execute_single_turn",
-                cid = %cid,
-                turn_gen = turn_gen_snap,
-                conv_warm,
-                slot_busy,
-                same_continuing_chat,
-                conv_restore = %conv_restore,
-                "kv_diag: slot_gate"
-            );
-            if conv_warm || slot_busy || same_continuing_chat {
-                if same_continuing_chat && !conv_warm && !slot_busy {
-                    crate::llama_slots::record_slot_event(
-                        "runner_slot_gate",
-                        format!("skip_golden_for_continuing_chat cid={cid}"),
-                    );
-                    tracing::info!(
-                        cid = %cid,
-                        turn_gen = turn_gen_snap,
-                        "kv_diag: skipping golden prefill restore to preserve continuing chat's warm slot 0 KV cache"
-                    );
-                }
-                if conv_warm && crate::llama_slots::golden_blocking_enabled(&self.db) {
-                    lock_unpoison(turn).emit(
-                        "golden_prefill",
-                        json!({"done": true, "ok": true, "result": conv_restore}),
-                    );
-                }
-            } else if crate::llama_slots::golden_blocking_enabled(&self.db) {
-                loop {
-                    if lock_unpoison(turn).cancelled {
-                        break;
-                    }
-                    let mut waited =
-                        std::pin::pin!(crate::llama_slots::ensure_golden_prefill_blocking_for(
-                            &self.db,
-                            &self.http,
-                            &reasoning_level,
-                        ));
-                    let retry_in_flight = loop {
-                        tokio::select! {
-                            _ = wait_turn_cancel(turn) => {
-                                lock_unpoison(turn).emit(
-                                    "golden_prefill",
-                                    json!({"done": true, "ok": false, "cancelled": true}),
-                                );
-                                break false;
-                            }
-                            res = &mut waited => {
-                                if res["in_flight"].as_bool().unwrap_or(false) {
-                                    break true;
-                                }
-                                let ok = res["ok"].as_bool().unwrap_or(false);
-                                lock_unpoison(turn).emit(
-                                    "golden_prefill",
-                                    json!({"done": true, "ok": ok, "result": res}),
-                                );
-                                break false;
-                            }
-                            _ = tokio::time::sleep(Duration::from_millis(400)) => {
-                                let prog = crate::llama_slots::golden_progress(&self.db);
-                                lock_unpoison(turn).emit(
-                                    "golden_prefill",
-                                    json!({"done": false, "progress": prog}),
-                                );
-                            }
-                        }
-                    };
-                    if !retry_in_flight {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = wait_turn_cancel(turn) => break,
-                        _ = tokio::time::sleep(Duration::from_millis(400)) => {}
-                    }
-                }
-            } else {
-                crate::llama_slots::ensure_golden_prefill_for(
-                    &self.db,
-                    &self.http,
-                    &reasoning_level,
-                )
-                .await;
-            }
-            if lock_unpoison(turn).cancelled {
-                self.finish_turn_cancelled_early(
-                    cid,
-                    turn,
-                    &assistant_msg_id,
-                    subagent_run_id,
-                    &mut done_guard,
-                );
-                return None;
-            }
-        }
-
-        let mut system_prompt =
-            self.build_system_prompt(cid, &conv, &workspace, read_only, subagent_role);
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(COMPACTION_PROTOCOL);
-
-        let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mcp_tools = if read_only {
-            Vec::new()
-        } else {
-            crate::mcp::discover_enabled_mcp_tools(&self.http, &self.db, &selected_mcp_ids).await
-        };
-        if lock_unpoison(turn).cancelled {
-            self.finish_turn_cancelled_early(
-                cid,
-                turn,
-                &assistant_msg_id,
+                is_first_user_msg,
+                has_prior_transcript,
                 subagent_run_id,
-                &mut done_guard,
-            );
-            return None;
-        }
-        let mcp_map: HashMap<String, crate::mcp::McpToolSpec> = mcp_tools
-            .iter()
-            .map(|t| (t.exposed_name.clone(), t.clone()))
-            .collect();
-
-        let allow_subagents = subagent_run_id.is_empty() && self.native_subagents_enabled();
-        let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
-
-        // v5.8.0: every enabled MCP tool's FULL schema is advertised on every
-        // request — the lazy/deferred loading (v5.5.8..v5.7.1) is removed.
-        // Rationale: the engine matches the KV cache on the rendered prompt
-        // prefix, and the tools array renders AHEAD of all messages, so any
-        // mid- or cross-turn change to the advertised tools SET forces a full
-        // re-prefill (0 KV tokens reused). Deferral churned that set every time
-        // a schema was activated on demand; with a small MCP tool inventory the
-        // token cost of advertising everything is far cheaper than the
-        // re-prefill it caused. See /home/matt/prefill_probe/FINDINGS_R2.md.
-        let tool_schemas = builtin_tool_schemas(
-            read_only,
-            allow_subagents,
-            subagent_run_id.is_empty(),
-            orchestrator_only,
-            &mcp_tools,
-        );
-
-        let run_ctx = TurnRunCtx {
-            cid,
-            turn,
-            workspace,
-            approval_mode,
-            review_file_edits,
-            allow_outside_reads: conv["allow_outside_reads"].as_bool().unwrap_or(false),
-            read_only,
-            allow_subagents,
-            orchestrator_only,
-            mcp_map,
-            prompt,
-            assistant_msg_id: assistant_msg_id.clone(),
-            subagent_run_id,
-        };
-
-        // v5.8.1: steer-after-stop prefill fix. When a queued prompt is promoted
-        // into a new LiveTurn, the previous (steered) turn has already persisted a
-        // canonical transcript that ends with that queued user prompt. Reusing the
-        // warm transcript preserves the KV prefix; appending the prompt again would
-        // create a duplicate user message and invalidate the prefix.
-        let queued_prompt_is_trailing_user = self
-            .load_live_transcript(cid)
-            .map(|prior| {
-                let sanitized = sanitize_live_transcript(&prior);
-                sanitized
-                    .last()
-                    .map(|m| {
-                        m["role"].as_str() == Some("user")
-                            && m["content"].as_str().unwrap_or("").trim() == prompt.trim()
-                    })
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        let mut messages = if queued_prompt_is_trailing_user {
-            self.load_live_transcript(cid)
-                .and_then(|prior| prepare_continuation_messages(&prior, &system_prompt, ""))
-                .unwrap_or_else(|| {
-                    self.build_initial_turn_messages(
-                        &run_ctx,
-                        &system_prompt,
-                        &user_msg_id,
-                        compaction_limit,
-                    )
-                })
-        } else {
-            self.build_initial_turn_messages(
-                &run_ctx,
-                &system_prompt,
-                &user_msg_id,
-                compaction_limit,
-            )
-        };
-        if is_first_user_msg && allow_ai_title && subagent_run_id.is_empty() {
-            if let Some(last) = messages.last_mut() {
-                if last["role"].as_str() == Some("user") {
-                    if let Some(text) = last["content"].as_str() {
-                        if !text.contains("<chat_meta_instruction>") {
-                            last["content"] = json!(format!(
-                                "{text}\n\n<chat_meta_instruction>Start your very first visible output (outside <think>, before any prose or tool call) with this single metadata line — the app strips it immediately before display, so it is not preamble: [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]</chat_meta_instruction>"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let is_gemini = upstream["type"].as_str() == Some("gemini");
-        let base_url = upstream["base_url"]
-            .as_str()
-            .unwrap_or("http://127.0.0.1:8080/v1")
-            .trim_end_matches('/')
-            .to_string();
-        let mut api_key = upstream["api_key"].as_str().unwrap_or("").to_string();
-        if is_gemini && (api_key.trim().is_empty() || api_key == "none") {
-            let gk = super::super::llm::get_gemini_api_key(&self.db);
-            if !gk.is_empty() {
-                api_key = gk;
-            }
-        }
-        if api_key.trim().is_empty() {
-            api_key = "none".to_string();
-        }
-        let extra_headers = upstream["extra_headers"].clone();
-        let mut model_id = upstream["model"].as_str().unwrap_or("default").to_string();
-        let gkey_for_status = super::super::llm::get_gemini_api_key(&self.db);
-        let turn_status =
-            crate::providers::get_unified_status(&self.http, &cfg, &gkey_for_status).await;
-        if lock_unpoison(turn).cancelled {
-            self.finish_turn_cancelled_early(
-                cid,
-                turn,
                 &assistant_msg_id,
-                subagent_run_id,
                 &mut done_guard,
-            );
-            return None;
-        }
-        // Resolve "auto"/"default" and map display names to exact wire raw_id from models_detail.
-        let details = turn_status["models_detail"].as_array();
-        let is_chat_detail = |d: &Value| {
-            let t = d["type"].as_str().unwrap_or("llm").to_ascii_lowercase();
-            t != "embedding" && t != "embeddings"
-        };
-        if model_id.is_empty()
-            || model_id.eq_ignore_ascii_case("auto")
-            || model_id.eq_ignore_ascii_case("default")
+            )
+            .await
         {
-            let loaded_set: Vec<String> = turn_status["loaded_models"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let resolved = details
-                .and_then(|arr| {
-                    arr.iter()
-                        .filter(|d| is_chat_detail(d))
-                        .find(|d| {
-                            let id = d["id"].as_str().unwrap_or("");
-                            let raw = d["raw_id"].as_str().unwrap_or("");
-                            loaded_set.iter().any(|lm| {
-                                lm.eq_ignore_ascii_case(id) || lm.eq_ignore_ascii_case(raw)
-                            })
-                        })
-                        .and_then(|d| {
-                            d["raw_id"]
-                                .as_str()
-                                .or_else(|| d["id"].as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(String::from)
-                        })
-                })
-                .or_else(|| {
-                    turn_status["model"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
-                        .map(|s| {
-                            details
-                                .and_then(|arr| {
-                                    arr.iter().find(|d| {
-                                        d["id"]
-                                            .as_str()
-                                            .map(|x| x.eq_ignore_ascii_case(s))
-                                            .unwrap_or(false)
-                                            || d["raw_id"]
-                                                .as_str()
-                                                .map(|x| x.eq_ignore_ascii_case(s))
-                                                .unwrap_or(false)
-                                    })
-                                })
-                                .and_then(|d| d["raw_id"].as_str())
-                                .unwrap_or(s)
-                                .to_string()
-                        })
-                })
-                .or_else(|| {
-                    details.and_then(|arr| {
-                        arr.iter().filter(|d| is_chat_detail(d)).find_map(|d| {
-                            d["raw_id"]
-                                .as_str()
-                                .or_else(|| d["id"].as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(String::from)
-                        })
-                    })
-                });
-            model_id = resolved.unwrap_or_else(|| {
-                if is_gemini {
-                    "gemini-2.5-flash".to_string()
-                } else {
-                    "default".to_string()
-                }
-            });
-        } else if let Some(raw_match) = details.and_then(|arr| {
-            arr.iter().find_map(|d| {
-                let id = d["id"].as_str().unwrap_or("");
-                let raw = d["raw_id"].as_str().unwrap_or("");
-                if (raw.eq_ignore_ascii_case(&model_id) || id.eq_ignore_ascii_case(&model_id))
-                    && !raw.is_empty()
-                {
-                    Some(raw.to_string())
-                } else {
-                    None
-                }
-            })
-        }) {
-            model_id = raw_match;
-        }
-        upstream["model"] = json!(model_id);
-        let turn_context_native = turn_status["context_native"].as_i64().unwrap_or(0);
-        let turn_reasoning_opts =
-            super::super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
-        // Cache resolved caps under the key `one_shot_completion` checks so
-        // compaction matches stream_openai_step's reasoning configuration.
-        if !is_gemini {
-            let root = crate::engines::root_url_from_base(&base_url);
-            let ckey = crate::strata::reasoning_caps_cache_key(
-                &root,
-                crate::strata::effective_api_key(&api_key),
-            );
-            crate::cache::cache_set(
-                &ckey,
-                json!({
-                    "reasoning_levels": turn_status["reasoning_levels"],
-                    "default_reasoning_level": turn_status["default_reasoning_level"],
-                    "native_reasoning_effort": turn_status["native_reasoning_effort"],
-                    "reasoning_effort_rejected": turn_status["reasoning_effort_rejected"],
-                    "supports_thinking_toggle": turn_status["supports_thinking_toggle"],
-                }),
-                60.0,
-            );
+            return None;
         }
 
-        let mut total_prompt_tokens = 0i64;
-        let mut total_completion_tokens = 0i64;
-        let mut last_prompt_tokens = 0i64;
-        let mut last_completion_tokens = 0i64;
-        let mut last_cache_n = 0i64;
-        let mut last_pps: Option<f64> = None;
-        let mut final_status = "done".to_string();
-        let mut loop_error = String::new();
+        let request_setup = match self
+            .assemble_request(
+                cid,
+                &conv,
+                &policy.workspace,
+                read_only,
+                subagent_role,
+                subagent_run_id,
+                &policy.approval_mode,
+                policy.review_file_edits,
+                prompt,
+                &user_msg_id,
+                &assistant_msg_id,
+                is_first_user_msg,
+                allow_ai_title,
+                compaction_limit,
+                &cfg,
+                &mut upstream,
+                turn,
+                &mut done_guard,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(()) => return None,
+        };
+        let run_ctx = request_setup.run_ctx;
+        let mut messages = request_setup.messages;
+        let is_gemini = request_setup.is_gemini;
+        let base_url = request_setup.base_url;
+        let api_key = request_setup.api_key;
+        let extra_headers = request_setup.extra_headers;
+        let model_id = request_setup.model_id;
+        let turn_context_native = request_setup.turn_context_native;
+        let turn_reasoning_opts = request_setup.turn_reasoning_opts;
+        let tool_schemas = request_setup.tool_schemas;
+        let system_prompt = request_setup.system_prompt;
+        let selected_mcp_ids = request_setup.selected_mcp_ids;
+
+        let mut acc = step::StepAccumulator::new();
         let mut recovery = TurnLoopState::new();
-        let completed_naturally;
-        let mut last_step_text = String::new();
-        let mut steps_since_plan_update = 0u32;
-        let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
-        let mut bg_shell_states: HashMap<String, PreShellFileState> = HashMap::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
@@ -702,542 +162,149 @@ impl AgentManager {
             thought_meta_buf: String::new(),
             content_loop_reported: false,
         };
-
-        // v5.11.0: no step limit by default — turns run until the model
-        // finishes (or the user cancels). Set AGY_MAX_TURN_STEPS to a
-        // positive integer only to re-impose an explicit cap.
-        let max_turn_steps: Option<u32> = std::env::var("AGY_MAX_TURN_STEPS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .or(MAX_TURN_STEPS);
+        let max_turn_steps = self.max_turn_steps();
         let mut step_iter: u32 = 0;
+        // Loop state before the first iteration: each break assigns the
+        // terminal values, so the initial values are only placeholders.
+        // `#[allow(unused_assignments)]` — the initial values are never read
+        // because every break path overwrites them first.
+        #[allow(unused_assignments)]
+        let mut final_status = "done".to_string();
+        #[allow(unused_assignments)]
+        let mut loop_error = String::new();
+        #[allow(unused_assignments)]
+        let mut completed_naturally = false;
         loop {
             step_iter += 1;
-            if let Some(limit) = max_turn_steps {
-                if step_iter > limit {
-                    final_status = "error".to_string();
-                    loop_error = format!("Turn exceeded maximum step limit ({limit}).");
-                    completed_naturally = true;
-                    break;
-                }
-            }
+            if let Some((status, err, completed)) = self
+                .pre_step_gate(
+                    cid,
+                    turn,
+                    step_iter,
+                    max_turn_steps,
+                    &upstream,
+                    &mut messages,
+                    &mut recovery,
+                    &mut acc.last_prompt_tokens,
+                    compaction_limit,
+                    is_gemini,
+                )
+                .await
             {
-                let g = lock_unpoison(turn);
-                if g.cancelled {
-                    final_status = "cancelled".to_string();
-                    completed_naturally = true;
-                    break;
-                }
-                if g.interrupted_for_queue {
-                    final_status = "done".to_string();
-                    completed_naturally = true;
-                    break;
-                }
+                final_status = status;
+                loop_error = err;
+                completed_naturally = completed;
+                break;
             }
 
-            if (last_prompt_tokens.max(0) as usize >= compaction_limit
-                || estimate_messages_tokens(&messages) >= compaction_limit)
-                && recovery.try_auto_compaction()
-            {
-                self.compact_turn_messages(cid, turn, &upstream, &mut messages)
-                    .await;
-                last_prompt_tokens = 0;
-                // v5.5.2: plan-recall backstop — keep the authoritative card pinned
-                // in the compacted transcript so the model stays on the active step.
-                let plan_steps = self.db.plan_steps_get(cid);
-                if !plan_steps.is_empty() {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": format!(
-                            "[PLAN RE-ANCHOR] Context was compacted. This is the authoritative persisted plan — work strictly in this row order and call `get_steps` if you need to confirm state:\n{}",
-                            format_plan_status(&plan_steps)
-                        ),
-                    }));
-                }
-            }
-
-            let notice_pending = if super::super::loop_detector::loop_detection_enabled() {
-                lock_unpoison(turn).loop_notice_pending
-            } else {
-                false
-            };
-            if notice_pending {
-                {
-                    let mut g = lock_unpoison(turn);
-                    g.loop_notice_pending = false;
-                    g.loop_detector.reset();
-                    g.content_loop_detector.reset();
-                }
-                if !is_gemini {
-                    tracing::info!(
-                        cid = cid,
-                        step = step_iter,
-                        "injecting LOOP-RECOVERY notice after detected thinking loop"
-                    );
-                    messages.push(
-                        json!({"role": "user", "content": super::super::LOOP_RESTART_NOTICE}),
-                    );
-                }
-            }
-
-            // The advertised tool set is FIXED for the whole turn (all enabled
-            // MCP schemas up front), so every step sends byte-identical tools —
-            // the KV cache prefix stays valid across steps and turns.
-            *lock_unpoison(&self.last_active_cid) = cid.to_string();
-            // v5.17.3 sticky: arm the per-step burst reset so the first
-            // visible chunk of this step replaces the previous burst in
-            // LiveTurn::content (see apply_stream_text_chunk). A step that
-            // emits no text leaves the flag unset and the previous burst
-            // intact.
-            lock_unpoison(turn).step_text_started = false;
-            // Pin llama.cpp turns to slot 0 (the golden-prefill slot)
-            // and ask for prefix reuse. Subagent runs share the same
-            // single-slot server, so pinning them would evict the parent
-            // conversation's warm prefix; leave them unpinned.
-            let pin_slot_zero = !is_gemini
-                && upstream["type"].as_str() == Some("llama_cpp")
-                && subagent_run_id.is_empty();
-            let reasoning_desc = match turn_reasoning_opts.as_ref() {
-                Some(o) => format!(
-                    "effort={:?},thinking={:?}",
-                    o.reasoning_effort, o.enable_thinking
-                ),
-                None => "none".to_string(),
-            };
-            let req_fp = super::super::kv_diag::build_fingerprint(
+            let diag = self.fingerprint_request(
                 cid,
                 turn_gen_snap,
                 step_iter,
                 &model_id,
-                pin_slot_zero,
+                is_gemini,
+                &upstream,
+                subagent_run_id,
                 &messages,
                 &tool_schemas,
-                &reasoning_desc,
+                turn_reasoning_opts.as_ref(),
             );
-            let req_sys_sha = req_fp.sys_sha.clone();
-            let req_tools_sha = req_fp.tools_sha.clone();
-            let req_tools_count = req_fp.tools_count;
-            let req_msg_count = req_fp.msg_count;
-            let req_msg_bytes = req_fp.total_msg_bytes;
-            let prefix_diff = if subagent_run_id.is_empty() {
-                super::super::kv_diag::record_and_diff_request(req_fp)
-            } else {
-                super::super::kv_diag::PrefixDiff::default()
-            };
-            if prefix_diff.is_mutated() {
-                tracing::error!(
-                    fn_name = "execute_single_turn",
-                    cid = %cid,
-                    turn_gen = turn_gen_snap,
-                    step = step_iter,
-                    prev_turn_gen = prefix_diff.prev_turn_gen,
-                    prev_step = prefix_diff.prev_step_iter,
-                    prev_msg_count = prefix_diff.prev_msg_count,
-                    cur_msg_count = req_msg_count,
-                    mutated_fields = ?prefix_diff.mutated_fields,
-                    first_diff_msg_idx = ?prefix_diff.first_diff_msg_idx,
-                    diff_detail = %prefix_diff.diff_detail,
-                    recent_slot_events = ?crate::llama_slots::recent_slot_events(16),
-                    "kv_diag: PREFIX_MUTATED before sending LLM request"
-                );
-            } else if step_iter == 1 {
-                tracing::info!(
-                    fn_name = "execute_single_turn",
-                    cid = %cid,
-                    turn_gen = turn_gen_snap,
-                    step = step_iter,
-                    model_id = %model_id,
-                    pin_slot_zero,
-                    reasoning = %reasoning_desc,
-                    sys_sha = %req_sys_sha,
-                    tools_sha = %req_tools_sha,
-                    tools_count = req_tools_count,
-                    msg_count = req_msg_count,
-                    msg_bytes = req_msg_bytes,
-                    same_cid_as_prev_slot_req = prefix_diff.same_cid_as_prev_slot_req,
-                    prev_slot_cid = %prefix_diff.prev_slot_cid,
-                    prev_prompt_tokens = prefix_diff.prev_prompt_tokens,
-                    "kv_diag: step1_request_prefix"
-                );
-            }
-            let step_out = if is_gemini {
-                self.stream_gemini_step(
+            self.arm_step_text_reset(turn);
+            let step_out = self
+                .run_llm_step(
                     cid,
-                    &model_id,
-                    &api_key,
-                    &messages,
-                    &tool_schemas,
                     turn,
-                    &mut meta_ctx,
-                    &reasoning_level,
-                )
-                .await
-            } else {
-                self.stream_openai_step(
-                    cid,
+                    &upstream,
+                    is_gemini,
                     &base_url,
                     &api_key,
                     &extra_headers,
                     &model_id,
-                    &messages,
+                    &mut messages,
                     &tool_schemas,
-                    turn,
                     &mut meta_ctx,
+                    &reasoning_level,
                     turn_reasoning_opts.as_ref(),
-                    pin_slot_zero,
+                    diag.pin_slot_zero,
+                    &mut recovery,
+                    &mut acc.last_prompt_tokens,
                 )
-                .await
-            };
-
+                .await;
             let mut step = match step_out {
                 Ok(s) => s,
-                Err(e) => {
-                    if is_context_overflow_error(&e) && recovery.try_ctx_recovery() {
-                        self.compact_turn_messages(cid, turn, &upstream, &mut messages)
-                            .await;
-                        last_prompt_tokens = 0;
+                Err((status, err)) => {
+                    if status == "__ctx_recovery__" {
                         continue;
                     }
-                    final_status = "error".to_string();
-                    loop_error = e;
+                    final_status = status;
+                    loop_error = err;
                     completed_naturally = true;
                     break;
                 }
             };
-
+            if let Some((status, err, completed)) = Self::post_step_interrupt(turn, &step, &mut acc)
             {
-                let g = lock_unpoison(turn);
-                if g.cancelled {
-                    final_status = "cancelled".to_string();
-                    completed_naturally = true;
-                    break;
-                }
-                if g.interrupted_for_queue || step.finish_reason == "cancelled" {
-                    final_status = if g.cancelled {
-                        "cancelled".to_string()
-                    } else {
-                        "done".to_string()
-                    };
-                    completed_naturally = true;
-                    last_step_text = step.text.clone();
-                    break;
-                }
+                final_status = status;
+                loop_error = err;
+                completed_naturally = completed;
+                break;
             }
-
-            if step_iter == 1
-                && is_first_user_msg
-                && !has_prior_transcript
-                && upstream["type"].as_str() == Some("llama_cpp")
-                && subagent_run_id.is_empty()
-                && !read_only
-                && selected_mcp_ids.is_empty()
-                && step.prompt_tokens >= 1024
-                && system_prompt
-                    == crate::agent::build_golden_system_prompt_for(&self.db, &reasoning_level)
-            {
-                crate::llama_slots::record_golden_turn_cache_result(
-                    step.prompt_tokens,
-                    step.cache_n,
-                );
-            }
-            if subagent_run_id.is_empty() {
-                super::super::kv_diag::record_step_usage(cid, step.prompt_tokens, step.cache_n);
-                let prev_pt = if step_iter > 1 {
-                    last_prompt_tokens
-                } else {
-                    prefix_diff.prev_prompt_tokens
-                };
-                let re_prefilled = (step.prompt_tokens - step.cache_n).max(0);
-                let hit_pct = if step.prompt_tokens > 0 {
-                    (step.cache_n as f64 / step.prompt_tokens as f64) * 100.0
-                } else {
-                    0.0
-                };
-                let unexpected_miss = upstream["type"].as_str() == Some("llama_cpp")
-                    && step.prompt_tokens >= 1024
-                    && (step.cache_n == 0 || (prev_pt > 0 && step.cache_n + 256 < prev_pt));
-                if unexpected_miss {
-                    let live_slot_after = crate::llama_slots::snapshot_slot_0_diag(&self.db).await;
-                    crate::llama_slots::record_slot_event(
-                        "kv_cache_miss",
-                        format!(
-                            "cid={cid} gen={turn_gen_snap} step={step_iter} pt={} cache_n={} prev_pt={prev_pt} mutated={}",
-                            step.prompt_tokens,
-                            step.cache_n,
-                            prefix_diff.is_mutated()
-                        ),
-                    );
-                    tracing::warn!(
-                        fn_name = "execute_single_turn",
-                        cid = %cid,
-                        turn_gen = turn_gen_snap,
-                        step = step_iter,
-                        prompt_tokens = step.prompt_tokens,
-                        cache_n = step.cache_n,
-                        prev_prompt_tokens = prev_pt,
-                        re_prefilled_tokens = re_prefilled,
-                        hit_pct = format!("{hit_pct:.1}%"),
-                        same_cid_as_prev_slot_req = prefix_diff.same_cid_as_prev_slot_req,
-                        prev_slot_cid = %prefix_diff.prev_slot_cid,
-                        prefix_mutated = prefix_diff.is_mutated(),
-                        mutated_fields = ?prefix_diff.mutated_fields,
-                        first_diff_msg_idx = ?prefix_diff.first_diff_msg_idx,
-                        diff_detail = %prefix_diff.diff_detail,
-                        sys_sha = %req_sys_sha,
-                        tools_sha = %req_tools_sha,
-                        reasoning = %reasoning_desc,
-                        live_slot_after = %live_slot_after,
-                        recent_slot_events = ?crate::llama_slots::recent_slot_events(24),
-                        "kv_diag: KV_CACHE_MISS detected"
-                    );
-                } else if step_iter == 1 || re_prefilled >= 2048 {
-                    tracing::info!(
-                        fn_name = "execute_single_turn",
-                        cid = %cid,
-                        turn_gen = turn_gen_snap,
-                        step = step_iter,
-                        prompt_tokens = step.prompt_tokens,
-                        cache_n = step.cache_n,
-                        prev_prompt_tokens = prev_pt,
-                        re_prefilled_tokens = re_prefilled,
-                        hit_pct = format!("{hit_pct:.1}%"),
-                        "kv_diag: step_usage"
-                    );
-                }
-                if prev_pt > 0 && step.prompt_tokens > 0 && step.prompt_tokens + 256 < prev_pt {
-                    tracing::error!(
-                        fn_name = "execute_single_turn",
-                        cid = %cid,
-                        turn_gen = turn_gen_snap,
-                        step = step_iter,
-                        prev_prompt_tokens = prev_pt,
-                        cur_prompt_tokens = step.prompt_tokens,
-                        msg_count = req_msg_count,
-                        prefix_mutated = prefix_diff.is_mutated(),
-                        mutated_fields = ?prefix_diff.mutated_fields,
-                        first_diff_msg_idx = ?prefix_diff.first_diff_msg_idx,
-                        diff_detail = %prefix_diff.diff_detail,
-                        "kv_diag: PROMPT_TOKENS_DROPPED"
-                    );
-                }
-            }
-            total_prompt_tokens += step.prompt_tokens;
-            total_completion_tokens += step.completion_tokens;
-            if step.prompt_tokens > 0 {
-                last_prompt_tokens = step.prompt_tokens;
-                last_completion_tokens = step.completion_tokens;
-            }
-            if step.cache_n > 0 {
-                last_cache_n = step.cache_n;
-            }
-            if step.predicted_per_second.is_some() {
-                last_pps = step.predicted_per_second;
-            }
-            if step.prompt_tokens > 0 || step.completion_tokens > 0 {
-                let mut cu = serde_json::Map::new();
-                cu.insert(
-                    "context_used".to_string(),
-                    json!(step.prompt_tokens + step.completion_tokens),
-                );
-                let _ = self.db.update_conversation_fields(cid, &cu);
-                let mut g = lock_unpoison(turn);
-                g.total_tokens = (total_prompt_tokens + total_completion_tokens).max(0) as u64;
-                let mut usage_ev = json!({
-                    "prompt_tokens": step.prompt_tokens,
-                    "completion_tokens": step.completion_tokens,
-                    "total_tokens": step.prompt_tokens + step.completion_tokens,
-                    "cache_n": step.cache_n,
-                    "source": "usage_log",
-                });
-                if turn_context_native > 0 {
-                    usage_ev["context_native"] = json!(turn_context_native);
-                }
-                if let Some(pps) = step.predicted_per_second {
-                    usage_ev["predicted_per_second"] = json!(pps);
-                }
-                g.emit("usage", usage_ev);
-            } else {
-                let est_prompt = estimate_messages_tokens(&messages) as i64;
-                let est_comp = step.text.len().div_ceil(4) as i64;
-                if est_prompt > 0 {
-                    let mut cu = serde_json::Map::new();
-                    cu.insert("context_used".to_string(), json!(est_prompt + est_comp));
-                    let _ = self.db.update_conversation_fields(cid, &cu);
-                    let mut g = lock_unpoison(turn);
-                    let mut usage_ev = json!({
-                        "prompt_tokens": est_prompt,
-                        "completion_tokens": est_comp,
-                        "total_tokens": est_prompt + est_comp,
-                        "cache_n": step.cache_n,
-                        "estimated": true,
-                        "source": "estimate",
-                    });
-                    if turn_context_native > 0 {
-                        usage_ev["context_native"] = json!(turn_context_native);
-                    }
-                    g.emit("usage", usage_ev);
-                }
-            }
-
-            if step.tool_calls.is_empty() && !step.text.is_empty() {
-                let (cleaned_text, recovered_calls) = extract_leaked_tool_calls(&step.text);
-                if !recovered_calls.is_empty() {
-                    tracing::info!(
-                        "Recovered {} leaked XML/JSON tool_call(s) directly on cid={}",
-                        recovered_calls.len(),
-                        cid
-                    );
-                    step.text = cleaned_text;
-                    step.tool_calls = recovered_calls;
-                    let mut g = lock_unpoison(turn);
-                    strip_leaked_tool_call_from_turn(&mut g);
-                    let synced = g.content.clone();
-                    g.emit("content_sync", json!({"content": synced}));
-                }
-            } else if !step.text.is_empty() {
-                let low = step.text.to_ascii_lowercase();
-                if (low.contains("<tool_call>") && low.contains("</tool_call>"))
-                    || low.contains("atem:")
-                    || low.contains("<|eot|>")
-                {
-                    let mut g = lock_unpoison(turn);
-                    strip_complete_leaked_calls_from_turn(&mut g);
-                    let synced = g.content.clone();
-                    step.text = synced.clone();
-                    g.emit("content_sync", json!({"content": synced}));
-                }
-            }
+            self.log_step_usage(
+                cid,
+                step_iter,
+                turn_gen_snap,
+                &step,
+                is_first_user_msg,
+                has_prior_transcript,
+                &upstream,
+                subagent_run_id,
+                read_only,
+                &selected_mcp_ids,
+                &system_prompt,
+                &reasoning_level,
+                acc.last_prompt_tokens,
+                &diag,
+            )
+            .await;
+            step = self.accumulate_step_usage(
+                cid,
+                turn,
+                &messages,
+                turn_context_native,
+                &mut acc,
+                step,
+            );
+            step = Self::repair_leaked_tool_markup(cid, turn, step);
 
             if step.tool_calls.is_empty() {
-                if let Some(leaked) = detect_leaked_tool_call(&step.text) {
-                    if recovery.try_leaked_retry() {
-                        {
-                            let mut g = lock_unpoison(turn);
-                            strip_leaked_tool_call_from_turn(&mut g);
-                            let synced = g.content.clone();
-                            g.emit("content_sync", json!({"content": synced}));
-                        }
-                        messages.push(json!({"role": "assistant", "content": step.text}));
-                        messages.push(json!({
-                            "role": "user",
-                            "content": format!("System notice: Your tool call for `{leaked}` was truncated mid-stream or unclosed. Split large changes into smaller separate `{leaked}` calls (1-2 small Target/Replacement chunks per call) and re-issue natively.")
-                        }));
-                        continue;
-                    }
-                }
-                if matches!(step.finish_reason.as_str(), "length" | "truncated")
-                    && recovery.try_length_retry()
-                {
-                    messages.push(json!({"role": "assistant", "content": step.text}));
-                    messages.push(json!({
-                        "role": "user",
-                        "content": "System notice: Your previous generation was cut short mid-response (`finish_reason=length`/stream truncation). Continue directly from where you stopped and finish any pending edits cleanly without repeating earlier text."
-                    }));
-                    continue;
-                }
-
-                active_bg_cmds.retain(|id, _| {
-                    !self
-                        .shell_pool
-                        .bg_status_snapshot(id)
-                        .map(|(done, _, _)| done)
-                        .unwrap_or(true)
-                });
-                let done_bg_ids: Vec<String> = bg_shell_states
-                    .keys()
-                    .filter(|id| {
-                        self.shell_pool
-                            .bg_status_snapshot(id)
-                            .map(|(done, _, _)| done)
-                            .unwrap_or(true)
-                    })
-                    .cloned()
-                    .collect();
-                if !done_bg_ids.is_empty() {
-                    self.reconcile_bg_shell_ids(
+                if let Some((status, err, completed)) = self
+                    .handle_no_tool_calls(
+                        cid,
                         turn,
                         &run_ctx.workspace,
-                        &mut bg_shell_states,
-                        done_bg_ids,
+                        step_iter,
+                        step,
+                        &mut messages,
+                        &mut recovery,
+                        &mut acc,
                     )
-                    .await;
-                }
-                if !active_bg_cmds.is_empty() && recovery.try_bg_wait() {
-                    match self
-                        .wait_active_bg_commands(turn, &mut active_bg_cmds)
-                        .await
-                    {
-                        None => {
-                            final_status = "cancelled".to_string();
-                            completed_naturally = true;
-                            break;
-                        }
-                        Some(msg) if !msg.is_empty() => {
-                            let finished_bg: Vec<String> = bg_shell_states
-                                .keys()
-                                .filter(|id| !active_bg_cmds.contains_key(*id))
-                                .cloned()
-                                .collect();
-                            if !finished_bg.is_empty() {
-                                self.reconcile_bg_shell_ids(
-                                    turn,
-                                    &run_ctx.workspace,
-                                    &mut bg_shell_states,
-                                    finished_bg,
-                                )
-                                .await;
-                            }
-                            messages.push(json!({"role": "assistant", "content": step.text}));
-                            messages.push(json!({"role": "user", "content": msg}));
-                            continue;
-                        }
-                        Some(_) => {}
-                    }
-                }
-
-                if recovery.try_holistic_retry() {
-                    let incomplete_titles: Vec<String> = lock_unpoison(turn)
-                        .steps
-                        .iter()
-                        .filter(|s| matches!(s["status"].as_str(), Some("in_progress" | "pending")))
-                        .filter_map(|s| s["title"].as_str().map(str::to_string))
-                        .collect();
-                    if !incomplete_titles.is_empty() {
-                        messages.push(json!({"role": "assistant", "content": step.text}));
-                        messages.push(json!({
-                            "role": "user",
-                            "content": format!(
-                                "System notice: You attempted to conclude while plan steps remain incomplete ({}). Stay silent in chat, invoke the next tool calls directly to complete and verify every remaining step, and mark steps `done` via `update_steps` before giving your final response.",
-                                incomplete_titles.join(", ")
-                            )
-                        }));
-                        continue;
-                    }
-                }
-                if step_iter > 1
-                    && is_dangling_colon_text(&step.text)
-                    && recovery.try_dangling_retry()
+                    .await
                 {
-                    messages.push(json!({"role": "assistant", "content": step.text}));
-                    messages.push(json!({
-                        "role": "user",
-                        "content": "System notice: Your message stopped after introducing a next step (`...:` ) without invoking a tool call. Do not narrate in chat — invoke the next tool call silently now and save your chat reply for the final turn after all work is completed."
-                    }));
-                    continue;
+                    final_status = status;
+                    loop_error = err;
+                    completed_naturally = completed;
+                    break;
                 }
-                completed_naturally = true;
-                last_step_text = step.text.clone();
-                break;
+                continue;
             }
 
             self.process_step_tool_calls(
                 &run_ctx,
                 &step,
                 &mut messages,
-                &mut active_bg_cmds,
-                &mut bg_shell_states,
-                &mut steps_since_plan_update,
+                &mut acc.active_bg_cmds,
+                &mut acc.bg_shell_states,
+                &mut acc.steps_since_plan_update,
             )
             .await;
         }
@@ -1247,313 +314,28 @@ impl AgentManager {
             loop_error = "Agent loop ended unexpectedly without completing the task.".to_string();
         }
 
-        if !bg_shell_states.is_empty() {
-            let remaining_done: Vec<String> = bg_shell_states
-                .keys()
-                .filter(|id| {
-                    self.shell_pool
-                        .bg_status_snapshot(id)
-                        .map(|(done, _, _)| done)
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect();
-            self.reconcile_bg_shell_ids(
-                turn,
-                &run_ctx.workspace,
-                &mut bg_shell_states,
-                remaining_done,
-            )
-            .await;
-        }
-        self.refresh_turn_file_changes(turn, &run_ctx.workspace)
-            .await;
-
-        let (final_content, final_thinking, final_tools, final_steps, fin_steps_to_persist) = {
-            let mut g = lock_unpoison(turn);
-            let fin_steps = finalize_steps(&g.steps, &final_status);
-            let fin_steps_to_persist = if !fin_steps.is_empty() {
-                g.steps = fin_steps.clone();
-                g.emit("steps", json!({"steps": fin_steps}));
-                Some(fin_steps)
-            } else {
-                None
-            };
-            if !loop_error.is_empty() && g.content.is_empty() {
-                g.content = format!("Error: {loop_error}");
-            }
-            // v5.17.0: the persisted reply is the final text burst, not the
-            // concatenation of every step's narration. Prefer the last
-            // step's text; fall back to the live overlay only when no final
-            // step produced text.
-            let mut final_content = if !last_step_text.trim().is_empty() {
-                last_step_text.clone()
-            } else {
-                g.content.clone()
-            };
-            if !final_content.is_empty()
-                && (contains_leaked_meta_tag(&final_content)
-                    || crate::agent::contains_leaked_tool_markup(&final_content))
-            {
-                let mut cleaned = if contains_leaked_meta_tag(&final_content) {
-                    strip_chat_meta_tags(&final_content)
-                } else {
-                    final_content.clone()
-                };
-                if crate::agent::contains_leaked_tool_markup(&cleaned) {
-                    cleaned = crate::agent::strip_leaked_atem_outside_fences(&cleaned);
-                }
-                if cleaned != final_content {
-                    tracing::info!(
-                        "stripped leaked CHAT_TITLE/CHAT_META/PLAN or atem tool markup from final content"
-                    );
-                    final_content = cleaned;
-                    g.content = final_content.clone();
-                    let synced = g.content.clone();
-                    g.emit("content_sync", json!({"content": synced}));
-                }
-            }
-            let segments = g.build_live_segments();
-            (
-                final_content,
-                g.thinking.clone(),
-                g.tools.clone(),
-                segments,
-                fin_steps_to_persist,
-            )
-        };
-        if let Some(fin_steps) = fin_steps_to_persist {
-            let _ = self.db.plan_steps_set(cid, &fin_steps);
-        }
-
-        let final_prompt_occ = if last_prompt_tokens > 0 {
-            last_prompt_tokens
-        } else {
-            estimate_messages_tokens(&messages) as i64
-        };
-        let final_comp_occ = if last_completion_tokens > 0 {
-            last_completion_tokens
-        } else {
-            total_completion_tokens
-        };
-        let mut persisted_usage = json!({
-            "prompt_tokens": final_prompt_occ,
-            "completion_tokens": final_comp_occ,
-            "cumulative_prompt_tokens": total_prompt_tokens,
-            "cumulative_completion_tokens": total_completion_tokens,
-            "total_tokens": total_prompt_tokens + total_completion_tokens,
-            "cache_n": last_cache_n,
-            "source": if last_prompt_tokens > 0 { "message" } else { "estimate" },
-        });
-        if last_prompt_tokens == 0 && final_prompt_occ > 0 {
-            persisted_usage["estimated"] = json!(true);
-        }
-        if turn_context_native > 0 {
-            persisted_usage["context_native"] = json!(turn_context_native);
-        }
-        if let Some(pps) = last_pps {
-            persisted_usage["predicted_per_second"] = json!(pps);
-        }
-        let _ = self.db.update_message(
-            &run_ctx.assistant_msg_id,
-            Some(&final_content),
-            Some(&final_thinking),
-            Some(&json!(final_tools)),
-            Some(&persisted_usage),
-            Some(&json!(final_steps)),
-            Some(&final_status),
-        );
-
-        let interrupted_for_queue = lock_unpoison(turn).interrupted_for_queue;
-        // Persist the canonical transcript once at the turn boundary.
-        // Tool-result clearing is opt-in (OFF by default) to preserve the
-        // historical KV prefix verbatim. `save_live_transcript` also sanitizes
-        // trailing dangling tool_calls; doing both in one write avoids races.
-        let final_transcript_saved =
-            subagent_run_id.is_empty() && final_status == "done" && !interrupted_for_queue;
-        if final_transcript_saved {
-            let reply_for_transcript = {
-                let raw = if !last_step_text.trim().is_empty() {
-                    last_step_text.as_str()
-                } else {
-                    final_content.as_str()
-                };
-                if contains_leaked_meta_tag(raw) {
-                    strip_chat_meta_tags(raw)
-                } else {
-                    raw.to_string()
-                }
-            };
-            let trimmed_reply = reply_for_transcript.trim();
-            if !trimmed_reply.is_empty() {
-                let last_is_same = messages
-                    .last()
-                    .filter(|m| {
-                        m["role"].as_str() == Some("assistant") && m.get("tool_calls").is_none()
-                    })
-                    .and_then(|m| m["content"].as_str())
-                    .map(|c| c.trim() == trimmed_reply)
-                    .unwrap_or(false);
-                if !last_is_same {
-                    messages.push(json!({"role": "assistant", "content": reply_for_transcript}));
-                }
-            }
-        }
-
-        // v5.5.8 context hygiene: shrink stale tool results at the TURN BOUNDARY
-        // (never mid-stream — see context_hygiene module docs) and persist the
-        // shrunk transcript as the new canonical prefix so the next turn starts
-        // smaller with zero extra eviction. No post-turn LLM calls are spawned
-        // after the final turn finishes (metadata is emitted inline via
-        // `[[CHAT_META: ...]]` during the first turn).
-        if final_transcript_saved {
-            let clearing_enabled = self
-                .db
-                .get_setting("agent_tool_result_clearing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if clearing_enabled {
-                let shrunk = context_hygiene::clear_stale_tool_results(self, cid, &messages);
-                self.save_live_transcript(cid, &shrunk);
-                if upstream["type"].as_str() == Some("llama_cpp") {
-                    crate::llama_slots::clear_conversation_slots(&self.db, cid).await;
-                }
-            } else {
-                self.save_live_transcript(cid, &messages);
-                if upstream["type"].as_str() == Some("llama_cpp") {
-                    let save_res = crate::llama_slots::save_conversation_slot_for(
-                        &self.db,
-                        &self.http,
-                        cid,
-                        0,
-                        &reasoning_level,
-                    )
-                    .await;
-                    if save_res["ok"].as_bool() != Some(true) {
-                        let est_n = (last_prompt_tokens + last_completion_tokens).max(0) as u64;
-                        crate::llama_slots::record_slot_0_turn_completed(&self.db, cid, est_n)
-                            .await;
-                    }
-                }
-            }
-        } else if subagent_run_id.is_empty() && final_status != "done" {
-            // PREFIX INVARIANT: a cancelled or errored turn did NOT commit to
-            // `live_transcript:{cid}`; leave the prior committed transcript
-            // intact so the next prompt never rewrites earlier context.
-            tracing::debug!(
-                cid = %cid,
-                status = %final_status,
-                "preserving existing live_transcript after non-done turn"
-            );
-        }
-
-        if subagent_run_id.is_empty()
-            && final_status == "done"
-            && !final_content.is_empty()
-            && !interrupted_for_queue
-            && !self.has_queued_prompt(cid)
-        {
-            self.send_turn_done_push(cid, &final_content, &meta_ctx.meta_summary)
-                .await;
-        }
-
-        let next_queued = {
-            let mut turns_guard = lock_unpoison(&self.turns);
-            let mut g = lock_unpoison(turn);
-            if subagent_run_id.is_empty() && !g.file_changes.is_empty() {
-                let fc = g.file_changes.clone();
-                let ta: i64 = fc.iter().filter_map(|f| f["added"].as_i64()).sum();
-                let tr: i64 = fc.iter().filter_map(|f| f["removed"].as_i64()).sum();
-                let prompt_snip = truncate_chars(prompt, 140);
-                g.emit(
-                    "file_changes",
-                    json!({"files": fc, "total_added": ta, "total_removed": tr, "prompt": prompt_snip}),
-                );
-            }
-            g.done = true;
-            let stop_reason = if g.interrupted_for_queue {
-                "steered"
-            } else {
-                "end_turn"
-            };
-            match final_status.as_str() {
-                "error" => g.emit(
-                    "error",
-                    json!({
-                        "status": "error",
-                        "message": if loop_error.is_empty() { "Unknown error" } else { &loop_error },
-                        "assistant_msg_id": assistant_msg_id,
-                    }),
-                ),
-                "cancelled" => g.emit(
-                    "cancelled",
-                    json!({
-                        "status": "cancelled",
-                        "assistant_msg_id": assistant_msg_id,
-                    }),
-                ),
-                _ => g.emit(
-                    "done",
-                    json!({
-                        "status": "done",
-                        "assistant_msg_id": assistant_msg_id,
-                        "stop_reason": stop_reason,
-                    }),
-                ),
-            }
-            let cur_gen = g.gen;
-            let was_cancelled = g.cancelled;
-            // Release heavy snapshot/history buffers once a top-level turn is settled.
-            // Subagent turns keep file_snapshots until `subagents.rs` merges them into the parent turn.
-            if subagent_run_id.is_empty() {
-                g.file_snapshots.clear();
-                g.file_snapshots.shrink_to_fit();
-            }
-            if g.history.len() > DONE_HISTORY_CAP {
-                let drop_n = g.history.len() - DONE_HISTORY_CAP;
-                g.history.drain(..drop_n);
-                g.history.shrink_to_fit();
-            }
-            done_guard.disarm();
-            drop(g);
-
-            if !was_cancelled
-                && subagent_run_id.is_empty()
-                && turns_guard
-                    .get(cid)
-                    .map(|t| Arc::ptr_eq(t, turn))
-                    .unwrap_or(false)
-            {
-                let next_item = {
-                    let mut qs = lock_unpoison(&self.queues);
-                    let item = qs.get_mut(cid).and_then(|q| q.pop_front());
-                    if qs.get(cid).map(|q| q.is_empty()).unwrap_or(false) {
-                        qs.remove(cid);
-                    }
-                    item
-                };
-                if let Some((next_prompt, next_compact)) = next_item {
-                    let next_gen = {
-                        let mut gens = lock_unpoison(&self.turn_gens);
-                        let n = gens.get(cid).copied().unwrap_or(cur_gen) + 1;
-                        gens.insert(cid.to_string(), n);
-                        n
-                    };
-                    let new_turn = Arc::new(Mutex::new(LiveTurn::new(
-                        cid,
-                        next_gen,
-                        &next_prompt,
-                        next_compact,
-                    )));
-                    turns_guard.insert(cid.to_string(), new_turn.clone());
-                    Some((next_prompt, next_compact, new_turn))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        next_queued
+        self.finalize_turn(finalize::FinalizeInput {
+            cid,
+            turn,
+            run_ctx: &run_ctx,
+            prompt,
+            subagent_run_id,
+            upstream: &upstream,
+            reasoning_level: &reasoning_level,
+            final_status: &final_status,
+            loop_error: &loop_error,
+            messages: &mut messages,
+            total_prompt_tokens: acc.total_prompt_tokens,
+            total_completion_tokens: acc.total_completion_tokens,
+            last_prompt_tokens: acc.last_prompt_tokens,
+            last_completion_tokens: acc.last_completion_tokens,
+            last_cache_n: acc.last_cache_n,
+            last_pps: acc.last_pps,
+            last_step_text: &acc.last_step_text,
+            meta_summary: &meta_ctx.meta_summary,
+            bg_shell_states: &mut acc.bg_shell_states,
+            done_guard: &mut done_guard,
+        })
+        .await
     }
 }
