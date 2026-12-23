@@ -2,7 +2,7 @@
 
 mod ask_user;
 mod diff;
-mod fs;
+pub mod fs;
 mod leaked_calls;
 mod path;
 mod plan_steps;

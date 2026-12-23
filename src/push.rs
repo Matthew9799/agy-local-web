@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 
 use crate::db::Database;
+use crate::util::host::{extract_host_only, is_loopback_host};
 use crate::util::{decode_b64u_flex, lock_unpoison, now_ts};
 
 const VAPID_KEY_SETTING: &str = "vapid_keys";
@@ -26,31 +27,6 @@ const MAX_PUSH_SUBSCRIPTIONS: usize = 50;
 
 static VAPID_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static PUSH_SUBS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-fn extract_host_only(raw: &str) -> String {
-    let t = raw.trim();
-    if let Some(rest) = t.strip_prefix('[') {
-        if let Some((ip6, _)) = rest.split_once(']') {
-            return ip6.trim().to_ascii_lowercase();
-        }
-    }
-    if let Some((h, port)) = t.rsplit_once(':') {
-        if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
-            return h.trim().to_ascii_lowercase();
-        }
-    }
-    t.to_ascii_lowercase()
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let clean = extract_host_only(host);
-    clean.is_empty()
-        || clean == "localhost"
-        || clean.ends_with(".localhost")
-        || clean == "127.0.0.1"
-        || clean == "::1"
-        || clean == "0.0.0.0"
-}
 
 fn valid_subject(sub: Option<&str>) -> String {
     if let Ok(env_sub) = std::env::var("AGY_VAPID_SUBJECT") {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::path::PathBuf;
+
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,13 +12,15 @@ use axum::response::Response;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 
 use crate::config::get_log_dir;
 
+use super::super::common::confine::confine_log_path;
 use super::super::common::{api_err, sse_response, ApiErr, RequireRoot};
 use super::docker::valid_container_name;
+use crate::util::io::read_bounded_line_truncating;
 
 pub(super) async fn logs_sources_handler(_auth: RequireRoot) -> Result<Json<Value>, ApiErr> {
     let mut sources = tokio::task::spawn_blocking(|| {
@@ -75,72 +77,11 @@ fn default_tail() -> usize {
     120
 }
 
-fn confine_log_path(raw: &str) -> Result<PathBuf, ApiErr> {
-    let name = raw.trim();
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid log file name"));
-    }
-    let log_dir = get_log_dir();
-    let dir_canon = std::fs::canonicalize(&log_dir)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Log directory not found"))?;
-    let resolved = std::fs::canonicalize(dir_canon.join(name))
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Log file not found"))?;
-    if !resolved.starts_with(&dir_canon) || !resolved.is_file() {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "Refusing to tail outside the log directory",
-        ));
-    }
-    Ok(resolved)
-}
-
 const MAX_LOG_STREAMS: usize = 16;
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 
 static LOG_STREAM_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_LOG_STREAMS));
-
-pub(super) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> Option<String> {
-    let mut out = Vec::new();
-    let mut truncated = false;
-    loop {
-        let buf = reader.fill_buf().await.ok()?;
-        if buf.is_empty() {
-            if out.is_empty() {
-                return None;
-            }
-            break;
-        }
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            if !truncated {
-                let take = pos.min(MAX_LOG_LINE_BYTES.saturating_sub(out.len()));
-                out.extend_from_slice(&buf[..take]);
-            }
-            reader.consume(pos + 1);
-            break;
-        }
-        let avail = buf.len();
-        if !truncated {
-            let rem = MAX_LOG_LINE_BYTES.saturating_sub(out.len());
-            if rem == 0 {
-                truncated = true;
-            } else {
-                let take = avail.min(rem);
-                out.extend_from_slice(&buf[..take]);
-                if take < avail {
-                    truncated = true;
-                }
-            }
-        }
-        reader.consume(avail);
-    }
-    if out.last() == Some(&b'\r') {
-        out.pop();
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
-}
 
 pub(super) async fn logs_stream_handler(
     _auth: RequireRoot,
@@ -166,7 +107,7 @@ pub(super) async fn logs_stream_handler(
                 .kill_on_drop(true)
                 .spawn()
         } else if let Some(fname) = src.strip_prefix("file:") {
-            let p = confine_log_path(fname)?;
+            let p = confine_log_path(&get_log_dir(), fname)?;
             Command::new("tail")
                 .args(["-n", &tail.to_string(), "-f", "--"])
                 .arg(&p)
@@ -184,7 +125,7 @@ pub(super) async fn logs_stream_handler(
         let tx_out = tx.clone();
         tokio::spawn(async move {
             let mut r = BufReader::new(stdout);
-            while let Some(line) = read_bounded_line(&mut r).await {
+            while let Some(line) = read_bounded_line_truncating(&mut r, MAX_LOG_LINE_BYTES).await {
                 if tx_out.send(line).await.is_err() {
                     break;
                 }
@@ -195,7 +136,7 @@ pub(super) async fn logs_stream_handler(
         let tx_err = tx.clone();
         tokio::spawn(async move {
             let mut r = BufReader::new(stderr);
-            while let Some(line) = read_bounded_line(&mut r).await {
+            while let Some(line) = read_bounded_line_truncating(&mut r, MAX_LOG_LINE_BYTES).await {
                 if tx_err.send(line).await.is_err() {
                     break;
                 }

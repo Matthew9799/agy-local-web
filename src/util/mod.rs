@@ -1,5 +1,9 @@
 //! Shared pure utility helpers across backend modules (time, base64, slugs, env, mutexes, JSON maps).
 
+pub mod git;
+pub mod host;
+pub mod io;
+
 use std::collections::BTreeMap;
 use std::fs::Metadata;
 use std::net::IpAddr;

@@ -10,6 +10,7 @@ use tokio::process::Command;
 
 use super::super::registry::{is_blocked_mcp_env_key, is_builtin_web_search_server};
 use super::{action_payload, initialize_payload, MAX_MCP_MSG_BYTES};
+use crate::util::io::read_bounded_line;
 
 pub(super) async fn shutdown_stdio_child(
     mut child: tokio::process::Child,
@@ -64,46 +65,6 @@ impl Drop for ChildPgidGuard {
     }
 }
 
-pub(super) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<String>> {
-    use tokio::io::AsyncBufReadExt;
-    let mut buf = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let avail = reader.fill_buf().await?;
-        if avail.is_empty() {
-            return if buf.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-            };
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            total = total.saturating_add(take);
-            if total > max_bytes {
-                reader.consume(take);
-                anyhow::bail!("MCP stdio line exceeded {} bytes", max_bytes);
-            }
-            buf.extend_from_slice(&avail[..pos]);
-            reader.consume(take);
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
-        }
-        let len = avail.len();
-        total = total.saturating_add(len);
-        if total > max_bytes {
-            reader.consume(len);
-            anyhow::bail!("MCP stdio line exceeded {} bytes", max_bytes);
-        }
-        buf.extend_from_slice(avail);
-        reader.consume(len);
-    }
-}
 pub(super) async fn query_stdio_mcp(
     server: &Value,
     request_payload: Option<(&str, Value)>,
@@ -182,7 +143,7 @@ pub(super) async fn query_stdio_mcp(
         return Err(e.into());
     }
     let init_res = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES).await? {
+        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES, "MCP stdio").await? {
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(1) {
                     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -226,7 +187,7 @@ pub(super) async fn query_stdio_mcp(
     }
 
     let result = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES).await? {
+        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES, "MCP stdio").await? {
             if let Ok(v) = serde_json::from_str::<Value>(&ln) {
                 if v["id"].as_i64() == Some(2) {
                     return Ok(v);

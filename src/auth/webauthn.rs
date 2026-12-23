@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::constant_time_eq;
 use crate::db::Database;
+use crate::util::host::extract_host_only;
 use crate::util::{decode_b64u_flex, lock_unpoison, now_ts};
 
 const CHALLENGE_TTL_SECONDS: f64 = 300.0;
@@ -37,26 +38,6 @@ pub(super) fn clear_challenges() {
     if let Some(m) = WEBAUTHN_AUTH_CHALS.get() {
         lock_unpoison(m).clear();
     }
-}
-
-/// Extract bare hostname from a `Host` or origin authority string (handling IPv4,
-/// domain names, and `[IPv6]:port` literals without mistaking portless domains for localhost).
-fn extract_host_only(authority: &str) -> String {
-    let trimmed = authority.trim();
-    if trimmed.is_empty() {
-        return "localhost".to_string();
-    }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ip6, _)) = rest.split_once(']') {
-            return ip6.trim().to_ascii_lowercase();
-        }
-    }
-    if let Some((h, port)) = trimmed.rsplit_once(':') {
-        if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
-            return h.trim().to_ascii_lowercase();
-        }
-    }
-    trimmed.to_ascii_lowercase()
 }
 
 fn validated_host_header(raw_host: &str) -> String {

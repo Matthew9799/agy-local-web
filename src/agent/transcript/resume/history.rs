@@ -1,8 +1,15 @@
-use crate::agent::prompt::INITIAL_REQUEST_MARKER;
+//! Capped resume-history builders and compacted-message rebuild. Split 1:1 from `resume.rs` (v5.23.0).
+
+use std::collections::HashSet;
+
+use serde_json::{json, Value};
+
+use super::preserved::{
+    is_framework_injected_user_message, neutralize_compaction_tags, unwrap_initial_request,
+};
 use crate::db::Database;
 use crate::tools::truncate_chars;
-use serde_json::{json, Value};
-use std::collections::HashSet;
+
 fn estimate_msg_chars(m: &Value) -> usize {
     let mut n = 12;
     if let Some(tools) = m["tools"].as_array() {
@@ -41,192 +48,6 @@ pub fn build_resume_history(
     )
 }
 
-/// Returns true when a `role: "user"` message was synthesized by the agent
-/// framework (notices, compacted snapshots, resume history, bookkeeping) rather
-/// than authored by the human user.
-pub fn is_framework_injected_user_message(content: &str) -> bool {
-    let trimmed = content.trim();
-    trimmed.is_empty()
-        || trimmed.starts_with("<prior_conversation_history>")
-        || trimmed.contains("The user is resuming an existing conversation")
-        || trimmed.starts_with("[LOOP-RECOVERY NOTICE]")
-        || trimmed.starts_with("[BOOKKEEPING]")
-        || trimmed.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
-        || trimmed.starts_with("[COMPACTED STATE SNAPSHOT]")
-        || trimmed.starts_with("System notice:")
-        || trimmed.starts_with("[PLAN RE-ANCHOR]")
-        || trimmed.starts_with(INITIAL_REQUEST_MARKER)
-        || trimmed.starts_with("<preserved_user_messages>")
-}
-
-fn parse_embedded_user_messages(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("<user_message>") {
-        let after_open = &rest[start + "<user_message>".len()..];
-        let Some(end) = after_open.find("</user_message>") else {
-            break;
-        };
-        let inner = after_open[..end].trim();
-        if !inner.is_empty() {
-            out.push(inner.to_string());
-        }
-        rest = &after_open[end + "</user_message>".len()..];
-    }
-    out
-}
-
-fn unwrap_initial_request(content: &str) -> &str {
-    let trimmed = content.trim();
-    if let Some(rest) = trimmed.strip_prefix(INITIAL_REQUEST_MARKER) {
-        if let Some(inner) = rest.strip_suffix("</initial_user_request>") {
-            return inner.trim();
-        }
-        return rest.trim();
-    }
-    trimmed
-}
-
-/// Extract all real user messages from `middle` in chronological order,
-/// carrying forward any `<user_message>` blocks already preserved by earlier
-/// compactions so multi-compaction chains never drop user prompts.
-pub fn extract_preserved_user_messages(middle: &[Value]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for m in middle {
-        if m["role"].as_str() != Some("user") {
-            continue;
-        }
-        let content = m["content"].as_str().unwrap_or("").trim();
-        if content.is_empty() {
-            continue;
-        }
-        if content.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
-            || content.starts_with("[COMPACTED STATE SNAPSHOT]")
-            || content.starts_with("<preserved_user_messages>")
-        {
-            for u in parse_embedded_user_messages(content) {
-                if seen.insert(u.clone()) {
-                    out.push(u);
-                }
-            }
-            continue;
-        }
-        if !is_framework_injected_user_message(content) && seen.insert(content.to_string()) {
-            out.push(content.to_string());
-        }
-    }
-    out
-}
-
-fn strip_preserved_user_messages_block(content: &str) -> String {
-    if let (Some(start), Some(end)) = (
-        content.find("<preserved_user_messages>"),
-        content.rfind("</preserved_user_messages>"),
-    ) {
-        if end >= start {
-            let after = end + "</preserved_user_messages>".len();
-            if after <= content.len() {
-                return format!("{}{}", content[..start].trim(), content[after..].trim())
-                    .trim()
-                    .to_string();
-            }
-        }
-    }
-    content.trim().to_string()
-}
-
-pub(crate) fn neutralize_compaction_tags(s: &str) -> String {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)<(/?(?:user_message|preserved_user_messages|compacted_work_summary))(\s|>)",
-        )
-        .unwrap()
-    });
-    re.replace_all(s, "&lt;$1$2").into_owned()
-}
-
-/// v5.3.3+: build the preservation-tiered digest of the compacted middle section.
-/// Keeps user messages verbatim, preserves prior compacted work summaries,
-/// condenses assistant text, and logs tool calls with compact argument snippets
-/// + size/error markers so silent-chat tool runs still produce factual checkpoints.
-pub fn build_compaction_digest(middle: &[Value]) -> String {
-    let mut digest_parts: Vec<String> = Vec::new();
-    let mut action_log: Vec<String> = Vec::new();
-    for m in middle {
-        let role = m["role"].as_str().unwrap_or("");
-        let content = m["content"].as_str().unwrap_or("").trim();
-        match role {
-            "user" => {
-                if content.is_empty() {
-                    continue;
-                }
-                if content.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
-                    || content.starts_with("[COMPACTED STATE SNAPSHOT]")
-                {
-                    let work_only = strip_preserved_user_messages_block(content);
-                    if !work_only.is_empty() {
-                        digest_parts.push(format!(
-                            "prior_compacted_work: {}",
-                            truncate_chars(&work_only, 2_000)
-                        ));
-                    }
-                } else if is_framework_injected_user_message(content) {
-                    action_log.push(format!("user: {}", truncate_chars(content, 160)));
-                } else {
-                    let safe_content = neutralize_compaction_tags(content);
-                    digest_parts.push(format!("<user_message>\n{safe_content}\n</user_message>"));
-                }
-            }
-            "assistant" => {
-                if !content.is_empty() {
-                    digest_parts.push(format!("assistant: {}", truncate_chars(content, 500)));
-                }
-                if let Some(tcs) = m["tool_calls"].as_array() {
-                    for tc in tcs {
-                        let name = tc["function"]["name"].as_str().unwrap_or("tool");
-                        let raw_args = tc["function"]["arguments"].as_str().unwrap_or("").trim();
-                        if raw_args.is_empty() || raw_args == "{}" {
-                            action_log.push(format!("call {name}"));
-                        } else {
-                            let one_line = raw_args.replace(['\n', '\r'], " ");
-                            action_log
-                                .push(format!("call {name}({})", truncate_chars(&one_line, 160)));
-                        }
-                    }
-                }
-            }
-            "tool" => {
-                let len = content.chars().count();
-                if content.starts_with("Error:")
-                    || content.starts_with("Denied")
-                    || content.contains("ExitCode:")
-                {
-                    let first_line = content.lines().next().unwrap_or("").trim();
-                    action_log.push(format!(
-                        "tool_result({len} chars, {})",
-                        truncate_chars(first_line, 120)
-                    ));
-                } else {
-                    action_log.push(format!("tool_result({len} chars)"));
-                }
-            }
-            _ => {}
-        }
-    }
-    if !action_log.is_empty() {
-        let log = action_log.join("; ");
-        digest_parts.push(format!(
-            "<action_log>\n{}\n</action_log>",
-            truncate_chars(&log, 4_000)
-        ));
-    }
-    digest_parts.join("\n\n")
-}
-
-/// Format a compaction snapshot body combining verbatim preserved user messages
-/// (if any) with the compacted work summary.
 pub fn format_compacted_snapshot_body(
     header: &str,
     preserved_users: &[String],

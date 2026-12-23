@@ -9,7 +9,6 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 use crate::config::get_default_workspace;
 use crate::AppState;
@@ -27,30 +26,7 @@ pub(super) struct GitDiffQuery {
 
 pub(super) async fn run_git_capped(ws: &str, args: &[&str]) -> Option<String> {
     const MAX_GIT_BYTES: usize = 2 * 1024 * 1024;
-    let mut child = Command::new("git")
-        .env_clear()
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "diff.external=",
-            "-c",
-            "protocol.allow=never",
-            "--no-optional-locks",
-            "-C",
-            ws,
-        ])
+    let mut child = crate::util::git::safe_git_command_async(std::path::Path::new(ws))
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

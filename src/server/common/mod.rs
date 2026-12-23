@@ -1,5 +1,7 @@
 //! Shared Axum extractors, error helpers, SSE response formatting, and header utilities.
 
+pub mod confine;
+
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};

@@ -1,6 +1,6 @@
 //! Download path confinement and upload download route. Split 1:1 from `uploads.rs` (v5.22.0).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, StatusCode};
@@ -14,22 +14,13 @@ use super::shared::display_name_from_stored;
 use super::upload::{sanitize_disposition_filename, svg_attachment_response};
 
 pub(super) fn confine_dir_filename(base: &Path, fname: &str) -> Result<PathBuf, ApiErr> {
-    if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname.contains("..") {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid filename"));
-    }
-    let mut comps = Path::new(fname).components();
-    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid filename"));
-    }
-    let candidate = base.join(fname);
-    let base_canon = std::fs::canonicalize(base)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
-    let cand_canon = std::fs::canonicalize(&candidate)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "File not found"))?;
-    if !cand_canon.starts_with(&base_canon) {
-        return Err(api_err(StatusCode::FORBIDDEN, "Refusing symlink escape"));
-    }
-    Ok(cand_canon)
+    super::super::common::confine::confine_single_filename(
+        base,
+        fname,
+        "Invalid filename",
+        "File not found",
+        "Refusing symlink escape",
+    )
 }
 
 pub(super) fn safe_shared_path(fname: &str) -> Result<PathBuf, ApiErr> {

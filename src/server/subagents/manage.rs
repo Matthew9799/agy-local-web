@@ -1,152 +1,15 @@
-//! Subagent settings, launches, parallel batches, steering, retries, and synthesis routes.
+//! Subagent / batch create, cancel, steer, retry, and synthesize routes. Split 1:1 from `server/subagents.rs` (v5.23.0).
 
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use serde::Deserialize;
+use axum::Json;
 use serde_json::{json, Value};
 
 use crate::AppState;
 
-use super::common::{api_err, auth_is_root, ensure_conv_access, ApiErr, AuthSession, RequireRoot};
+use super::super::common::{api_err, ensure_conv_access, ApiErr, AuthSession};
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/api/subagents/settings",
-            get(get_subagent_settings_handler).put(put_subagent_settings_handler),
-        )
-        .route("/api/subagents", get(list_subagents_handler))
-        .route(
-            "/api/conversations/:cid/subagents",
-            post(create_subagent_handler),
-        )
-        .route(
-            "/api/conversations/:cid/subagents/batch",
-            post(create_subagent_batch_handler),
-        )
-        .route("/api/subagents/batches", get(list_batches_handler))
-        .route("/api/subagents/batches/:batch_id", get(get_batch_handler))
-        .route(
-            "/api/subagents/batches/:batch_id/cancel",
-            post(cancel_batch_handler),
-        )
-        .route(
-            "/api/subagents/batches/:batch_id/retry-failed",
-            post(retry_batch_handler),
-        )
-        .route("/api/subagents/:rid", get(get_subagent_handler))
-        .route("/api/subagents/:rid/steer", post(steer_subagent_handler))
-        .route("/api/subagents/:rid/retry", post(retry_subagent_handler))
-        .route("/api/subagents/:rid/cancel", post(cancel_subagent_handler))
-        .route(
-            "/api/subagents/:rid/synthesize",
-            post(synthesize_subagent_handler),
-        )
-}
-
-async fn get_subagent_settings_handler(
-    _auth: AuthSession,
-    State(st): State<AppState>,
-) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({
-        "enabled": st.manager.subagents_enabled(),
-        "max_parallel": st.manager.subagents_max_parallel(),
-        "active": st.db.subagent_active_count(None),
-        "native_enabled": st.manager.native_subagents_enabled(),
-        "orchestrator_only": st.manager.orchestrator_only_enabled(),
-    })))
-}
-
-async fn put_subagent_settings_handler(
-    _auth: RequireRoot,
-    State(st): State<AppState>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiErr> {
-    for (body_key, db_key) in [
-        ("enabled", "subagents_enabled"),
-        ("native_enabled", "native_subagents_enabled"),
-        ("orchestrator_only", "subagents_orchestrator_only"),
-    ] {
-        if let Some(v) = body.get(body_key) {
-            if !v.is_boolean() {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("{body_key} must be a boolean"),
-                ));
-            }
-            st.db.set_setting(db_key, v).map_err(|e| {
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to save {db_key}: {e}"),
-                )
-            })?;
-        }
-    }
-    if let Some(v) = body.get("max_parallel") {
-        let Some(n) = v.as_i64().filter(|n| (0..=32).contains(n)) else {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "max_parallel must be an integer between 0 and 32",
-            ));
-        };
-        st.db
-            .set_setting("subagents_max_parallel", &json!(n))
-            .map_err(|e| {
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to save subagents_max_parallel: {e}"),
-                )
-            })?;
-    }
-    Ok(Json(json!({
-        "ok": true,
-        "enabled": st.manager.subagents_enabled(),
-        "max_parallel": st.manager.subagents_max_parallel(),
-        "active": st.db.subagent_active_count(None),
-        "native_enabled": st.manager.native_subagents_enabled(),
-        "orchestrator_only": st.manager.orchestrator_only_enabled(),
-    })))
-}
-
-#[derive(Deserialize)]
-struct SubagentListQuery {
-    #[serde(default, alias = "parent")]
-    parent_cid: Option<String>,
-    #[serde(default)]
-    batch_id: String,
-    #[serde(default = "default_sub_lim")]
-    limit: usize,
-}
-fn default_sub_lim() -> usize {
-    60
-}
-
-async fn list_subagents_handler(
-    AuthSession(sess): AuthSession,
-    State(st): State<AppState>,
-    Query(q): Query<SubagentListQuery>,
-) -> Result<Json<Value>, ApiErr> {
-    let (user, is_root) = auth_is_root(&st.db, &sess);
-    if let Some(ref pcid) = q.parent_cid {
-        if !pcid.is_empty() {
-            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
-        }
-    }
-    let mut runs =
-        st.db
-            .subagent_runs_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500), &q.batch_id);
-    if !is_root {
-        runs.retain(|r| {
-            let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
-            !pcid.is_empty() && st.db.user_owns_conversation(pcid, &user, false)
-        });
-    }
-    Ok(Json(json!({"runs": runs})))
-}
-
-async fn create_subagent_handler(
+pub(super) async fn create_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
@@ -209,7 +72,7 @@ async fn create_subagent_handler(
     Ok(Json(json!({"ok": true, "run": run})))
 }
 
-async fn create_subagent_batch_handler(
+pub(super) async fn create_subagent_batch_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
@@ -278,53 +141,7 @@ async fn create_subagent_batch_handler(
     ))
 }
 
-async fn list_batches_handler(
-    AuthSession(sess): AuthSession,
-    State(st): State<AppState>,
-    Query(q): Query<SubagentListQuery>,
-) -> Result<Json<Value>, ApiErr> {
-    let (user, is_root) = auth_is_root(&st.db, &sess);
-    if let Some(ref pcid) = q.parent_cid {
-        if !pcid.is_empty() {
-            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
-        }
-    }
-    let mut batches = st
-        .db
-        .subagent_batches_list(q.parent_cid.as_deref(), q.limit.clamp(1, 500));
-    if !is_root {
-        batches.retain(|b| {
-            let pcid = b["parent_conversation_id"].as_str().unwrap_or("");
-            !pcid.is_empty() && st.db.user_owns_conversation(pcid, &user, false)
-        });
-    }
-    Ok(Json(json!({"batches": batches})))
-}
-
-async fn get_batch_handler(
-    AuthSession(sess): AuthSession,
-    State(st): State<AppState>,
-    AxumPath(batch_id): AxumPath<String>,
-) -> Result<Json<Value>, ApiErr> {
-    let runs = st.db.subagent_runs_list(None, 200, &batch_id);
-    if runs.is_empty() {
-        return Err(api_err(StatusCode::NOT_FOUND, "Batch not found"));
-    }
-    let mut seen_pcids = std::collections::HashSet::new();
-    for r in &runs {
-        let pcid = r["parent_conversation_id"].as_str().unwrap_or("");
-        if seen_pcids.insert(pcid.to_string()) {
-            let _ = ensure_conv_access(&st.db, &sess, pcid)?;
-        }
-    }
-    Ok(Json(json!({
-        "batch_id": batch_id,
-        "runs": runs,
-        "stats": st.db.subagent_batch_stats(&batch_id),
-    })))
-}
-
-async fn cancel_batch_handler(
+pub(super) async fn cancel_batch_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(batch_id): AxumPath<String>,
@@ -344,7 +161,7 @@ async fn cancel_batch_handler(
     Ok(Json(json!({"ok": true, "cancelled": cancelled})))
 }
 
-async fn retry_batch_handler(
+pub(super) async fn retry_batch_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(batch_id): AxumPath<String>,
@@ -364,21 +181,7 @@ async fn retry_batch_handler(
     Ok(Json(json!({"ok": true, "runs": runs})))
 }
 
-async fn get_subagent_handler(
-    AuthSession(sess): AuthSession,
-    State(st): State<AppState>,
-    AxumPath(rid): AxumPath<String>,
-) -> Result<Json<Value>, ApiErr> {
-    let Some(run) = st.db.subagent_run_get(&rid) else {
-        return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
-    };
-    let pcid = run["parent_conversation_id"].as_str().unwrap_or("");
-    let _ = ensure_conv_access(&st.db, &sess, pcid)?;
-    let msgs = st.db.subagent_run_messages(&rid);
-    Ok(Json(json!({"run": run, "messages": msgs})))
-}
-
-async fn steer_subagent_handler(
+pub(super) async fn steer_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
@@ -403,7 +206,7 @@ async fn steer_subagent_handler(
     Ok(Json(res))
 }
 
-async fn retry_subagent_handler(
+pub(super) async fn retry_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
@@ -421,7 +224,7 @@ async fn retry_subagent_handler(
     Ok(Json(json!({"ok": true, "run": run})))
 }
 
-async fn cancel_subagent_handler(
+pub(super) async fn cancel_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
@@ -435,7 +238,7 @@ async fn cancel_subagent_handler(
     Ok(Json(json!({"ok": ok})))
 }
 
-async fn synthesize_subagent_handler(
+pub(super) async fn synthesize_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,

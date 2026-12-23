@@ -1,12 +1,11 @@
 //! Pre/post shell state capture and git helpers. Split 1:1 from `diff.rs` (v5.22.0).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use super::super::path::{canonicalize_partial_strict, expand_tilde};
 use super::entries::{read_text_snapshot, DIFF_SNAPSHOT_MAX_BYTES};
+use crate::util::git::run_git_stdout_capped;
 
 #[derive(Clone, Default)]
 pub struct PreShellRepoState {
@@ -58,58 +57,6 @@ fn split_shell_tokens(cmd: &str) -> Vec<String> {
         out.push(cur);
     }
     out
-}
-
-fn safe_git_command(dir: &Path) -> Command {
-    let mut c = Command::new("git");
-    c.env_clear();
-    for var in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ"] {
-        if let Ok(val) = std::env::var(var) {
-            c.env(var, val);
-        }
-    }
-    c.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "diff.external=",
-            "--no-optional-locks",
-            "-C",
-        ])
-        .arg(dir);
-    c
-}
-
-fn run_git_stdout_capped(dir: &Path, args: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
-    let mut child = safe_git_command(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut bytes = Vec::new();
-    let read_res = stdout.take((max_bytes + 1) as u64).read_to_end(&mut bytes);
-    if read_res.is_err() || bytes.len() > max_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    Some(bytes)
 }
 
 fn git_repo_root(dir: &Path) -> Option<PathBuf> {
@@ -378,42 +325,4 @@ pub fn collect_post_shell_changes(pre: &PreShellFileState) -> Vec<(String, Optio
     }
 
     changed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::safe_git_command;
-    use std::path::Path;
-
-    #[test]
-    fn safe_git_command_hardens_env_and_args() {
-        let cmd = safe_git_command(Path::new("/tmp"));
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.iter().any(|a| a == "core.fsmonitor=false"));
-        assert!(args.iter().any(|a| a == "core.hooksPath=/dev/null"));
-        assert!(args.iter().any(|a| a == "protocol.allow=never"));
-        assert!(args.iter().any(|a| a == "diff.external="));
-        assert!(args.iter().any(|a| a == "--no-optional-locks"));
-        let envs: Vec<(String, Option<String>)> = cmd
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|val| val.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        assert!(envs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v.as_deref() == Some("1")));
-        assert!(envs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.as_deref() == Some("/dev/null")));
-        assert!(envs
-            .iter()
-            .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v.as_deref() == Some("0")));
-    }
 }
