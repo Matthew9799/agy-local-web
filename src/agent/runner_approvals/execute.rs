@@ -1,56 +1,29 @@
-//! Interactive human-in-the-loop prompts for the turn loop: approval gating
-//! for file-mutating / non-allowlisted tools, `ask_user` question cards, and
-//! the live-turn diff/file-change bookkeeping that feeds the UI.
-//! Extracted from runner.rs (v5.6.2 module split) — behavior identical.
+//! Tool-call execution: finalize entries, plan-sync reminder, pre-write snapshot/backup, execute_tool_call_item. Split 1:1 from `runner_approvals.rs` (v5.22.0).
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
-use uuid::Uuid;
 
 use crate::backups;
-use crate::push::send_push;
+
 use crate::tools::{
-    apply_step_operations, auto_start_next_pending_step, build_file_diff_entry, file_modify_op,
-    format_ask_user_answer_result, format_plan_status, format_plan_sync_reminder,
-    is_file_modify_tool, parse_ask_user_args, parse_step_operations, read_text_snapshot,
+    apply_step_operations, auto_start_next_pending_step, file_modify_op, format_plan_status,
+    format_plan_sync_reminder, is_file_modify_tool, parse_step_operations, read_text_snapshot,
     truncate_chars, DIFF_SNAPSHOT_MAX_BYTES,
 };
+
 use crate::util::{lock_unpoison, now_ts};
 
-use super::live_turn::{
-    truncate_tool_result_preview, wait_turn_cancel, LiveTurn, PendingApproval, PendingQuestion,
-};
-use super::runner_common::{
+use super::super::live_turn::{truncate_tool_result_preview, wait_turn_cancel};
+
+use super::super::runner_common::{
     is_tool_error_output, parse_subagent_call_args, ToolStepTrack, TurnRunCtx, MAX_TERM_LRU,
 };
-use super::AgentManager;
-
-/// Approval prompts time out to DENY after this long (deny-by-default; see
-/// docs/THREAT_MODEL.md). Questions get a longer grace window.
-pub(super) const APPROVAL_TIMEOUT_SECS: u64 = 300;
-pub(super) const QUESTION_TIMEOUT_SECS: u64 = 600;
-
-/// RAII guard keeping the `active_turns` counter honest even on panic/unwind.
-pub(super) struct ActiveTurnGuard<'a>(pub &'a Mutex<usize>);
-
-impl Drop for ActiveTurnGuard<'_> {
-    fn drop(&mut self) {
-        let mut cnt = lock_unpoison(self.0);
-        *cnt = cnt.saturating_sub(1);
-    }
-}
+use super::super::AgentManager;
 
 impl AgentManager {
-    /// Record a tool result into the live turn (SSE `tool_result` event, the
-    /// persisted tools array, and the streaming DB snapshot) and push the
-    /// matching `tool` message onto the request transcript.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finalize_tool_call_entry(
+    pub(in crate::agent) async fn finalize_tool_call_entry(
         &self,
         ctx: &TurnRunCtx<'_>,
         tc_id: &str,
@@ -119,7 +92,7 @@ impl AgentManager {
     /// After a step that did not call `update_steps`: if the plan card still
     /// has open steps, append an escalating sync reminder to the last tool
     /// result so the model keeps the card current.
-    pub(super) fn maybe_append_plan_sync_reminder(
+    pub(in crate::agent) fn maybe_append_plan_sync_reminder(
         &self,
         ctx: &TurnRunCtx<'_>,
         step_called_update_steps: bool,
@@ -151,7 +124,7 @@ impl AgentManager {
 
     /// Capture the pre-write snapshot of a file-modifying tool's target and
     /// record a backup set BEFORE the write executes (undo baseline).
-    pub(super) fn record_pre_write_snapshot_and_backup(
+    pub(in crate::agent) fn record_pre_write_snapshot_and_backup(
         &self,
         ctx: &TurnRunCtx<'_>,
         fn_name: &str,
@@ -218,7 +191,7 @@ impl AgentManager {
     /// Execute one tool call: interactive prompts (ask_user/share_file), plan
     /// bookkeeping, subagent delegation, MCP dispatch, then the built-in
     /// filesystem/shell tools.
-    pub(super) async fn execute_tool_call_item(
+    pub(in crate::agent) async fn execute_tool_call_item(
         self: &Arc<Self>,
         ctx: &TurnRunCtx<'_>,
         tc_id: &str,
@@ -475,384 +448,5 @@ impl AgentManager {
             *track.tool_err = out.clone();
         }
         out
-    }
-
-    /// Poll a delegated subagent run until it settles; cancel-aware.
-    pub(super) async fn wait_for_subagent_run(
-        &self,
-        parent_turn: &Arc<Mutex<LiveTurn>>,
-        rid: &str,
-        tool_err: &mut String,
-    ) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3600);
-        loop {
-            {
-                let g = lock_unpoison(parent_turn);
-                if g.cancelled {
-                    drop(g);
-                    self.cancel_subagent(rid);
-                    *tool_err = "Cancelled".to_string();
-                    return "Subagent cancelled.".to_string();
-                }
-                if g.interrupted_for_queue {
-                    drop(g);
-                    self.cancel_subagent(rid);
-                    *tool_err = "Interrupted by queued message".to_string();
-                    return "Interrupted by queued message while waiting for subagent.".to_string();
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                self.cancel_subagent(rid);
-                *tool_err = "Subagent wait timed out after 3600s".to_string();
-                return tool_err.clone();
-            }
-            match self.db.subagent_run_get(rid) {
-                Some(cur) => match cur["status"].as_str().unwrap_or("") {
-                    "done" => return cur["result"].as_str().unwrap_or("").to_string(),
-                    "error" | "cancelled" => {
-                        *tool_err = cur["error"]
-                            .as_str()
-                            .unwrap_or("Subagent failed")
-                            .to_string();
-                        return tool_err.clone();
-                    }
-                    _ => {}
-                },
-                None => {
-                    *tool_err = "Subagent run record disappeared".to_string();
-                    return tool_err.clone();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    /// Surface an approval prompt (SSE + push) and wait for the user's
-    /// Allow/Deny. Times out to DENY after 300s; cancellation also denies.
-    pub(super) async fn request_approval(
-        &self,
-        cid: &str,
-        turn: &Arc<Mutex<LiveTurn>>,
-        tool_name: &str,
-        args: &Value,
-        diff: &str,
-    ) -> bool {
-        let aid = Uuid::new_v4().simple().to_string()[..12].to_string();
-        let (tx, rx) = oneshot::channel();
-        let ap = PendingApproval::new_with_sender(
-            aid.clone(),
-            cid.to_string(),
-            tool_name.to_string(),
-            args.clone(),
-            diff.to_string(),
-            now_ts(),
-            tx,
-        );
-        let pub_json = ap.to_public_json();
-        {
-            let mut g = lock_unpoison(turn);
-            if g.cancelled || g.interrupted_for_queue {
-                return false;
-            }
-            lock_unpoison(&self.approvals).insert(aid.clone(), ap);
-            g.emit("approval_required", pub_json);
-        }
-
-        let db_c = self.db.clone();
-        let client_c = self.http.clone();
-        let title = format!("Approval needed: {tool_name}");
-        let body = format!("Tap to review pending {tool_name} action");
-        let url = format!("/?cid={cid}");
-        let tag = format!("approval-{aid}");
-        tokio::spawn(async move {
-            let _ = send_push(&db_c, &client_c, &title, &body, &url, &tag, "").await;
-        });
-
-        enum ApprovalWaitOutcome {
-            Cancelled,
-            TimedOut,
-            Resolved(bool),
-        }
-        let outcome = tokio::select! {
-            _ = wait_turn_cancel(turn) => ApprovalWaitOutcome::Cancelled,
-            _ = tokio::time::sleep(Duration::from_secs(APPROVAL_TIMEOUT_SECS)) => ApprovalWaitOutcome::TimedOut,
-            r = rx => ApprovalWaitOutcome::Resolved(r.unwrap_or(false)),
-        };
-        let was_pending = lock_unpoison(&self.approvals).remove(&aid).is_some();
-        match outcome {
-            ApprovalWaitOutcome::Resolved(b) => b,
-            ApprovalWaitOutcome::TimedOut => {
-                if was_pending {
-                    lock_unpoison(turn).emit(
-                        "approval_resolved",
-                        json!({"approval_id": aid, "approved": false, "timeout": true}),
-                    );
-                }
-                false
-            }
-            ApprovalWaitOutcome::Cancelled => {
-                if was_pending {
-                    lock_unpoison(turn).emit(
-                        "approval_resolved",
-                        json!({"approval_id": aid, "approved": false, "cancelled": true}),
-                    );
-                }
-                false
-            }
-        }
-    }
-
-    /// Render an `ask_user` question card (SSE + push) and wait up to 600s
-    /// for the user's submission; returns the formatted answer for the model.
-    pub(super) async fn request_user_question(
-        &self,
-        cid: &str,
-        turn: &Arc<Mutex<LiveTurn>>,
-        tool_call_id: &str,
-        args: &Value,
-        tool_err: &mut String,
-    ) -> String {
-        let (title, questions) = match parse_ask_user_args(args) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                *tool_err = err.clone();
-                return err;
-            }
-        };
-        let qid = Uuid::new_v4().simple().to_string()[..12].to_string();
-        let (tx, rx) = oneshot::channel();
-        let pq = PendingQuestion::new_with_sender(
-            qid.clone(),
-            cid.to_string(),
-            tool_call_id.to_string(),
-            title.clone(),
-            questions.clone(),
-            now_ts(),
-            tx,
-        );
-        let pub_json = pq.to_public_json();
-        {
-            let mut g = lock_unpoison(turn);
-            if g.cancelled || g.interrupted_for_queue {
-                *tool_err = "Cancelled by user.".to_string();
-                return "Cancelled by user.".to_string();
-            }
-            lock_unpoison(&self.pending_questions).insert(qid.clone(), pq);
-            g.emit("question_required", pub_json);
-        }
-
-        let first_q = questions
-            .first()
-            .and_then(|q| q["question"].as_str())
-            .unwrap_or("Input requested");
-        let db_c = self.db.clone();
-        let client_c = self.http.clone();
-        let push_title = if title.is_empty() {
-            "Question from Antigravity".to_string()
-        } else {
-            format!("Question: {title}")
-        };
-        let push_body = truncate_chars(first_q, 120);
-        let url = format!("/?cid={cid}");
-        let tag = format!("question-{qid}");
-        tokio::spawn(async move {
-            let _ = send_push(&db_c, &client_c, &push_title, &push_body, &url, &tag, "").await;
-        });
-
-        enum WaitOutcome {
-            Cancelled,
-            TimedOut,
-            Resolved(Option<Value>),
-        }
-        let outcome = tokio::select! {
-            _ = wait_turn_cancel(turn) => WaitOutcome::Cancelled,
-            _ = tokio::time::sleep(Duration::from_secs(QUESTION_TIMEOUT_SECS)) => WaitOutcome::TimedOut,
-            r = rx => WaitOutcome::Resolved(r.unwrap_or(None)),
-        };
-        let was_still_pending = lock_unpoison(&self.pending_questions)
-            .remove(&qid)
-            .is_some();
-
-        match outcome {
-            WaitOutcome::Cancelled => {
-                if was_still_pending {
-                    lock_unpoison(turn).emit(
-                        "question_resolved",
-                        json!({"question_id": qid, "answered": false, "skipped": true}),
-                    );
-                }
-                *tool_err = "Cancelled by user.".to_string();
-                "Cancelled by user.".to_string()
-            }
-            WaitOutcome::TimedOut => {
-                if was_still_pending {
-                    lock_unpoison(turn).emit(
-                        "question_resolved",
-                        json!({"question_id": qid, "answered": false, "skipped": false, "timeout": true}),
-                    );
-                }
-                json!({
-                    "status": "timed_out",
-                    "note": "User did not respond within 10 minutes."
-                })
-                .to_string()
-            }
-            WaitOutcome::Resolved(Some(submission)) => {
-                format_ask_user_answer_result(&questions, &submission)
-            }
-            WaitOutcome::Resolved(None) => json!({
-                "status": "skipped",
-                "note": "User dismissed the prompt without answering. Proceed with reasonable defaults or ask again only if strictly blocked."
-            })
-            .to_string(),
-        }
-    }
-
-    /// Record changed file paths (pre-write snapshots) into the live turn so
-    /// the UI file-changes card can compute diffs.
-    pub(super) async fn record_changed_paths_into_turn(
-        &self,
-        turn: &Arc<Mutex<LiveTurn>>,
-        workspace: &str,
-        entries: Vec<(String, Option<String>)>,
-    ) {
-        if entries.is_empty() {
-            return;
-        }
-        {
-            let mut g = lock_unpoison(turn);
-            for (path_str, before_opt) in entries {
-                if !g.file_snapshots.contains_key(&path_str) {
-                    g.file_snapshots.insert(path_str.clone(), before_opt);
-                    g.edited_file_order.push(path_str);
-                }
-            }
-        }
-        self.refresh_turn_file_changes(turn, workspace).await;
-    }
-
-    /// Recompute the live turn's file-change diff set from recorded snapshots.
-    pub(super) async fn refresh_turn_file_changes(
-        &self,
-        turn: &Arc<Mutex<LiveTurn>>,
-        workspace: &str,
-    ) {
-        let (snapshots, order) = {
-            let g = lock_unpoison(turn);
-            if g.file_snapshots.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let mut items: Vec<(String, Option<String>)> = g
-                    .file_snapshots
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                items.sort_by_key(|(p, _)| {
-                    g.edited_file_order
-                        .iter()
-                        .position(|o| o == p)
-                        .unwrap_or(usize::MAX)
-                });
-                (items, g.edited_file_order.clone())
-            }
-        };
-        if snapshots.is_empty() {
-            let mut g = lock_unpoison(turn);
-            g.file_changes.clear();
-            return;
-        }
-        let ws_diff = workspace.to_string();
-        let computed = tokio::task::spawn_blocking(move || {
-            let mut entries = Vec::new();
-            for (p_str, before) in snapshots {
-                let p = Path::new(&p_str);
-                let after = read_text_snapshot(p, DIFF_SNAPSHOT_MAX_BYTES);
-                if before.is_some() && after.is_none() && p.is_file() {
-                    // Existing file larger than DIFF_SNAPSHOT_MAX_BYTES: skip rather than misreporting as deleted.
-                    continue;
-                }
-                if let Some(d) =
-                    build_file_diff_entry(p, &ws_diff, before.as_deref(), after.as_deref())
-                {
-                    entries.push(d);
-                }
-            }
-            entries.sort_by_key(|f| {
-                let fp = f["path"].as_str().unwrap_or("");
-                order.iter().position(|p| p == fp).unwrap_or(usize::MAX)
-            });
-            entries
-        })
-        .await
-        .unwrap_or_default();
-
-        let mut g = lock_unpoison(turn);
-        g.file_changes = computed;
-    }
-
-    /// Merge a finished subagent's file snapshots into the parent turn's
-    /// diff set (ordered by the child's edit order).
-    pub(super) async fn merge_subagent_file_changes(
-        &self,
-        parent_cid: &str,
-        child_snapshots: HashMap<String, Option<String>>,
-        child_order: Vec<String>,
-    ) {
-        if parent_cid.is_empty() || child_snapshots.is_empty() {
-            return;
-        }
-        let Some(parent_turn) = lock_unpoison(&self.turns).get(parent_cid).cloned() else {
-            return;
-        };
-        let parent_ws = self
-            .db
-            .get_conversation(parent_cid)
-            .and_then(|c| c["workspace"].as_str().map(str::to_string))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(crate::config::get_default_workspace);
-        let mut ordered = Vec::with_capacity(child_snapshots.len());
-        let mut remaining = child_snapshots;
-        for p in child_order {
-            if let Some(snap) = remaining.remove(&p) {
-                ordered.push((p, snap));
-            }
-        }
-        for (p, snap) in remaining {
-            ordered.push((p, snap));
-        }
-        self.record_changed_paths_into_turn(&parent_turn, &parent_ws, ordered)
-            .await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approval_and_question_timeouts_match_threat_model() {
-        // Deny-by-default approval window; questions get the longer grace.
-        assert_eq!(APPROVAL_TIMEOUT_SECS, 300);
-        assert_eq!(QUESTION_TIMEOUT_SECS, 600);
-        const _: () = assert!(QUESTION_TIMEOUT_SECS > APPROVAL_TIMEOUT_SECS);
-    }
-
-    #[test]
-    fn active_turn_guard_decrements_on_drop() {
-        let counter = Mutex::new(3usize);
-        {
-            let _g = ActiveTurnGuard(&counter);
-            assert_eq!(*lock_unpoison(&counter), 3);
-        }
-        assert_eq!(*lock_unpoison(&counter), 2);
-    }
-
-    #[test]
-    fn active_turn_guard_never_underflows() {
-        let counter = Mutex::new(0usize);
-        {
-            let _g = ActiveTurnGuard(&counter);
-        }
-        assert_eq!(*lock_unpoison(&counter), 0);
     }
 }
