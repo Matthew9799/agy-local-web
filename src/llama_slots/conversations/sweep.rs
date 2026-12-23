@@ -122,6 +122,48 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
         return 0;
     }
     let (api_key, extra_headers) = upstream_auth(&up);
+    // Collect eligible DB candidates BEFORE hitting /props or /slots:
+    // GET /slots is NOT sleep-idle-exempt in llama-server (it resets
+    // --sleep-idle-seconds), so probing it when there is nothing to snapshot
+    // keeps the model loaded indefinitely.
+    let cutoff = now_secs_f64() - SNAPSHOT_COOLDOWN_SECS;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for conv in db.list_conversations("") {
+        let Some(cid) = conv["id"].as_str() else {
+            continue;
+        };
+        let Some(filename) = conv_slot_filename(cid) else {
+            continue;
+        };
+        let updated = conv["updated_at"].as_f64().unwrap_or(0.0);
+        if updated < cutoff {
+            continue; // untouched for >cooldown — nothing new to snapshot
+        }
+        let meta = db
+            .get_setting(&format!("llama_conv_slot:{cid}"))
+            .unwrap_or(json!({}));
+        let saved_ts = meta["ts"].as_f64().unwrap_or(0.0);
+        if saved_ts > cutoff || (saved_ts > 0.0 && saved_ts >= updated) {
+            continue; // already snapshotted recently or since last update
+        }
+        let Some(transcript) = db
+            .get_setting(&format!("live_transcript:{cid}"))
+            .and_then(|v| v.as_array().cloned())
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let bytes = serde_json::to_string(&transcript)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        if bytes < MIN_SNAPSHOT_BYTES {
+            continue;
+        }
+        candidates.push((cid.to_string(), filename));
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
     // Check sleep-safe /props first so the background sweep never wakes a
     // sleeping llama-server or hits /slots when slots are disabled.
     if let Some(props) = fetch_props_sleep_skip(&root, &api_key, &extra_headers).await {
@@ -182,6 +224,19 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
     if resident_idle.is_empty() {
         return 0;
     }
+    // Only touch save-action probe when at least one candidate is actually
+    // resident and idle in an identified slot.
+    let to_save: Vec<(String, String, u32)> = candidates
+        .into_iter()
+        .filter_map(|(cid, filename)| {
+            let &slot_id = resident_idle.get(&cid)?;
+            Some((cid, filename, slot_id))
+        })
+        .take(IDLE_SWEEP_BATCH * 3)
+        .collect();
+    if to_save.is_empty() {
+        return 0;
+    }
     // The /slots JSON does not reliably expose slot_save_path (see
     // probe_slot_support); use the authoritative save-action probe instead of
     // silently skipping every sweep on builds that omit the field.
@@ -194,51 +249,13 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
     if tokio::fs::create_dir_all(&dir).await.is_err() {
         return 0;
     }
-    let cutoff = now_secs_f64() - SNAPSHOT_COOLDOWN_SECS;
     let mut saved = 0usize;
-    let mut considered = 0usize;
-    for conv in db.list_conversations("") {
+    for (cid, filename, slot_id) in to_save {
         if saved >= IDLE_SWEEP_BATCH {
             break;
         }
-        let Some(cid) = conv["id"].as_str() else {
-            continue;
-        };
-        let Some(filename) = conv_slot_filename(cid) else {
-            continue;
-        };
         // CRITICAL (P0-06): only snapshot conversations proven resident & idle
         // in their own exact slot — never overwrite/save an unrelated slot.
-        let Some(&slot_id) = resident_idle.get(cid) else {
-            continue;
-        };
-        let updated = conv["updated_at"].as_f64().unwrap_or(0.0);
-        if updated < cutoff {
-            continue; // untouched for >cooldown — nothing new to snapshot
-        }
-        let meta = db
-            .get_setting(&format!("llama_conv_slot:{cid}"))
-            .unwrap_or(json!({}));
-        if meta["ts"].as_f64().unwrap_or(0.0) > cutoff {
-            continue; // already snapshotted recently
-        }
-        considered += 1;
-        if considered > IDLE_SWEEP_BATCH * 3 {
-            break;
-        }
-        let Some(transcript) = db
-            .get_setting(&format!("live_transcript:{cid}"))
-            .and_then(|v| v.as_array().cloned())
-            .filter(|a| !a.is_empty())
-        else {
-            continue;
-        };
-        let bytes = serde_json::to_string(&transcript)
-            .map(|s| s.len())
-            .unwrap_or(0);
-        if bytes < MIN_SNAPSHOT_BYTES {
-            continue;
-        }
         if let Some(v) = slot_action(
             client,
             &root,
@@ -260,7 +277,7 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
                         "ts": now_secs_f64(),
                     }),
                 );
-                sweep_old_conv_files_async(dir.clone(), cid.to_string()).await;
+                sweep_old_conv_files_async(dir.clone(), cid).await;
                 saved += 1;
             }
         }

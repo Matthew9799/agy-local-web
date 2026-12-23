@@ -1,6 +1,8 @@
 //! LLM connection/profile settings, application configuration, Web Push, and MCP registry routes. Split from `settings.rs` (v5.20.0).
 
-use axum::extract::State;
+use std::collections::HashMap;
+
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
@@ -143,8 +145,15 @@ pub(in crate::server) async fn get_settings_handler(
 pub(in crate::server) async fn llama_slots_status_handler(
     _auth: AuthSession,
     State(st): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiErr> {
-    let status = llama_slots::slot_cache_status(&st.db, &st.http).await;
+    // Routine UI polls omit `probe=1`; skip live /slots probing so open tabs
+    // never reset llama-server's --sleep-idle-seconds timer.
+    let probe_live = matches!(
+        params.get("probe").map(String::as_str),
+        Some("1" | "true" | "yes")
+    );
+    let status = llama_slots::slot_cache_status_with_probe(&st.db, &st.http, probe_live).await;
     Ok(Json(status))
 }
 

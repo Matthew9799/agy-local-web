@@ -1551,3 +1551,109 @@ fn ab_snapshot_filenames_preserve_last_good_snapshot_on_zero_save() {
         server.abort();
     });
 }
+
+#[test]
+fn test_idle_paths_never_hit_slots_endpoint() {
+    use axum::{routing::any, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, mgr) = open_mgr();
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let slots_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = slots_hits.clone();
+        let app = Router::new().route(
+            "/*path",
+            any(move |uri: axum::http::Uri| {
+                let hits_c = hits_c.clone();
+                async move {
+                    let p = uri.path();
+                    if p.starts_with("/slots") {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        return Json(serde_json::json!([
+                            {"id": 0, "n_ctx": 65536, "is_processing": false, "n_prompt_tokens": 1234}
+                        ]));
+                    }
+                    if p == "/props" {
+                        return Json(serde_json::json!({
+                            "is_sleeping": false,
+                            "endpoint_slots": true,
+                            "default_generation_settings": {"n_ctx": 65536}
+                        }));
+                    }
+                    if p == "/v1/models" {
+                        return Json(serde_json::json!({"data": [{"id": "m1", "meta": {"n_ctx": 65536}}]}));
+                    }
+                    Json(serde_json::json!({}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let _ = mgr.db.set_setting(
+            "llm_connection",
+            &serde_json::json!({
+                "type": "llama_cpp",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "m1"
+            }),
+        );
+        agy_local_web::config::invalidate_config_cache();
+        agy_local_web::strata::probe_clear();
+
+        // 1. Empty DB idle sweep must not touch /slots.
+        llama_slots::sweep_idle_conversation_slots(&mgr.db, &mgr.http).await;
+        assert_eq!(
+            slots_hits.load(Ordering::SeqCst),
+            0,
+            "idle sweep with no candidates must not hit /slots"
+        );
+
+        // 2. Conversation already snapshotted after its last update must not trigger /slots.
+        let conv = conv_json(&mgr.db);
+        let cid = conv["id"].as_str().unwrap();
+        let _ = mgr.db.set_setting(
+            &format!("live_transcript:{cid}"),
+            &serde_json::json!([{"role": "user", "content": "x".repeat(600)}]),
+        );
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let _ = mgr.db.set_setting(
+            &format!("llama_conv_slot:{cid}"),
+            &serde_json::json!({"filename": format!("agy_conv_{cid}.bin"), "ts": now}),
+        );
+        llama_slots::sweep_idle_conversation_slots(&mgr.db, &mgr.http).await;
+        assert_eq!(
+            slots_hits.load(Ordering::SeqCst),
+            0,
+            "idle sweep with already-saved conversation must not hit /slots"
+        );
+
+        // 3. Routine slot status poll (probe_live=false) must not touch /slots.
+        let st = llama_slots::slot_cache_status_with_probe(&mgr.db, &mgr.http, false).await;
+        assert_eq!(st["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            slots_hits.load(Ordering::SeqCst),
+            0,
+            "slot_cache_status_with_probe(false) must not hit /slots"
+        );
+
+        // 4. Idle context_usage for llama_cpp must not touch /slots.
+        let cu = mgr.context_usage(cid).await;
+        assert_eq!(cu["context_native"], serde_json::json!(65536));
+        assert_eq!(cu["running"], serde_json::json!(false));
+        assert_eq!(
+            slots_hits.load(Ordering::SeqCst),
+            0,
+            "idle context_usage must not hit /slots"
+        );
+
+        server.abort();
+    });
+}

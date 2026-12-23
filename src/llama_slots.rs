@@ -66,6 +66,18 @@ pub use state::{
     SETTING_KEY_KV_RETENTION_DAYS,
 };
 pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value {
+    slot_cache_status_with_probe(db, client, true).await
+}
+
+/// Variant of [`slot_cache_status`] that skips live `GET /slots` probing when
+/// `probe_live` is false. Background status polls pass `false` because
+/// `GET /slots` is not sleep-idle-exempt in llama-server and resets
+/// `--sleep-idle-seconds`.
+pub async fn slot_cache_status_with_probe(
+    db: &Database,
+    client: &reqwest::Client,
+    probe_live: bool,
+) -> Value {
     let cfg = load_config_cached(db);
     let dir = slot_cache_dir(db);
     let enabled = slot_caching_enabled(db, &cfg);
@@ -74,7 +86,7 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client) -> Value
     let mut server_slots: Option<usize> = None;
     let mut server_save_path = false;
     let mut probe_error: Option<String> = None;
-    if enabled && !root.is_empty() {
+    if probe_live && enabled && !root.is_empty() {
         let (api_key, extra_headers) = upstream_auth(&up);
         match probe_slot_support(client, &root, &api_key, &extra_headers).await {
             SlotProbe::Ready(n, sp) => {

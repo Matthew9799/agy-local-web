@@ -252,7 +252,20 @@ impl AgentManager {
             .unwrap_or(131072);
 
         let is_running = self.is_running(cid);
-        let live_ctx = get_live_context(&self.http, &cfg).await;
+        // GET /slots is NOT sleep-idle-exempt in llama-server (it resets
+        // --sleep-idle-seconds). Only poll live slot telemetry while a turn is
+        // actively running for llama_cpp/strata; idle tabs use persisted DB
+        // usage + sleep-safe /props context_native from get_unified_status.
+        let skip_live_slots = !is_running
+            && matches!(
+                get_provider_upstream(&cfg)["type"].as_str().unwrap_or(""),
+                "llama_cpp" | "strata"
+            );
+        let live_ctx = if skip_live_slots {
+            json!({})
+        } else {
+            get_live_context(&self.http, &cfg).await
+        };
         let slot_matches_cid = live_ctx["slot_chat_id"].as_str() == Some(cid);
         let is_last_active = *lock_unpoison(&self.last_active_cid) == cid && saved_ctx_used > 0;
         let use_engine_slot = is_running || slot_matches_cid || is_last_active;
