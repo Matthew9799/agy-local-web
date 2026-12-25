@@ -52,10 +52,10 @@ async fn create_workflow_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::CreateWorkflowReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let _ = ensure_conv_access(&st.db, &sess, &cid)?;
-    let steps_raw = body["steps"].as_array().cloned().unwrap_or_default();
+    let steps_raw = body.steps.unwrap_or_default();
     let normalized =
         normalize_spec(&steps_raw).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     for step in &normalized {
@@ -64,7 +64,7 @@ async fn create_workflow_handler(
             let _ = ensure_conv_access(&st.db, &sess, conv_spec)?;
         }
     }
-    let title = body["title"].as_str().unwrap_or("Workflow");
+    let title = body.title.as_deref().unwrap_or("Workflow");
     let wf = st
         .db
         .workflow_create(&cid, title, &normalized)
@@ -151,14 +151,14 @@ async fn steer_workflow_step_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath((wid, step_no)): AxumPath<(String, i64)>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::SteerTextReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(wf) = st.db.workflow_get(&wid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Workflow not found"));
     };
     let pcid = wf["parent_conversation_id"].as_str().unwrap_or("");
     let _ = ensure_conv_access(&st.db, &sess, pcid)?;
-    let text = body["text"].as_str().unwrap_or("");
+    let text = body.text.as_deref().unwrap_or("");
     if text.trim().is_empty() {
         return Err(api_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -232,16 +232,16 @@ async fn list_wf_templates_handler(
 async fn create_wf_template_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::CreateWfTemplateReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let name = body["name"].as_str().unwrap_or("").trim();
+    let name = body.name.as_deref().unwrap_or("").trim();
     if name.is_empty() {
         return Err(api_err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Template name is required",
         ));
     }
-    let steps_raw = body["steps"].as_array().cloned().unwrap_or_default();
+    let steps_raw = body.steps.unwrap_or_default();
     let normalized =
         normalize_spec(&steps_raw).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let tpl = st
@@ -266,12 +266,12 @@ async fn patch_wf_template_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(tid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PatchWfTemplateReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(_tpl) = st.db.wf_template_get(&tid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Template not found"));
     };
-    let name_opt = match body["name"].as_str() {
+    let name_opt = match body.name.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -284,7 +284,7 @@ async fn patch_wf_template_handler(
         }
         None => None,
     };
-    let steps_norm = if let Some(arr) = body["steps"].as_array() {
+    let steps_norm = if let Some(ref arr) = body.steps {
         Some(normalize_spec(arr).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?)
     } else {
         None
@@ -310,9 +310,9 @@ async fn launch_wf_template_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(tid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::LaunchWfTemplateReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let cid = body["conversation_id"].as_str().unwrap_or("");
+    let cid = body.conversation_id.as_deref().unwrap_or("");
     let _ = ensure_conv_access(&st.db, &sess, cid)?;
     let Some(tpl) = st.db.wf_template_get(&tid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Template not found"));

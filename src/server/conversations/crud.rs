@@ -77,28 +77,23 @@ pub(super) async fn list_convs_handler(
 pub(super) async fn create_conv_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
-    body: Option<Json<Value>>,
+    super::super::common::OptionalJson(body): super::super::common::OptionalJson<
+        crate::contracts::CreateConversationReq,
+    >,
 ) -> Result<Json<Value>, ApiErr> {
     let (owner, is_root) = auth_is_root(&st.db, &sess);
-    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
-    let title = b["title"].as_str().unwrap_or("New Chat");
-    let raw_ws = b["workspace"].as_str().unwrap_or("");
+    let b = body.unwrap_or_default();
+    let title = b.title.as_deref().unwrap_or("New Chat");
+    let raw_ws = b.workspace.as_deref().unwrap_or("");
     let ws = validate_conv_workspace(raw_ws, is_root)?;
-    let proxy_mode = b["proxy_mode"].as_str().unwrap_or("auto");
-    let backend = b["backend"].as_str().unwrap_or("auto");
-    let model = b["model"].as_str().unwrap_or("");
-    let persona_id = b["persona_id"].as_str().unwrap_or("");
-    let lightweight = b["lightweight"].as_bool().unwrap_or(false);
-    let req_allow_all = b["allow_all_tools"].as_bool().unwrap_or(false);
-    let req_allow_outside = b["allow_outside_reads"].as_bool().unwrap_or(false);
-    let req_mcp: Vec<String> = b["mcp_servers"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let proxy_mode = b.proxy_mode.as_deref().unwrap_or("auto");
+    let backend = b.backend.as_deref().unwrap_or("auto");
+    let model = b.model.as_deref().unwrap_or("");
+    let persona_id = b.persona_id.as_deref().unwrap_or("");
+    let lightweight = b.lightweight.unwrap_or(false);
+    let req_allow_all = b.allow_all_tools.unwrap_or(false);
+    let req_allow_outside = b.allow_outside_reads.unwrap_or(false);
+    let req_mcp: Vec<String> = b.mcp_servers.unwrap_or_default();
     if !is_root && (req_allow_all || req_allow_outside || !req_mcp.is_empty()) {
         return Err(api_err(
             StatusCode::FORBIDDEN,
@@ -107,9 +102,9 @@ pub(super) async fn create_conv_handler(
     }
     let allow_all_tools = req_allow_all;
     let allow_outside_reads = req_allow_outside;
-    let review_file_edits = b["review_file_edits"].as_bool().unwrap_or(false);
+    let review_file_edits = b.review_file_edits.unwrap_or(false);
     let mcp_servers = req_mcp;
-    let reasoning_level = b["reasoning_level"].as_str().unwrap_or("medium");
+    let reasoning_level = b.reasoning_level.as_deref().unwrap_or("medium");
 
     let conv = st
         .db
@@ -235,79 +230,71 @@ pub(super) async fn get_tool_output_handler(
     Ok(Json(json!({"tool": t})))
 }
 
-const MUTABLE_CONV_KEYS: &[&str] = &[
-    "title",
-    "pinned",
-    "workspace",
-    "proxy_mode",
-    "backend",
-    "model",
-    "persona_id",
-    "lightweight",
-    "allow_all_tools",
-    "allow_outside_reads",
-    "review_file_edits",
-    "mcp_servers",
-    "reasoning_level",
-];
-
 pub(super) async fn patch_conv_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PatchConversationReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
-    let Some(raw) = body.as_object() else {
-        return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
-    };
     let mut map = serde_json::Map::new();
-    for (k, v) in raw {
-        if !MUTABLE_CONV_KEYS.contains(&k.as_str()) {
-            continue;
-        }
-        if k == "workspace" {
-            let Some(ws_raw) = v.as_str() else {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    "workspace must be a string",
-                ));
-            };
-            let validated = validate_conv_workspace(ws_raw, is_root)?;
-            map.insert(k.clone(), json!(validated));
-            continue;
-        }
-        if !is_root && matches!(k.as_str(), "allow_all_tools" | "allow_outside_reads") {
-            if v.as_bool() == Some(true) {
-                return Err(api_err(
-                    StatusCode::FORBIDDEN,
-                    "Root privileges required for elevated tool settings",
-                ));
+    if let Some(v) = body.title {
+        map.insert("title".to_string(), json!(v));
+    }
+    if let Some(ws_raw) = body.workspace {
+        let validated = validate_conv_workspace(&ws_raw, is_root)?;
+        map.insert("workspace".to_string(), json!(validated));
+    }
+    if let Some(v) = body.proxy_mode {
+        map.insert("proxy_mode".to_string(), json!(v));
+    }
+    if let Some(v) = body.backend {
+        map.insert("backend".to_string(), json!(v));
+    }
+    if let Some(v) = body.model {
+        map.insert("model".to_string(), json!(v));
+    }
+    if let Some(v) = body.persona_id {
+        map.insert("persona_id".to_string(), json!(v));
+    }
+    if let Some(v) = body.lightweight {
+        map.insert("lightweight".to_string(), json!(v));
+    }
+    if let Some(v) = body.pinned {
+        map.insert("pinned".to_string(), json!(v));
+    }
+    if let Some(v) = body.review_file_edits {
+        map.insert("review_file_edits".to_string(), json!(v));
+    }
+    if let Some(v) = body.reasoning_level {
+        map.insert("reasoning_level".to_string(), json!(v));
+    }
+    for (k, v_opt) in [
+        ("allow_all_tools", body.allow_all_tools),
+        ("allow_outside_reads", body.allow_outside_reads),
+    ] {
+        if let Some(v) = v_opt {
+            if !is_root {
+                if v {
+                    return Err(api_err(
+                        StatusCode::FORBIDDEN,
+                        "Root privileges required for elevated tool settings",
+                    ));
+                }
+                map.insert(k.to_string(), json!(false));
+            } else {
+                map.insert(k.to_string(), json!(v));
             }
-            map.insert(k.clone(), json!(false));
-            continue;
         }
-        if k == "mcp_servers" {
-            let Some(arr) = v.as_array() else {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    "mcp_servers must be an array of strings",
-                ));
-            };
-            if !arr.iter().all(|item| item.is_string()) {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    "mcp_servers must contain only strings",
-                ));
-            }
-            if !is_root && !arr.is_empty() {
-                return Err(api_err(
-                    StatusCode::FORBIDDEN,
-                    "Root privileges required to attach MCP servers",
-                ));
-            }
+    }
+    if let Some(arr) = body.mcp_servers {
+        if !is_root && !arr.is_empty() {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Root privileges required to attach MCP servers",
+            ));
         }
-        map.insert(k.clone(), v.clone());
+        map.insert("mcp_servers".to_string(), json!(arr));
     }
     let Some(conv) = st.db.update_conversation_fields(&cid, &map) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
@@ -319,10 +306,12 @@ pub(super) async fn refresh_summary_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    body: Option<Json<Value>>,
+    super::super::common::OptionalJson(body): super::super::common::OptionalJson<
+        crate::contracts::RefreshSummaryReq,
+    >,
 ) -> Result<Json<Value>, ApiErr> {
     let _ = ensure_conv_access(&st.db, &sess, &cid)?;
-    let force = body.and_then(|b| b["force"].as_bool()).unwrap_or(true);
+    let force = body.and_then(|b| b.force).unwrap_or(true);
     let res = st.manager.refresh_conversation_summary(&cid, force).await;
     Ok(Json(res))
 }
@@ -427,12 +416,12 @@ pub(super) async fn fork_conv_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    body: Option<Json<Value>>,
+    super::super::common::OptionalJson(body): super::super::common::OptionalJson<
+        crate::contracts::ForkConversationReq,
+    >,
 ) -> Result<Json<Value>, ApiErr> {
     let (owner, _) = ensure_conv_access(&st.db, &sess, &cid)?;
-    let up_to = body
-        .as_ref()
-        .and_then(|b| b["message_id"].as_str().map(str::to_string));
+    let up_to = body.and_then(|b| b.message_id);
     let Some(forked) = st.db.fork_conversation(&cid, up_to.as_deref()) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Conversation not found"));
     };

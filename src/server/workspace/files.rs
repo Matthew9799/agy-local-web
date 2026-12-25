@@ -202,18 +202,13 @@ pub(super) async fn read_file_handler(
 pub(super) async fn write_file_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::WriteFileReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let path_str = body["path"].as_str().unwrap_or("").trim();
+    let path_str = body.path.trim();
     if path_str.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Path is required"));
     }
-    let Some(content) = body["content"].as_str() else {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "content field must be a string",
-        ));
-    };
+    let content = body.content.as_str();
     let p = files_confine(&st.db, path_str, true)?;
     // Review fix (P2): record a pre-write backup before overwriting/deleting
     // existing content, matching the agent file-edit safety pipeline.

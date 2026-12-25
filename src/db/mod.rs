@@ -125,6 +125,10 @@ impl Database {
         self.pool.schema()
     }
 
+    pub fn pg_queue_full_count(&self) -> u64 {
+        self.pool.queue_full_count()
+    }
+
     pub fn db_status(&self) -> Value {
         let reachable = self
             .pool

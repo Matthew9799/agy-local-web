@@ -232,11 +232,7 @@ impl AgentManager {
         let mut is_first_user_msg = false;
 
         if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
-            let is_first = !self
-                .db
-                .get_messages(cid)
-                .iter()
-                .any(|m| m["role"].as_str() == Some("user"));
+            let is_first = !self.db.has_user_message(cid);
             is_first_user_msg = is_first;
             if let Ok(um) = self.db.add_message(
                 cid,

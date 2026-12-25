@@ -49,6 +49,8 @@ async fn internal_llm_proxy_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiErr> {
+    // INVARIANT: `/internal/llm/:token/` is strictly loopback-only; the
+    // ephemeral per-process token is defense-in-depth behind this peer check.
     let canonical_ip: IpAddr = addr.ip().to_canonical();
     if !canonical_ip.is_loopback() {
         return Err(api_err(
@@ -253,12 +255,18 @@ async fn strata_wake_handler(
 async fn strata_load_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    body: Option<Json<Value>>,
+    super::common::OptionalJson(body): super::common::OptionalJson<crate::contracts::StrataLoadReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config(&st.db);
-    let b = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let req_model = b["model"].as_str().filter(|s| !s.trim().is_empty());
-    let mut opts = b.as_object().cloned().unwrap_or_default();
+    let b = body.unwrap_or_default();
+    let req_model = b.model.as_deref().filter(|s| !s.trim().is_empty());
+    let mut opts = b.extra;
+    if let Some(m) = b.model.as_ref() {
+        opts.insert("model".to_string(), json!(m));
+    }
+    if let Some(idle) = b.idle_unload_minutes {
+        opts.insert("idle_unload_minutes".to_string(), json!(idle));
+    }
     opts.entry("idle_unload_minutes".to_string())
         .or_insert_with(|| {
             st.db
@@ -282,12 +290,19 @@ async fn strata_load_handler(
 async fn strata_unload_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    body: Option<Json<Value>>,
+    super::common::OptionalJson(body): super::common::OptionalJson<
+        crate::contracts::StrataUnloadReq,
+    >,
 ) -> Result<Json<Value>, ApiErr> {
     let cfg = load_config(&st.db);
-    let b = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let req_model = b["model"].as_str().filter(|s| !s.trim().is_empty());
-    let res = crate::engines::unload_engine_model(&st.http, &cfg, req_model, &b).await;
+    let b = body.unwrap_or_default();
+    let req_model = b.model.as_deref().filter(|s| !s.trim().is_empty());
+    let mut raw = b.extra;
+    if let Some(m) = b.model.as_ref() {
+        raw.insert("model".to_string(), json!(m));
+    }
+    let res =
+        crate::engines::unload_engine_model(&st.http, &cfg, req_model, &Value::Object(raw)).await;
     crate::strata::probe_clear();
     if res["ok"].as_bool() == Some(true) {
         crate::llama_slots::reset_golden_ready_with_reason("proxy::strata_unload_handler");

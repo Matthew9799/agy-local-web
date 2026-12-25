@@ -80,16 +80,15 @@ pub(super) async fn terminal_ws_handler(
 pub(super) async fn terminal_run_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::TerminalRunReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let cmd = body["command"].as_str().unwrap_or("").trim();
+    let cmd = body.command.as_deref().unwrap_or("").trim();
     if cmd.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Command is required"));
     }
-    let cwd = body["cwd"]
-        .as_str()
+    let cwd = body
+        .cwd
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .unwrap_or_else(get_default_workspace);
     let pool = st.manager.shell_pool.clone();
     let args = json!({"CommandLine": cmd, "Cwd": cwd, "WaitMsBeforeAsync": 30_000});

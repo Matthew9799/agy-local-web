@@ -12,6 +12,13 @@ use crate::config::provider_presets;
 
 static INTERNAL_TOKEN: OnceLock<String> = OnceLock::new();
 
+/// Per-process CSPRNG bearer token for the internal loopback-only LLM retry
+/// proxy (`/internal/llm/:token/v1/*path`).
+///
+/// SECURITY INVARIANT: This token is intentionally ephemeral (regenerated on
+/// every restart, never persisted) because the handler rejects every non-loopback
+/// peer (`!canonical_ip.is_loopback() -> 403`) in `src/server/proxy.rs`. Never
+/// expose `/internal/llm/` through a reverse proxy or bind override.
 pub fn internal_proxy_token() -> &'static str {
     INTERNAL_TOKEN.get_or_init(|| {
         let mut b = [0u8; 24];

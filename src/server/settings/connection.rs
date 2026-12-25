@@ -60,8 +60,10 @@ pub(in crate::server) async fn get_connection_handler(
 pub(in crate::server) async fn put_connection_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::ConnectionConfigReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    let body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut obj = body.as_object().cloned().unwrap_or_default();
     // A save must always self-identify its provider type. The UI always sends
     // `type` from #conn-type, but a missing/blank type used to fall through
@@ -216,8 +218,10 @@ pub(in crate::server) async fn put_connection_handler(
 pub(in crate::server) async fn test_connection_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::ConnectionConfigReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    let body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut cfg = load_config(&st.db);
     let prev_up = get_provider_upstream(&cfg);
     let prev_type = prev_up["type"].as_str().unwrap_or("").to_string();

@@ -159,4 +159,16 @@ impl AgentManager {
             conv_locks: Mutex::new(HashMap::new()),
         }
     }
+
+    /// Global concurrent chat-turn ceiling (`AGY_MAX_CONCURRENT_TURNS`,
+    /// default 12, range 1..=64). Prevents a burst of parallel chats from
+    /// exhausting blocking workers or upstream LLM slots while still letting
+    /// queued steer messages append to already-running conversations.
+    pub fn max_concurrent_turns() -> usize {
+        std::env::var("AGY_MAX_CONCURRENT_TURNS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or(12)
+    }
 }

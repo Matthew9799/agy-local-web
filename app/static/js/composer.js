@@ -490,63 +490,10 @@
       }
 
       if (!term && state.activeConvId === cid && !ac.signal.aborted) {
-        for (let attempt = 1; attempt <= 3 && !term && !ac.signal.aborted; attempt++) {
-          await new Promise((r) => setTimeout(r, 900 * attempt));
-          if (state.activeConvId !== cid || ac.signal.aborted) break;
-          try {
-            let resetArmed = false;
-            const resetOnFirstFrame = () => {
-              if (resetArmed) return null;
-              resetArmed = true;
-              asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
-              const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
-              if (asstRow && asstRow.isConnected) {
-                asstRow.replaceWith(freshRow);
-              } else if (state.activeConvId === cid) {
-                $("empty-state")?.classList.add("hidden");
-                $("messages")?.appendChild(freshRow);
-              }
-              asstRow = freshRow;
-              asstRow.dataset.replaced = "1";
-              return freshRow;
-            };
-            const r2 = await fetch(`/api/conversations/${encodeURIComponent(cid)}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
-            if (state.activeConvId !== cid || ac.signal.aborted) break;
-            if (r2.status === 401) { Agy.showLogin(); return; }
-            if (r2.ok && r2.body) {
-              term = await consumeSseResponse(r2, cid, asstMsg, null, asstRow, resetOnFirstFrame);
-              if (state.activeConvId !== cid || ac.signal.aborted) break;
-              if (term === "idle" || term === "stale" || term === "resync") {
-                const synced = await api(`/api/conversations/${encodeURIComponent(cid)}`, { signal: ac.signal }).catch(() => null);
-                if (state.activeConvId !== cid || ac.signal.aborted) break;
-                if (synced?.messages) {
-                  state.messages = synced.messages;
-                  state.turnGen = Number(synced.gen || state.turnGen);
-                  state.queue = synced.queue || [];
-                  renderQueueBanner();
-                  renderMessages();
-                }
-                if (term === "resync" && synced?.running) {
-                  handingOffToQueue = true;
-                  reconnectLiveTurn(cid);
-                  return;
-                }
-              } else if (term) {
-                asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
-                finalizeAssistantRow(asstRow, asstMsg, state.messages.length - 1);
-              }
-              streamErr = null;
-              break;
-            }
-          } catch (re) {
-            if (re.name === "AbortError") throw re;
-            streamErr = re;
-          }
-        }
-        if (!term) {
-          if (streamErr) throw streamErr;
-          throw new Error("Stream disconnected and reconnect attempts failed.");
-        }
+        // Single SSE reconnect implementation in streaming.js (avoids drift).
+        handingOffToQueue = true;
+        reconnectLiveTurn(cid, asstRow);
+        return;
       } else {
         asstMsg.status = term === "error" ? "error" : (term === "cancelled" ? "cancelled" : "done");
         if (state.activeConvId === cid && !ac.signal.aborted) {

@@ -25,21 +25,15 @@ pub(super) async fn get_subagent_settings_handler(
 pub(super) async fn put_subagent_settings_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PutSubagentSettingsReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    for (body_key, db_key) in [
-        ("enabled", "subagents_enabled"),
-        ("native_enabled", "native_subagents_enabled"),
-        ("orchestrator_only", "subagents_orchestrator_only"),
+    for (val_opt, db_key) in [
+        (body.enabled, "subagents_enabled"),
+        (body.native_enabled, "native_subagents_enabled"),
+        (body.orchestrator_only, "subagents_orchestrator_only"),
     ] {
-        if let Some(v) = body.get(body_key) {
-            if !v.is_boolean() {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("{body_key} must be a boolean"),
-                ));
-            }
-            st.db.set_setting(db_key, v).map_err(|e| {
+        if let Some(b) = val_opt {
+            st.db.set_setting(db_key, &json!(b)).map_err(|e| {
                 api_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Failed to save {db_key}: {e}"),
@@ -47,13 +41,13 @@ pub(super) async fn put_subagent_settings_handler(
             })?;
         }
     }
-    if let Some(v) = body.get("max_parallel") {
-        let Some(n) = v.as_i64().filter(|n| (0..=32).contains(n)) else {
+    if let Some(n) = body.max_parallel {
+        if !(0..=32).contains(&n) {
             return Err(api_err(
                 StatusCode::BAD_REQUEST,
                 "max_parallel must be an integer between 0 and 32",
             ));
-        };
+        }
         st.db
             .set_setting("subagents_max_parallel", &json!(n))
             .map_err(|e| {

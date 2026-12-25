@@ -1,4 +1,4 @@
-//! Deterministic DAG multi-step workflows on SQLite + subagents/conversations.
+//! Deterministic DAG multi-step workflows on Postgres + subagents/conversations.
 
 mod runner;
 mod spec;

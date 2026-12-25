@@ -27,9 +27,9 @@ pub(in crate::server) async fn get_auto_resume_handler(
 pub(in crate::server) async fn patch_auto_resume_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PatchAutoResumeReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let enabled = body["enabled"].as_bool().unwrap_or(true);
+    let enabled = body.enabled.unwrap_or(true);
     st.db
         .set_setting("auto_resume_enabled", &json!(enabled))
         .map_err(|e| {
@@ -55,17 +55,19 @@ pub(in crate::server) async fn push_subscribe_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PushSubscribeReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let ep = body["endpoint"].as_str().unwrap_or("").trim();
+    let ep = body.endpoint.trim().to_string();
     let insecure_ok = env_truthy("AGY_ALLOW_INSECURE_PUSH");
-    validate_outbound_url(ep, !insecure_ok, !insecure_ok).await?;
+    validate_outbound_url(&ep, !insecure_ok, !insecure_ok).await?;
+    let raw_body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let ua = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let host = origin_host_from_headers(&headers);
-    let subs = add_subscription(&st.db, &body, ua, &host)
+    let subs = add_subscription(&st.db, &raw_body, ua, &host)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({"ok": true, "count": subs.len()})))
 }
@@ -73,9 +75,9 @@ pub(in crate::server) async fn push_subscribe_handler(
 pub(in crate::server) async fn push_unsubscribe_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PushUnsubscribeReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let ep = body["endpoint"].as_str().unwrap_or("");
+    let ep = body.endpoint.as_deref().unwrap_or("");
     let subs = remove_subscription(&st.db, ep);
     Ok(Json(json!({"ok": true, "count": subs.len()})))
 }

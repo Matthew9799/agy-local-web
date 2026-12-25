@@ -197,9 +197,9 @@ async fn ops_summary_handler(_auth: RequireRoot) -> Result<Json<Value>, ApiErr> 
 
 async fn fail2ban_unban_handler(
     _auth: RequireRoot,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::Fail2BanUnbanReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let jail = body["jail"].as_str().unwrap_or("sshd").trim();
+    let jail = body.jail.as_deref().unwrap_or("sshd").trim();
     if jail.is_empty()
         || jail.len() > 64
         || jail.starts_with('-')
@@ -212,7 +212,7 @@ async fn fail2ban_unban_handler(
             "Invalid fail2ban jail name",
         ));
     }
-    let ip_raw = body["ip"].as_str().unwrap_or("").trim();
+    let ip_raw = body.ip.as_deref().unwrap_or("").trim();
     let parsed_ip: IpAddr = ip_raw
         .parse()
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "Invalid IP address"))?;
@@ -236,11 +236,12 @@ async fn fail2ban_unban_handler(
 
 async fn ops_run_script_handler(
     _auth: RequireRoot,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::OpsRunScriptReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let name = body["script"]
-        .as_str()
-        .or_else(|| body["name"].as_str())
+    let name = body
+        .script
+        .as_deref()
+        .or(body.name.as_deref())
         .unwrap_or("")
         .trim();
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {

@@ -32,8 +32,10 @@ pub(in crate::server) async fn list_mcp_handler(
 pub(in crate::server) async fn add_mcp_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(mut body): Json<Value>,
+    Json(body): Json<crate::contracts::McpServerUpsertReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    let mut body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     validate_mcp_server_url(&body).await?;
     if let Some(sid) = body["id"].as_str().map(str::to_string) {
         let prev = list_servers(&st.db)
@@ -54,8 +56,10 @@ pub(in crate::server) async fn patch_mcp_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::McpServerUpsertReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    let body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut servers = list_servers(&st.db);
     let Some(pos) = servers.iter().position(|s| s["id"].as_str() == Some(&sid)) else {
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
@@ -103,14 +107,14 @@ pub(in crate::server) async fn delete_mcp_handler(
 pub(in crate::server) async fn import_mcp_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::McpImportReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let auto_enable = body["auto_enable"].as_bool().unwrap_or(false);
-    let parsed: Value = if let Some(txt) = body["json_text"].as_str() {
+    let auto_enable = body.auto_enable.unwrap_or(false);
+    let parsed: Value = if let Some(ref txt) = body.json_text {
         serde_json::from_str::<Value>(txt)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?
     } else {
-        body.clone()
+        Value::Object(body.extra)
     };
     let imported = import_mcp_json_config(&parsed, "manual_import", auto_enable);
     for srv in &imported {
@@ -136,17 +140,9 @@ pub(in crate::server) async fn import_mcp_handler(
 pub(in crate::server) async fn set_mcp_scan_dirs_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::McpScanDirsReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let dirs: Vec<String> = body["dirs"]
-        .as_array()
-        .or_else(|| body["scan_dirs"].as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let dirs: Vec<String> = body.dirs.or(body.scan_dirs).unwrap_or_default();
     let updated = set_scan_dirs(&st.db, &dirs);
     Ok(Json(json!({"ok": true, "scan_dirs": updated})))
 }

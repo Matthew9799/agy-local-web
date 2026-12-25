@@ -2,7 +2,8 @@
 
 pub mod confine;
 
-use axum::extract::FromRequestParts;
+use axum::body::Bytes;
+use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response, Sse};
@@ -50,6 +51,37 @@ impl FromRequestParts<AppState> for RequireRoot {
         let AuthSession(sess) = AuthSession::from_request_parts(parts, state).await?;
         let _ = require_root(&state.db, &sess)?;
         Ok(RequireRoot(sess))
+    }
+}
+
+/// Like `Option<Json<T>>`, but NEVER swallows malformed or wrong-typed JSON.
+/// Empty/whitespace-only bodies yield `None`; any non-empty body that fails
+/// deserialization into `T` fails loudly with HTTP `422`.
+pub(super) struct OptionalJson<T>(pub Option<T>);
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for OptionalJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = ApiErr;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| api_err(e.status(), e.body_text()))?;
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(OptionalJson(None));
+        }
+        serde_json::from_slice::<T>(&bytes)
+            .map(|v| OptionalJson(Some(v)))
+            .map_err(|e| {
+                api_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Invalid request body: {e}"),
+                )
+            })
     }
 }
 

@@ -315,7 +315,7 @@ async fn async_main() {
                 }
                 let now_utc = chrono::Utc::now();
                 let now_secs = now_utc.timestamp() as f64;
-                for sched in st_c.db.list_schedules() {
+                for sched in st_c.db.list_enabled_schedules() {
                     let sid = sched["id"].as_str().unwrap_or("");
                     if agy_local_web::server::schedule_inflight(sid) {
                         continue;

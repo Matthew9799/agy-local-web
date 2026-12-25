@@ -38,7 +38,9 @@ pub(super) async fn passkey_reg_begin_handler(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    super::super::common::OptionalJson(body): super::super::common::OptionalJson<
+        crate::contracts::PasskeyRegBeginReq,
+    >,
 ) -> Result<Json<Value>, ApiErr> {
     let ip = get_client_ip(&headers, &addr.ip().to_string());
     if let Err(wait) = check_login_rate_limit(&ip) {
@@ -51,10 +53,10 @@ pub(super) async fn passkey_reg_begin_handler(
     let pw = body
         .as_ref()
         .and_then(|b| {
-            b["current_password"]
-                .as_str()
+            b.current_password
+                .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| b["password"].as_str())
+                .or(b.password.as_deref())
         })
         .unwrap_or("")
         .to_string();
@@ -78,11 +80,13 @@ pub(super) async fn passkey_reg_complete_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PasskeyRegCompleteReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let user = sess_user(&sess)?;
-    let name = body["name"].as_str().unwrap_or("Passkey");
-    let cred = body.get("credential").unwrap_or(&body);
+    let name = body.name.as_deref().unwrap_or("Passkey");
+    let raw_body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cred = body.credential.as_ref().unwrap_or(&raw_body);
     let res = complete_passkey_registration(&st.db, user, name, cred, &headers)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(res))
@@ -104,7 +108,7 @@ pub(super) async fn passkey_login_begin_handler(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    body: Option<Json<crate::contracts::PasskeyLoginBeginReq>>,
 ) -> Result<Json<Value>, ApiErr> {
     let ip = get_client_ip(&headers, &addr.ip().to_string());
     if let Err(wait) = check_login_rate_limit(&ip) {
@@ -121,7 +125,7 @@ pub(super) async fn passkey_login_begin_handler(
     }
     let user = body
         .as_ref()
-        .and_then(|b| b["username"].as_str())
+        .and_then(|b| b.username.as_deref())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| get_default_username().to_ascii_lowercase());
@@ -134,7 +138,7 @@ pub(super) async fn passkey_login_complete_handler(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PasskeyLoginCompleteReq>,
 ) -> Result<Response, ApiErr> {
     let ip = get_client_ip(&headers, &addr.ip().to_string());
     if let Err(wait) = check_login_rate_limit(&ip) {
@@ -143,13 +147,16 @@ pub(super) async fn passkey_login_complete_handler(
             format!("Too many failed login attempts. Try again in {wait}s."),
         ));
     }
-    let user = body["username"]
-        .as_str()
+    let user = body
+        .username
+        .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| get_default_username().to_ascii_lowercase());
-    let challenge_id = body["challenge_id"].as_str().unwrap_or(&user);
-    let cred = body.get("credential").unwrap_or(&body);
+    let challenge_id = body.challenge_id.as_deref().unwrap_or(&user);
+    let raw_body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cred = body.credential.as_ref().unwrap_or(&raw_body);
     let user = match complete_passkey_login(&st.db, &user, challenge_id, cred, &headers) {
         Ok(u) => u,
         Err(e) => {

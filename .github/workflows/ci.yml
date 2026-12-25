@@ -134,8 +134,10 @@ jobs:
             printf '%s\n' "$REQ_HASH" > "$STAMP"
           fi
 
-      - name: Run salvage recovery regression test
-        run: .venv/bin/python scripts/test_salvage.py
+      - name: Run salvage recovery regression test & Python helper syntax check
+        run: |
+          .venv/bin/python -m py_compile salvage.py web_search_mcp.py
+          .venv/bin/python scripts/test_salvage.py
 
       - name: Run UI contract & Playwright E2E UX suite against Rust binary
         run: |

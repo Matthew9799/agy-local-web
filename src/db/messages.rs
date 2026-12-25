@@ -118,7 +118,7 @@ impl Database {
         })
     }
 
-    pub fn get_messages(&self, cid: &str) -> Vec<Value> {
+    pub fn try_get_messages(&self, cid: &str) -> Result<Vec<Value>> {
         let cid_s = cid.to_string();
         self.with_client(move |c| {
             let rows = c
@@ -129,7 +129,57 @@ impl Database {
                 .map_err(|e| anyhow!("{e}"))?;
             Ok(rows.iter().map(row_to_msg).collect())
         })
-        .unwrap_or_default()
+    }
+
+    pub fn get_messages(&self, cid: &str) -> Vec<Value> {
+        self.try_get_messages(cid).unwrap_or_else(|e| {
+            tracing::warn!(cid, error = %e, "get_messages failed; returning empty vec");
+            Vec::new()
+        })
+    }
+
+    /// O(1) check whether a conversation already has at least one user message
+    /// (avoids loading the full message history just to detect Turn 1).
+    pub fn has_user_message(&self, cid: &str) -> bool {
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let exists: bool = c
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = $1 AND role = 'user')",
+                    &[&cid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?
+                .get(0);
+            Ok(exists)
+        })
+        .unwrap_or(false)
+    }
+
+    /// O(1) lookup for the most recent assistant message's `(prompt_tokens, cache_n)`
+    /// without reading `content`/`thoughts`/`tools_json` for the whole conversation.
+    pub fn get_last_assistant_usage(&self, cid: &str) -> Option<(i64, i64)> {
+        let cid_s = cid.to_string();
+        self.with_client(move |c| {
+            let rows = c
+                .query(
+                    "SELECT usage_json FROM messages
+                     WHERE conversation_id = $1 AND role = 'assistant'
+                     ORDER BY created_at DESC, seq DESC LIMIT 20",
+                    &[&cid_s],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            for r in rows {
+                let raw: String = r.get(0);
+                if let Ok(u) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(pt) = u["prompt_tokens"].as_i64().filter(|&n| n > 0) {
+                        return Ok(Some((pt, u["cache_n"].as_i64().unwrap_or(0))));
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten()
     }
 
     pub fn count_messages(&self, cid: &str) -> i64 {

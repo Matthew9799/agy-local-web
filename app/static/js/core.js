@@ -367,23 +367,53 @@
   }
 
   async function api(path, opts = {}) {
-    const isForm = opts.body instanceof FormData;
-    const headers = isForm ? { ...(opts.headers || {}) } : { "Content-Type": "application/json", ...(opts.headers || {}) };
-    const res = await fetch(path, { credentials: "same-origin", ...opts, headers });
-    if (res.status === 401 && !path.startsWith("/api/auth/")) {
-      Agy.showLogin();
-      throw new Error("Session expired");
+    const { timeoutMs, signal: callerSignal, ...restOpts } = opts;
+    const isForm = restOpts.body instanceof FormData;
+    const headers = isForm ? { ...(restOpts.headers || {}) } : { "Content-Type": "application/json", ...(restOpts.headers || {}) };
+    const effectiveTimeout = timeoutMs === undefined ? (isForm ? 0 : 30000) : Number(timeoutMs);
+    let ac = null;
+    let timer = null;
+    let onCallerAbort = null;
+    let signal = callerSignal;
+    if (effectiveTimeout > 0 && typeof AbortController === "function") {
+      ac = new AbortController();
+      signal = ac.signal;
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          ac.abort(callerSignal.reason);
+        } else if (typeof callerSignal.addEventListener === "function") {
+          onCallerAbort = () => ac.abort(callerSignal.reason);
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+      }
+      timer = setTimeout(() => {
+        ac.abort(new DOMException ? new DOMException("Request timed out", "TimeoutError") : new Error("Request timed out"));
+      }, effectiveTimeout);
     }
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
-    if (!res.ok) {
-      const err = new Error((data && (data.detail || data.message)) || `HTTP ${res.status}`);
-      err.data = data;
-      err.status = res.status;
-      throw err;
+    try {
+      const fetchOpts = { credentials: "same-origin", ...restOpts, headers };
+      if (signal) fetchOpts.signal = signal;
+      const res = await fetch(path, fetchOpts);
+      if (res.status === 401 && !path.startsWith("/api/auth/")) {
+        Agy.showLogin();
+        throw new Error("Session expired");
+      }
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+      if (!res.ok) {
+        const err = new Error((data && (data.detail || data.message)) || `HTTP ${res.status}`);
+        err.data = data;
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    } finally {
+      if (timer != null) clearTimeout(timer);
+      if (callerSignal && onCallerAbort && typeof callerSignal.removeEventListener === "function") {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
     }
-    return data;
   }
 
   function escapeHtml(s) {
@@ -478,7 +508,8 @@
     if (dp && typeof dp.sanitize === "function" && dp.isSupported !== false) {
       return dp.sanitize(raw, SANITIZE_HTML_CFG);
     }
-    return raw;
+    // Fail closed: never return unsanitized raw HTML if DOMPurify failed to load.
+    return escapeHtml(raw);
   }
 
   function setSafeHtml(el, html) {

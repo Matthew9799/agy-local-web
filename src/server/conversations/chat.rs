@@ -180,33 +180,21 @@ pub(super) async fn chat_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::ChatReq>,
 ) -> Result<Response, ApiErr> {
     let (user, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
-    let raw_prompt = body["prompt"]
-        .as_str()
-        .or_else(|| body["message"].as_str())
-        .unwrap_or("")
-        .to_string();
-    let force_compact = body["force_compact"]
-        .as_bool()
-        .or_else(|| body["compact"].as_bool())
-        .unwrap_or(false);
+    let raw_prompt = body.prompt.or(body.message).unwrap_or_default();
+    let force_compact = body.force_compact.or(body.compact).unwrap_or(false);
+    let had_compact_prefix = force_compact || raw_prompt.starts_with(COMPACT_MARKER);
     let mut prompt_text = raw_prompt
         .strip_prefix(COMPACT_MARKER)
         .map(|s| s.to_string())
         .unwrap_or(raw_prompt);
-    let had_compact_prefix = force_compact
-        || body["prompt"]
-            .as_str()
-            .or_else(|| body["message"].as_str())
-            .unwrap_or("")
-            .starts_with(COMPACT_MARKER);
-    if let Some(ref_ids) = body["context_conversation_ids"].as_array() {
+    if let Some(ref ref_ids) = body.context_conversation_ids {
         let mut seen = std::collections::HashSet::new();
         let mut blocks = Vec::new();
-        for item in ref_ids.iter().take(5) {
-            let rc = item.as_str().unwrap_or("").trim();
+        for rc_raw in ref_ids.iter().take(5) {
+            let rc = rc_raw.trim();
             if rc.is_empty() || rc == cid || !seen.insert(rc.to_string()) {
                 continue;
             }
@@ -235,6 +223,16 @@ pub(super) async fn chat_handler(
     }
     if had_compact_prefix {
         prompt_text = format!("{COMPACT_MARKER}{prompt_text}");
+    }
+    // Cap concurrent *new* conversations (queued steers on an already-running
+    // conversation remain allowed so users can still interrupt/guide active work).
+    let already_running = st.manager.is_running(&cid);
+    let max_turns = crate::agent::AgentManager::max_concurrent_turns();
+    if !already_running && st.manager.active_turns_count() >= max_turns {
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Server is at maximum concurrent chat turns ({max_turns}); try again shortly."),
+        ));
     }
     let (queued, _) = st.manager.start_or_queue(&cid, &prompt_text);
     if queued {

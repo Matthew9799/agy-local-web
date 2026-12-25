@@ -119,6 +119,7 @@ fn worker_loop(
 pub struct PgPool {
     tx: Mutex<mpsc::SyncSender<PgJob>>,
     schema: String,
+    queue_full_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PgPool {
@@ -181,11 +182,17 @@ impl PgPool {
         Ok(Self {
             tx: Mutex::new(cmd_tx),
             schema: schema_name,
+            queue_full_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
     pub fn schema(&self) -> &str {
         &self.schema
+    }
+
+    pub fn queue_full_count(&self) -> u64 {
+        self.queue_full_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Execute a closure against a live `postgres::Client` on the worker pool.
@@ -209,7 +216,17 @@ impl PgPool {
                 cancelled: cancelled.clone(),
             })
             .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => anyhow!("pg worker pool queue full"),
+                mpsc::TrySendError::Full(_) => {
+                    let count = self
+                        .queue_full_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    tracing::warn!(
+                        queue_full_count = count,
+                        "pg worker pool queue saturated (128 cap)"
+                    );
+                    anyhow!("pg worker pool queue full")
+                }
                 mpsc::TrySendError::Disconnected(_) => anyhow!("pg worker pool stopped"),
             })?;
         }

@@ -25,18 +25,12 @@ pub(super) async fn put_resume_note_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PutResumeNoteReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let _ = ensure_conv_access(&st.db, &sess, &cid)?;
-    let Some(note) = body["note"].as_str() else {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "note field must be a string",
-        ));
-    };
     let saved = st
         .db
-        .agent_note_set(&cid, note)
+        .agent_note_set(&cid, &body.note)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({"ok": true, "note": saved})))
 }

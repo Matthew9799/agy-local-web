@@ -323,7 +323,11 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
   assignGlobal("FitAddon", { FitAddon: class { fit() {} } });
 
   for (const { absPath, code } of SCRIPT_FILES) {
-    vm.runInThisContext(code, { filename: absPath });
+    if (absPath.endsWith("purify.min.js")) {
+      win.eval(code);
+    } else {
+      vm.runInThisContext(code, { filename: absPath });
+    }
   }
 
   return {

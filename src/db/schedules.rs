@@ -5,10 +5,34 @@ use super::row_map::{row_to_object, row_to_schedule, PgUpdateBuilder, PgVal};
 use super::{hex10, hex12, now_ts, Database};
 
 impl Database {
-    pub fn list_schedules(&self) -> Vec<Value> {
+    pub fn try_list_schedules(&self) -> Result<Vec<Value>> {
         self.with_client(|c| {
             let rows = c
-                .query("SELECT * FROM schedules ORDER BY created_at ASC", &[])
+                .query(
+                    "SELECT * FROM schedules ORDER BY created_at ASC LIMIT 500",
+                    &[],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(rows.iter().map(row_to_schedule).collect())
+        })
+    }
+
+    pub fn list_schedules(&self) -> Vec<Value> {
+        self.try_list_schedules().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "list_schedules failed; returning empty vec");
+            Vec::new()
+        })
+    }
+
+    /// Index-backed query using `idx_schedules_enabled_next` (`WHERE enabled = 1`)
+    /// so the 30s scheduler evaluator never full-scans disabled schedules.
+    pub fn list_enabled_schedules(&self) -> Vec<Value> {
+        self.with_client(|c| {
+            let rows = c
+                .query(
+                    "SELECT * FROM schedules WHERE enabled = 1 ORDER BY next_run_at ASC NULLS FIRST LIMIT 500",
+                    &[],
+                )
                 .map_err(|e| anyhow!("{e}"))?;
             Ok(rows.iter().map(row_to_schedule).collect())
         })

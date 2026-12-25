@@ -35,8 +35,10 @@ pub(in crate::server) async fn list_profiles_handler(
 pub(in crate::server) async fn save_profile_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(mut body): Json<Value>,
+    Json(body): Json<crate::contracts::SaveProfileReq>,
 ) -> Result<Json<Value>, ApiErr> {
+    let mut body = serde_json::to_value(&body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let name = body["name"].as_str().unwrap_or("").trim().to_string();
     if name.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Profile name is required"));

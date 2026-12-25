@@ -61,7 +61,7 @@ impl AgentManager {
         let Some(conv) = self.db.get_conversation(cid) else {
             return json!({"ok": false, "error": "Conversation not found"});
         };
-        let msgs = self.db.get_messages(cid);
+        let msgs = self.db.get_messages_for_summary(cid, 16);
         if msgs.is_empty() {
             return json!({"ok": true, "summary": "", "conversation": conv});
         }
@@ -289,15 +289,7 @@ impl AgentManager {
             source = "message";
         }
         if saved_ctx_used == 0 {
-            let msgs = self.db.get_messages(cid);
-            if let Some(last_usage) = msgs.iter().rev().find_map(|m| {
-                if m["role"].as_str() != Some("assistant") {
-                    return None;
-                }
-                let u = &m["usage"];
-                let pt = u["prompt_tokens"].as_i64().filter(|&n| n > 0)?;
-                Some((pt, u["cache_n"].as_i64().unwrap_or(0)))
-            }) {
+            if let Some(last_usage) = self.db.get_last_assistant_usage(cid) {
                 if tokens_used == 0 {
                     tokens_used = last_usage.0;
                     source = "message";

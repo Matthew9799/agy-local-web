@@ -177,7 +177,7 @@
       const cls = blk.lang && blk.lang !== "text" ? `language-${escapeHtml(blk.lang)}` : "";
       return `<div class="code-block"><div class="code-header"><span>${escapeHtml(blk.lang)}</span><button type="button" class="code-copy">Copy</button></div><pre><code class="${cls}">${escapeHtml(blk.code)}</code></pre></div>`;
     });
-    return sanitizeHtml ? sanitizeHtml(html) : html;
+    return sanitizeHtml ? sanitizeHtml(html) : escapeHtml(html);
   }
 
   function enhanceRenderedMarkdown(container) {

@@ -50,11 +50,17 @@ let cachedAgy = null;
 function loadRenderer() {
   if (cachedAgy) return cachedAgy;
   stubBrowserGlobals();
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://agy.local/",
+    runScripts: "outside-only",
+  });
+  const purifySrc = fs.readFileSync(path.resolve("app/static/vendor/purify.min.js"), "utf-8");
   const coreSrc = fs.readFileSync(path.resolve("app/static/js/core.js"), "utf-8");
-  vm.runInThisContext(coreSrc, { filename: "core.js" });
   const mdSrc = fs.readFileSync(path.resolve("app/static/js/markdown.js"), "utf-8");
-  vm.runInThisContext(mdSrc, { filename: "markdown.js" });
-  const Agy = globalThis.window.Agy || globalThis.Agy;
+  dom.window.eval(purifySrc);
+  dom.window.eval(coreSrc);
+  dom.window.eval(mdSrc);
+  const Agy = dom.window.Agy;
   assert.ok(Agy, "Agy namespace must be exported");
   cachedAgy = Agy;
   return Agy;
@@ -732,4 +738,43 @@ test("vendored DOMPurify 3.2.4 powers Agy.sanitizeHtml and strips active XSS pay
   assert.equal(link?.getAttribute("href"), "https://example.com");
   assert.equal(link?.getAttribute("target"), "_blank");
   assert.equal(link?.getAttribute("rel"), "noopener noreferrer");
+});
+
+test("Agy.sanitizeHtml fails closed when DOMPurify is missing or unsupported", () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://agy.local/",
+    runScripts: "outside-only",
+  });
+  const coreSrc = fs.readFileSync(path.resolve("app/static/js/core.js"), "utf-8");
+  dom.window.eval(coreSrc);
+  const { sanitizeHtml } = dom.window.Agy;
+  const payload = '<img src="x" onerror="alert(1)">';
+  const out = sanitizeHtml(payload);
+  assert.ok(!out.includes("<img"), `fail-closed must escape raw tags: ${out}`);
+  assert.ok(out.includes("&lt;img"), `expected HTML-escaped output: ${out}`);
+
+  dom.window.DOMPurify = { isSupported: false, sanitize: () => payload };
+  const out2 = sanitizeHtml(payload);
+  assert.ok(!out2.includes("<img"), `unsupported DOMPurify must fail closed: ${out2}`);
+});
+
+test("Agy.api enforces default timeout and respects timeoutMs override", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://agy.local/",
+    runScripts: "outside-only",
+  });
+  dom.window.fetch = (_url, opts) =>
+    new Promise((_resolve, reject) => {
+      if (opts?.signal) {
+        opts.signal.addEventListener("abort", () => {
+          reject(opts.signal.reason || new Error("aborted"));
+        });
+      }
+    });
+  const coreSrc = fs.readFileSync(path.resolve("app/static/js/core.js"), "utf-8");
+  dom.window.eval(coreSrc);
+  await assert.rejects(
+    () => dom.window.Agy.api("/api/health", { timeoutMs: 25 }),
+    /timed out|abort/i
+  );
 });

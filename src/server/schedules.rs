@@ -52,18 +52,23 @@ async fn list_schedules_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(json!({"schedules": st.db.list_schedules()})))
+    let schedules = st
+        .db
+        .try_list_schedules()
+        .map_err(|e| api_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    Ok(Json(json!({"schedules": schedules})))
 }
 
 async fn create_schedule_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::CreateScheduleReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    let name = body["name"].as_str().unwrap_or("Scheduled Task");
-    let cron_expr = body["cron_expr"]
-        .as_str()
-        .or_else(|| body["cron"].as_str())
+    let name = body.name.as_deref().unwrap_or("Scheduled Task");
+    let cron_expr = body
+        .cron_expr
+        .as_deref()
+        .or(body.cron.as_deref())
         .unwrap_or("0 * * * *");
     let full = if cron_expr.split_whitespace().count() == 5 {
         format!("0 {cron_expr}")
@@ -73,8 +78,8 @@ async fn create_schedule_handler(
     if full.parse::<Schedule>().is_err() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid cron expression"));
     }
-    let prompt = body["prompt"].as_str().unwrap_or("").trim();
-    let raw_steps = body["steps"].as_array().cloned().unwrap_or_default();
+    let prompt = body.prompt.as_deref().unwrap_or("").trim();
+    let raw_steps = body.steps.unwrap_or_default();
     if prompt.is_empty() && raw_steps.is_empty() {
         return Err(api_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -92,10 +97,10 @@ async fn create_schedule_handler(
             name,
             cron_expr,
             prompt,
-            body["workspace"].as_str().unwrap_or(""),
-            body["backend"].as_str().unwrap_or("auto"),
-            body["persona_id"].as_str().unwrap_or(""),
-            body["enabled"].as_bool().unwrap_or(true),
+            body.workspace.as_deref().unwrap_or(""),
+            body.backend.as_deref().unwrap_or("auto"),
+            body.persona_id.as_deref().unwrap_or(""),
+            body.enabled.unwrap_or(true),
             None,
             &steps,
         )
@@ -107,29 +112,31 @@ async fn patch_schedule_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PatchScheduleReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(existing) = st.db.get_schedule(&sid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Schedule not found"));
     };
-    let Some(raw) = body.as_object() else {
-        return Err(api_err(StatusCode::BAD_REQUEST, "JSON object expected"));
-    };
     let mut map = serde_json::Map::new();
-    for k in ["name", "prompt", "workspace", "backend", "persona_id"] {
-        if let Some(v) = raw.get(k) {
-            if let Some(s) = v.as_str() {
-                map.insert(k.to_string(), json!(s));
-            }
+    for (k, v) in [
+        ("name", body.name.as_deref()),
+        ("prompt", body.prompt.as_deref()),
+        ("workspace", body.workspace.as_deref()),
+        ("backend", body.backend.as_deref()),
+        ("persona_id", body.persona_id.as_deref()),
+    ] {
+        if let Some(s) = v {
+            map.insert(k.to_string(), json!(s));
         }
     }
-    if let Some(en) = raw.get("enabled").and_then(|v| v.as_bool()) {
+    if let Some(en) = body.enabled {
         map.insert("enabled".to_string(), json!(en));
     }
-    if let Some(cron_v) = raw.get("cron_expr").or_else(|| raw.get("cron")) {
-        let Some(cron_str) = cron_v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+    if let Some(cron_raw) = body.cron_expr.as_deref().or(body.cron.as_deref()) {
+        let cron_str = cron_raw.trim();
+        if cron_str.is_empty() {
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid cron expression"));
-        };
+        }
         let full = if cron_str.split_whitespace().count() == 5 {
             format!("0 {cron_str}")
         } else {
@@ -150,14 +157,11 @@ async fn patch_schedule_handler(
                 .map(|v| v.is_empty())
         })
         .unwrap_or(true);
-    if let Some(steps_val) = raw.get("steps") {
-        let arr = steps_val
-            .as_array()
-            .ok_or_else(|| api_err(StatusCode::UNPROCESSABLE_ENTITY, "steps must be an array"))?;
+    if let Some(arr) = body.steps {
         let norm = if arr.is_empty() {
             Vec::new()
         } else {
-            normalize_spec(arr).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?
+            normalize_spec(&arr).map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?
         };
         steps_empty = norm.is_empty();
         let sj = serde_json::to_string(&norm)
@@ -222,8 +226,12 @@ async fn list_automations_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    let schedules = st
+        .db
+        .try_list_schedules()
+        .map_err(|e| api_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
     Ok(Json(json!({
-        "schedules": st.db.list_schedules(),
+        "schedules": schedules,
         "runs": st.db.list_schedule_runs(None, 40),
     })))
 }

@@ -154,20 +154,20 @@ async fn patch_skill_handler(
     _auth: RequireRoot,
     State(st): State<AppState>,
     AxumPath(name): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::PatchSkillReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(cur) = get_skill(&st.db, &name) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Skill not found"));
     };
-    let content = body["content"].as_str().unwrap_or(&cur.content);
-    let desc = body["description"].as_str().unwrap_or(&cur.description);
-    let en = body["enabled"].as_bool().unwrap_or(cur.enabled);
-    if body.get("content").is_some() || body.get("description").is_some() {
+    let content = body.content.as_deref().unwrap_or(&cur.content);
+    let desc = body.description.as_deref().unwrap_or(&cur.description);
+    let en = body.enabled.unwrap_or(cur.enabled);
+    if body.content.is_some() || body.description.is_some() {
         let sk = save_skill(&st.db, &cur.name, desc, content, en)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         return Ok(Json(json!({"ok": true, "skill": sk})));
     }
-    if body.get("enabled").and_then(|v| v.as_bool()).is_some() {
+    if body.enabled.is_some() {
         if let Some(sk) = set_skill_enabled(&st.db, &name, en) {
             return Ok(Json(json!({"ok": true, "skill": sk})));
         }

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backups;
 pub mod cache;
 pub mod config;
+pub mod contracts;
 pub mod db;
 pub mod engines;
 pub mod extract;

@@ -13,10 +13,10 @@ pub(super) async fn create_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::CreateSubagentReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
-    let ws = body["workspace"].as_str().unwrap_or("");
+    let ws = body.workspace.as_deref().unwrap_or("");
     if !is_root && !ws.trim().is_empty() {
         let Ok(cand) = crate::tools::canonicalize_partial_strict(std::path::Path::new(ws.trim()))
         else {
@@ -36,11 +36,11 @@ pub(super) async fn create_subagent_handler(
             ));
         }
     }
-    let prompt = body["prompt"].as_str().unwrap_or("").trim();
+    let prompt = body.prompt.as_deref().unwrap_or("").trim();
     if prompt.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Prompt is required"));
     }
-    let batch_id = body["batch_id"].as_str().unwrap_or("").trim();
+    let batch_id = body.batch_id.as_deref().unwrap_or("").trim();
     if !batch_id.is_empty() {
         if st.db.workflow_get(batch_id).is_some() {
             return Err(api_err(
@@ -61,12 +61,12 @@ pub(super) async fn create_subagent_handler(
         .launch_subagent(
             &cid,
             prompt,
-            body["title"].as_str().unwrap_or(""),
+            body.title.as_deref().unwrap_or(""),
             batch_id,
-            body["role"].as_str().unwrap_or(""),
-            body["model"].as_str().unwrap_or(""),
+            body.role.as_deref().unwrap_or(""),
+            body.model.as_deref().unwrap_or(""),
             ws,
-            body["read_only"].as_bool().unwrap_or(false),
+            body.read_only.unwrap_or(false),
         )
         .map_err(|e| api_err(StatusCode::CONFLICT, e))?;
     Ok(Json(json!({"ok": true, "run": run})))
@@ -76,14 +76,10 @@ pub(super) async fn create_subagent_batch_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::CreateSubagentBatchReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let (_, is_root) = ensure_conv_access(&st.db, &sess, &cid)?;
-    let items = body["items"]
-        .as_array()
-        .or_else(|| body["tasks"].as_array())
-        .cloned()
-        .unwrap_or_default();
+    let items = body.items.or(body.tasks).unwrap_or_default();
     if items.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Batch items are required"));
     }
@@ -127,8 +123,8 @@ pub(super) async fn create_subagent_batch_handler(
             "At least one batch item must include a non-empty prompt",
         ));
     }
-    let mp = body["max_parallel"]
-        .as_u64()
+    let mp = body
+        .max_parallel
         .map(|n| (n as usize).clamp(1, 32))
         .unwrap_or_else(|| st.manager.subagents_max_parallel().clamp(1, 32));
     let out = st
@@ -185,14 +181,14 @@ pub(super) async fn steer_subagent_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(rid): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::SteerTextReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(run) = st.db.subagent_run_get(&rid) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Subagent run not found"));
     };
     let pcid = run["parent_conversation_id"].as_str().unwrap_or("");
     let _ = ensure_conv_access(&st.db, &sess, pcid)?;
-    let text = body["text"].as_str().unwrap_or("").trim();
+    let text = body.text.as_deref().unwrap_or("").trim();
     if text.is_empty() {
         return Err(api_err(
             StatusCode::BAD_REQUEST,

@@ -29,16 +29,13 @@ pub(super) async fn resolve_approval_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(approval_id): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::ResolveApprovalReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(cid) = st.manager.approval_conversation_id(&approval_id) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Approval not found"));
     };
     let _ = ensure_conv_access(&st.db, &sess, &cid)?;
-    let approved = body["approved"]
-        .as_bool()
-        .or_else(|| body["allow"].as_bool())
-        .unwrap_or(false);
+    let approved = body.approved.or(body.allow).unwrap_or(false);
     let ok = st.manager.resolve_approval(&approval_id, approved);
     Ok(Json(json!({"ok": ok, "approved": approved})))
 }
@@ -59,17 +56,21 @@ pub(super) async fn resolve_question_handler(
     AuthSession(sess): AuthSession,
     State(st): State<AppState>,
     AxumPath(question_id): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(body): Json<crate::contracts::ResolveQuestionReq>,
 ) -> Result<Json<Value>, ApiErr> {
     let Some(cid) = st.manager.question_conversation_id(&question_id) else {
         return Err(api_err(StatusCode::NOT_FOUND, "Question not found"));
     };
     let _ = ensure_conv_access(&st.db, &sess, &cid)?;
-    let skipped = body["skipped"]
-        .as_bool()
-        .or_else(|| body["skip"].as_bool())
-        .unwrap_or(false);
-    let payload = if skipped { None } else { Some(body) };
+    let skipped = body.skipped.or(body.skip).unwrap_or(false);
+    let payload = if skipped {
+        None
+    } else {
+        Some(
+            serde_json::to_value(&body)
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        )
+    };
     let ok = st.manager.resolve_question(&question_id, payload);
     Ok(Json(json!({"ok": ok, "skipped": skipped})))
 }

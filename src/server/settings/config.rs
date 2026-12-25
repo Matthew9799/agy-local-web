@@ -226,9 +226,10 @@ pub(in crate::server) async fn llama_slots_ensure_handler(
 pub(in crate::server) async fn patch_settings_handler(
     RequireRoot(sess): RequireRoot,
     State(st): State<AppState>,
-    Json(body): Json<Value>,
+    Json(crate::contracts::PatchSettingsReq(obj)): Json<crate::contracts::PatchSettingsReq>,
 ) -> Result<Json<Value>, ApiErr> {
-    if let Some(obj) = body.as_object() {
+    {
+        let obj = &obj;
         validate_mutable_settings_keys(obj).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         for (k, v) in obj {
             validate_setting_value(k, v).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
