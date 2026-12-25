@@ -190,13 +190,13 @@ impl AgentManager {
         );
 
         let interrupted_for_queue = lock_unpoison(turn).interrupted_for_queue;
-        // Persist the canonical transcript once at the turn boundary.
-        // Tool-result clearing is opt-in (OFF by default) to preserve the
-        // historical KV prefix verbatim. `save_live_transcript` also sanitizes
-        // trailing dangling tool_calls; doing both in one write avoids races.
-        let final_transcript_saved =
-            subagent_run_id.is_empty() && final_status_owned == "done" && !interrupted_for_queue;
-        if final_transcript_saved {
+        // Persist the canonical transcript once at the turn boundary — including
+        // when a turn ends cleanly for a queued steer follow-up (`interrupted_for_queue`)
+        // so the steered turn enters `warm_continuation` and preserves 100% of the
+        // built KV prefix instead of falling back to a cold start.
+        // `save_live_transcript` strips any trailing dangling `tool_calls`.
+        let final_transcript_saved = subagent_run_id.is_empty() && final_status_owned == "done";
+        if final_transcript_saved && !interrupted_for_queue {
             let reply_for_transcript = {
                 let raw = if !last_step_text_owned.trim().is_empty() {
                     last_step_text_owned.as_str()
@@ -246,18 +246,26 @@ impl AgentManager {
             } else {
                 self.save_live_transcript(cid, messages);
                 if upstream["type"].as_str() == Some("llama_cpp") {
-                    let save_res = crate::llama_slots::save_conversation_slot_for(
-                        &self.db,
-                        &self.http,
-                        cid,
-                        0,
-                        reasoning_level,
-                    )
-                    .await;
-                    if save_res["ok"].as_bool() != Some(true) {
+                    if interrupted_for_queue {
+                        // A queued steer turn is about to reuse slot 0 immediately;
+                        // mark slot 0 warm without paying a disk save round-trip.
                         let est_n = (last_prompt_tokens + last_completion_tokens).max(0) as u64;
                         crate::llama_slots::record_slot_0_turn_completed(&self.db, cid, est_n)
                             .await;
+                    } else {
+                        let save_res = crate::llama_slots::save_conversation_slot_for(
+                            &self.db,
+                            &self.http,
+                            cid,
+                            0,
+                            reasoning_level,
+                        )
+                        .await;
+                        if save_res["ok"].as_bool() != Some(true) {
+                            let est_n = (last_prompt_tokens + last_completion_tokens).max(0) as u64;
+                            crate::llama_slots::record_slot_0_turn_completed(&self.db, cid, est_n)
+                                .await;
+                        }
                     }
                 }
             }

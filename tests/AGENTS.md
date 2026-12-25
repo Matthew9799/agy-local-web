@@ -7,6 +7,9 @@ Three-tier test architecture for `agy-local-web`: Rust integration tests, Node J
 - **Command:** `export PATH="$HOME/.cargo/bin:$PATH" && cargo test --locked -- --test-threads=1`
 - **Why `--test-threads=1`:** `tests/common/mod.rs::TestEnv::new` clears and mutates process-wide environment variables (`AGY_WEB_*`, `LLM_*`, `IN_DOCKER`, `AGY_LOCAL_CONFIG`, etc.) under `ENV_LOCK` to isolate tests from host shell leaks. Running Rust test binaries/threads in parallel can race on env state.
 - **Pattern:** Use `TestEnv::new()` + `start_mock_http(...)` for hermetic router, DB, SSE, and security regression testing without external network or LLM calls.
+- **KV-Prefix Invariance Framework (`tests/test_kv_prefix_invariance.rs`, `tests/kv_harness/mod.rs`):**
+  - Runs 16 parallel process-isolated scenarios automatically in CI (`cargo nextest run --locked`) against a stateful Jinja-faithful Mock `llama.cpp` KV simulator (`/slots`, save/restore, `# Tools` inside system block, hybrid-checkpoint cliff detection, pinpoint token-diff failures).
+  - Run standalone via `./scripts/run_kv_suite.sh` (mock parallel mode) or `./scripts/run_kv_suite.sh --live http://host:port/v1 [model]` against a dedicated real testing `llama-server`.
 
 ## 2. Frontend JS Unit Tests (`tests/frontend/*.test.mjs`)
 
