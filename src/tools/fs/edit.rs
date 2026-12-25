@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::super::diff::apply_edits_to_text;
+use super::super::diff::apply_edits_with_meta;
 use super::super::path::{extract_raw_path, resolve_workspace_path};
 use super::common::{open_nofollow_opts, open_nofollow_read, MAX_READ_FILE_BYTES};
 
@@ -57,9 +57,9 @@ pub fn edit_file_tool(
     let Ok(old) = String::from_utf8(old_bytes) else {
         return format!("Error: {} is not valid UTF-8 text.", rp.display());
     };
-    let text = match apply_edits_to_text(&old, args, true) {
-        Ok(t) => t,
-        Err(msg) => return msg.to_string(),
+    let (text, replaced_count, used_fuzzy) = match apply_edits_with_meta(&old, args, true) {
+        Ok(res) => res,
+        Err(msg) => return msg,
     };
     if text == old {
         return format!(
@@ -107,5 +107,39 @@ pub fn edit_file_tool(
         let _ = std::fs::remove_file(&tmp_path);
         return format!("Error writing {}: {e}", rp.display());
     }
-    format!("Updated {}", rp.display())
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = text.lines().collect();
+    let diff = similar::TextDiff::from_slices(&old_lines, &new_lines);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut first_line: Option<usize> = None;
+    for ch in diff.iter_all_changes() {
+        match ch.tag() {
+            similar::ChangeTag::Insert => {
+                added += 1;
+                if first_line.is_none() {
+                    first_line = ch.new_index().map(|i| i + 1);
+                }
+            }
+            similar::ChangeTag::Delete => {
+                removed += 1;
+                if first_line.is_none() {
+                    first_line = ch.old_index().map(|i| i + 1);
+                }
+            }
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    let mut notes = Vec::new();
+    notes.push(format!("+{added}/-{removed} lines"));
+    if let Some(ln) = first_line {
+        notes.push(format!("first at line {ln}"));
+    }
+    if replaced_count > 1 {
+        notes.push(format!("{replaced_count} occurrences replaced"));
+    }
+    if used_fuzzy {
+        notes.push("matched via whitespace-tolerant fallback".to_string());
+    }
+    format!("Updated {} ({})", rp.display(), notes.join(", "))
 }

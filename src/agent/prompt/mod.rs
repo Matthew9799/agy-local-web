@@ -138,13 +138,16 @@ fn db_mandatory_notes_enabled(db: &Database) -> bool {
         .unwrap_or(true)
 }
 
-fn resolve_mcp_flags(db: &Database, mcp_tool_names: Option<&[String]>) -> (bool, bool) {
+fn resolve_mcp_flags(db: &Database, mcp_tool_names: Option<&[String]>) -> (bool, bool, bool) {
     if let Some(names) = mcp_tool_names {
         let has_serena = names.iter().any(|n| n.eq_ignore_ascii_case("find_symbol"));
         let has_notes = names
             .iter()
             .any(|n| n.eq_ignore_ascii_case("note_search") || n.eq_ignore_ascii_case("note_store"));
-        return (has_serena, has_notes);
+        let has_web = names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("web_search") || n.eq_ignore_ascii_case("web_fetch"));
+        return (has_serena, has_notes, has_web);
     }
     let enabled_servers: Vec<String> = crate::mcp::list_servers(db)
         .into_iter()
@@ -155,7 +158,8 @@ fn resolve_mcp_flags(db: &Database, mcp_tool_names: Option<&[String]>) -> (bool,
     let has_notes = enabled_servers
         .iter()
         .any(|id| id == "agent_notes" || id == "notes");
-    (has_serena, has_notes)
+    let has_web = enabled_servers.iter().any(|id| id == "web_search");
+    (has_serena, has_notes, has_web)
 }
 
 /// Build the cacheable Tier 1 + Tier 2 + Tier 2.5 (`<mandatory_notes>`) prefix.
@@ -172,7 +176,7 @@ pub fn build_static_prefix_for_db(
     let native_subagents = db_native_subagents_enabled(db);
     let orchestrator_only = is_main && native_subagents && db_orchestrator_only_enabled(db);
     let max_p = db_subagents_max_parallel(db);
-    let (has_serena, has_notes) = resolve_mcp_flags(db, opts.mcp_tool_names);
+    let (has_serena, has_notes, has_web) = resolve_mcp_flags(db, opts.mcp_tool_names);
     let is_local = opts.profile == PromptProfile::LocalQuantized;
 
     // Tier 1: Immutable core prefix
@@ -207,6 +211,10 @@ pub fn build_static_prefix_for_db(
 
     if is_main && has_notes && !is_local {
         sections.push(modules::SESSION_LEARNINGS_MODULE.to_string());
+    }
+
+    if is_main && has_web {
+        sections.push(modules::WEB_SEARCH_MODULE.to_string());
     }
 
     if is_main && opts.allow_ai_title {

@@ -4,7 +4,7 @@
 pub mod entries;
 pub mod shell_state;
 
-pub(crate) use entries::apply_edits_to_text;
+pub(crate) use entries::apply_edits_with_meta;
 pub use entries::{
     build_file_diff_entry, compute_approval_diff, compute_approval_diff_with_policy,
     read_text_snapshot, DIFF_SNAPSHOT_MAX_BYTES,

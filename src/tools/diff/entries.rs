@@ -47,14 +47,218 @@ pub(crate) fn extract_edits_list(args: &Value) -> Option<Vec<Value>> {
     }
 }
 
+/// Return byte ranges of every block in `haystack` matching `needle` using
+/// line-trimmed-end equality (when `ignore_leading` is false) or full
+/// trimmed-line equality (when `ignore_leading` is true).
+fn find_relaxed_block_matches(
+    haystack: &str,
+    needle: &str,
+    ignore_leading: bool,
+) -> Vec<(usize, usize)> {
+    let needle_lines: Vec<&str> = needle.split('\n').collect();
+    let n_len = needle_lines.len();
+    if n_len == 0 || needle_lines.iter().all(|l| l.trim().is_empty()) {
+        return Vec::new();
+    }
+    let norm = |l: &str| -> String {
+        let l = l.strip_suffix('\r').unwrap_or(l);
+        if ignore_leading {
+            l.trim().to_string()
+        } else {
+            l.trim_end().to_string()
+        }
+    };
+    let want: Vec<String> = needle_lines.iter().map(|l| norm(l)).collect();
+    // Collect (byte_start, byte_end_without_nl) for every line in haystack.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for chunk in haystack.split_inclusive('\n') {
+        let end = pos + chunk.len();
+        let no_nl = if chunk.ends_with('\n') { end - 1 } else { end };
+        spans.push((pos, no_nl));
+        pos = end;
+    }
+    if haystack.is_empty() || spans.len() < n_len {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for start_idx in 0..=spans.len() - n_len {
+        let ok = (0..n_len).all(|k| {
+            let (bs, be) = spans[start_idx + k];
+            norm(&haystack[bs..be]) == want[k]
+        });
+        if ok {
+            let bs = spans[start_idx].0;
+            let be = spans[start_idx + n_len - 1].1;
+            out.push((bs, be));
+        }
+    }
+    out
+}
+
+/// Re-indent replacement lines when an indentation-agnostic block match hits,
+/// shifting by the difference between the file block's leading whitespace and
+/// the requested target's leading whitespace.
+fn reindent_replacement(matched_src: &str, target: &str, replacement: &str) -> String {
+    let lead = |s: &str| -> String {
+        s.lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take_while(|c| c.is_whitespace()).collect())
+            .unwrap_or_default()
+    };
+    let src_lead = lead(matched_src);
+    let tgt_lead = lead(target);
+    if src_lead == tgt_lead {
+        return replacement.to_string();
+    }
+    replacement
+        .split('\n')
+        .map(|line| {
+            if line.trim().is_empty() {
+                line.to_string()
+            } else if let Some(rest) = line.strip_prefix(&tgt_lead) {
+                format!("{src_lead}{rest}")
+            } else {
+                format!("{src_lead}{}", line.trim_start())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Find the closest 1-based line window in `haystack` to guide retry after a
+/// missed `edit_file` target (replaces blind "Target text not found").
+fn nearest_match_hint(haystack: &str, needle: &str) -> String {
+    let hay_lines: Vec<&str> = haystack.lines().collect();
+    let needle_tokens: Vec<String> = needle
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if hay_lines.is_empty() || needle_tokens.is_empty() {
+        return String::new();
+    }
+    let anchor_set: std::collections::HashSet<&str> =
+        needle_tokens.iter().map(|s| s.as_str()).collect();
+    let win = needle_tokens.len().clamp(1, 12);
+    let mut best_score = 0usize;
+    let mut best_start = 0usize;
+    let max_start = hay_lines.len().saturating_sub(1);
+    for i in 0..=max_start {
+        let end = (i + win).min(hay_lines.len());
+        let mut score = 0usize;
+        for line in &hay_lines[i..end] {
+            let low = line.trim().to_ascii_lowercase();
+            if low.is_empty() {
+                continue;
+            }
+            if anchor_set.contains(low.as_str()) {
+                score += 4;
+            } else if needle_tokens
+                .iter()
+                .any(|t| t.len() >= 8 && (low.contains(t) || t.contains(&low)))
+            {
+                score += 2;
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_start = i;
+        }
+    }
+    if best_score < 2 {
+        return String::new();
+    }
+    let show_start = best_start.saturating_sub(1);
+    let show_end = (best_start + win + 1)
+        .min(hay_lines.len())
+        .min(show_start + 8);
+    let mut snippet = String::new();
+    for (idx, line) in hay_lines[show_start..show_end].iter().enumerate() {
+        snippet.push_str(&format!("\n{}: {}", show_start + idx + 1, line));
+    }
+    format!(
+        " Closest match near lines {}-{}:{snippet}",
+        show_start + 1,
+        show_end
+    )
+}
+
+/// Replace `tgt` with `rep` inside `text`. Tries exact match first (replacing
+/// all occurrences when `replace_all` is true), then CRLF-normalized match,
+/// then unique trailing-whitespace-trimmed match, then unique indentation-
+/// agnostic match. Never applies an ambiguous relaxed match.
+fn replace_one_target(
+    text: &str,
+    tgt: &str,
+    rep: &str,
+    replace_all: bool,
+    label: &str,
+) -> Result<(String, usize, bool), String> {
+    if tgt.is_empty() {
+        return Err(format!("Error: {label} cannot be empty."));
+    }
+    if text.contains(tgt) {
+        if replace_all {
+            let count = text.matches(tgt).count();
+            return Ok((text.replace(tgt, rep), count, false));
+        }
+        return Ok((text.replacen(tgt, rep, 1), 1, false));
+    }
+    // 1. CRLF <-> LF normalization.
+    let norm_tgt = tgt.replace("\r\n", "\n");
+    if text.contains("\r\n") && !norm_tgt.is_empty() {
+        let crlf_tgt = norm_tgt.replace('\n', "\r\n");
+        if text.contains(&crlf_tgt) {
+            let crlf_rep = rep.replace("\r\n", "\n").replace('\n', "\r\n");
+            if replace_all {
+                let count = text.matches(&crlf_tgt).count();
+                return Ok((text.replace(&crlf_tgt, &crlf_rep), count, true));
+            }
+            return Ok((text.replacen(&crlf_tgt, &crlf_rep, 1), 1, true));
+        }
+    }
+    // 2. Unique line-trailing-whitespace-trimmed match.
+    let tw = find_relaxed_block_matches(text, &norm_tgt, false);
+    if tw.len() == 1 {
+        let (bs, be) = tw[0];
+        let mut out = String::with_capacity(text.len() + rep.len());
+        out.push_str(&text[..bs]);
+        out.push_str(rep);
+        out.push_str(&text[be..]);
+        return Ok((out, 1, true));
+    }
+    // 3. Unique indentation-agnostic match (re-indents replacement cleanly).
+    let iw = find_relaxed_block_matches(text, &norm_tgt, true);
+    if iw.len() == 1 {
+        let (bs, be) = iw[0];
+        let adjusted = reindent_replacement(&text[bs..be], &norm_tgt, rep);
+        let mut out = String::with_capacity(text.len() + adjusted.len());
+        out.push_str(&text[..bs]);
+        out.push_str(&adjusted);
+        out.push_str(&text[be..]);
+        return Ok((out, 1, true));
+    }
+    if tw.len() > 1 || iw.len() > 1 {
+        let n = if tw.len() > 1 { tw.len() } else { iw.len() };
+        return Err(format!(
+            "Error: {label} not found verbatim, and relaxed matching found {n} ambiguous matches. Include more surrounding context lines.{}",
+            nearest_match_hint(text, &norm_tgt)
+        ));
+    }
+    Err(format!(
+        "Error: {label} text not found in file.{}",
+        nearest_match_hint(text, &norm_tgt)
+    ))
+}
+
 /// Apply `Target`/`Replacement`, `TargetContent`/`ReplacementContent`, or `Edits`/`ReplacementChunks`
-/// to `old_text`. Shared by both live file edits (`require_all_edits = true`) and approval diff
-/// previews (`require_all_edits = false`).
-pub(crate) fn apply_edits_to_text(
+/// to `old_text`, returning `(new_text, replacement_count, used_fuzzy_match)`.
+pub(crate) fn apply_edits_with_meta(
     old_text: &str,
     args: &Value,
     require_all_edits: bool,
-) -> Result<String, &'static str> {
+) -> Result<(String, usize, bool), String> {
     if let (Some(tgt), Some(rep)) = (
         args.get("Target")
             .or_else(|| args.get("target"))
@@ -63,13 +267,7 @@ pub(crate) fn apply_edits_to_text(
             .or_else(|| args.get("replacement"))
             .and_then(|v| v.as_str()),
     ) {
-        if tgt.is_empty() {
-            return Err("Error: Target cannot be empty.");
-        }
-        if !old_text.contains(tgt) {
-            return Err("Error: Target text not found in file.");
-        }
-        return Ok(old_text.replace(tgt, rep));
+        return replace_one_target(old_text, tgt, rep, true, "Target");
     }
     if let (Some(tgt), Some(rep)) = (
         args.get("TargetContent")
@@ -79,18 +277,14 @@ pub(crate) fn apply_edits_to_text(
             .or_else(|| args.get("replacement_content"))
             .and_then(|v| v.as_str()),
     ) {
-        if tgt.is_empty() {
-            return Err("Error: TargetContent cannot be empty.");
-        }
-        if !old_text.contains(tgt) {
-            return Err("Error: TargetContent not found in file.");
-        }
-        return Ok(old_text.replacen(tgt, rep, 1));
+        return replace_one_target(old_text, tgt, rep, false, "TargetContent");
     }
     if let Some(chunks) = extract_edits_list(args) {
         let mut candidate = old_text.to_string();
         let mut changed = false;
-        for ch in &chunks {
+        let mut total_count = 0usize;
+        let mut any_fuzzy = false;
+        for (idx, ch) in chunks.iter().enumerate() {
             let tgt = ch
                 .get("Target")
                 .or_else(|| ch.get("target"))
@@ -104,24 +298,49 @@ pub(crate) fn apply_edits_to_text(
                 .or_else(|| ch.get("replacement_content"))
                 .and_then(|v| v.as_str());
             if let (Some(t), Some(r)) = (tgt, rep) {
-                if t.is_empty() || !candidate.contains(t) {
-                    if require_all_edits {
-                        return Err("Error: one or more Edit targets were not found.");
+                match replace_one_target(
+                    &candidate,
+                    t,
+                    r,
+                    false,
+                    &format!("Edit[{}].Target", idx + 1),
+                ) {
+                    Ok((next, cnt, fuzzy)) => {
+                        candidate = next;
+                        total_count += cnt;
+                        any_fuzzy |= fuzzy;
+                        changed = true;
                     }
-                    continue;
+                    Err(e) => {
+                        if require_all_edits {
+                            return Err(e);
+                        }
+                    }
                 }
-                candidate = candidate.replacen(t, r, 1);
-                changed = true;
             } else if require_all_edits {
-                return Err("Error: one or more Edit targets were not found.");
+                return Err(format!(
+                    "Error: Edit[{}] is missing Target or Replacement string.",
+                    idx + 1
+                ));
             }
         }
         if changed {
-            return Ok(candidate);
+            return Ok((candidate, total_count, any_fuzzy));
         }
-        return Err("Error: one or more Edit targets were not found.");
+        return Err("Error: one or more Edit targets were not found.".to_string());
     }
-    Err("Error: Target/Replacement or Edits is required.")
+    Err("Error: Target/Replacement or Edits is required.".to_string())
+}
+
+/// Apply `Target`/`Replacement`, `TargetContent`/`ReplacementContent`, or `Edits`/`ReplacementChunks`
+/// to `old_text`. Shared by both live file edits (`require_all_edits = true`) and approval diff
+/// previews (`require_all_edits = false`).
+pub(crate) fn apply_edits_to_text(
+    old_text: &str,
+    args: &Value,
+    require_all_edits: bool,
+) -> Result<String, String> {
+    apply_edits_with_meta(old_text, args, require_all_edits).map(|(t, _, _)| t)
 }
 
 pub fn build_file_diff_entry(
@@ -343,4 +562,45 @@ fn compute_approval_diff_inner(
         .header(&from_hdr, &to_hdr)
         .to_string();
     out.chars().take(20_000).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_edit_fallbacks_preserve_indentation_and_refuse_ambiguity() {
+        let src = "fn demo() {\n    let x = 1;\n    let y = 2;\n}\n";
+        let args =
+            json!({"Target": "let x = 1;\nlet y = 2;", "Replacement": "let x = 10;\nlet y = 20;"});
+        let (out, cnt, fuzzy) = apply_edits_with_meta(src, &args, true).unwrap();
+        assert_eq!(cnt, 1);
+        assert!(fuzzy);
+        assert!(out.contains("    let x = 10;\n    let y = 20;"));
+
+        let crlf_src = "line1\r\nline2\r\nline3\r\n";
+        let args_crlf = json!({"Target": "line1\nline2", "Replacement": "a\nb"});
+        let (out_c, cnt_c, fuzzy_c) = apply_edits_with_meta(crlf_src, &args_crlf, true).unwrap();
+        assert_eq!(cnt_c, 1);
+        assert!(fuzzy_c);
+        assert_eq!(out_c, "a\r\nb\r\nline3\r\n");
+
+        let dup_src = "fn a() {\n    let z = 1;\n    let w = 2;\n}\nfn b() {\n        let z = 1;\n        let w = 2;\n}\n";
+        let dup_args =
+            json!({"Target": "\tlet z = 1;\n\tlet w = 2;", "Replacement": "\tlet z = 9;\n\tlet w = 9;"});
+        let err = apply_edits_with_meta(dup_src, &dup_args, true).unwrap_err();
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+
+        let miss_src = "alpha\nbeta\nfn compute_score(x: i32) -> i32 {\n    x + 1\n}\nomega\n";
+        let miss_args = json!({"Target": "fn compute_score(x: i32) -> i32 {\n    x + 999\n}", "Replacement": "ok"});
+        let miss_err = apply_edits_with_meta(miss_src, &miss_args, true).unwrap_err();
+        assert!(
+            miss_err.contains("Closest match near lines"),
+            "missing hint: {miss_err}"
+        );
+        assert!(
+            miss_err.contains("compute_score"),
+            "missing snippet: {miss_err}"
+        );
+    }
 }

@@ -56,14 +56,33 @@ pub fn build_compaction_digest(middle: &[Value]) -> String {
             }
             "tool" => {
                 let len = content.chars().count();
-                if content.starts_with("Error:")
-                    || content.starts_with("Denied")
-                    || content.contains("ExitCode:")
-                {
-                    let first_line = content.lines().next().unwrap_or("").trim();
+                // Unwrap spotlighting header/footer so compaction keeps real
+                // error/ExitCode lines instead of `<untrusted_tool_output ...>`.
+                let inner = content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .filter(|first| {
+                        let f = first.trim_start();
+                        f.starts_with("<untrusted_tool_output")
+                    })
+                    .and_then(|_| content.split_once('\n').map(|(_, rest)| rest))
+                    .unwrap_or(content);
+                let inner_lines: Vec<&str> = inner
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with("</untrusted_tool_output"))
+                    .collect();
+                let signal_line = inner_lines.iter().find(|l| {
+                    l.starts_with("Error:")
+                        || l.starts_with("Denied")
+                        || l.starts_with("Policy block:")
+                        || l.starts_with("Circuit breaker:")
+                        || (l.contains("ExitCode:") && !l.contains("ExitCode: 0"))
+                });
+                if let Some(sig) = signal_line {
                     action_log.push(format!(
                         "tool_result({len} chars, {})",
-                        truncate_chars(first_line, 120)
+                        truncate_chars(sig, 120)
                     ));
                 } else {
                     action_log.push(format!("tool_result({len} chars)"));

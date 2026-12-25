@@ -57,24 +57,68 @@ pub fn wrap_untrusted_output_with_nonce(source: &str, body: &str, nonce: Option<
     }
 }
 
-/// Cap oversized LLM-facing tool output while keeping 70% head + 30% tail and an
-/// explicit omitted-character notice (`M21`/`M30`). Leaves outputs within
+/// Cap oversized LLM-facing tool output while keeping ~65% head + ~35% tail,
+/// an explicit omitted-character notice, AND up to 20 high-signal diagnostic
+/// lines extracted from the omitted middle with original 1-based line numbers
+/// (`M21`/`M30` + Mistral Vibe log-retention principle). Leaves outputs within
 /// `max_chars` byte-identical. UI previews keep their own path.
 pub fn cap_llm_tool_output(body: &str, max_chars: usize) -> String {
     let total = body.chars().count();
     if max_chars == 0 || total <= max_chars {
         return body.to_string();
     }
-    let head_chars = (max_chars * 7) / 10;
-    let tail_chars = max_chars.saturating_sub(head_chars).saturating_sub(120);
+    let head_chars = (max_chars * 13) / 20;
+    let tail_chars = max_chars
+        .saturating_sub(head_chars)
+        .max(max_chars / 4)
+        .min(total.saturating_sub(head_chars));
     let head: String = body.chars().take(head_chars).collect();
     let tail: String = body
         .chars()
         .skip(total.saturating_sub(tail_chars))
         .collect();
     let omitted = total.saturating_sub(head_chars + tail_chars);
+    let head_end_byte = floor_char_boundary(body, head.len());
+    let tail_start_byte = body.len().saturating_sub(tail.len());
+    let mut diag_lines: Vec<String> = Vec::new();
+    if head_end_byte < tail_start_byte {
+        let start_line_no = body[..head_end_byte].matches('\n').count() + 1;
+        let middle = &body[head_end_byte..tail_start_byte];
+        let mut seen = std::collections::HashSet::new();
+        for (offset, raw_line) in middle.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let low = line.to_ascii_lowercase();
+            let is_signal = low.contains("error[")
+                || low.contains("error:")
+                || low.contains("fail ")
+                || low.contains("failed")
+                || low.contains("panicked at")
+                || low.contains("traceback")
+                || low.contains("exception:")
+                || low.contains("syntaxerror")
+                || low.contains("cannot find")
+                || low.contains("assertion");
+            if is_signal {
+                let clipped = truncate_chars(line, 180);
+                if seen.insert(clipped.clone()) {
+                    diag_lines.push(format!("  L{}: {clipped}", start_line_no + offset));
+                    if diag_lines.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let diag_block = if diag_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\nOmitted-middle diagnostics:\n{}", diag_lines.join("\n"))
+    };
     format!(
-        "{head}\n\n[... output truncated for context hygiene: {omitted} chars omitted out of {total} total ...]\n\n{tail}"
+        "{head}\n\n[... output truncated for context hygiene: {omitted} chars omitted out of {total} total ...]{diag_block}\n\n{tail}"
     )
 }
 

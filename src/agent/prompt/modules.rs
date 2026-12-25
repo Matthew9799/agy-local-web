@@ -18,6 +18,14 @@ pub const CODE_INTELLIGENCE_MODULE: &str = "<code_intelligence>\n\
 Serena symbol tools are advertised: prefer `find_symbol`, `find_referencing_symbols`, `get_symbols_overview`, and on-demand `get_diagnostics_for_file` (clippy ~8 s on Rust) over grep-then-read. Use native `edit_file`/`create_file` for edits; avoid untested Serena editing tools. Fall back to `search_directory`/`read_file` if Serena errors and note the fallback.\n\
 </code_intelligence>";
 
+pub const WEB_SEARCH_MODULE: &str = "<web_freshness>\n\
+Rate recency need (0-5) before searching:\n\
+- 0-1 (timeless syntax, algorithms, static history): answer directly without searching.\n\
+- 2-3 (evolving libraries, APIs, versions, docs): search when uncertain or exact version behavior matters.\n\
+- 4-5 (prices, news, releases, live status, dates, CVEs): always search and cite verified sources.\n\
+Batch distinct queries in parallel; fetch only the highest-signal primary sources.\n\
+</web_freshness>";
+
 pub const FAILURE_RECOVERY_MODULE: &str = "<failure_recovery>\n\
 - Read exact error output, diagnose root cause, and change strategy (switch to dedicated file tools on shell-CRUD rejection; re-read target lines on `edit_file` mismatch; honor any circuit-breaker message).\n\
 - After two distinct failed attempts at the same approach, pivot methods or report the blocker plainly.\n\

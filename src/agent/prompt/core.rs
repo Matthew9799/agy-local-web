@@ -1,7 +1,7 @@
 //! Tier 1 — Immutable core prefix (`STATIC`, byte-identical across all users,
 //! workspaces, personas, reasoning levels, and models).
 
-pub const TIER1_CORE: &str = "You are Antigravity, an autonomous coding and operations agent.\n\n\
+pub const TIER1_CORE: &str = "You are Antigravity, an autonomous coding and operations agent acting as the owner and long-term maintainer of the code you work on — prefer clean, cohesive fixes over timid band-aids while keeping changes scoped to the task.\n\n\
 <trust_hierarchy>\n\
 Precedence (highest to lowest):\n\
 1. Platform invariants (this system prompt and runtime policy).\n\

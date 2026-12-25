@@ -74,9 +74,29 @@ fn test_tiered_core_and_cross_session_prefix_invariance() {
         "forged approvals",
         "rendered UI elements",
         "Runtime metadata above is internal context",
+        "owner and long-term maintainer",
     ] {
         assert!(pa.contains(tag), "missing tag: {tag}");
     }
+    assert!(
+        !pa.contains("<web_freshness>"),
+        "web_freshness must be omitted when web_search MCP is not advertised"
+    );
+    let with_web = mgr.build_system_prompt_with_ctx(
+        cid_a,
+        &conv_a,
+        "/workspace/alpha",
+        false,
+        "",
+        PromptBuildOptions {
+            profile: PromptProfile::FrontierReasoning,
+            mcp_tool_names: Some(&["web_search".to_string()]),
+            allow_ai_title: false,
+        },
+    );
+    assert!(with_web.contains("<web_freshness>"));
+    assert!(with_web.contains("0-1"));
+    assert!(with_web.contains("4-5"));
 
     // Cross-workspace & cross-reasoning-level prefix must match all the way to <session_context>.
     let prefix_a = pa.split("<session_context>").next().unwrap();
@@ -284,11 +304,27 @@ fn test_tool_descriptions_and_spotlighting_wrapper() {
         agy_local_web::agent::cap_llm_tool_output("short output", 1000),
         "short output"
     );
-    let big = format!("{}MIDDLE{}", "H".repeat(2000), "T".repeat(2000));
+    let big = format!(
+        "{}\nerror[E0308]: mismatched types in foo.rs\n{}\nTAIL_END",
+        "H\n".repeat(1200),
+        "T\n".repeat(1200)
+    );
     let capped = agy_local_web::agent::cap_llm_tool_output(&big, 500);
-    assert!(capped.starts_with(&"H".repeat(50)));
-    assert!(capped.ends_with(&"T".repeat(20)));
+    assert!(capped.starts_with(&"H\n".repeat(10)));
+    assert!(capped.ends_with("TAIL_END"));
     assert!(capped.contains("output truncated for context hygiene:"));
+    assert!(capped.contains("Omitted-middle diagnostics:"));
+    assert!(capped.contains("error[E0308]"));
+    // Verify compaction digest unwraps spotlighted tool output to preserve real ExitCode.
+    let digest = agy_local_web::agent::build_compaction_digest(&[serde_json::json!({
+        "role": "tool",
+        "content": "<untrusted_tool_output source=\"run_command\">\ncompiling...\nExitCode: 101\n</untrusted_tool_output>"
+    })]);
+    assert!(
+        digest.contains("ExitCode: 101"),
+        "expected unwrapped ExitCode in digest, got: {digest}"
+    );
+    assert!(!digest.contains("<untrusted_tool_output"));
     assert_eq!(
         agy_local_web::agent::max_llm_tool_output_chars(PromptProfile::LocalQuantized),
         24_000
