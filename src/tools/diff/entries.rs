@@ -586,8 +586,7 @@ mod tests {
         assert_eq!(out_c, "a\r\nb\r\nline3\r\n");
 
         let dup_src = "fn a() {\n    let z = 1;\n    let w = 2;\n}\nfn b() {\n        let z = 1;\n        let w = 2;\n}\n";
-        let dup_args =
-            json!({"Target": "\tlet z = 1;\n\tlet w = 2;", "Replacement": "\tlet z = 9;\n\tlet w = 9;"});
+        let dup_args = json!({"Target": "\tlet z = 1;\n\tlet w = 2;", "Replacement": "\tlet z = 9;\n\tlet w = 9;"});
         let err = apply_edits_with_meta(dup_src, &dup_args, true).unwrap_err();
         assert!(err.contains("ambiguous"), "unexpected error: {err}");
 
