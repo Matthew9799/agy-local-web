@@ -165,6 +165,9 @@ pub struct LiveTurn {
     /// v5.2.1: a loop was detected this turn — the next LLM request gets the
     /// hidden LOOP-RECOVERY notice prepended so the model breaks the cycle.
     pub loop_notice_pending: bool,
+    /// v5.24.0: profile-aware default for repetition detection (ON for
+    /// `LocalQuantized`, OFF for remote frontier APIs unless overridden by env).
+    pub loop_detection_local: bool,
     /// v5.17.3 sticky: whether the current LLM step has already emitted
     /// visible text. Reset to `false` at the start of each step so the
     /// first chunk of a new step replaces (not appends to) the previous
@@ -209,6 +212,7 @@ impl LiveTurn {
             loop_detector: ThinkingLoopDetector::new(),
             content_loop_detector: ThinkingLoopDetector::new(),
             loop_notice_pending: false,
+            loop_detection_local: false,
             step_text_started: false,
         }
     }

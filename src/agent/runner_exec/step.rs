@@ -82,6 +82,7 @@ impl AgentManager {
         last_prompt_tokens: &mut i64,
         compaction_limit: usize,
         is_gemini: bool,
+        is_local_quantized: bool,
     ) -> Option<(String, String, bool)> {
         if let Some(limit) = max_turn_steps {
             if step_iter > limit {
@@ -123,11 +124,12 @@ impl AgentManager {
             }
         }
 
-        let notice_pending = if super::super::loop_detector::loop_detection_enabled() {
-            lock_unpoison(turn).loop_notice_pending
-        } else {
-            false
-        };
+        let notice_pending =
+            if super::super::loop_detector::loop_detection_enabled_for(is_local_quantized) {
+                lock_unpoison(turn).loop_notice_pending
+            } else {
+                false
+            };
         if notice_pending {
             {
                 let mut g = lock_unpoison(turn);
@@ -440,7 +442,7 @@ impl AgentManager {
                 messages.push(json!({
                     "role": "user",
                     "content": format!(
-                        "System notice: You attempted to conclude while plan steps remain incomplete ({}). Stay silent in chat, invoke the next tool calls directly to complete and verify every remaining step, and mark steps `done` via `update_steps` before giving your final response.",
+                        "System notice: Plan steps remain incomplete ({}). Continue directly with the next tool calls, verify remaining work, and mark steps `done` via `update_steps` before replying.",
                         incomplete_titles.join(", ")
                     )
                 }));
@@ -451,7 +453,7 @@ impl AgentManager {
             messages.push(json!({"role": "assistant", "content": step.text}));
             messages.push(json!({
                 "role": "user",
-                "content": "System notice: Your message stopped after introducing a next step (`...:` ) without invoking a tool call. Do not narrate in chat — invoke the next tool call silently now and save your chat reply for the final turn after all work is completed."
+                "content": "System notice: Your reply ended with a colon introducing a next step without calling a tool. Invoke the next tool call directly now."
             }));
             return None;
         }

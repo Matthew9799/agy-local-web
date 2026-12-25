@@ -45,20 +45,22 @@ pub type SubagentCancelEntry = (Arc<AtomicBool>, Arc<Notify>);
 pub use llm::get_gemini_api_key;
 pub use llm::{apply_reasoning_opts, resolve_reasoning_opts, ReasoningRequestOpts};
 pub use loop_detector::{
-    loop_detection_enabled, LoopScanInfo, ThinkingLoopDetector, LOOP_DETECTION_COOLDOWN_SECS,
-    LOOP_DETECTION_MAX_CYCLE, LOOP_DETECTION_MIN_CYCLE, LOOP_DETECTION_THRESHOLD,
-    LOOP_DETECTION_WINDOW, LOOP_RESTART_NOTICE, LOOP_SCAN_INTERVAL_CHARS, LOOP_SENTENCE_REPEATS,
-    LOOP_SENTENCE_SIMILARITY,
+    loop_detection_enabled, loop_detection_enabled_for, LoopScanInfo, ThinkingLoopDetector,
+    LOOP_DETECTION_COOLDOWN_SECS, LOOP_DETECTION_MAX_CYCLE, LOOP_DETECTION_MIN_CYCLE,
+    LOOP_DETECTION_THRESHOLD, LOOP_DETECTION_WINDOW, LOOP_RESTART_NOTICE, LOOP_SCAN_INTERVAL_CHARS,
+    LOOP_SENTENCE_REPEATS, LOOP_SENTENCE_SIMILARITY,
 };
 pub use prompt::{
-    build_golden_system_prompt, build_golden_system_prompt_for, COMPACTION_PROTOCOL,
-    COMPACT_MARKER, INITIAL_REQUEST_MARKER,
+    build_golden_system_prompt, build_golden_system_prompt_for, build_static_prefix_for_db,
+    default_compaction_threshold, detect_prompt_profile, PromptBuildOptions, PromptProfile,
+    COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER,
 };
 pub use sanitize::{
     clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup, floor_char_boundary,
     format_clean_chat_title, parse_chat_meta_tag, strip_chat_meta_tags,
     strip_complete_leaked_calls_from_turn, strip_leaked_atem_outside_fences,
-    strip_leaked_tool_call_from_turn, strip_thinking_blocks, StreamMetaParser,
+    strip_leaked_tool_call_from_turn, strip_thinking_blocks, wrap_untrusted_output,
+    StreamMetaParser,
 };
 pub use summaries::{
     conversation_summary_transcript, draft_tool_action_summary, fallback_conversation_summary,

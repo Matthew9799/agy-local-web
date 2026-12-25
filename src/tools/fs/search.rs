@@ -125,6 +125,11 @@ pub fn search_directory_tool(
     }
     if matches.is_empty() {
         "No matches found.".to_string()
+    } else if matches.len() >= 150 {
+        format!(
+            "{}\n[Truncated at 150 matches; narrow SearchPath or make Query more specific.]",
+            matches.join("\n")
+        )
     } else {
         matches.join("\n")
     }

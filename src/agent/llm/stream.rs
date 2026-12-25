@@ -33,8 +33,9 @@ impl AgentManager {
         let mut g = lock_unpoison(turn);
         g.thinking.push_str(rc);
         g.emit("thought", json!({"delta": rc}));
-        // v5.11.0: detection disabled by default (see loop_detector.rs).
-        if !super::super::loop_detector::loop_detection_enabled() {
+        // Profile-aware loop detection: defaults ON for LocalQuantized turns,
+        // OFF for remote APIs unless AGY_LOOP_DETECTION overrides.
+        if !super::super::loop_detector::loop_detection_enabled_for(g.loop_detection_local) {
             return;
         }
         g.loop_detector.feed(rc);
@@ -162,8 +163,9 @@ impl AgentManager {
         visible: &str,
         reported: &mut bool,
     ) -> bool {
-        // v5.11.0: detection disabled by default (see loop_detector.rs).
-        if !super::super::loop_detector::loop_detection_enabled() {
+        // Profile-aware loop detection: defaults ON for LocalQuantized turns,
+        // OFF for remote APIs unless AGY_LOOP_DETECTION overrides.
+        if !super::super::loop_detector::loop_detection_enabled_for(g.loop_detection_local) {
             return false;
         }
         if visible.is_empty() || *reported {
@@ -538,7 +540,8 @@ impl AgentManager {
         // Stream boundary: one last scan including the final (now-complete)
         // fragment, so a loop that only reaches its repeat count on the last
         // sentence is still caught before the step ends.
-        if super::super::loop_detector::loop_detection_enabled() {
+        let loop_local = lock_unpoison(turn).loop_detection_local;
+        if super::super::loop_detector::loop_detection_enabled_for(loop_local) {
             let mut g = lock_unpoison(turn);
             if !loop_reported {
                 if let Some(info) = g.loop_detector.scan_final() {

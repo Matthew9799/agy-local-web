@@ -153,8 +153,10 @@ impl AgentManager {
             && !read_only
             && selected_mcp_ids.is_empty()
             && step.prompt_tokens >= 1024
-            && system_prompt
-                == crate::agent::build_golden_system_prompt_for(&self.db, reasoning_level)
+            && system_prompt.starts_with(&crate::agent::build_golden_system_prompt_for(
+                &self.db,
+                reasoning_level,
+            ))
         {
             crate::llama_slots::record_golden_turn_cache_result(step.prompt_tokens, step.cache_n);
         }

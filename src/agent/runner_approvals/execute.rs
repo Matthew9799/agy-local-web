@@ -82,10 +82,31 @@ impl AgentManager {
             }
         }
 
+        let llm_content = {
+            let low = fn_name.to_ascii_lowercase();
+            let needs_spotlighting = matches!(
+                low.as_str(),
+                "read_file"
+                    | "view_file"
+                    | "search_directory"
+                    | "grep_search"
+                    | "run_command"
+                    | "command_status"
+            );
+            if needs_spotlighting
+                && tool_err.is_empty()
+                && !tool_result.starts_with("Command still running in background (CommandId:")
+                && !tool_result.starts_with("<untrusted_tool_output ")
+            {
+                crate::agent::wrap_untrusted_output(fn_name, &tool_result)
+            } else {
+                tool_result
+            }
+        };
         messages.push(json!({
             "role": "tool",
             "tool_call_id": tc_id,
-            "content": tool_result,
+            "content": llm_content,
         }));
     }
 

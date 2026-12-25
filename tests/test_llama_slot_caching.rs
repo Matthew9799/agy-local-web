@@ -225,7 +225,8 @@ fn test_mandatory_notes_toggle_removes_block_from_prompt() {
         "toggle OFF must skip the mandatory-notes block"
     );
     assert!(
-        prompt_off.contains("<epistemic_hygiene>") && prompt_off.contains("<task_completion>"),
+        prompt_off.contains("<trust_hierarchy>")
+            && prompt_off.contains("<verification_and_completion>"),
         "toggle OFF must not strip the rest of the system prompt"
     );
 
@@ -266,7 +267,7 @@ fn test_golden_prefix_hash_is_stable_and_detects_change() {
     );
     assert_eq!(h1.len(), 64, "sha256 hex is 64 chars");
 
-    // Changing the persona instructions changes the static prefix → new hash.
+    // Changing the persona keeps the golden Tier 1+2+2.5 prefix stable (persona lives in Tier 3).
     let persona = mgr
         .db
         .create_persona("Golden Test", "You are a terse pirate.")
@@ -276,13 +277,23 @@ fn test_golden_prefix_hash_is_stable_and_detects_change() {
         .db
         .set_setting("default_persona_id", &serde_json::json!(pid));
     let h3 = llama_slots::golden_prefix_hash(&mgr.db);
-    assert_ne!(h1, h3, "persona change must change the prefix hash");
-
-    // Clearing it restores the original hash.
+    assert_eq!(
+        h1, h3,
+        "Tier 3 persona change must NOT invalidate shared golden prefix hash"
+    );
     let _ = mgr
         .db
         .set_setting("default_persona_id", &serde_json::json!(""));
-    assert_eq!(h1, llama_slots::golden_prefix_hash(&mgr.db));
+
+    // Changing a Tier 2.5 mandatory note DOES change the prefix hash.
+    mgr.db
+        .agent_note_memory_upsert("h-rule", "Rule", "Check health.", "ops", "[\"mandatory\"]")
+        .expect("upsert mandatory note");
+    let h4 = llama_slots::golden_prefix_hash(&mgr.db);
+    assert_ne!(
+        h1, h4,
+        "mandatory note change must change the golden prefix hash"
+    );
 }
 
 #[test]
@@ -301,7 +312,7 @@ fn test_golden_stale_tracks_file_and_hash() {
         &serde_json::json!(llama_slots::golden_prefix_hash(&mgr.db)),
     );
     assert!(!llama_slots::golden_stale(&mgr.db));
-    // Persona edit → hash drifts → stale again.
+    // Persona edit (Tier 3) keeps golden prefix fresh; mandatory note edit (Tier 2.5) marks it stale.
     let persona = mgr
         .db
         .create_persona("Golden Stale", "Speak only in haiku.")
@@ -310,6 +321,16 @@ fn test_golden_stale_tracks_file_and_hash() {
     let _ = mgr
         .db
         .set_setting("default_persona_id", &serde_json::json!(pid));
+    assert!(!llama_slots::golden_stale(&mgr.db));
+    mgr.db
+        .agent_note_memory_upsert(
+            "stale-rule",
+            "New Rule",
+            "Pin deploys.",
+            "ops",
+            "[\"mandatory\"]",
+        )
+        .expect("upsert mandatory note");
     assert!(llama_slots::golden_stale(&mgr.db));
 }
 
@@ -461,16 +482,30 @@ fn test_golden_prefix_hash_covers_full_system_prompt() {
         "enabling an MCP server must invalidate golden prefix hash"
     );
 
-    // 5. The golden prompt matches build_system_prompt + COMPACTION_PROTOCOL byte-for-byte.
+    // 5. The LocalQuantized runtime system prompt begins byte-for-byte with the golden prefix
+    //    (Tier 3 <session_context> sits strictly after the cacheable prefix).
     let conv = serde_json::json!({"persona_id": "", "reasoning_level": "medium"});
     let ws = agy_local_web::config::get_default_workspace();
-    let mut expected = mgr.build_system_prompt("", &conv, &ws, false, "");
-    expected.push_str("\n\n");
-    expected.push_str(agy_local_web::agent::COMPACTION_PROTOCOL);
-    assert_eq!(
-        agy_local_web::agent::build_golden_system_prompt(&mgr.db),
-        expected,
-        "golden system prompt must match runtime system prompt byte-for-byte"
+    let runtime_local = mgr.build_system_prompt_with_ctx(
+        "",
+        &conv,
+        &ws,
+        false,
+        "",
+        agy_local_web::agent::PromptBuildOptions {
+            profile: agy_local_web::agent::PromptProfile::LocalQuantized,
+            mcp_tool_names: None,
+            allow_ai_title: true,
+        },
+    );
+    let golden = agy_local_web::agent::build_golden_system_prompt(&mgr.db);
+    assert!(
+        runtime_local.starts_with(&golden),
+        "runtime LocalQuantized prompt must begin byte-for-byte with golden prefix"
+    );
+    assert!(
+        runtime_local[golden.len()..].contains("<session_context>"),
+        "Tier 3 session_context must sit strictly after the golden prefix"
     );
 }
 
@@ -776,10 +811,10 @@ fn test_golden_level_filenames_and_hashes() {
         llama_slots::golden_prefix_hash_for(&mgr.db, "medium"),
         llama_slots::golden_prefix_hash(&mgr.db)
     );
-    assert_ne!(
+    assert_eq!(
         llama_slots::golden_prefix_hash_for(&mgr.db, "xhigh"),
         llama_slots::golden_prefix_hash(&mgr.db),
-        "different reasoning_level must produce a distinct golden prefix hash"
+        "single-slot golden prefix hash must be shared across reasoning levels (level lives in Tier 3)"
     );
 }
 
@@ -935,18 +970,10 @@ fn test_golden_self_healing_detects_erased_slot_and_misses() {
         assert_eq!(r6["filename"].as_str(), Some("agy_golden_system_xhigh.bin"));
         assert_eq!(save_calls.load(Ordering::SeqCst), 3);
 
-        // 7. Switching back to medium restores the canonical file without re-baking.
+        // 7. Switching back to medium reuses the already-warm single slot prefix without re-baking.
         let r7 =
             llama_slots::ensure_golden_prefill_blocking_for(&mgr.db, &mgr.http, "medium").await;
-        assert_eq!(
-            r7["restored"].as_bool(),
-            Some(true),
-            "medium restore failed: {r7}"
-        );
-        assert_eq!(
-            r7["filename"].as_str(),
-            Some(llama_slots::GOLDEN_SLOT_FILENAME)
-        );
+        assert_eq!(r7["ok"].as_bool(), Some(true), "medium reuse failed: {r7}");
         assert_eq!(save_calls.load(Ordering::SeqCst), 3);
 
         server.abort();

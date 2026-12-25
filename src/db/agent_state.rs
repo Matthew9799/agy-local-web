@@ -181,7 +181,7 @@ impl Database {
                     .query(
                         "SELECT id, title, content, topic, tags_json FROM agent_notes
                          WHERE lower(tags_json) LIKE '%\"mandatory\"%'
-                         ORDER BY updated_at DESC, id ASC",
+                         ORDER BY id ASC",
                         &[],
                     )
                     .map_err(|e| anyhow!("{e}"))?;

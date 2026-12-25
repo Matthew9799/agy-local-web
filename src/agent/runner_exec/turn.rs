@@ -86,7 +86,7 @@ impl AgentManager {
             &user_msg_id,
             prompt,
         );
-        let compaction_limit = setup::compaction_limit_from_cfg(&cfg);
+        let configured_compaction_limit = setup::compaction_limit_opt_from_cfg(&cfg);
         let reasoning_level = conv["reasoning_level"]
             .as_str()
             .unwrap_or("medium")
@@ -128,7 +128,7 @@ impl AgentManager {
                 &assistant_msg_id,
                 is_first_user_msg,
                 allow_ai_title,
-                compaction_limit,
+                configured_compaction_limit,
                 &cfg,
                 &mut upstream,
                 turn,
@@ -151,9 +151,14 @@ impl AgentManager {
         let tool_schemas = request_setup.tool_schemas;
         let system_prompt = request_setup.system_prompt;
         let selected_mcp_ids = request_setup.selected_mcp_ids;
+        let compaction_limit = request_setup.compaction_limit;
+        let is_local_quantized =
+            request_setup.profile == super::super::prompt::PromptProfile::LocalQuantized;
+        crate::util::lock_unpoison(turn).loop_detection_local = is_local_quantized;
 
         let mut acc = step::StepAccumulator::new();
         let mut recovery = TurnLoopState::new();
+        let mut tool_breaker = super::super::runner_recovery::ToolLoopBreaker::new();
         let mut meta_ctx = StreamStepMetaCtx {
             enabled: subagent_run_id.is_empty(),
             allow_ai_title,
@@ -188,6 +193,7 @@ impl AgentManager {
                     &mut acc.last_prompt_tokens,
                     compaction_limit,
                     is_gemini,
+                    is_local_quantized,
                 )
                 .await
             {
@@ -305,6 +311,7 @@ impl AgentManager {
                 &mut acc.active_bg_cmds,
                 &mut acc.bg_shell_states,
                 &mut acc.steps_since_plan_update,
+                &mut tool_breaker,
             )
             .await;
         }

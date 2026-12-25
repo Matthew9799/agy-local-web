@@ -12,7 +12,9 @@ use crate::providers::get_unified_status;
 use crate::tools::builtin_tool_schemas;
 use crate::util::lock_unpoison;
 
-use super::super::prompt::COMPACTION_PROTOCOL;
+use super::super::prompt::{
+    default_compaction_threshold, detect_prompt_profile, PromptBuildOptions, PromptProfile,
+};
 use super::super::runner_common::TurnRunCtx;
 use super::super::transcript::{prepare_continuation_messages, sanitize_live_transcript};
 use super::super::AgentManager;
@@ -30,17 +32,13 @@ pub(in crate::agent) struct RequestSetup<'a> {
     pub model_id: String,
     pub turn_context_native: i64,
     pub turn_reasoning_opts: Option<super::super::llm::ReasoningRequestOpts>,
-}
-
-pub(super) fn chat_meta_instruction_appended(text: &str) -> String {
-    format!(
-        "{text}\n\n<chat_meta_instruction>Start your very first visible output (outside <think>, before any prose or tool call) with this single metadata line — the app strips it immediately before display, so it is not preamble: [[CHAT_META: title=\"<3-5 word Title-Case title>\" | summary=\"<short 6-14 word summary>\"]]</chat_meta_instruction>"
-    )
+    pub profile: PromptProfile,
+    pub compaction_limit: usize,
 }
 
 impl AgentManager {
     /// Build the system prompt + MCP tool surface and the initial request
-    /// message list. Returns `true` when the turn was cancelled mid-setup
+    /// message list. Returns `Err(())` when the turn was cancelled mid-setup
     /// and the early-cancel path has settled it (callers must return).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::agent) async fn assemble_request<'a>(
@@ -56,19 +54,14 @@ impl AgentManager {
         prompt: &'a str,
         user_msg_id: &str,
         assistant_msg_id: &str,
-        is_first_user_msg: bool,
+        _is_first_user_msg: bool,
         allow_ai_title: bool,
-        compaction_limit: usize,
+        configured_compaction_limit: Option<usize>,
         cfg: &Value,
         upstream: &mut Value,
         turn: &'a Arc<Mutex<super::super::live_turn::LiveTurn>>,
         done_guard: &mut super::super::runner_state::TurnDoneGuard,
     ) -> Result<RequestSetup<'a>, ()> {
-        let mut system_prompt =
-            self.build_system_prompt(cid, conv, workspace, read_only, subagent_role);
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(COMPACTION_PROTOCOL);
-
         let selected_mcp_ids: Vec<String> = conv["mcp_servers"]
             .as_array()
             .map(|a| {
@@ -92,6 +85,8 @@ impl AgentManager {
             );
             return Err(());
         }
+        let mcp_tool_names: Vec<String> =
+            mcp_tools.iter().map(|t| t.exposed_name.clone()).collect();
         let mcp_map: HashMap<String, crate::mcp::McpToolSpec> = mcp_tools
             .iter()
             .map(|t| (t.exposed_name.clone(), t.clone()))
@@ -101,14 +96,7 @@ impl AgentManager {
         let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
 
         // v5.8.0: every enabled MCP tool's FULL schema is advertised on every
-        // request — the lazy/deferred loading (v5.5.8..v5.7.1) is removed.
-        // Rationale: the engine matches the KV cache on the rendered prompt
-        // prefix, and the tools array renders AHEAD of all messages, so any
-        // mid- or cross-turn change to the advertised tools SET forces a full
-        // re-prefill (0 KV tokens reused). Deferral churned that set every time
-        // a schema was activated on demand; with a small MCP tool inventory the
-        // token cost of advertising everything is far cheaper than the
-        // re-prefill it caused. See /home/matt/prefill_probe/FINDINGS_R2.md.
+        // request to keep the rendered prefix stable (no mid-turn tool churn).
         let tool_schemas = builtin_tool_schemas(
             read_only,
             allow_subagents,
@@ -117,39 +105,8 @@ impl AgentManager {
             &mcp_tools,
         );
 
-        let run_ctx = TurnRunCtx {
-            cid,
-            turn,
-            workspace: workspace.to_string(),
-            approval_mode: approval_mode.to_string(),
-            review_file_edits,
-            allow_outside_reads: conv["allow_outside_reads"].as_bool().unwrap_or(false),
-            read_only,
-            allow_subagents,
-            orchestrator_only,
-            mcp_map,
-            prompt,
-            assistant_msg_id: assistant_msg_id.to_string(),
-            subagent_run_id,
-        };
-        let mut messages = self.build_initial_messages_for_ctx(
-            &run_ctx,
-            &system_prompt,
-            user_msg_id,
-            compaction_limit,
-        );
-        if is_first_user_msg && allow_ai_title && subagent_run_id.is_empty() {
-            if let Some(last) = messages.last_mut() {
-                if last["role"].as_str() == Some("user") {
-                    if let Some(text) = last["content"].as_str() {
-                        if !text.contains("<chat_meta_instruction>") {
-                            last["content"] = json!(chat_meta_instruction_appended(text));
-                        }
-                    }
-                }
-            }
-        }
         let is_gemini = upstream["type"].as_str() == Some("gemini");
+        let conn_type = upstream["type"].as_str().unwrap_or("openai").to_string();
         let base_url = upstream["base_url"]
             .as_str()
             .unwrap_or("http://127.0.0.1:8080/v1")
@@ -278,6 +235,42 @@ impl AgentManager {
             .as_str()
             .unwrap_or("medium")
             .to_string();
+        let profile = detect_prompt_profile(&conn_type, &model_id, &reasoning_level);
+        let compaction_limit =
+            configured_compaction_limit.unwrap_or_else(|| default_compaction_threshold(profile));
+        let system_prompt = self.build_system_prompt_with_ctx(
+            cid,
+            conv,
+            workspace,
+            read_only,
+            subagent_role,
+            PromptBuildOptions {
+                profile,
+                mcp_tool_names: Some(&mcp_tool_names),
+                allow_ai_title: allow_ai_title && subagent_run_id.is_empty(),
+            },
+        );
+        let run_ctx = TurnRunCtx {
+            cid,
+            turn,
+            workspace: workspace.to_string(),
+            approval_mode: approval_mode.to_string(),
+            review_file_edits,
+            allow_outside_reads: conv["allow_outside_reads"].as_bool().unwrap_or(false),
+            read_only,
+            allow_subagents,
+            orchestrator_only,
+            mcp_map,
+            prompt,
+            assistant_msg_id: assistant_msg_id.to_string(),
+            subagent_run_id,
+        };
+        let messages = self.build_initial_messages_for_ctx(
+            &run_ctx,
+            &system_prompt,
+            user_msg_id,
+            compaction_limit,
+        );
         let turn_reasoning_opts =
             super::super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
         // Cache resolved caps under the key `one_shot_completion` checks so
@@ -314,6 +307,8 @@ impl AgentManager {
             model_id,
             turn_context_native,
             turn_reasoning_opts,
+            profile,
+            compaction_limit,
         })
     }
 

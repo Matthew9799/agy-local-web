@@ -49,8 +49,114 @@ pub(super) const MAX_TERM_LRU: usize = 256;
 
 /// Classify a tool result string as an error (used to fail the tool entry and
 /// record `tool_err` without treating a plain success string as failure).
+/// Also catches non-zero shell exit codes (`ExitCode: N` where `N != 0`).
 pub(super) fn is_tool_error_output(out: &str) -> bool {
-    out.starts_with("Error:") || out.starts_with("Error ") || out.starts_with("Tool panicked:")
+    if out.starts_with("Error:")
+        || out.starts_with("Error ")
+        || out.starts_with("Tool panicked:")
+        || out.starts_with("Circuit breaker:")
+    {
+        return true;
+    }
+    if let Some(rest) = out.lines().find_map(|l| l.trim().strip_prefix("ExitCode:")) {
+        let code_tok = rest.split_whitespace().next().unwrap_or("");
+        if let Ok(code) = code_tok.parse::<i32>() {
+            return code != 0;
+        }
+    }
+    false
+}
+
+/// Fast pre-execution schema sanity check for required builtin tool arguments,
+/// returning an actionable error string when a required key is missing/empty.
+pub(super) fn validate_tool_call_args(fn_name: &str, args: &Value) -> Option<String> {
+    let low = fn_name.to_ascii_lowercase();
+    let has_any_nonempty_str = |keys: &[&str]| {
+        keys.iter().any(|k| {
+            args.get(*k)
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
+    };
+    match low.as_str() {
+        "read_file" | "view_file" | "delete_file" | "remove_file" => {
+            if !has_any_nonempty_str(&["path", "Path", "file_path", "TargetFile"]) {
+                return Some(format!(
+                    "Error: `{fn_name}` requires a non-empty `path` string argument."
+                ));
+            }
+        }
+        "edit_file" | "replace_file_content" | "patch_file" => {
+            if !has_any_nonempty_str(&["path", "Path", "file_path", "TargetFile"]) {
+                return Some(format!(
+                    "Error: `{fn_name}` requires a non-empty `path` string argument."
+                ));
+            }
+            let has_single = args.get("Target").or_else(|| args.get("target")).is_some()
+                && args
+                    .get("Replacement")
+                    .or_else(|| args.get("replacement"))
+                    .is_some();
+            let has_edits = args
+                .get("Edits")
+                .or_else(|| args.get("edits"))
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if !has_single && !has_edits {
+                return Some(format!(
+                    "Error: `{fn_name}` requires either `Target`+`Replacement` or a non-empty `Edits` array."
+                ));
+            }
+        }
+        "create_file" | "write_to_file" => {
+            if !has_any_nonempty_str(&["path", "Path", "file_path", "TargetFile"]) {
+                return Some(format!(
+                    "Error: `{fn_name}` requires a non-empty `path` string argument."
+                ));
+            }
+            if args
+                .get("Content")
+                .or_else(|| args.get("content"))
+                .is_none()
+            {
+                return Some(format!(
+                    "Error: `{fn_name}` requires a `Content` string argument."
+                ));
+            }
+        }
+        "search_directory" | "grep_search" => {
+            if !has_any_nonempty_str(&["Query", "query"]) {
+                return Some(format!(
+                    "Error: `{fn_name}` requires a non-empty `Query` string argument."
+                ));
+            }
+        }
+        "find_file" | "find_by_name" => {
+            if !has_any_nonempty_str(&["Pattern", "pattern"]) {
+                return Some(format!(
+                    "Error: `{fn_name}` requires a non-empty `Pattern` string argument."
+                ));
+            }
+        }
+        "run_command" => {
+            if !has_any_nonempty_str(&["CommandLine", "command", "cmd"]) {
+                return Some(
+                    "Error: `run_command` requires a non-empty `CommandLine` string argument."
+                        .to_string(),
+                );
+            }
+        }
+        "command_status" if !has_any_nonempty_str(&["CommandId", "command_id"]) => {
+            return Some(
+                "Error: `command_status` requires a non-empty `CommandId` string argument."
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+    None
 }
 
 /// Plan-card bookkeeping tools never block parallel pre-launch ordering.
@@ -121,6 +227,24 @@ mod tests {
         assert!(!is_tool_error_output("Errors are fine here"));
         assert!(!is_tool_error_output(""));
         assert!(!is_tool_error_output("Done."));
+        assert!(is_tool_error_output("ExitCode: 1\nboom"));
+        assert!(is_tool_error_output("output\nExitCode: 127"));
+        assert!(!is_tool_error_output("ExitCode: 0\nok"));
+        assert!(is_tool_error_output("Circuit breaker: blocked"));
+    }
+
+    #[test]
+    fn validate_tool_call_args_catches_missing_required_keys() {
+        assert!(validate_tool_call_args("read_file", &json!({})).is_some());
+        assert!(validate_tool_call_args("read_file", &json!({"path": "a.rs"})).is_none());
+        assert!(validate_tool_call_args("edit_file", &json!({"path": "a.rs"})).is_some());
+        assert!(validate_tool_call_args(
+            "edit_file",
+            &json!({"path": "a.rs", "Target": "x", "Replacement": "y"})
+        )
+        .is_none());
+        assert!(validate_tool_call_args("run_command", &json!({"CommandLine": "  "})).is_some());
+        assert!(validate_tool_call_args("run_command", &json!({"CommandLine": "ls"})).is_none());
     }
 
     #[test]

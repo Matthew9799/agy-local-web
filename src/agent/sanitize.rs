@@ -4,6 +4,32 @@ use crate::tools::truncate_chars;
 
 use super::live_turn::LiveTurn;
 
+/// Spotlighting wrapper for untrusted external/file/shell outputs sent to the LLM.
+/// Defangs delimiter-escape and fake tool/system XML tags while keeping body lines
+/// intact so exact text matching for `edit_file` still works verbatim.
+pub fn wrap_untrusted_output(source: &str, body: &str) -> String {
+    static DEFANG_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = DEFANG_RX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)<\s*(/?)\s*(untrusted_tool_output|untrusted_mcp_output|tool_call|function|parameter|system)\b",
+        )
+        .unwrap()
+    });
+    let safe_body = rx.replace_all(body, "< $1$2");
+    let safe_src: String = source
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    format!("<untrusted_tool_output source=\"{safe_src}\">\n{safe_body}\n</untrusted_tool_output>")
+}
+
 /// Return the largest prefix of `s` that ends on a UTF-8 char boundary at or before `pos`.
 pub fn floor_char_boundary(s: &str, pos: usize) -> usize {
     let mut p = pos.min(s.len());

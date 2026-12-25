@@ -175,12 +175,12 @@ fn test_block_budget_is_bounded() {
         block.chars().count()
     );
     assert!(
-        block.contains("Bulk Rule 29"),
-        "newest-first ordering expected"
+        block.contains("Bulk Rule 0"),
+        "deterministic id ASC ordering expected for KV cache stability"
     );
     assert!(
-        !block.contains("Bulk Rule 0"),
-        "oldest note should be evicted once budget is full"
+        !block.contains("Bulk Rule 9"),
+        "later ids should be evicted once budget is full"
     );
 }
 
@@ -204,7 +204,24 @@ fn test_session_learnings_references_mandatory_autoload() {
     let (_dir, mgr) = open_mgr();
     let conv = conv_json(&mgr.db);
     let cid = conv["id"].as_str().unwrap();
-    let prompt = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+    // session_learnings is now conditionally gated on note_search/note_store being advertised.
+    let no_notes = mgr.build_system_prompt(cid, &conv, "/tmp", false, "");
+    assert!(
+        !no_notes.contains("<session_learnings>"),
+        "session_learnings must be omitted when agent_notes MCP is not advertised"
+    );
+    let prompt = mgr.build_system_prompt_with_ctx(
+        cid,
+        &conv,
+        "/tmp",
+        false,
+        "",
+        agy_local_web::agent::PromptBuildOptions {
+            profile: agy_local_web::agent::PromptProfile::FrontierReasoning,
+            mcp_tool_names: Some(&["note_search".to_string(), "note_store".to_string()]),
+            allow_ai_title: true,
+        },
+    );
     assert!(
         prompt.contains("ALREADY auto-loaded into this prompt"),
         "session_learnings must tell the model mandatory notes are preloaded"

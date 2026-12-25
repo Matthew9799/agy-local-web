@@ -62,6 +62,75 @@ pub(super) const MAX_BG_WAIT_RETRIES: u8 = 16;
 pub(super) const MAX_HOLISTIC_RETRIES: u8 = 4;
 pub(super) const MAX_DANGLING_RETRIES: u8 = 2;
 pub(super) const MAX_AUTO_COMPACTIONS: u8 = 6;
+pub(super) const TOOL_LOOP_WARN_AT: u8 = 2;
+pub(super) const TOOL_LOOP_BLOCK_AT: u8 = 3;
+
+/// Deterministic repeated-failure circuit breaker for tool calls within a turn.
+/// Stops models (especially quantized local models) from retrying identical
+/// failing calls indefinitely without relying on prompt prose alone.
+#[derive(Debug, Default)]
+pub(super) struct ToolLoopBreaker {
+    fail_counts: std::collections::HashMap<String, u8>,
+}
+
+impl ToolLoopBreaker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn call_signature(fn_name: &str, args: &serde_json::Value) -> String {
+        let low = fn_name.to_ascii_lowercase();
+        let canonical = serde_json::to_string(args).unwrap_or_default();
+        format!("{low}:{canonical}")
+    }
+
+    /// Check before executing a tool call. Returns `Some(breaker_msg)` if this
+    /// exact `(tool, args)` signature has already failed `TOOL_LOOP_BLOCK_AT` times.
+    pub fn check_blocked(&self, fn_name: &str, args: &serde_json::Value) -> Option<String> {
+        let sig = Self::call_signature(fn_name, args);
+        let count = self.fail_counts.get(&sig).copied().unwrap_or(0);
+        if count >= TOOL_LOOP_BLOCK_AT {
+            Some(format!(
+                "Circuit breaker: `{fn_name}` with identical arguments already failed {count} times in this turn. Execution blocked — switch tools, modify the arguments, inspect missing state, or report the blocker to the user."
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Record a tool result. On success, clears the failure counter for this
+    /// signature. On failure at or above `TOOL_LOOP_WARN_AT`, returns a concise
+    /// actionable notice to append to the tool result.
+    pub fn record_outcome(
+        &mut self,
+        fn_name: &str,
+        args: &serde_json::Value,
+        is_error: bool,
+        err_preview: &str,
+    ) -> Option<String> {
+        let sig = Self::call_signature(fn_name, args);
+        if !is_error {
+            self.fail_counts.remove(&sig);
+            return None;
+        }
+        let count = self.fail_counts.entry(sig).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= TOOL_LOOP_WARN_AT {
+            let head: String = err_preview
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            Some(format!(
+                "Circuit breaker warning: `{fn_name}` failed identically {count} times ({head}). Do not repeat this call unchanged — change strategy, inspect missing state, or report the blocker."
+            ))
+        } else {
+            None
+        }
+    }
+}
 
 impl TurnLoopState {
     pub fn new() -> Self {
@@ -217,5 +286,28 @@ mod tests {
             comp += 1;
         }
         assert_eq!(comp, 6);
+    }
+
+    #[test]
+    fn tool_loop_breaker_warns_at_two_and_blocks_at_three() {
+        let mut b = ToolLoopBreaker::new();
+        let args = serde_json::json!({"path": "foo.rs", "Target": "a", "Replacement": "b"});
+        assert!(b.check_blocked("edit_file", &args).is_none());
+        assert!(b
+            .record_outcome("edit_file", &args, true, "Error: target not found")
+            .is_none());
+        let w = b.record_outcome("edit_file", &args, true, "Error: target not found");
+        assert!(w
+            .as_deref()
+            .unwrap_or("")
+            .contains("Circuit breaker warning"));
+        assert!(b.check_blocked("edit_file", &args).is_none());
+        let w3 = b.record_outcome("edit_file", &args, true, "Error: target not found");
+        assert!(w3.is_some());
+        let blk = b.check_blocked("edit_file", &args);
+        assert!(blk.as_deref().unwrap_or("").starts_with("Circuit breaker:"));
+        // Success resets counter.
+        assert!(b.record_outcome("edit_file", &args, false, "").is_none());
+        assert!(b.check_blocked("edit_file", &args).is_none());
     }
 }

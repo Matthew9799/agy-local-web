@@ -17,15 +17,33 @@ use super::sanitize::floor_char_boundary;
 /// Cached after first read so the hot streaming path does not re-read the
 /// environment on every delta. A mid-process env change therefore only
 /// takes effect on restart — acceptable for a kill-switch of this kind.
-pub fn loop_detection_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("AGY_LOOP_DETECTION") {
-        Ok(v) => matches!(
-            v.trim(),
-            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "on"
-        ),
-        Err(_) => false,
+/// Explicit env override (`AGY_LOOP_DETECTION=1|0`). Returns `None` when unset.
+fn loop_detection_env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| match std::env::var("AGY_LOOP_DETECTION") {
+        Ok(v) => {
+            let t = v.trim();
+            if matches!(t, "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "on") {
+                Some(true)
+            } else if matches!(t, "0" | "false" | "FALSE" | "False" | "no" | "NO" | "off") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
     })
+}
+
+pub fn loop_detection_enabled() -> bool {
+    loop_detection_env_override().unwrap_or(false)
+}
+
+/// Profile-aware loop detection: defaults ON for `LocalQuantized` backends
+/// (where Q4_K_M tail rot causes repetition traps) and OFF for frontier APIs,
+/// unless `AGY_LOOP_DETECTION` explicitly overrides it.
+pub fn loop_detection_enabled_for(is_local_quantized: bool) -> bool {
+    loop_detection_env_override().unwrap_or(is_local_quantized)
 }
 
 /// v5.2.1: anti-loop detection constants for streaming thinking output.
@@ -59,7 +77,7 @@ pub const LOOP_SENTENCE_REPEATS: usize = 4;
 /// under the 240 floor) tripped the detector on ordinary short-form
 /// planning prose that legitimately revisits the same sub-task, and the
 /// resulting banner + LOOP-RECOVERY notice were pure noise.
-pub const LOOP_SENTENCE_MIN_COVERED: usize = 240;
+pub const LOOP_SENTENCE_MIN_COVERED: usize = 320;
 /// Word-level Jaccard similarity at or above which two sentences count as the
 /// "same" sentence for repetition counting. 0.75 tolerates 1-2 changed words
 /// in a ~10-word sentence while staying far above unrelated-sentence scores.

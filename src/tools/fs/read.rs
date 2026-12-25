@@ -82,10 +82,22 @@ pub fn read_file_tool(
             }
         }
     }
+    let last_shown = e_line.min(total);
+    let trunc_note = if truncated {
+        "\n[Truncated at 45,000 bytes; call read_file with a narrower StartLine/EndLine range to continue.]"
+            .to_string()
+    } else if last_shown < total {
+        format!(
+            "\n[More lines remain ({last_shown}/{total}); call read_file with StartLine={} to continue.]",
+            last_shown + 1
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "Showing lines {}-{} of {total} ({})\n{out}",
+        "Showing lines {}-{} of {total} ({})\n{out}{trunc_note}",
         s_line,
-        e_line.min(total),
+        last_shown,
         rp.display()
     )
 }

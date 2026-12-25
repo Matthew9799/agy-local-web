@@ -15,8 +15,9 @@ use super::super::live_turn::wait_turn_cancel;
 use super::super::llm::StepOutcome;
 use super::super::runner_common::{
     is_parallel_read_fs_tool, is_plan_bookkeeping_tool, is_tool_error_output,
-    parse_subagent_call_args, ToolStepTrack, TurnRunCtx,
+    parse_subagent_call_args, validate_tool_call_args, ToolStepTrack, TurnRunCtx,
 };
+use super::super::runner_recovery::ToolLoopBreaker;
 use super::super::AgentManager;
 
 use uuid::Uuid;
@@ -27,6 +28,7 @@ impl AgentManager {
     /// subagents), then walk the calls in order — approval-gating mutating
     /// calls, and recording each result into the live turn and the request
     /// transcript.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::agent) async fn process_step_tool_calls(
         self: &Arc<Self>,
         ctx: &TurnRunCtx<'_>,
@@ -35,6 +37,7 @@ impl AgentManager {
         active_bg_cmds: &mut HashMap<String, String>,
         bg_shell_states: &mut HashMap<String, PreShellFileState>,
         steps_since_plan_update: &mut u32,
+        tool_breaker: &mut ToolLoopBreaker,
     ) {
         messages.push(json!({
             "role": "assistant",
@@ -177,6 +180,11 @@ impl AgentManager {
                 }) else {
                     continue;
                 };
+                if tool_breaker.check_blocked(&fn_name, &args_val).is_some()
+                    || validate_tool_call_args(&fn_name, &args_val).is_some()
+                {
+                    break;
+                }
                 let tool_entry_idx = {
                     let mut g = lock_unpoison(ctx.turn);
                     g.running_tools += 1;
@@ -328,7 +336,12 @@ impl AgentManager {
                 serde_json::from_str::<Value>(args_str)
             };
             let (args_val, parse_err) = match parsed_args {
-                Ok(v) => (v, None),
+                Ok(v) => {
+                    let guard_err = tool_breaker
+                        .check_blocked(&fn_name, &v)
+                        .or_else(|| validate_tool_call_args(&fn_name, &v));
+                    (v, guard_err)
+                }
                 Err(e) => (
                     json!({"_raw_truncated_arguments": truncate_chars(args_str, 400)}),
                     Some(format!("Error: truncated or invalid JSON arguments for `{fn_name}` ({e}). Retry `{fn_name}` with valid JSON (for large `edit_file` edits, use smaller chunks).")),
@@ -480,6 +493,15 @@ impl AgentManager {
             if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
                 self.refresh_turn_file_changes(ctx.turn, &ctx.workspace)
                     .await;
+            }
+
+            let mut tool_result = tool_result;
+            if let Some(breaker_warn) =
+                tool_breaker.record_outcome(&fn_name, &args_val, !tool_err.is_empty(), &tool_err)
+            {
+                if !tool_result.starts_with("Circuit breaker:") {
+                    tool_result = format!("{tool_result}\n\n{breaker_warn}");
+                }
             }
 
             self.finalize_tool_call_entry(

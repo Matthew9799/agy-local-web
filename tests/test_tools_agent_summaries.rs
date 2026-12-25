@@ -2064,7 +2064,7 @@ async fn test_zero_post_turn_llm_calls_even_with_push_and_reflection() {
     let mock_llm = common::start_mock_http(move |path, body| {
         if path.ends_with("/chat/completions") {
             let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if body.contains("<chat_meta_instruction>") {
+            if body.contains("<session_metadata>") {
                 saw_c.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             assert!(
@@ -2150,7 +2150,7 @@ async fn test_zero_post_turn_llm_calls_even_with_push_and_reflection() {
     );
     assert!(
         saw_instruction.load(std::sync::atomic::Ordering::SeqCst),
-        "first-turn request must include <chat_meta_instruction>"
+        "first-turn request must include <session_metadata>"
     );
 
     let events = turn.lock().unwrap().history.clone();

@@ -495,10 +495,14 @@ impl AgentManager {
     }
 }
 
-pub(super) fn compaction_limit_from_cfg(cfg: &Value) -> usize {
+pub(super) fn compaction_limit_opt_from_cfg(cfg: &Value) -> Option<usize> {
     cfg["agent"]["compaction_token_threshold"]
         .as_i64()
         .or_else(|| cfg["provider"]["compaction_token_threshold"].as_i64())
         .filter(|t| *t >= 4_000)
-        .unwrap_or(96_000) as usize
+        .map(|t| t as usize)
+}
+
+pub(super) fn compaction_limit_from_cfg(cfg: &Value) -> usize {
+    compaction_limit_opt_from_cfg(cfg).unwrap_or(96_000)
 }

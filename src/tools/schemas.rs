@@ -252,7 +252,7 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "run_command",
-                "Run a non-interactive bash command (starting in the workspace unless Cwd is set) and return its output and exit code. Each call is a fresh shell unless RunPersistent is set, so chain dependent steps with && or pass Cwd rather than relying on a previous `cd`/`export`. If it is still running after WaitMsBeforeAsync (default 45000 ms) you get a background CommandId: keep working on independent tasks, then poll `command_status` until Status is `done` and check the exit code before relying on the result. For slow work (CI, builds, test suites) pass a short WaitMsBeforeAsync (2000-5000) to background it immediately. Do NOT use this to create/read/edit/delete individual files (cat, echo >, sed -i, rm, cp, mv): use the dedicated file tools so the UI tracks changes. Avoid commands that wait for input; use send_command_input only for genuinely interactive prompts.",
+                "Run a non-interactive bash command (in workspace unless Cwd is set) and return output and exit code. Each call is a fresh shell unless RunPersistent is set; chain dependent steps with && or pass Cwd. If still running after WaitMsBeforeAsync (default 45000 ms), returns a background CommandId — poll `command_status` until Status is `done`. Pass WaitMsBeforeAsync=2000-5000 for slow builds/CI/tests. Use dedicated file tools for single-file CRUD (shell CRUD is rejected so the UI tracks diffs).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -296,9 +296,9 @@ pub fn builtin_tool_schemas(
 
     if enable_subagents {
         let subagent_desc = if delegate_only {
-            "Delegate workspace, shell, or MCP subtasks to an autonomous subagent (orchestrator-only mode: direct file/shell/MCP tools are disabled; answer pure conversational or no-tool questions directly without calling this). Use 1 focused worker for a single self-contained target, or emit multiple invoke_subagent calls in the SAME turn for independent domain groupings; the runtime runs workers concurrently up to the configured slot limit and queues additional workers automatically."
+            "Delegate workspace, shell, or MCP work to an autonomous subagent (orchestrator-only mode disables direct tools). Emit all independent invoke_subagent calls in the SAME turn; the runtime queues additional workers across slots automatically."
         } else {
-            "Delegate a subtask to an autonomous subagent ONLY when subagent execution is warranted: (1) 2+ independent workstreams, targets, or subsystems that benefit from parallel fan-out, (2) broad/noisy exploration or large log digestion that would bloat the main context, or (3) isolated read-only/disjoint verification. Do NOT call this for single-file lookups, straightforward edits, or linear dependent multi-step work — handle those directly with your own tools. When subagents ARE warranted (even in a simple-sounding multi-target ask), emit all independent invoke_subagent calls in the SAME turn without self-limiting to the slot count; the runtime queues across slots automatically."
+            "Delegate a subtask to an autonomous subagent ONLY when warranted: parallel fan-out across 2+ independent targets/subsystems, broad/noisy exploration or large logs, or isolated read-only verification. Handle single-file lookups and linear dependent steps directly. When warranted, emit all independent invoke_subagent calls in the SAME turn; the runtime queues extra workers automatically."
         };
         tools.push(fn_schema(
             "invoke_subagent",

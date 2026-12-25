@@ -267,7 +267,7 @@ pub fn apply_step_operations(existing: &[Value], ops: &[StepOp]) -> (Vec<Value>,
                     None => o.title.as_deref().and_then(|t| find_by_title(&rows, t)),
                 };
                 let Some(i) = idx else {
-                    notes.push("Update skipped: missing index (1-based).".to_string());
+                    notes.push("Update skipped: missing index (1-based). Use {\"operations\":[{\"op\":\"update\",\"index\":1,\"status\":\"done\"}]}.".to_string());
                     continue;
                 };
                 if i == usize::MAX {
@@ -413,7 +413,7 @@ pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<St
     {
         let title = s["title"].as_str().unwrap_or("");
         return Some(format!(
-            "[Plan sync: STAY ON STEP {}/{} (\"{}\") — it has been in_progress for {} tool steps without an update. The card row order IS the mandated execution order: do not begin work for any `pending` step while this step is not `done`. If you finished it or moved to another stage, call `update_steps` NOW in parallel with your next tool call so the live task card stays accurate.\nCurrent card:\n{}]",
+            "[Plan sync: Step {}/{} (\"{}\") has been in_progress for {} tool steps. Finish or transition it via `update_steps` in parallel with your next call before starting pending work.\n{}]",
             idx + 1,
             total,
             title,

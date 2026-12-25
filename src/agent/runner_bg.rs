@@ -195,7 +195,7 @@ impl AgentManager {
             Some(String::new())
         } else {
             Some(format!(
-                "System notice: Do NOT end this conversation while commands/tasks are still pending. Here is the updated status of your background command(s):\n\n{}\n\nInspect the results, wait with `command_status` if anything is still running, fix any failures, and complete the entire task wholistically.",
+                "System notice: Background command(s) updated:\n\n{}\n\nInspect the results, poll `command_status` if any command is still running, resolve failures, and finish the task.",
                 updates.join("\n\n")
             ))
         }
