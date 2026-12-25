@@ -174,6 +174,10 @@ pub struct LiveTurn {
     /// burst in `content`; steps that emit no text never set it, so the
     /// previous burst stays in `content` (and on screen).
     pub step_text_started: bool,
+    /// Per-turn read-file `(mtime_ms, byte_len)` stamps for stale-edit detection.
+    pub read_file_stamps: HashMap<String, (u64, u64)>,
+    /// Optional per-turn tool-step cap override (used by `invoke_subagent` MaxSteps).
+    pub max_steps_override: Option<u32>,
 }
 
 impl LiveTurn {
@@ -214,6 +218,8 @@ impl LiveTurn {
             loop_notice_pending: false,
             loop_detection_local: false,
             step_text_started: false,
+            read_file_stamps: HashMap::new(),
+            max_steps_override: None,
         }
     }
 

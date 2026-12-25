@@ -25,6 +25,16 @@ pub fn golden_prefix_hash_for(db: &Database, level: &str) -> String {
     let norm = normalize_golden_level(level);
     let mut h = Sha256::new();
     h.update(static_system_prefix_for(db, &norm).as_bytes());
+    h.update(b"\n--subagent-config--\n");
+    let sub_cfg = json!({
+        "native": db.get_setting("native_subagents_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        "orch_only": db.get_setting("subagents_orchestrator_only").and_then(|v| v.as_bool()).unwrap_or(false),
+        "max_p": db.get_setting("subagents_max_parallel").and_then(|v| v.as_i64()).unwrap_or(2).clamp(0, 8),
+        "serena_writes": db.get_setting("serena_allow_writes").and_then(|v| v.as_bool()).unwrap_or(false),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&sub_cfg) {
+        h.update(&bytes);
+    }
     h.update(b"\n--tools-config--\n");
     let mcp_enabled: Vec<Value> = crate::mcp::list_servers(db)
         .into_iter()

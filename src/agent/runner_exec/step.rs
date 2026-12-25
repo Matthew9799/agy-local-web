@@ -64,6 +64,19 @@ impl AgentManager {
             .or(MAX_TURN_STEPS)
     }
 
+    pub(in crate::agent) fn max_turn_steps_for(&self, is_subagent: bool) -> Option<u32> {
+        if is_subagent {
+            const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 40;
+            if let Ok(raw) = std::env::var("AGY_SUBAGENT_MAX_STEPS") {
+                if let Ok(n) = raw.trim().parse::<u32>() {
+                    return if n == 0 { None } else { Some(n) };
+                }
+            }
+            return Some(DEFAULT_SUBAGENT_MAX_STEPS);
+        }
+        self.max_turn_steps()
+    }
+
     /// Pre-step gates for one iteration: step-limit, cancellation /
     /// queue-interruption checks, threshold auto-compaction with plan
     /// re-anchor, and loop-detection notice injection. Returns `Some`
@@ -115,10 +128,10 @@ impl AgentManager {
             if !plan_steps.is_empty() {
                 messages.push(json!({
                     "role": "user",
-                    "content": format!(
+                    "content": super::super::sanitize::format_harness_notice(&format!(
                         "[PLAN RE-ANCHOR] Context was compacted. Authoritative persisted plan — follow this row order and call `get_steps` if you need to confirm state:\n{}",
                         format_plan_status(&plan_steps)
-                    ),
+                    )),
                 }));
             }
         }
@@ -142,8 +155,10 @@ impl AgentManager {
                     step = step_iter,
                     "injecting LOOP-RECOVERY notice after detected thinking loop"
                 );
-                messages
-                    .push(json!({"role": "user", "content": super::super::LOOP_RESTART_NOTICE}));
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::super::sanitize::format_harness_notice(super::super::LOOP_RESTART_NOTICE),
+                }));
             }
         }
         None
@@ -167,6 +182,7 @@ impl AgentManager {
         model_id: &str,
         messages: &mut Vec<Value>,
         tool_schemas: &[Value],
+        force_no_tools: bool,
         meta_ctx: &mut StreamStepMetaCtx,
         reasoning_level: &str,
         turn_reasoning_opts: Option<&super::super::llm::ReasoningRequestOpts>,
@@ -181,6 +197,7 @@ impl AgentManager {
                 api_key,
                 messages,
                 tool_schemas,
+                force_no_tools,
                 turn,
                 meta_ctx,
                 reasoning_level,
@@ -195,6 +212,7 @@ impl AgentManager {
                 model_id,
                 messages,
                 tool_schemas,
+                force_no_tools,
                 turn,
                 meta_ctx,
                 turn_reasoning_opts,
@@ -320,7 +338,7 @@ impl AgentManager {
             let low = step.text.to_ascii_lowercase();
             if (low.contains("<tool_call>") && low.contains("</tool_call>"))
                 || low.contains("atem:")
-                || low.contains("< |eot|>")
+                || low.contains("<|eot|>")
             {
                 let mut g = lock_unpoison(turn);
                 super::super::sanitize::strip_complete_leaked_calls_from_turn(&mut g);
@@ -341,13 +359,14 @@ impl AgentManager {
         &self,
         _cid: &str,
         turn: &Arc<Mutex<LiveTurn>>,
-        workspace: &str,
+        run_ctx: &super::super::runner_common::TurnRunCtx<'_>,
         step_iter: u32,
         step: super::super::llm::StepOutcome,
         messages: &mut Vec<Value>,
         recovery: &mut TurnLoopState,
         acc: &mut StepAccumulator,
     ) -> Option<(String, String, bool)> {
+        let workspace = run_ctx.workspace.as_str();
         if let Some(leaked) = detect_leaked_tool_call(&step.text) {
             if recovery.try_leaked_retry() {
                 {
@@ -359,7 +378,9 @@ impl AgentManager {
                 messages.push(json!({"role": "assistant", "content": step.text}));
                 messages.push(json!({
                     "role": "user",
-                    "content": format!("System notice: Your tool call for `{leaked}` was truncated mid-stream or unclosed. Split large changes into smaller separate `{leaked}` calls (1-2 small Target/Replacement chunks per call) and re-issue natively.")
+                    "content": super::super::sanitize::format_harness_notice(&format!(
+                        "Your tool call for `{leaked}` was truncated mid-stream or unclosed. Split large changes into smaller separate `{leaked}` calls (1-2 small Target/Replacement chunks per call) and re-issue natively."
+                    ))
                 }));
                 return None;
             }
@@ -370,7 +391,9 @@ impl AgentManager {
             messages.push(json!({"role": "assistant", "content": step.text}));
             messages.push(json!({
                 "role": "user",
-                "content": "System notice: Your previous generation was cut short mid-response (`finish_reason=length`/stream truncation). Continue directly from where you stopped and finish any pending edits cleanly without repeating earlier text."
+                "content": super::super::sanitize::format_harness_notice(
+                    "Your previous generation was cut short mid-response (`finish_reason=length`/stream truncation). Continue directly from where you stopped and finish any pending edits cleanly without repeating earlier text."
+                )
             }));
             return None;
         }
@@ -399,7 +422,12 @@ impl AgentManager {
         }
         if !acc.active_bg_cmds.is_empty() && recovery.try_bg_wait() {
             match self
-                .wait_active_bg_commands(turn, &mut acc.active_bg_cmds)
+                .wait_active_bg_commands(
+                    turn,
+                    &mut acc.active_bg_cmds,
+                    run_ctx.max_llm_tool_output_chars,
+                    run_ctx.untrusted_nonce.as_deref(),
+                )
                 .await
             {
                 None => {
@@ -440,10 +468,10 @@ impl AgentManager {
                 messages.push(json!({"role": "assistant", "content": step.text}));
                 messages.push(json!({
                     "role": "user",
-                    "content": format!(
-                        "System notice: Plan steps remain incomplete ({}). Continue directly with the next tool calls, verify remaining work, and mark steps `done` via `update_steps` before replying.",
+                    "content": super::super::sanitize::format_harness_notice(&format!(
+                        "Plan steps remain open ({}). If those steps are still required, continue directly with the next tool calls and mark them `done` via `update_steps`; if the user cancelled or deferred them, mark them `skipped` via `update_steps` and conclude.",
                         incomplete_titles.join(", ")
-                    )
+                    ))
                 }));
                 return None;
             }
@@ -452,7 +480,9 @@ impl AgentManager {
             messages.push(json!({"role": "assistant", "content": step.text}));
             messages.push(json!({
                 "role": "user",
-                "content": "System notice: Your reply ended with a colon introducing a next step without calling a tool. Invoke the next tool call directly now."
+                "content": super::super::sanitize::format_harness_notice(
+                    "Your reply ended with a colon introducing a next step without calling a tool. Invoke the next tool call directly now."
+                )
             }));
             return None;
         }

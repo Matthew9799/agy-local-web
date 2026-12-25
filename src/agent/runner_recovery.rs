@@ -64,13 +64,17 @@ pub(super) const MAX_DANGLING_RETRIES: u8 = 2;
 pub(super) const MAX_AUTO_COMPACTIONS: u8 = 6;
 pub(super) const TOOL_LOOP_WARN_AT: u8 = 2;
 pub(super) const TOOL_LOOP_BLOCK_AT: u8 = 3;
+pub(super) const TOOL_TARGET_THRASH_WARN_AT: u8 = 3;
+pub(super) const TOOL_TARGET_THRASH_BLOCK_AT: u8 = 4;
 
 /// Deterministic repeated-failure circuit breaker for tool calls within a turn.
-/// Stops models (especially quantized local models) from retrying identical
-/// failing calls indefinitely without relying on prompt prose alone.
+/// Tracks BOTH exact `(tool, args)` loops (warn 2 / block 3) AND semantic
+/// thrashing on the same `(tool, primary_target)` with slightly tweaked args
+/// (warn 3 / block 4, `M17`/`P1-1`).
 #[derive(Debug, Default)]
 pub(super) struct ToolLoopBreaker {
     fail_counts: std::collections::HashMap<String, u8>,
+    target_fail_counts: std::collections::HashMap<String, u8>,
 }
 
 impl ToolLoopBreaker {
@@ -84,23 +88,55 @@ impl ToolLoopBreaker {
         format!("{low}:{canonical}")
     }
 
+    fn target_signature(fn_name: &str, args: &serde_json::Value) -> Option<String> {
+        let low = fn_name.to_ascii_lowercase();
+        let target = crate::tools::extract_raw_path(args)
+            .or_else(|| {
+                args.get("CommandLine")
+                    .or_else(|| args.get("command"))
+                    .or_else(|| args.get("cmd"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.split_whitespace().next().unwrap_or(""))
+            })
+            .or_else(|| {
+                args.get("url")
+                    .or_else(|| args.get("URL"))
+                    .or_else(|| args.get("Query"))
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let clipped: String = target.chars().take(96).collect();
+        Some(format!("{low}@{clipped}"))
+    }
+
     /// Check before executing a tool call. Returns `Some(breaker_msg)` if this
-    /// exact `(tool, args)` signature has already failed `TOOL_LOOP_BLOCK_AT` times.
+    /// exact `(tool, args)` already failed `TOOL_LOOP_BLOCK_AT` times OR the
+    /// same `(tool, target)` thrashed `TOOL_TARGET_THRASH_BLOCK_AT` times.
     pub fn check_blocked(&self, fn_name: &str, args: &serde_json::Value) -> Option<String> {
         let sig = Self::call_signature(fn_name, args);
         let count = self.fail_counts.get(&sig).copied().unwrap_or(0);
         if count >= TOOL_LOOP_BLOCK_AT {
-            Some(format!(
+            return Some(format!(
                 "Circuit breaker: `{fn_name}` with identical arguments already failed {count} times in this turn. Execution blocked — switch tools, modify the arguments, inspect missing state, or report the blocker to the user."
-            ))
-        } else {
-            None
+            ));
         }
+        if let Some(tsig) = Self::target_signature(fn_name, args) {
+            let tcount = self.target_fail_counts.get(&tsig).copied().unwrap_or(0);
+            if tcount >= TOOL_TARGET_THRASH_BLOCK_AT {
+                return Some(format!(
+                    "Circuit breaker: `{fn_name}` failed {tcount} consecutive times against the same target in this turn. Execution blocked — inspect current file/state with a read tool, switch strategy, or report the blocker."
+                ));
+            }
+        }
+        None
     }
 
-    /// Record a tool result. On success, clears the failure counter for this
-    /// signature. On failure at or above `TOOL_LOOP_WARN_AT`, returns a concise
-    /// actionable notice to append to the tool result.
+    /// Record a tool result. On success, clears failure counters for this
+    /// signature and target. On failure at or above warn thresholds, returns a
+    /// concise actionable notice (appended OUTSIDE `<untrusted_tool_output>`
+    /// inside `<agy_harness_notice>`).
     pub fn record_outcome(
         &mut self,
         fn_name: &str,
@@ -109,22 +145,37 @@ impl ToolLoopBreaker {
         err_preview: &str,
     ) -> Option<String> {
         let sig = Self::call_signature(fn_name, args);
+        let tsig = Self::target_signature(fn_name, args);
         if !is_error {
             self.fail_counts.remove(&sig);
+            if let Some(ts) = tsig {
+                self.target_fail_counts.remove(&ts);
+            }
             return None;
         }
         let count = self.fail_counts.entry(sig).or_insert(0);
         *count = count.saturating_add(1);
+        let tcount = if let Some(ts) = tsig {
+            let tc = self.target_fail_counts.entry(ts).or_insert(0);
+            *tc = tc.saturating_add(1);
+            *tc
+        } else {
+            0
+        };
+        let head: String = err_preview
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
         if *count >= TOOL_LOOP_WARN_AT {
-            let head: String = err_preview
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(120)
-                .collect();
             Some(format!(
-                "Circuit breaker warning: `{fn_name}` failed identically {count} times ({head}). Do not repeat this call unchanged — change strategy, inspect missing state, or report the blocker."
+                "Circuit breaker warning: `{fn_name}` failed identically {count} times ({head}). Change strategy, inspect missing state, or report the blocker before retrying."
+            ))
+        } else if tcount >= TOOL_TARGET_THRASH_WARN_AT {
+            Some(format!(
+                "Circuit breaker warning: `{fn_name}` failed {tcount} consecutive times on the same target ({head}). Re-read the target or pivot strategy before retrying."
             ))
         } else {
             None
@@ -309,5 +360,44 @@ mod tests {
         // Success resets counter.
         assert!(b.record_outcome("edit_file", &args, false, "").is_none());
         assert!(b.check_blocked("edit_file", &args).is_none());
+    }
+
+    #[test]
+    fn tool_loop_breaker_catches_semantic_target_thrashing() {
+        let mut b = ToolLoopBreaker::new();
+        let a1 = serde_json::json!({"path": "src/main.rs", "Target": "v1", "Replacement": "x"});
+        let a2 = serde_json::json!({"path": "src/main.rs", "Target": "v2", "Replacement": "x"});
+        let a3 = serde_json::json!({"path": "src/main.rs", "Target": "v3", "Replacement": "x"});
+        let a4 = serde_json::json!({"path": "src/main.rs", "Target": "v4", "Replacement": "x"});
+        assert!(b
+            .record_outcome("edit_file", &a1, true, "Error: target not found")
+            .is_none());
+        assert!(b
+            .record_outcome("edit_file", &a2, true, "Error: target not found")
+            .is_none());
+        // 3rd failure on same (tool, target) with tweaked args triggers semantic warning.
+        let warn = b.record_outcome("edit_file", &a3, true, "Error: target not found");
+        assert!(
+            warn.as_deref()
+                .unwrap_or("")
+                .contains("Circuit breaker warning"),
+            "expected semantic thrash warning on 3rd failure: {warn:?}"
+        );
+        assert!(b.check_blocked("edit_file", &a4).is_none());
+        // 4th failure on same (tool, target) blocks subsequent attempts on that target.
+        let w4 = b.record_outcome("edit_file", &a4, true, "Error: target not found");
+        assert!(w4.is_some());
+        let a5 = serde_json::json!({"path": "src/main.rs", "Target": "v5", "Replacement": "x"});
+        let blk = b.check_blocked("edit_file", &a5);
+        assert!(
+            blk.as_deref().unwrap_or("").starts_with("Circuit breaker:"),
+            "expected semantic target block after 4 failures: {blk:?}"
+        );
+        // Different target path is NOT blocked.
+        let other = serde_json::json!({"path": "src/lib.rs", "Target": "v1", "Replacement": "x"});
+        assert!(b.check_blocked("edit_file", &other).is_none());
+        // Success on src/main.rs clears target thrash counter.
+        assert!(b.record_outcome("edit_file", &a5, false, "").is_none());
+        assert!(b.check_blocked("edit_file", &a5).is_none());
     }
 }

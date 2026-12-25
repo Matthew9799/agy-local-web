@@ -69,12 +69,18 @@ fn find_relaxed_block_matches(
         }
     };
     let want: Vec<String> = needle_lines.iter().map(|l| norm(l)).collect();
-    // Collect (byte_start, byte_end_without_nl) for every line in haystack.
+    // Collect (byte_start, byte_end_without_eol) for every line in haystack.
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0usize;
     for chunk in haystack.split_inclusive('\n') {
         let end = pos + chunk.len();
-        let no_nl = if chunk.ends_with('\n') { end - 1 } else { end };
+        let no_nl = if chunk.ends_with("\r\n") {
+            end - 2
+        } else if chunk.ends_with('\n') {
+            end - 1
+        } else {
+            end
+        };
         spans.push((pos, no_nl));
         pos = end;
     }
@@ -184,10 +190,24 @@ fn nearest_match_hint(haystack: &str, needle: &str) -> String {
     )
 }
 
-/// Replace `tgt` with `rep` inside `text`. Tries exact match first (replacing
-/// all occurrences when `replace_all` is true), then CRLF-normalized match,
-/// then unique trailing-whitespace-trimmed match, then unique indentation-
-/// agnostic match. Never applies an ambiguous relaxed match.
+fn matching_line_numbers(text: &str, needle: &str) -> Vec<usize> {
+    text.match_indices(needle)
+        .map(|(byte_idx, _)| text[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1)
+        .collect()
+}
+
+fn match_eol(rep: &str, target_uses_crlf: bool) -> String {
+    if target_uses_crlf {
+        rep.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rep.to_string()
+    }
+}
+
+/// Replace `tgt` with `rep` inside `text`. Tries exact match first (requiring a
+/// unique match unless `replace_all` is true), then CRLF-normalized match, then
+/// unique trailing-whitespace-trimmed match, then unique indentation-agnostic
+/// match. Never silently applies an ambiguous match when `replace_all` is false.
 fn replace_one_target(
     text: &str,
     tgt: &str,
@@ -198,22 +218,49 @@ fn replace_one_target(
     if tgt.is_empty() {
         return Err(format!("Error: {label} cannot be empty."));
     }
+    let text_uses_crlf = text.contains("\r\n");
     if text.contains(tgt) {
+        let lines = matching_line_numbers(text, tgt);
+        let count = lines.len();
         if replace_all {
-            let count = text.matches(tgt).count();
             return Ok((text.replace(tgt, rep), count, false));
+        }
+        if count > 1 {
+            let line_list: String = lines
+                .iter()
+                .take(10)
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let extra = if count > 10 { ", ..." } else { "" };
+            return Err(format!(
+                "Error: {label} matched {count} occurrences (lines {line_list}{extra}). Include more surrounding context lines to match uniquely, or pass `replace_all: true`."
+            ));
         }
         return Ok((text.replacen(tgt, rep, 1), 1, false));
     }
     // 1. CRLF <-> LF normalization.
     let norm_tgt = tgt.replace("\r\n", "\n");
-    if text.contains("\r\n") && !norm_tgt.is_empty() {
+    if text_uses_crlf && !norm_tgt.is_empty() {
         let crlf_tgt = norm_tgt.replace('\n', "\r\n");
         if text.contains(&crlf_tgt) {
-            let crlf_rep = rep.replace("\r\n", "\n").replace('\n', "\r\n");
+            let crlf_rep = match_eol(rep, true);
+            let lines = matching_line_numbers(text, &crlf_tgt);
+            let count = lines.len();
             if replace_all {
-                let count = text.matches(&crlf_tgt).count();
                 return Ok((text.replace(&crlf_tgt, &crlf_rep), count, true));
+            }
+            if count > 1 {
+                let line_list: String = lines
+                    .iter()
+                    .take(10)
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let extra = if count > 10 { ", ..." } else { "" };
+                return Err(format!(
+                    "Error: {label} matched {count} occurrences after CRLF normalization (lines {line_list}{extra}). Include more surrounding context lines to match uniquely, or pass `replace_all: true`."
+                ));
             }
             return Ok((text.replacen(&crlf_tgt, &crlf_rep, 1), 1, true));
         }
@@ -222,9 +269,10 @@ fn replace_one_target(
     let tw = find_relaxed_block_matches(text, &norm_tgt, false);
     if tw.len() == 1 {
         let (bs, be) = tw[0];
-        let mut out = String::with_capacity(text.len() + rep.len());
+        let eff_rep = match_eol(rep, text_uses_crlf);
+        let mut out = String::with_capacity(text.len() + eff_rep.len());
         out.push_str(&text[..bs]);
-        out.push_str(rep);
+        out.push_str(&eff_rep);
         out.push_str(&text[be..]);
         return Ok((out, 1, true));
     }
@@ -232,7 +280,10 @@ fn replace_one_target(
     let iw = find_relaxed_block_matches(text, &norm_tgt, true);
     if iw.len() == 1 {
         let (bs, be) = iw[0];
-        let adjusted = reindent_replacement(&text[bs..be], &norm_tgt, rep);
+        let adjusted = match_eol(
+            &reindent_replacement(&text[bs..be], &norm_tgt, rep),
+            text_uses_crlf,
+        );
         let mut out = String::with_capacity(text.len() + adjusted.len());
         out.push_str(&text[..bs]);
         out.push_str(&adjusted);
@@ -252,6 +303,13 @@ fn replace_one_target(
     ))
 }
 
+fn parse_replace_all(obj: &Value) -> bool {
+    obj.get("replace_all")
+        .or_else(|| obj.get("ReplaceAll"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// Apply `Target`/`Replacement`, `TargetContent`/`ReplacementContent`, or `Edits`/`ReplacementChunks`
 /// to `old_text`, returning `(new_text, replacement_count, used_fuzzy_match)`.
 pub(crate) fn apply_edits_with_meta(
@@ -259,6 +317,7 @@ pub(crate) fn apply_edits_with_meta(
     args: &Value,
     require_all_edits: bool,
 ) -> Result<(String, usize, bool), String> {
+    let top_replace_all = parse_replace_all(args);
     if let (Some(tgt), Some(rep)) = (
         args.get("Target")
             .or_else(|| args.get("target"))
@@ -267,7 +326,7 @@ pub(crate) fn apply_edits_with_meta(
             .or_else(|| args.get("replacement"))
             .and_then(|v| v.as_str()),
     ) {
-        return replace_one_target(old_text, tgt, rep, true, "Target");
+        return replace_one_target(old_text, tgt, rep, top_replace_all, "Target");
     }
     if let (Some(tgt), Some(rep)) = (
         args.get("TargetContent")
@@ -277,7 +336,7 @@ pub(crate) fn apply_edits_with_meta(
             .or_else(|| args.get("replacement_content"))
             .and_then(|v| v.as_str()),
     ) {
-        return replace_one_target(old_text, tgt, rep, false, "TargetContent");
+        return replace_one_target(old_text, tgt, rep, top_replace_all, "TargetContent");
     }
     if let Some(chunks) = extract_edits_list(args) {
         let mut candidate = old_text.to_string();
@@ -297,12 +356,17 @@ pub(crate) fn apply_edits_with_meta(
                 .or_else(|| ch.get("ReplacementContent"))
                 .or_else(|| ch.get("replacement_content"))
                 .and_then(|v| v.as_str());
+            let chunk_replace_all = ch
+                .get("replace_all")
+                .or_else(|| ch.get("ReplaceAll"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(top_replace_all);
             if let (Some(t), Some(r)) = (tgt, rep) {
                 match replace_one_target(
                     &candidate,
                     t,
                     r,
-                    false,
+                    chunk_replace_all,
                     &format!("Edit[{}].Target", idx + 1),
                 ) {
                     Ok((next, cnt, fuzzy)) => {
@@ -600,6 +664,51 @@ mod tests {
         assert!(
             miss_err.contains("compute_score"),
             "missing snippet: {miss_err}"
+        );
+    }
+
+    #[test]
+    fn exact_edit_requires_unique_match_unless_replace_all_and_preserves_crlf() {
+        let src = "let a = 1;\nlet b = 2;\nlet a = 1;\n";
+        let err = apply_edits_with_meta(
+            src,
+            &json!({"Target": "let a = 1;", "Replacement": "let a = 9;"}),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("matched 2 occurrences"), "got: {err}");
+        assert!(err.contains("lines 1, 3"), "got: {err}");
+
+        let (all_out, all_cnt, _) = apply_edits_with_meta(
+            src,
+            &json!({"Target": "let a = 1;", "Replacement": "let a = 9;", "replace_all": true}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(all_cnt, 2);
+        assert_eq!(all_out, "let a = 9;\nlet b = 2;\nlet a = 9;\n");
+
+        // Edits array also rejects ambiguous targets unless replace_all: true.
+        let arr_err = apply_edits_with_meta(
+            src,
+            &json!({"Edits": [{"Target": "let a = 1;", "Replacement": "let a = 7;"}]}),
+            true,
+        )
+        .unwrap_err();
+        assert!(arr_err.contains("matched 2 occurrences"), "got: {arr_err}");
+
+        // Fuzzy indentation fallback on CRLF file preserves CRLF line endings.
+        let crlf_indent = "fn f() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n";
+        let (out_crlf, _, used_fuzzy) = apply_edits_with_meta(
+            crlf_indent,
+            &json!({"Target": "let x = 1;\nlet y = 2;", "Replacement": "let x = 10;\nlet y = 20;"}),
+            true,
+        )
+        .unwrap();
+        assert!(used_fuzzy);
+        assert_eq!(
+            out_crlf,
+            "fn f() {\r\n    let x = 10;\r\n    let y = 20;\r\n}\r\n"
         );
     }
 }

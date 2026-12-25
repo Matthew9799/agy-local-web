@@ -125,6 +125,8 @@ impl AgentManager {
         &self,
         turn: &Arc<Mutex<LiveTurn>>,
         active_bg_cmds: &mut HashMap<String, String>,
+        max_output_chars: usize,
+        untrusted_nonce: Option<&str>,
     ) -> Option<String> {
         let summary_list: Vec<String> = active_bg_cmds
             .values()
@@ -173,16 +175,26 @@ impl AgentManager {
                 } else {
                     "still running".to_string()
                 };
+                let body = if out.is_empty() {
+                    "(no output yet)".to_string()
+                } else {
+                    let capped = if max_output_chars > 0 {
+                        super::sanitize::cap_llm_tool_output(&out, max_output_chars)
+                    } else {
+                        out
+                    };
+                    super::sanitize::wrap_untrusted_output_with_nonce(
+                        "run_command_bg",
+                        &capped,
+                        untrusted_nonce,
+                    )
+                };
                 updates.push(format!(
                     "Command `{}` ({}) — {}:\n{}",
                     truncate_chars(cmd, 80),
                     id,
                     st,
-                    if out.is_empty() {
-                        "(no output yet)".to_string()
-                    } else {
-                        out
-                    }
+                    body
                 ));
             } else {
                 finished_ids.push(id.clone());
@@ -194,10 +206,10 @@ impl AgentManager {
         if updates.is_empty() {
             Some(String::new())
         } else {
-            Some(format!(
-                "System notice: Background command(s) updated:\n\n{}\n\nInspect the results, poll `command_status` if any command is still running, resolve failures, and finish the task.",
+            Some(super::sanitize::format_harness_notice(&format!(
+                "Background command(s) updated:\n\n{}\n\nInspect the results, poll `command_status` if any command is still running, resolve failures, and finish the task.",
                 updates.join("\n\n")
-            ))
+            )))
         }
     }
 }

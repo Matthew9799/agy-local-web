@@ -65,12 +65,36 @@ pub fn create_file_tool(
             Err(e) => Err(e),
         }
     } else {
-        open_nofollow_opts()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&rp)
-            .and_then(|mut f| f.write_all(content.as_bytes()))
+        // Atomic write via sibling temp file + rename (rejecting symlink target).
+        let existing_meta = std::fs::symlink_metadata(&rp).ok();
+        if let Some(ref md) = existing_meta {
+            if md.file_type().is_symlink() {
+                return format!(
+                    "Error writing {}: refusing to overwrite symlink.",
+                    rp.display()
+                );
+            }
+        }
+        let tmp_path = rp.with_file_name(format!(
+            ".{}.agy_tmp_{}",
+            rp.file_name().and_then(|n| n.to_str()).unwrap_or("create"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut tmp_opts = open_nofollow_opts();
+        tmp_opts.write(true).create_new(true);
+        let write_res = tmp_opts.open(&tmp_path).and_then(|mut tf| {
+            tf.write_all(content.as_bytes())?;
+            tf.flush()?;
+            if let Some(ref md) = existing_meta {
+                let _ = tf.set_permissions(md.permissions());
+            }
+            drop(tf);
+            std::fs::rename(&tmp_path, &rp)
+        });
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res
     };
     match res {
         Ok(()) => format!("Wrote {} ({} bytes)", rp.display(), content.len()),

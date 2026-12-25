@@ -64,20 +64,29 @@ pub fn build_compaction_digest(middle: &[Value]) -> String {
                     .filter(|first| {
                         let f = first.trim_start();
                         f.starts_with("<untrusted_tool_output")
+                            || f.starts_with("<untrusted_mcp_output")
                     })
                     .and_then(|_| content.split_once('\n').map(|(_, rest)| rest))
                     .unwrap_or(content);
                 let inner_lines: Vec<&str> = inner
                     .lines()
                     .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with("</untrusted_tool_output"))
+                    .filter(|l| {
+                        !l.is_empty()
+                            && !l.starts_with("</untrusted_tool_output")
+                            && !l.starts_with("</untrusted_mcp_output")
+                    })
                     .collect();
                 let signal_line = inner_lines.iter().find(|l| {
                     l.starts_with("Error:")
+                        || l.starts_with("Error ")
                         || l.starts_with("Denied")
                         || l.starts_with("Policy block:")
                         || l.starts_with("Circuit breaker:")
                         || (l.contains("ExitCode:") && !l.contains("ExitCode: 0"))
+                        || (l.contains("Exit code:") && !l.contains("Exit code: 0"))
+                        || (l.starts_with("Command exited with status ")
+                            && !l.starts_with("Command exited with status 0."))
                 });
                 if let Some(sig) = signal_line {
                     action_log.push(format!(

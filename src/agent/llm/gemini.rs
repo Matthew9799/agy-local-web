@@ -66,13 +66,11 @@ pub(in crate::agent) fn build_gemini_payload(messages: &[Value], tools: &[Value]
                 .get(cid)
                 .map(|s| s.as_str())
                 .unwrap_or(if cid.is_empty() { "tool" } else { cid });
-            push_content(
-                &mut contents,
-                "user",
-                vec![
-                    json!({"functionResponse": {"name": name, "response": {"output": m["content"]}}}),
-                ],
-            );
+            let mut fr = json!({"name": name, "response": {"output": m["content"]}});
+            if !cid.is_empty() && !cid.starts_with("call_gm_") {
+                fr["id"] = json!(cid);
+            }
+            push_content(&mut contents, "user", vec![json!({"functionResponse": fr})]);
             continue;
         }
         let gem_role = if role == "assistant" { "model" } else { "user" };
@@ -88,7 +86,23 @@ pub(in crate::agent) fn build_gemini_payload(messages: &[Value], tools: &[Value]
                 let fargs: Value =
                     serde_json::from_str(tc["function"]["arguments"].as_str().unwrap_or("{}"))
                         .unwrap_or_else(|_| json!({}));
-                parts.push(json!({"functionCall": {"name": fname, "args": fargs}}));
+                let mut fc = json!({"name": fname, "args": fargs});
+                if let Some(id) = tc["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && !s.starts_with("call_gm_"))
+                {
+                    fc["id"] = json!(id);
+                }
+                let mut part = json!({"functionCall": fc});
+                if let Some(sig) = tc
+                    .get("thought_signature")
+                    .or_else(|| tc.get("thoughtSignature"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    part["thoughtSignature"] = json!(sig);
+                }
+                parts.push(part);
             }
         }
         push_content(&mut contents, gem_role, parts);
@@ -125,4 +139,39 @@ pub(in crate::agent) fn sanitize_gemini_model_id(model: &str) -> Result<String, 
         return Err(format!("Invalid Gemini model identifier: {m}"));
     }
     Ok(m.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_gemini_payload;
+    use serde_json::json;
+
+    #[test]
+    fn gemini_payload_roundtrips_thought_signature_and_call_id() {
+        let msgs = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "gem_call_42",
+                    "type": "function",
+                    "thought_signature": "sig_abc123",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "gem_call_42",
+                "content": "ok"
+            }),
+        ];
+        let payload = build_gemini_payload(&msgs, &[]);
+        let model_part = &payload["contents"][1]["parts"][0];
+        assert_eq!(model_part["thoughtSignature"], json!("sig_abc123"));
+        assert_eq!(model_part["functionCall"]["id"], json!("gem_call_42"));
+        let resp_part = &payload["contents"][2]["parts"][0];
+        assert_eq!(resp_part["functionResponse"]["id"], json!("gem_call_42"));
+        assert_eq!(resp_part["functionResponse"]["name"], json!("read_file"));
+    }
 }

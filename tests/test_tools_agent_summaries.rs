@@ -3883,3 +3883,254 @@ async fn test_second_turn_does_not_regenerate_existing_summary() {
 // covered. Every enabled MCP schema is now advertised on every request, so the
 // advertised tools array no longer churns mid-turn and the KV prefix stays
 // valid without any activation bookkeeping (see FINDINGS_R2.md).
+
+#[tokio::test]
+async fn test_framework_review_fixes_tools_search_shell_and_mcp_pool() {
+    let _guard = common::ENV_LOCK.lock().await;
+    let env = common::TestEnv::new();
+    let ws = env.dir.path().join("workspace");
+    std::fs::create_dir_all(ws.join("src/nested")).unwrap();
+    std::fs::create_dir_all(ws.join(".venv/lib")).unwrap();
+    std::fs::write(ws.join(".gitignore"), "*.ignored\nignored_dir/\n").unwrap();
+    std::fs::create_dir_all(ws.join("ignored_dir")).unwrap();
+    std::fs::write(ws.join("ignored_dir/secret.rs"), "needle_here\n").unwrap();
+    std::fs::write(ws.join(".venv/lib/pkg.py"), "needle_here\n").unwrap();
+    std::fs::write(ws.join("skip.ignored"), "needle_here\n").unwrap();
+    std::fs::write(
+        ws.join("src/nested/mod.rs"),
+        "fn alpha() {}\nfn Needle_Here() {}\nfn beta() {}\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("binary.bin"), b"\x89PNG\r\n\x1a\n\x00\x00\x00IHDR").unwrap();
+    std::fs::write(
+        ws.join("wide.txt"),
+        format!("{}\nshort\n", "x".repeat(3000)),
+    )
+    .unwrap();
+    let ws_str = ws.to_str().unwrap();
+    let pool = ShellPool::new();
+
+    // 0. Compaction digest catches foreground & persistent shell non-zero exit codes.
+    let digest_fg = agy_local_web::agent::build_compaction_digest(&[
+        json!({
+            "role": "tool",
+            "content": "<untrusted_tool_output source=\"run_command\">\nCommand exited with status 101.\nerror[E0425]: boom\n</untrusted_tool_output>"
+        }),
+        json!({
+            "role": "tool",
+            "content": "<untrusted_tool_output source=\"run_command\">\nTerminalID: t1\nExit code: 2\nfail\n</untrusted_tool_output>"
+        }),
+    ]);
+    assert!(
+        digest_fg.contains("Command exited with status 101."),
+        "digest missing fg exit code: {digest_fg}"
+    );
+    assert!(
+        digest_fg.contains("Exit code: 2"),
+        "digest missing persistent exit code: {digest_fg}"
+    );
+
+    // 1. read_file rejects binary files cleanly and clips overly long lines.
+    let (bin_out, _) = execute_sync_fs_tool(
+        "read_file",
+        &json!({"path": "binary.bin"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(bin_out.contains("binary file"), "got: {bin_out}");
+
+    let (wide_out, _) = execute_sync_fs_tool(
+        "read_file",
+        &json!({"path": "wide.txt"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(
+        wide_out.contains("line truncated, 3000 chars"),
+        "got: {wide_out}"
+    );
+    assert!(wide_out.contains("2: short"), "got: {wide_out}");
+
+    // 2. find_file supports relative path globs and respects .gitignore / .venv.
+    let (ff_glob, _) = execute_sync_fs_tool(
+        "find_file",
+        &json!({"Pattern": "src/**/*.rs"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(ff_glob.contains("src/nested/mod.rs"), "got: {ff_glob}");
+    assert!(!ff_glob.contains("ignored_dir"), "got: {ff_glob}");
+
+    // 3. search_directory respects .gitignore, CaseInsensitive, Glob, OutputMode, ContextLines.
+    let (sd_files, _) = execute_sync_fs_tool(
+        "search_directory",
+        &json!({"Query": "needle_here", "CaseInsensitive": true, "OutputMode": "files_with_matches"}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(sd_files.contains("src/nested/mod.rs"), "got: {sd_files}");
+    assert!(!sd_files.contains("ignored_dir"), "got: {sd_files}");
+    assert!(!sd_files.contains(".venv"), "got: {sd_files}");
+    assert!(!sd_files.contains("skip.ignored"), "got: {sd_files}");
+
+    let (sd_ctx, _) = execute_sync_fs_tool(
+        "search_directory",
+        &json!({"Query": "needle_here", "CaseInsensitive": true, "Glob": "*.rs", "ContextLines": 1}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(sd_ctx.contains(":1-fn alpha()"), "got: {sd_ctx}");
+    assert!(sd_ctx.contains(":2:fn Needle_Here()"), "got: {sd_ctx}");
+    assert!(sd_ctx.contains(":3-fn beta()"), "got: {sd_ctx}");
+
+    // 4. run_command retains BOTH head and tail on >150 KB output, and exempts /tmp scratch ops.
+    let (tail_out, _) = execute_sync_fs_tool(
+        "run_command",
+        &json!({"CommandLine": "python3 -c \"print('HEAD_MARKER'); print('A' * 180000); print('TAIL_ERROR_SUMMARY')\""}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(tail_out.contains("HEAD_MARKER"), "missing head");
+    assert!(tail_out.contains("TAIL_ERROR_SUMMARY"), "missing tail");
+
+    let tmp_log = format!(
+        "/tmp/agy_test_scratch_{}.log",
+        uuid::Uuid::new_v4().simple()
+    );
+    let (tmp_out, _) = execute_sync_fs_tool(
+        "run_command",
+        &json!({"CommandLine": format!("echo ok > {tmp_log} && rm -f {tmp_log}")}),
+        ws_str,
+        false,
+        false,
+        &pool,
+        None,
+        Some(env.db.db_dir()),
+    );
+    assert!(
+        !tmp_out.contains("may NOT perform file CRUD"),
+        "got: {tmp_out}"
+    );
+
+    // 5. Read-only mode retains read_only MCP tools and drops mutating ones.
+    let ro_spec = agy_local_web::mcp::McpToolSpec {
+        exposed_name: "web_search".to_string(),
+        remote_name: "web_search".to_string(),
+        server: json!({"id": "web_search", "name": "Web Search"}),
+        openai_schema: json!({"type": "function", "function": {"name": "web_search", "description": "s", "parameters": {"type": "object"}}}),
+        read_only: true,
+    };
+    let rw_spec = agy_local_web::mcp::McpToolSpec {
+        exposed_name: "send_email".to_string(),
+        remote_name: "send_email".to_string(),
+        server: json!({"id": "emailer", "name": "Emailer"}),
+        openai_schema: json!({"type": "function", "function": {"name": "send_email", "description": "e", "parameters": {"type": "object"}}}),
+        read_only: false,
+    };
+    let ro_tools =
+        agy_local_web::tools::builtin_tool_schemas(true, false, false, false, &[ro_spec, rw_spec]);
+    let ro_names: Vec<&str> = ro_tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        ro_names.contains(&"web_search"),
+        "read_only must retain read_only MCP tools"
+    );
+    assert!(
+        !ro_names.contains(&"send_email"),
+        "read_only must exclude mutating MCP tools"
+    );
+
+    // 6. Persistent stdio MCP session reuses the same process across calls and propagates raw errors.
+    let mock_mcp = env.dir.path().join("mock_mcp.py");
+    std::fs::write(
+        &mock_mcp,
+        r#"import json, os, sys
+count = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}}
+        print(json.dumps(resp), flush=True)
+    elif method == "tools/call":
+        name = msg["params"]["name"]
+        if name == "fail_tool":
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "boom"}]}}
+        else:
+            count += 1
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"pid={os.getpid()} count={count}"}]}}
+        print(json.dumps(resp), flush=True)
+"#,
+    )
+    .unwrap();
+    let srv = json!({
+        "id": "mock_pool",
+        "name": "Mock Pool",
+        "enabled": true,
+        "transport": "stdio",
+        "command": "python3",
+        "args": [mock_mcp.to_str().unwrap()],
+        "env": {}
+    });
+    let spec_ok = agy_local_web::mcp::McpToolSpec {
+        exposed_name: "ping".to_string(),
+        remote_name: "ping".to_string(),
+        server: srv.clone(),
+        openai_schema: json!({}),
+        read_only: true,
+    };
+    let spec_err = agy_local_web::mcp::McpToolSpec {
+        exposed_name: "fail_tool".to_string(),
+        remote_name: "fail_tool".to_string(),
+        server: srv,
+        openai_schema: json!({}),
+        read_only: true,
+    };
+    let http = reqwest::Client::new();
+    let r1 = agy_local_web::mcp::call_mcp_tool(&http, &spec_ok, json!({})).await;
+    let r2 = agy_local_web::mcp::call_mcp_tool(&http, &spec_ok, json!({})).await;
+    assert!(
+        r1.contains("count=1") && !r1.contains("<untrusted_mcp_output"),
+        "r1={r1}"
+    );
+    assert!(
+        r2.contains("count=2"),
+        "expected persistent stdio session reuse across calls: r1={r1}, r2={r2}"
+    );
+    let r_err = agy_local_web::mcp::call_mcp_tool(&http, &spec_err, json!({})).await;
+    assert!(
+        r_err.starts_with("Error: MCP:"),
+        "MCP error must not be pre-wrapped: {r_err}"
+    );
+    agy_local_web::mcp::shutdown_mcp_clients().await;
+}

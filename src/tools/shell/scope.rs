@@ -3,13 +3,14 @@ use crate::tools::shell::exec::BgCmdState;
 use crate::util::lock_unpoison;
 use std::collections::HashMap;
 use std::process::{Child, ChildStdin};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 pub struct PersistentTerm {
     pub child: Child,
     pub stdin: Arc<Mutex<ChildStdin>>,
     pub output_buf: Arc<Mutex<String>>,
+    pub output_notify: Arc<(Mutex<()>, Condvar)>,
     pub last_cwd: String,
     pub created_at: Instant,
     pub last_used: Instant,

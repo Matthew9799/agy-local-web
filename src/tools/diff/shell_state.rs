@@ -130,13 +130,109 @@ fn resolve_cmd_token(raw: &str, base: &Path) -> PathBuf {
     canonicalize_partial_strict(&joined).unwrap_or(joined)
 }
 
+/// Fast conservative check for strictly read-only shell commands that cannot
+/// modify workspace files, avoiding costly `git status --untracked-files=all`
+/// and up to 32 MB pre/post file snapshot reads on every inspection command.
+fn is_likely_read_only_shell_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('>')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('\n')
+        || trimmed.contains("`")
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    // Check each pipe stage's leading command token.
+    for stage in trimmed.split('|') {
+        let mut toks = stage.split_whitespace().peekable();
+        // Skip env assignments like FOO=bar
+        while let Some(t) = toks.peek() {
+            if t.contains('=') && !t.starts_with('-') {
+                toks.next();
+            } else {
+                break;
+            }
+        }
+        let Some(first) = toks.next() else {
+            return false;
+        };
+        let base = first.rsplit('/').next().unwrap_or(first);
+        let ok = match base {
+            "ls" | "pwd" | "whoami" | "id" | "uname" | "uptime" | "date" | "which" | "type"
+            | "env" | "printenv" | "ps" | "df" | "du" | "free" | "stat" | "file" | "wc"
+            | "head" | "tail" | "cat" | "nl" | "sort" | "uniq" | "cut" | "tr" | "grep"
+            | "egrep" | "fgrep" | "rg" | "fd" | "find" | "jq" | "awk" | "sed" | "echo"
+            | "printf" | "true" | "false" | "ss" | "ip" | "hostname" | "nproc" | "lscpu" => {
+                !(base == "sed" && stage.contains("-i"))
+                    && !(base == "find" && (stage.contains("-delete") || stage.contains("-exec")))
+            }
+            "git" => {
+                // Skip leading git flags like -C dir or --no-pager
+                let mut sub = toks.next();
+                while let Some(tok) = sub {
+                    if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree" {
+                        let _ = toks.next();
+                        sub = toks.next();
+                    } else if tok.starts_with('-') {
+                        sub = toks.next();
+                    } else {
+                        break;
+                    }
+                }
+                matches!(
+                    sub,
+                    Some(
+                        "status"
+                            | "log"
+                            | "diff"
+                            | "show"
+                            | "rev-parse"
+                            | "ls-files"
+                            | "ls-tree"
+                            | "blame"
+                            | "describe"
+                            | "grep"
+                            | "shortlog"
+                            | "remote"
+                            | "tag"
+                            | "branch"
+                    )
+                ) && !stage.contains(" -d")
+                    && !stage.contains(" -D")
+                    && !stage.contains(" -f")
+                    && !stage.contains(" --delete")
+            }
+            "docker" | "podman" => {
+                matches!(
+                    toks.next(),
+                    Some("ps" | "images" | "logs" | "inspect" | "stats" | "version" | "info")
+                )
+            }
+            "systemctl" => matches!(
+                toks.next(),
+                Some("status" | "is-active" | "is-enabled" | "list-units" | "cat" | "show")
+            ),
+            "journalctl" => true,
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 /// Capture git repo dirty state and command-referenced file snapshots prior to executing `run_command`.
 pub fn capture_pre_shell_state(
     cmd: &str,
     workspace: &str,
     raw_cwd: Option<&str>,
 ) -> PreShellFileState {
-    if workspace.trim().is_empty() {
+    if workspace.trim().is_empty() || is_likely_read_only_shell_cmd(cmd) {
         return PreShellFileState::default();
     }
     let base_ws = expand_tilde(workspace.trim());

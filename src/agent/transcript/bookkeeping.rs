@@ -96,7 +96,8 @@ pub fn prepare_continuation_messages(
     // invalidate the KV prefix. Callers pass `""` in that case to keep the
     // prefix intact.
     if !new_prompt.trim().is_empty() {
-        out.push(json!({"role": "user", "content": new_prompt}));
+        let safe = crate::agent::sanitize::neutralize_user_harness_tags(new_prompt);
+        out.push(json!({"role": "user", "content": safe}));
     }
     Some(out)
 }

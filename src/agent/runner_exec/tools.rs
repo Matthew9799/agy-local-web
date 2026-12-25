@@ -15,8 +15,8 @@ use super::super::live_turn::wait_turn_cancel;
 use super::super::llm::StepOutcome;
 use super::super::runner_common::{
     check_pre_tool_policy, is_parallel_read_fs_tool, is_plan_bookkeeping_tool,
-    is_tool_error_output, parse_subagent_call_args, validate_tool_call_args, ToolStepTrack,
-    TurnRunCtx,
+    is_tool_error_output, parse_subagent_call_args, parse_subagent_max_steps,
+    validate_tool_call_args, ToolStepTrack, TurnRunCtx,
 };
 use super::super::runner_recovery::ToolLoopBreaker;
 use super::super::AgentManager;
@@ -39,7 +39,7 @@ impl AgentManager {
         bg_shell_states: &mut HashMap<String, PreShellFileState>,
         steps_since_plan_update: &mut u32,
         tool_breaker: &mut ToolLoopBreaker,
-    ) {
+    ) -> bool {
         messages.push(json!({
             "role": "assistant",
             "content": if step.text.is_empty() { Value::Null } else { json!(step.text) },
@@ -60,6 +60,7 @@ impl AgentManager {
                 model: String,
                 ws: String,
                 read_only: bool,
+                max_steps: Option<u32>,
             }
             let mut sub_calls_to_launch: Vec<PrelaunchSubCall> = Vec::new();
             let sub_needs_approval_global = needs_approval(&ctx.approval_mode, "invoke_subagent");
@@ -73,6 +74,7 @@ impl AgentManager {
                     };
                     let (sub_prompt, sub_role, sub_model, sub_ws, sub_ro) =
                         parse_subagent_call_args(&args_val, &ctx.workspace);
+                    let sub_max_steps = parse_subagent_max_steps(&args_val);
                     if sub_needs_approval_global && !sub_ro {
                         break;
                     }
@@ -89,12 +91,15 @@ impl AgentManager {
                         model: sub_model,
                         ws: sub_ws,
                         read_only: sub_ro,
+                        max_steps: sub_max_steps,
                     });
                 } else if is_plan_bookkeeping_tool(&low)
                     || (!ctx.orchestrator_only
                         && (is_parallel_read_fs_tool(&low)
-                            || (!ctx.read_only
-                                && ctx.mcp_map.contains_key(fn_name)
+                            || (ctx
+                                .mcp_map
+                                .get(fn_name)
+                                .is_some_and(|m| !ctx.read_only || m.read_only)
                                 && !needs_approval(&ctx.approval_mode, fn_name))))
                 {
                     continue;
@@ -109,7 +114,7 @@ impl AgentManager {
                     String::new()
                 };
                 for sc in sub_calls_to_launch {
-                    if let Ok(run) = self.launch_subagent(
+                    if let Ok(run) = self.launch_subagent_with_max_steps(
                         ctx.cid,
                         &sc.prompt,
                         &sc.role,
@@ -118,6 +123,7 @@ impl AgentManager {
                         &sc.model,
                         &sc.ws,
                         sc.read_only,
+                        sc.max_steps,
                     ) {
                         let rid = run["id"].as_str().unwrap_or("").to_string();
                         let started = now_ts();
@@ -165,11 +171,16 @@ impl AgentManager {
                 if is_plan_bookkeeping_tool(&low) {
                     continue;
                 }
-                let is_mcp = !ctx.read_only
-                    && ctx.mcp_map.contains_key(&fn_name)
+                let is_mcp = ctx
+                    .mcp_map
+                    .get(&fn_name)
+                    .is_some_and(|m| !ctx.read_only || m.read_only)
                     && !needs_approval(&ctx.approval_mode, &fn_name);
-                let is_parallel_fs = is_parallel_read_fs_tool(&low)
-                    || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
+                // Strictly read-only FS/status tools only: never pre-launch
+                // `run_command` in parallel (even in yolo mode) because shell
+                // commands can mutate files, depend on prior commands, or race
+                // pre/post git diff snapshots.
+                let is_parallel_fs = is_parallel_read_fs_tool(&low);
                 if !is_mcp && !is_parallel_fs {
                     break;
                 }
@@ -426,6 +437,7 @@ impl AgentManager {
 
             let mut tool_err = String::new();
             let mut sub_meta: Option<(String, u64, f64)> = None;
+            let mut is_framework_origin = false;
             let tool_result = if let Some((rid, _, started)) = prelaunched {
                 let res = self
                     .wait_for_subagent_run(ctx.turn, &rid, &mut tool_err)
@@ -443,6 +455,7 @@ impl AgentManager {
                 let (out, err, used_tid, pre_shell) = tokio::select! {
                     _ = wait_turn_cancel(ctx.turn) => {
                         handle.abort();
+                        is_framework_origin = true;
                         let msg = if lock_unpoison(ctx.turn).cancelled {
                             "Cancelled by user."
                         } else {
@@ -451,6 +464,7 @@ impl AgentManager {
                         (msg.to_string(), msg.to_string(), None, None)
                     }
                     res = &mut handle => res.unwrap_or_else(|e| {
+                        is_framework_origin = true;
                         (
                             format!("Error: tool panicked: {e}"),
                             format!("Tool panicked: {e}"),
@@ -474,9 +488,11 @@ impl AgentManager {
                 tool_err = err;
                 out
             } else if let Some(perr) = parse_err {
+                is_framework_origin = true;
                 tool_err = perr.clone();
                 perr
             } else if !approved {
+                is_framework_origin = true;
                 tool_err = "Tool execution denied by user.".to_string();
                 "Denied by user.".to_string()
             } else {
@@ -490,8 +506,19 @@ impl AgentManager {
                     tool_entry_idx,
                     sub_meta: &mut sub_meta,
                 };
-                self.execute_tool_call_item(ctx, &tc_id, &fn_name, &args_val, &mut track)
-                    .await
+                let res = self
+                    .execute_tool_call_item(ctx, &tc_id, &fn_name, &args_val, &mut track)
+                    .await;
+                if ctx.orchestrator_only
+                    || res.starts_with("Policy block:")
+                    || res.starts_with("Circuit breaker:")
+                    || res.starts_with("Tool panicked:")
+                    || res.starts_with("Error: subagents ")
+                    || res.starts_with("Error: orchestrator-only ")
+                {
+                    is_framework_origin = true;
+                }
+                res
             };
 
             if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
@@ -499,14 +526,8 @@ impl AgentManager {
                     .await;
             }
 
-            let mut tool_result = tool_result;
-            if let Some(breaker_warn) =
-                tool_breaker.record_outcome(&fn_name, &args_val, !tool_err.is_empty(), &tool_err)
-            {
-                if !tool_result.starts_with("Circuit breaker:") {
-                    tool_result = format!("{tool_result}\n\n{breaker_warn}");
-                }
-            }
+            let breaker_warn =
+                tool_breaker.record_outcome(&fn_name, &args_val, !tool_err.is_empty(), &tool_err);
 
             self.finalize_tool_call_entry(
                 ctx,
@@ -516,6 +537,8 @@ impl AgentManager {
                 tool_entry_idx,
                 tool_result,
                 tool_err,
+                is_framework_origin,
+                breaker_warn.as_deref(),
                 sub_meta,
                 messages,
             )
@@ -527,6 +550,6 @@ impl AgentManager {
             step_called_update_steps,
             steps_since_plan_update,
             messages,
-        );
+        )
     }
 }

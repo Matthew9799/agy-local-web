@@ -9,6 +9,7 @@ use crate::agent::prompt::INITIAL_REQUEST_MARKER;
 pub fn is_framework_injected_user_message(content: &str) -> bool {
     let trimmed = content.trim();
     trimmed.is_empty()
+        || trimmed.starts_with("<agy_harness_notice>")
         || trimmed.starts_with("<prior_conversation_history>")
         || trimmed.contains("The user is resuming an existing conversation")
         || trimmed.starts_with("[LOOP-RECOVERY NOTICE]")
@@ -22,10 +23,24 @@ pub fn is_framework_injected_user_message(content: &str) -> bool {
 }
 
 pub(super) fn parse_embedded_user_messages(text: &str) -> Vec<String> {
+    static OPEN_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = OPEN_RX.get_or_init(|| regex::Regex::new(r"<user_message(?:\s[^>]*)?>").unwrap());
+    // Scope extraction to `<preserved_user_messages>...</preserved_user_messages>`
+    // when present so prose headers above the block can never spoof a tag.
+    let scoped = if let Some(start) = text.find("<preserved_user_messages>") {
+        let after_start = &text[start + "<preserved_user_messages>".len()..];
+        if let Some(end) = after_start.find("</preserved_user_messages>") {
+            &after_start[..end]
+        } else {
+            after_start
+        }
+    } else {
+        text
+    };
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("<user_message>") {
-        let after_open = &rest[start + "<user_message>".len()..];
+    let mut rest = scoped;
+    while let Some(m) = rx.find(rest) {
+        let after_open = &rest[m.end()..];
         let Some(end) = after_open.find("</user_message>") else {
             break;
         };

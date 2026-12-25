@@ -216,8 +216,12 @@ pub(super) async fn chat_handler(
             if let Some(snip) = st.db.build_conversation_context_snippet(rc, 6000) {
                 if let Some(s) = snip["snippet"].as_str().filter(|x| !x.is_empty()) {
                     let title = snip["title"].as_str().unwrap_or("Chat");
-                    blocks.push(format!(
+                    let raw_block = format!(
                         "[REFERENCED CONVERSATION: {title}]\n{s}\n[/REFERENCED CONVERSATION]"
+                    );
+                    blocks.push(crate::agent::wrap_untrusted_output(
+                        "referenced_conversation",
+                        &raw_block,
                     ));
                 }
             }

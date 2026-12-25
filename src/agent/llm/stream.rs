@@ -269,6 +269,7 @@ impl AgentManager {
         model: &str,
         messages: &[Value],
         tools: &[Value],
+        force_no_tools: bool,
         turn: &Arc<Mutex<LiveTurn>>,
         meta_ctx: &mut StreamStepMetaCtx,
         reasoning_opts: Option<&ReasoningRequestOpts>,
@@ -303,17 +304,129 @@ impl AgentManager {
         };
         let extra_hdrs_map = crate::util::json_string_map(extra_headers);
         let eff_key = crate::strata::effective_api_key(api_key);
-        let build_req = |with_reasoning: bool| {
+        let host_low = validated_url.host_str().unwrap_or("").to_ascii_lowercase();
+        let model_low = model.to_ascii_lowercase();
+        let use_openai_cache_key =
+            !pin_slot_zero && (host_low == "api.openai.com" || host_low.ends_with(".openai.com"));
+        let use_anthropic_cache_ctrl = !pin_slot_zero
+            && (host_low.contains("anthropic.com")
+                || host_low.contains("openrouter.ai")
+                || model_low.contains("claude"));
+
+        let build_req = |with_reasoning: bool, with_cloud_cache: bool, omit_tools_on_none: bool| {
+            let mut req_messages: Vec<Value> = messages.to_vec();
+            let mut req_tools: Vec<Value> = tools.to_vec();
+            // llama.cpp golden-prefill KV invariance (`[KV-BUG-6]`):
+            // Jinja chat templates render `tools` inside `messages[0]` (`system`),
+            // so appending volatile Tier 3 (`<session_context>`, `<session_metadata>`,
+            // `<persona>`, `<resume_note>`) onto `messages[0]` shifts every tool token
+            // and misses 100% of golden slot 0 (`cache_n = 0`) on Turn 1.
+            // Relocating `\n\n<session_context>...` onto the front of `messages[1]`
+            // keeps `messages[0] + tools` 100% byte-identical to `bake.rs` (96%+ Turn-1
+            // golden-slot KV hit!) and remains byte-identical across all steps & turns.
+            if pin_slot_zero && req_messages.len() >= 2 {
+                let is_sys_then_user = req_messages[0]["role"].as_str() == Some("system")
+                    && req_messages[1]["role"].as_str() == Some("user");
+                if is_sys_then_user {
+                    if let Some(sys_txt) = req_messages[0]["content"].as_str().map(str::to_string) {
+                        if let Some(idx) = sys_txt.find("\n\n<session_context>") {
+                            let static_part = &sys_txt[..idx];
+                            let volatile_part = sys_txt[idx..].trim_start_matches('\n');
+                            req_messages[0]["content"] = json!(static_part);
+                            if let Some(u_txt) =
+                                req_messages[1]["content"].as_str().map(str::to_string)
+                            {
+                                req_messages[1]["content"] =
+                                    json!(format!("{volatile_part}\n\n{u_txt}"));
+                            } else if let Some(arr) = req_messages[1]["content"].as_array_mut() {
+                                arr.insert(
+                                    0,
+                                    json!({"type": "text", "text": format!("{volatile_part}\n\n")}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if with_cloud_cache && use_anthropic_cache_ctrl {
+                // Split Tier 1-2.5 static prefix from volatile Tier 3 <session_context>
+                // so Anthropic/OpenRouter caches the cross-session static prefix.
+                if let Some(sys) = req_messages
+                    .first_mut()
+                    .filter(|m| m["role"].as_str() == Some("system"))
+                {
+                    if let Some(sys_txt) = sys["content"].as_str() {
+                        if let Some(idx) = sys_txt.find("\n\n<session_context>") {
+                            let (static_part, volatile_part) = sys_txt.split_at(idx);
+                            sys["content"] = json!([
+                                {
+                                    "type": "text",
+                                    "text": static_part,
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {
+                                    "type": "text",
+                                    "text": volatile_part.trim_start_matches('\n')
+                                }
+                            ]);
+                        } else {
+                            sys["content"] = json!([{
+                                "type": "text",
+                                "text": sys_txt,
+                                "cache_control": {"type": "ephemeral"}
+                            }]);
+                        }
+                    }
+                }
+                if let Some(last_tool) = req_tools.last_mut() {
+                    if let Some(obj) = last_tool.as_object_mut() {
+                        obj.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
+                    }
+                }
+                // `M03`/`[KV-BUG-5]`: sliding trailing Cache Breakpoint #3 on the
+                // latest `user` or `tool` message so multi-turn Anthropic/OpenRouter
+                // history is read from cache instead of re-billed every step.
+                if req_messages.len() >= 3 {
+                    if let Some(tail_msg) = req_messages[1..]
+                        .iter_mut()
+                        .rev()
+                        .find(|m| matches!(m["role"].as_str(), Some("user" | "tool")))
+                    {
+                        if let Some(txt) = tail_msg["content"].as_str().map(str::to_string) {
+                            tail_msg["content"] = json!([{
+                                "type": "text",
+                                "text": txt,
+                                "cache_control": {"type": "ephemeral"}
+                            }]);
+                        } else if let Some(arr) = tail_msg["content"].as_array_mut() {
+                            if let Some(last_part) = arr.last_mut().and_then(|v| v.as_object_mut())
+                            {
+                                last_part.insert(
+                                    "cache_control".to_string(),
+                                    json!({"type": "ephemeral"}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let mut body = json!({
                 "model": model,
-                "messages": messages,
+                "messages": req_messages,
                 "stream": true,
                 "stream_options": {"include_usage": true},
             });
-            if !tools.is_empty() {
-                body["tools"] = json!(tools);
-                body["tool_choice"] = json!("auto");
-                body["parallel_tool_calls"] = json!(true);
+            if !req_tools.is_empty() && !(force_no_tools && omit_tools_on_none) {
+                body["tools"] = json!(req_tools);
+                if force_no_tools {
+                    body["tool_choice"] = json!("none");
+                } else {
+                    body["tool_choice"] = json!("auto");
+                    body["parallel_tool_calls"] = json!(true);
+                }
+            }
+            if with_cloud_cache && use_openai_cache_key && !cid.is_empty() {
+                body["prompt_cache_key"] = json!(format!("agy:{cid}"));
             }
             if pin_slot_zero {
                 // llama.cpp golden-prefill: keep every step of a non-subagent
@@ -339,7 +452,8 @@ impl AgentManager {
             crate::strata::apply_validated_extra_headers(req, &extra_hdrs_map, eff_key.is_some())
         };
 
-        let req = build_req(reasoning_opts.is_some());
+        let has_cloud_cache = use_openai_cache_key || use_anthropic_cache_ctrl;
+        let req = build_req(reasoning_opts.is_some(), has_cloud_cache, false);
         let send_timeout = Duration::from_secs(REQUEST_SEND_TIMEOUT_SECS);
         let mut resp = tokio::select! {
             _ = wait_turn_cancel(turn) => {
@@ -359,12 +473,14 @@ impl AgentManager {
                 Err(_) => return Err(format!("LLM request timed out after {REQUEST_SEND_TIMEOUT_SECS}s")),
             },
         };
-        if reasoning_opts.is_some() && matches!(resp.status().as_u16(), 400 | 422) {
+        if (reasoning_opts.is_some() || has_cloud_cache || force_no_tools)
+            && matches!(resp.status().as_u16(), 400 | 422)
+        {
             tracing::warn!(
                 status = resp.status().as_u16(),
-                "LLM rejected reasoning options; retrying without reasoning_effort/chat_template_kwargs"
+                "LLM rejected optional reasoning/cache_control/tool_choice=none fields; retrying with plain payload"
             );
-            let retry_req = build_req(false);
+            let retry_req = build_req(false, false, force_no_tools);
             resp = tokio::select! {
                 _ = wait_turn_cancel(turn) => {
                     return Ok(StepOutcome {

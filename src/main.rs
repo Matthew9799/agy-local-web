@@ -178,16 +178,20 @@ async fn async_main() {
                 db_c.prune_session_cache();
                 mgr_c.shell_pool.sweep_bg_tasks();
                 mgr_c.sweep_finished_turns();
+                agy_local_web::mcp::sweep_idle_mcp_clients().await;
                 let db_bk = db_c.clone();
+                let spill_dir = db_c.db_dir().join("tool_spill");
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = backups::sweep_backups(&db_bk);
                     const UPLOAD_MAX_AGE_SECS: f64 = 7.0 * 86400.0;
+                    const SPILL_MAX_AGE_SECS: f64 = 86400.0;
                     for (dir, max_age) in [
                         (agy_local_web::config::get_upload_dir(), UPLOAD_MAX_AGE_SECS),
                         (
                             agy_local_web::config::get_shared_files_dir(),
                             agy_local_web::config::get_shared_max_age_secs(),
                         ),
+                        (spill_dir, SPILL_MAX_AGE_SECS),
                     ] {
                         if let Ok(rd) = std::fs::read_dir(dir) {
                             let cutoff = SystemTime::now()
@@ -415,6 +419,7 @@ async fn async_main() {
     // unfinished LiveTurn so upstream LLM streams and background shells stop
     // instead of running to completion after the listener closes.
     manager.cancel_all_turns();
+    agy_local_web::mcp::shutdown_mcp_clients().await;
     let _ = shutdown_tx.send(true);
     for h in bg_handles {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;

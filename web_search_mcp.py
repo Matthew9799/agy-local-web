@@ -177,6 +177,28 @@ def _clamp_int(value, default, minimum, maximum=None):
     return num
 
 
+def sanitize_url(url, limit=MAX_URL_CHARS):
+    """Strip control chars, neutralize XML tool tags, and clamp without defanging scheme."""
+    if not url:
+        return ""
+    text = _CONTROL_RE.sub("", str(url))
+    text = _XML_TOOL_RE.sub(r"< \1\2", text)
+    text = re.sub(r"\s+", "", text).strip()
+    if len(text) > limit:
+        return text[:limit]
+    return text
+
+
+def _refang_url(url: str) -> str:
+    """Normalize defanged hxxp:// or hxxps:// URLs back to http(s):// for fetching."""
+    low = url.lower()
+    if low.startswith("hxxps://"):
+        return "https://" + url[8:]
+    if low.startswith("hxxp://"):
+        return "http://" + url[7:]
+    return url
+
+
 def sanitize(text, limit=MAX_CONTENT_CHARS):
     """Strip control chars, defang URLs, collapse whitespace, truncate."""
     if not text:
@@ -759,7 +781,7 @@ def web_search(query: str, category: str = "", engines: str = "",
         url = r.get("url") or ""
         rows.append([
             sanitize(r.get("title") or "", 200),
-            sanitize(url, MAX_URL_CHARS),
+            sanitize_url(url, MAX_URL_CHARS),
             sanitize(r.get("content") or "", 300),
             sanitize(r.get("engine") or ",".join(r.get("engines") or []), 80),
             sanitize(str(r.get("publishedDate") or r.get("pubdate") or ""), 40),
@@ -816,7 +838,7 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
     Extract when a Tavily API key is configured, otherwise a direct HTTP
     fetch. WEB_SEARCH_DEFAULT overrides the default.
     """
-    url = (url or "").strip()
+    url = _refang_url((url or "").strip())
     if not url:
         return envelope("web_fetch", "error", error="url is empty")
     if len(url) > MAX_URL_CHARS:

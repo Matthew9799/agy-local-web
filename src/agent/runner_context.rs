@@ -91,9 +91,10 @@ pub(super) fn build_cold_start_messages(
     };
     if let Some(ref rt) = root_prompt_text {
         if !root_is_current {
+            let safe_rt = super::sanitize::neutralize_user_harness_tags(rt);
             cold.push(json!({
                 "role": "user",
-                "content": format!("{INITIAL_REQUEST_MARKER}\n{rt}\n</initial_user_request>")
+                "content": format!("{INITIAL_REQUEST_MARKER}\n{safe_rt}\n</initial_user_request>")
             }));
         }
     }
@@ -107,14 +108,15 @@ pub(super) fn build_cold_start_messages(
     if !plan_steps.is_empty() {
         cold.push(json!({
             "role": "user",
-            "content": format!(
+            "content": super::sanitize::format_harness_notice(&format!(
                 "[PLAN RE-ANCHOR] Context was compacted/resumed. This is the authoritative persisted plan — work strictly in this row order and call `get_steps` if you need to confirm state:\n{}",
                 format_plan_status(plan_steps)
-            ),
+            )),
         }));
     }
     let _ = (assistant_msg_id, user_msg_id);
-    cold.push(json!({"role": "user", "content": prompt}));
+    let safe_prompt = super::sanitize::neutralize_user_harness_tags(prompt);
+    cold.push(json!({"role": "user", "content": safe_prompt}));
     cold
 }
 

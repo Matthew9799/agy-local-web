@@ -84,15 +84,31 @@ pub(in crate::agent) fn parse_gemini_sse_payload(
                         MAX_TOOL_ARGS_BYTES / (1024 * 1024)
                     ));
                 }
-                let call_id = format!(
-                    "call_gm_{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..10]
-                );
-                tool_calls.push(json!({
+                let call_id = fc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "call_gm_{}",
+                            &uuid::Uuid::new_v4().simple().to_string()[..10]
+                        )
+                    });
+                let mut tc_obj = json!({
                     "id": call_id,
                     "type": "function",
                     "function": {"name": fname, "arguments": args_str},
-                }));
+                });
+                if let Some(sig) = p
+                    .get("thoughtSignature")
+                    .or_else(|| p.get("thought_signature"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    tc_obj["thought_signature"] = json!(sig);
+                }
+                tool_calls.push(tc_obj);
             }
         }
     }

@@ -80,6 +80,7 @@ impl AgentManager {
         role: String,
         model: String,
         read_only: bool,
+        max_steps: Option<u32>,
         cancel_flag: Arc<AtomicBool>,
         notify: Arc<Notify>,
     ) {
@@ -223,12 +224,9 @@ impl AgentManager {
                 gens.insert(child_cid.clone(), n);
                 n
             };
-            let turn = Arc::new(Mutex::new(LiveTurn::new(
-                &child_cid,
-                gen,
-                &cur_prompt,
-                false,
-            )));
+            let mut fresh_turn = LiveTurn::new(&child_cid, gen, &cur_prompt, false);
+            fresh_turn.max_steps_override = max_steps;
+            let turn = Arc::new(Mutex::new(fresh_turn));
             lock_unpoison(&self.turns).insert(child_cid.clone(), turn.clone());
             cleanup.inserted_turns.push(turn.clone());
 

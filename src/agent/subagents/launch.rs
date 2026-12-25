@@ -72,6 +72,24 @@ impl AgentManager {
         workspace: &str,
         read_only: bool,
     ) -> Result<Value, String> {
+        self.launch_subagent_with_max_steps(
+            parent_cid, prompt, title, batch_id, role, model, workspace, read_only, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_subagent_with_max_steps(
+        self: &Arc<Self>,
+        parent_cid: &str,
+        prompt: &str,
+        title: &str,
+        batch_id: &str,
+        role: &str,
+        model: &str,
+        workspace: &str,
+        read_only: bool,
+        max_steps: Option<u32>,
+    ) -> Result<Value, String> {
         if self.subagents_max_parallel() == 0
             || (!self.subagents_enabled() && !self.native_subagents_enabled())
         {
@@ -126,7 +144,9 @@ impl AgentManager {
         } else {
             (parent_allow_all, parent_allow_outside, parent_review_edits)
         };
-        let child_mcps: &[String] = if read_only { &[] } else { &parent_mcps };
+        // Preserve parent MCP list for read-only subagents too: request assembly
+        // and schemas filter to read-only MCP tools (web_search, Serena, etc.).
+        let child_mcps: &[String] = &parent_mcps;
         let child_conv = self
             .db
             .create_conversation(
@@ -188,6 +208,7 @@ impl AgentManager {
                 role_c,
                 model_c,
                 read_only,
+                max_steps,
                 cancel_flag,
                 notify,
             )

@@ -53,14 +53,17 @@ pub fn format_compacted_snapshot_body(
     preserved_users: &[String],
     summary: &str,
 ) -> String {
+    let anchor = crate::agent::prompt::COMPACTION_ANCHOR_NOTE;
     if preserved_users.is_empty() {
-        return format!("{header}\n{summary}");
+        return format!("{header}\n{anchor}\n\n{summary}");
     }
     let user_blocks: String = preserved_users
         .iter()
-        .map(|u| {
+        .enumerate()
+        .map(|(i, u)| {
             format!(
-                "<user_message>\n{}\n</user_message>",
+                "<user_message order=\"{}\">\n{}\n</user_message>",
+                i + 1,
                 neutralize_compaction_tags(u)
             )
         })
@@ -68,10 +71,12 @@ pub fn format_compacted_snapshot_body(
         .join("\n\n");
     let safe_summary = neutralize_compaction_tags(summary);
     if safe_summary.trim().is_empty() {
-        format!("{header}\n<preserved_user_messages>\n{user_blocks}\n</preserved_user_messages>")
+        format!(
+            "{header}\n{anchor}\n<preserved_user_messages>\nChronological user messages (later order supersedes earlier preferences):\n{user_blocks}\n</preserved_user_messages>"
+        )
     } else {
         format!(
-            "{header}\n<preserved_user_messages>\n{user_blocks}\n</preserved_user_messages>\n\n<compacted_work_summary>\n{safe_summary}\n</compacted_work_summary>"
+            "{header}\n{anchor}\n<preserved_user_messages>\nChronological user messages (later order supersedes earlier preferences):\n{user_blocks}\n</preserved_user_messages>\n\n<compacted_work_summary>\n{safe_summary}\n</compacted_work_summary>"
         )
     }
 }

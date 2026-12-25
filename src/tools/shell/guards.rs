@@ -191,6 +191,15 @@ fn skip_container_runtime_invocation(toks: &[&str], mut idx: usize) -> usize {
     idx
 }
 
+fn is_scratch_temp_target(target: &str) -> bool {
+    let t = target.trim();
+    t.starts_with("/tmp/")
+        || t == "/tmp"
+        || t.starts_with("/var/tmp/")
+        || t.starts_with("$TMPDIR/")
+        || t.starts_with("${TMPDIR}/")
+}
+
 pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
     // v5.6.7: scan the masked text (quotes/heredoc bodies blanked) so `>` inside a
     // string literal or inline script is not mistaken for redirection.
@@ -246,6 +255,7 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
                 && !target.starts_with('&')
                 && !target.starts_with("/dev/")
                 && !target.starts_with('(')
+                && !is_scratch_temp_target(&target)
             {
                 return Some("shell output redirection to a file (> / >>)");
             }
@@ -268,7 +278,19 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
             continue;
         }
         if base == "cp" {
-            return Some("file copy (cp) — use `read_file` + `create_file`");
+            let non_flags: Vec<&str> = cp_toks[i + 1..]
+                .iter()
+                .take_while(|t| !matches!(**t, "|" | "&&" | "||" | ";"))
+                .copied()
+                .filter(|t| !t.starts_with('-'))
+                .collect();
+            let dest_is_scratch = non_flags
+                .last()
+                .map(|d| is_scratch_temp_target(d))
+                .unwrap_or(false);
+            if !dest_is_scratch {
+                return Some("file copy (cp) — use `read_file` + `create_file`");
+            }
         }
         i += 1;
     }
@@ -291,9 +313,12 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
             )
         });
         if base == "rm" && !is_tree_rm {
-            // Block when ANY non-flag argument looks like an individual file.
-            for arg in &toks[i + 1..] {
-                if arg.starts_with('-') {
+            // Block when ANY non-flag argument looks like an individual workspace file.
+            for arg in toks[i + 1..]
+                .iter()
+                .take_while(|t| !matches!(**t, "|" | "&&" | "||" | ";"))
+            {
+                if arg.starts_with('-') || is_scratch_temp_target(arg) {
                     continue;
                 }
                 let abase = arg.rsplit('/').next().unwrap_or(arg);
@@ -303,7 +328,17 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
             }
         }
         if base == "mv" {
-            return Some("file move/rename (mv) — use `create_file` + `delete_file`");
+            let non_flags: Vec<&str> = toks[i + 1..]
+                .iter()
+                .take_while(|t| !matches!(**t, "|" | "&&" | "||" | ";"))
+                .copied()
+                .filter(|t| !t.starts_with('-'))
+                .collect();
+            let all_scratch =
+                !non_flags.is_empty() && non_flags.iter().all(|a| is_scratch_temp_target(a));
+            if !all_scratch {
+                return Some("file move/rename (mv) — use `create_file` + `delete_file`");
+            }
         }
         i += 1;
     }

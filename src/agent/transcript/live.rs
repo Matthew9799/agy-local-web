@@ -147,8 +147,13 @@ impl AgentManager {
             String::new()
         } else {
             let prompt = format!(
-                "The INITIAL USER REQUEST and all later user messages of this conversation are preserved verbatim separately and do NOT need repeating or summarizing.\n\
-                 Produce a dense technical handoff snapshot of ONLY the work performed during the conversation (decisions, modified files, commands run, open bugs, verified outputs) for continuing it:\n\n{digest}"
+                "The INITIAL USER REQUEST and all later user messages of this conversation are preserved verbatim separately and do NOT need repeating.\n\
+                 Produce a dense technical handoff snapshot using these 4 concise sections:\n\
+                 1. Active Constraints & Exclusions (explicitly note any reversed or superseded preferences)\n\
+                 2. Completed Work & Verified Outputs (exact exit codes, test results, commands run)\n\
+                 3. Modified Files & Exact Identifiers (paths, symbols, versions)\n\
+                 4. Open Items & Blockers\n\
+                 Plain text, no preamble:\n\n{digest}"
             );
             self.one_shot_completion(upstream, &prompt, 1_500)
                 .await
@@ -233,9 +238,13 @@ impl AgentManager {
             "No intermediate tool/assistant work recorded before this point.".to_string()
         } else {
             let summary_prompt = format!(
-                "You are compressing the work performed during an active coding session. The system prompt, INITIAL USER REQUEST, and all later user messages are preserved verbatim separately and do NOT need repeating or summarizing.\n\
-                 Produce a dense factual checkpoint of ONLY the work performed in this middle section: files read/edited, commands run, exact task progress, decisions made, errors hit, and verified outputs.\n\
-                 Keep every concrete identifier (paths, versions, commands, numbers). Omit pleasantries. Plain text, no preamble:\n\n{}",
+                "You are compressing the work performed during an active coding session. The system prompt, INITIAL USER REQUEST, and all later user messages are preserved verbatim separately and do NOT need repeating.\n\
+                 Produce a dense factual checkpoint using these 4 concise sections:\n\
+                 1. Active Constraints & Exclusions (explicitly note any reversed or superseded preferences)\n\
+                 2. Completed Work & Verified Outputs (exact exit codes, test results, commands run)\n\
+                 3. Modified Files & Exact Identifiers (paths, symbols, versions, numbers)\n\
+                 4. Open Items & Blockers\n\
+                 Omit pleasantries. Plain text, no preamble:\n\n{}",
                 truncate_chars(&digest, 24_000)
             );
             self.one_shot_completion(upstream, &summary_prompt, 1_500)

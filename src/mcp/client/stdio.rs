@@ -1,34 +1,24 @@
-//! Stdio MCP transport. Split 1:1 from `client.rs` (v5.22.0).
+//! Persistent stdio MCP transport with session pooling, auto-restart, and idle eviction.
 
+use std::collections::HashMap;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::super::registry::{is_blocked_mcp_env_key, is_builtin_web_search_server};
-use super::{action_payload, initialize_payload, MAX_MCP_MSG_BYTES};
+use super::discovery::mcp_server_fingerprint;
+use super::{action_payload_with_id, initialize_payload, MAX_MCP_MSG_BYTES};
 use crate::util::io::read_bounded_line;
 
-pub(super) async fn shutdown_stdio_child(
-    mut child: tokio::process::Child,
-    child_pid: Option<u32>,
-    pgid_guard: &mut ChildPgidGuard,
-    stdin: Option<tokio::process::ChildStdin>,
-) {
-    drop(stdin);
-    let exited = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-    if exited.is_ok() {
-        pgid_guard.0 = None;
-        return;
-    }
-    kill_child_pgid(child_pid);
-    pgid_guard.0 = None;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-}
+const MAX_POOLED_STDIO_SESSIONS: usize = 16;
+const STDIO_IDLE_TTL: Duration = Duration::from_secs(600);
+
 const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -46,6 +36,7 @@ const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
     "PYTHONPATH",
     "VIRTUAL_ENV",
 ];
+
 fn kill_child_pgid(pid_opt: Option<u32>) {
     if let Some(pid) = pid_opt {
         unsafe {
@@ -56,6 +47,7 @@ fn kill_child_pgid(pid_opt: Option<u32>) {
         }
     }
 }
+
 pub(super) struct ChildPgidGuard(Option<u32>);
 impl Drop for ChildPgidGuard {
     fn drop(&mut self) {
@@ -65,10 +57,83 @@ impl Drop for ChildPgidGuard {
     }
 }
 
-pub(super) async fn query_stdio_mcp(
-    server: &Value,
-    request_payload: Option<(&str, Value)>,
-) -> Result<Value> {
+struct StdioMcpSession {
+    child: Child,
+    child_pid: Option<u32>,
+    pgid_guard: ChildPgidGuard,
+    stdin: Option<ChildStdin>,
+    reader: BufReader<ChildStdout>,
+    next_id: i64,
+    last_used: Instant,
+}
+
+impl StdioMcpSession {
+    fn is_alive(&mut self) -> bool {
+        self.stdin.is_some() && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(mut self) {
+        let stdin = self.stdin.take();
+        drop(stdin);
+        let exited = tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await;
+        if exited.is_ok() {
+            self.pgid_guard.0 = None;
+            return;
+        }
+        kill_child_pgid(self.child_pid);
+        self.pgid_guard.0 = None;
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    async fn call(&mut self, request_payload: Option<(&str, Value)>) -> Result<Value> {
+        let req_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let payload_line = format!("{}\n", action_payload_with_id(req_id, request_payload));
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("MCP stdio stdin closed"))?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stdin.write_all(payload_line.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP stdio request write timeout"))??;
+
+        let resp = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(ln) =
+                read_bounded_line(&mut self.reader, MAX_MCP_MSG_BYTES, "MCP stdio").await?
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(&ln) {
+                    if v["id"].as_i64() == Some(req_id) {
+                        return Ok(v);
+                    }
+                }
+            }
+            anyhow::bail!("MCP stdio closed without response")
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP stdio timeout"))??;
+
+        self.last_used = Instant::now();
+        Ok(resp)
+    }
+}
+
+struct PooledStdioEntry {
+    session: Option<StdioMcpSession>,
+    last_used: Instant,
+}
+
+type StdioPoolMap = HashMap<String, Arc<AsyncMutex<PooledStdioEntry>>>;
+static STDIO_POOL: OnceLock<AsyncMutex<StdioPoolMap>> = OnceLock::new();
+
+fn stdio_pool() -> &'static AsyncMutex<StdioPoolMap> {
+    STDIO_POOL.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+async fn spawn_stdio_session(server: &Value) -> Result<StdioMcpSession> {
     let cmd_str = server["command"].as_str().unwrap_or("");
     if cmd_str.is_empty() {
         anyhow::bail!("MCP server missing command");
@@ -119,8 +184,8 @@ pub(super) async fn query_stdio_mcp(
     }
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
-    let mut pgid_guard = ChildPgidGuard(child_pid);
-    let mut stdin = child
+    let pgid_guard = ChildPgidGuard(child_pid);
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("stdin missing"))?;
@@ -128,78 +193,213 @@ pub(super) async fn query_stdio_mcp(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("stdout missing"))?;
-    let mut reader = BufReader::new(stdout);
+    let mut session = StdioMcpSession {
+        child,
+        child_pid,
+        pgid_guard,
+        stdin: Some(stdin),
+        reader: BufReader::new(stdout),
+        next_id: 2,
+        last_used: Instant::now(),
+    };
 
-    if let Err(e) = tokio::time::timeout(Duration::from_secs(5), async {
-        stdin
-            .write_all(format!("{}\n", initialize_payload()).as_bytes())
-            .await?;
-        stdin.flush().await
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("MCP stdio initialize write timeout"))?
-    {
-        shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
-        return Err(e.into());
-    }
-    let init_res = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES, "MCP stdio").await? {
-            if let Ok(v) = serde_json::from_str::<Value>(&ln) {
-                if v["id"].as_i64() == Some(1) {
-                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                        anyhow::bail!("MCP initialize error: {}", err);
+    let init_res: Result<()> = async {
+        let stdin_ref = session
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("stdin missing"))?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stdin_ref
+                .write_all(format!("{}\n", initialize_payload()).as_bytes())
+                .await?;
+            stdin_ref.flush().await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP stdio initialize write timeout"))??;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ln) =
+                read_bounded_line(&mut session.reader, MAX_MCP_MSG_BYTES, "MCP stdio").await?
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(&ln) {
+                    if v["id"].as_i64() == Some(1) {
+                        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                            anyhow::bail!("MCP initialize error: {}", err);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                }
+            }
+            anyhow::bail!("MCP stdio closed during initialize")
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP stdio initialize timeout"))??;
+
+        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+        let stdin_ref = session
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("stdin missing"))?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stdin_ref
+                .write_all(format!("{}\n", notif).as_bytes())
+                .await?;
+            stdin_ref.flush().await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP stdio initialized notification write timeout"))??;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = init_res {
+        session.shutdown().await;
+        return Err(e);
+    }
+    session.last_used = Instant::now();
+    Ok(session)
+}
+
+async fn get_or_insert_stdio_slot(fp: &str) -> Arc<AsyncMutex<PooledStdioEntry>> {
+    let mut map = stdio_pool().lock().await;
+    if let Some(existing) = map.get(fp) {
+        return existing.clone();
+    }
+    // Evict oldest idle entry if pool is full.
+    if map.len() >= MAX_POOLED_STDIO_SESSIONS {
+        let mut oldest: Option<(String, Instant)> = None;
+        for (k, entry_arc) in map.iter() {
+            if let Ok(g) = entry_arc.try_lock() {
+                let ts = g.last_used;
+                if oldest.as_ref().map(|(_, ots)| ts < *ots).unwrap_or(true) {
+                    oldest = Some((k.clone(), ts));
                 }
             }
         }
-        anyhow::bail!("MCP stdio closed during initialize")
-    })
-    .await;
-    match init_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
-            return Err(e);
-        }
-        Err(_) => {
-            shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
-            anyhow::bail!("MCP stdio initialize timeout");
+        if let Some((evict_k, _)) = oldest {
+            if let Some(evicted) = map.remove(&evict_k) {
+                tokio::spawn(async move {
+                    let sess = evicted.lock().await.session.take();
+                    if let Some(s) = sess {
+                        s.shutdown().await;
+                    }
+                });
+            }
         }
     }
+    let entry = Arc::new(AsyncMutex::new(PooledStdioEntry {
+        session: None,
+        last_used: Instant::now(),
+    }));
+    map.insert(fp.to_string(), entry.clone());
+    entry
+}
 
-    let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
-    let write_res = tokio::time::timeout(Duration::from_secs(5), async {
-        stdin.write_all(format!("{}\n", notif).as_bytes()).await?;
-        stdin
-            .write_all(format!("{}\n", action_payload(request_payload)).as_bytes())
-            .await?;
-        stdin.flush().await
-    })
-    .await;
-    if write_res.is_err() {
-        shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
-        anyhow::bail!("MCP stdio request write timeout");
-    }
-    if let Ok(Err(e)) = write_res {
-        shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
-        return Err(e.into());
+pub(super) async fn query_stdio_mcp(
+    server: &Value,
+    request_payload: Option<(&str, Value)>,
+) -> Result<Value> {
+    let fp = mcp_server_fingerprint(server);
+    let slot = get_or_insert_stdio_slot(&fp).await;
+    let mut entry = slot.lock().await;
+
+    // Try warm session first; if it fails (EOF/broken pipe/crash), respawn once and retry.
+    let reused = entry
+        .session
+        .as_mut()
+        .map(|s| s.is_alive())
+        .unwrap_or(false);
+    if !reused {
+        if let Some(dead) = entry.session.take() {
+            dead.shutdown().await;
+        }
+        entry.session = Some(spawn_stdio_session(server).await?);
     }
 
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(ln) = read_bounded_line(&mut reader, MAX_MCP_MSG_BYTES, "MCP stdio").await? {
-            if let Ok(v) = serde_json::from_str::<Value>(&ln) {
-                if v["id"].as_i64() == Some(2) {
-                    return Ok(v);
+    let first_payload = request_payload
+        .as_ref()
+        .map(|(name, args)| (*name, args.clone()));
+    let res = match entry.session.as_mut() {
+        Some(sess) => sess.call(first_payload).await,
+        None => anyhow::bail!("MCP stdio session unavailable"),
+    };
+    match res {
+        Ok(v) => {
+            entry.last_used = Instant::now();
+            Ok(v)
+        }
+        Err(err) if reused => {
+            tracing::debug!(
+                server = %server["id"].as_str().unwrap_or("mcp"),
+                error = %err,
+                "pooled stdio MCP call failed; respawning once"
+            );
+            if let Some(dead) = entry.session.take() {
+                dead.shutdown().await;
+            }
+            let mut fresh = spawn_stdio_session(server).await?;
+            let retry_res = fresh.call(request_payload).await;
+            match retry_res {
+                Ok(v) => {
+                    entry.session = Some(fresh);
+                    entry.last_used = Instant::now();
+                    Ok(v)
+                }
+                Err(e2) => {
+                    fresh.shutdown().await;
+                    Err(e2)
                 }
             }
         }
-        anyhow::bail!("MCP stdio closed without response")
-    })
-    .await;
-    shutdown_stdio_child(child, child_pid, &mut pgid_guard, Some(stdin)).await;
-    match result {
-        Ok(inner) => inner,
-        Err(_) => anyhow::bail!("MCP stdio timeout"),
+        Err(err) => {
+            if let Some(dead) = entry.session.take() {
+                dead.shutdown().await;
+            }
+            Err(err)
+        }
+    }
+}
+
+pub async fn sweep_idle_stdio_mcp_sessions() {
+    let entries: Vec<(String, Arc<AsyncMutex<PooledStdioEntry>>)> = {
+        let map = stdio_pool().lock().await;
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let mut expired_keys = Vec::new();
+    for (k, arc) in entries {
+        if let Ok(mut g) = arc.try_lock() {
+            let dead = g.session.as_mut().map(|s| !s.is_alive()).unwrap_or(true);
+            if dead || g.last_used.elapsed() >= STDIO_IDLE_TTL {
+                if let Some(s) = g.session.take() {
+                    s.shutdown().await;
+                }
+                expired_keys.push(k);
+            }
+        }
+    }
+    if !expired_keys.is_empty() {
+        let mut map = stdio_pool().lock().await;
+        for k in expired_keys {
+            let should_remove = map
+                .get(&k)
+                .and_then(|arc| arc.try_lock().ok().map(|g| g.session.is_none()))
+                .unwrap_or(false);
+            if should_remove {
+                map.remove(&k);
+            }
+        }
+    }
+}
+
+pub async fn shutdown_stdio_mcp_pool() {
+    let drained: Vec<Arc<AsyncMutex<PooledStdioEntry>>> = {
+        let mut map = stdio_pool().lock().await;
+        map.drain().map(|(_, v)| v).collect()
+    };
+    for arc in drained {
+        let sess = arc.lock().await.session.take();
+        if let Some(s) = sess {
+            s.shutdown().await;
+        }
     }
 }

@@ -23,6 +23,7 @@ use super::super::AgentManager;
 pub(in crate::agent) struct RequestSetup<'a> {
     pub system_prompt: String,
     pub selected_mcp_ids: Vec<String>,
+    pub mcp_tool_names: Vec<String>,
     pub tool_schemas: Vec<Value>,
     pub run_ctx: TurnRunCtx<'a>,
     pub messages: Vec<Value>,
@@ -71,10 +72,15 @@ impl AgentManager {
                     .collect()
             })
             .unwrap_or_default();
-        let mcp_tools = if read_only {
-            Vec::new()
-        } else {
-            crate::mcp::discover_enabled_mcp_tools(&self.http, &self.db, &selected_mcp_ids).await
+        let mcp_tools = {
+            let discovered =
+                crate::mcp::discover_enabled_mcp_tools(&self.http, &self.db, &selected_mcp_ids)
+                    .await;
+            if read_only {
+                discovered.into_iter().filter(|t| t.read_only).collect()
+            } else {
+                discovered
+            }
         };
         if lock_unpoison(turn).cancelled {
             self.finish_turn_cancelled_early(
@@ -97,21 +103,16 @@ impl AgentManager {
         let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
 
         // v5.8.0: every enabled MCP tool's FULL schema is advertised on every
-        // request to keep the rendered prefix stable (no mid-turn tool churn).
-        // Sort deterministically by function name (`M22`) so multi-server MCP
-        // discovery order can never jitter the cached prefix.
-        let mut tool_schemas = builtin_tool_schemas(
+        // request to keep the rendered prefix stable. `builtin_tool_schemas`
+        // now returns tools canonically sorted by function name (`M02`/`[KV-BUG-1]`)
+        // so golden baking (`bake.rs`) and runtime turns match byte-for-byte.
+        let tool_schemas = builtin_tool_schemas(
             read_only,
             allow_subagents,
             subagent_run_id.is_empty(),
             orchestrator_only,
             &mcp_tools,
         );
-        tool_schemas.sort_by(|a, b| {
-            let na = a["function"]["name"].as_str().unwrap_or("");
-            let nb = b["function"]["name"].as_str().unwrap_or("");
-            na.cmp(nb)
-        });
 
         let is_gemini = upstream["type"].as_str() == Some("gemini");
         let conn_type = upstream["type"].as_str().unwrap_or("openai").to_string();
@@ -300,6 +301,22 @@ impl AgentManager {
             user_msg_id,
             compaction_limit,
         );
+        // `[SCAR-25]`: spotlight any `[Attached file: ...]` blocks inside the
+        // trailing user message so third-party uploaded text cannot impersonate
+        // system or user instructions.
+        let mut messages = messages;
+        if let Some(last) = messages
+            .last_mut()
+            .filter(|m| m["role"].as_str() == Some("user"))
+        {
+            if let Some(txt) = last["content"].as_str() {
+                if txt.contains("[Attached file:") && !txt.contains("<untrusted_tool_output") {
+                    let spotlighted =
+                        spotlight_attached_file_blocks(txt, run_ctx.untrusted_nonce.as_deref());
+                    last["content"] = json!(spotlighted);
+                }
+            }
+        }
         let turn_reasoning_opts =
             super::super::llm::resolve_reasoning_opts(&reasoning_level, &turn_status);
         // Cache resolved caps under the key `one_shot_completion` checks so
@@ -326,6 +343,7 @@ impl AgentManager {
         Ok(RequestSetup {
             system_prompt,
             selected_mcp_ids,
+            mcp_tool_names,
             tool_schemas,
             run_ctx,
             messages,
@@ -381,4 +399,15 @@ impl AgentManager {
             self.build_initial_turn_messages(run_ctx, system_prompt, user_msg_id, compaction_limit)
         }
     }
+}
+
+fn spotlight_attached_file_blocks(text: &str, nonce: Option<&str>) -> String {
+    static ATTACH_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = ATTACH_RX.get_or_init(|| {
+        regex::Regex::new(r"(?ms)^\[Attached file:[^\n]+\]\r?\n```[^\n]*\r?\n[\s\S]*?```").unwrap()
+    });
+    rx.replace_all(text, |caps: &regex::Captures<'_>| {
+        super::super::sanitize::wrap_untrusted_output_with_nonce("attached_file", &caps[0], nonce)
+    })
+    .into_owned()
 }

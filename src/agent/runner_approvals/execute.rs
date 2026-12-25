@@ -17,9 +17,67 @@ use crate::util::{lock_unpoison, now_ts};
 use super::super::live_turn::{truncate_tool_result_preview, wait_turn_cancel};
 
 use super::super::runner_common::{
-    is_tool_error_output, parse_subagent_call_args, ToolStepTrack, TurnRunCtx, MAX_TERM_LRU,
+    is_tool_error_output, parse_subagent_call_args, parse_subagent_max_steps, ToolStepTrack,
+    TurnRunCtx, MAX_TERM_LRU,
 };
 use super::super::AgentManager;
+
+fn file_mtime_len_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let md = std::fs::symlink_metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((mtime_ms, md.len()))
+}
+
+fn spill_oversized_tool_output(
+    db_dir: &std::path::Path,
+    turn_id: &str,
+    tc_id: &str,
+    raw: &str,
+) -> Option<std::path::PathBuf> {
+    const MAX_SPILL_BYTES: usize = 2 * 1024 * 1024;
+    let spill_dir = db_dir.join("tool_spill");
+    std::fs::create_dir_all(&spill_dir).ok()?;
+    let safe_tc: String = tc_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    let safe_tid: String = turn_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let fname = format!(
+        "{}_{}_{}.txt",
+        if safe_tid.is_empty() {
+            "turn"
+        } else {
+            &safe_tid
+        },
+        if safe_tc.is_empty() { "call" } else { &safe_tc },
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let path = spill_dir.join(fname);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path).ok()?;
+    let cut = super::super::sanitize::floor_char_boundary(raw, MAX_SPILL_BYTES);
+    std::io::Write::write_all(&mut f, &raw.as_bytes()[..cut]).ok()?;
+    Some(path)
+}
 
 impl AgentManager {
     #[allow(clippy::too_many_arguments)]
@@ -32,6 +90,8 @@ impl AgentManager {
         tool_entry_idx: usize,
         tool_result: String,
         tool_err: String,
+        is_framework_origin: bool,
+        breaker_warn: Option<&str>,
         sub_meta: Option<(String, u64, f64)>,
         messages: &mut Vec<Value>,
     ) {
@@ -82,6 +142,39 @@ impl AgentManager {
             }
         }
 
+        // Maintain per-turn read-file stamps for stale-edit detection.
+        {
+            let low_name = fn_name.to_ascii_lowercase();
+            let track_stamp = tool_err.is_empty()
+                && matches!(
+                    low_name.as_str(),
+                    "read_file"
+                        | "view_file"
+                        | "edit_file"
+                        | "replace_file_content"
+                        | "patch_file"
+                        | "create_file"
+                        | "write_to_file"
+                );
+            if track_stamp {
+                if let Some(raw_p) = crate::tools::extract_raw_path(args_val) {
+                    let for_write = !matches!(low_name.as_str(), "read_file" | "view_file");
+                    if let Ok(resolved) = crate::tools::resolve_workspace_path(
+                        raw_p,
+                        &ctx.workspace,
+                        ctx.allow_outside_reads,
+                        for_write,
+                        Some(self.db.db_dir()),
+                    ) {
+                        if let Some(stamp) = file_mtime_len_stamp(&resolved) {
+                            let key = resolved.display().to_string();
+                            lock_unpoison(ctx.turn).read_file_stamps.insert(key, stamp);
+                        }
+                    }
+                }
+            }
+        }
+
         let llm_content = {
             let low = fn_name.to_ascii_lowercase();
             let is_internal_control = matches!(
@@ -89,26 +182,67 @@ impl AgentManager {
                 "update_steps" | "get_steps" | "ask_user" | "share_file"
             );
             let is_paginated_reader = matches!(low.as_str(), "read_file" | "view_file");
-            let needs_spotlighting = !is_internal_control;
-            let body = if !is_internal_control && !is_paginated_reader && tool_err.is_empty() {
-                crate::agent::cap_llm_tool_output(&tool_result, ctx.max_llm_tool_output_chars)
+            let total_chars = tool_result.chars().count();
+            let body = if !is_internal_control
+                && !is_paginated_reader
+                && ctx.max_llm_tool_output_chars > 0
+                && total_chars > ctx.max_llm_tool_output_chars
+            {
+                let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
+                let spill_note = spill_oversized_tool_output(
+                    self.db.db_dir(),
+                    &turn_id,
+                    tc_id,
+                    &tool_result,
+                )
+                .map(|p| {
+                    format!(
+                        "\n[Full raw output ({total_chars} chars) saved to {}; use `read_file` or `search_directory` to inspect omitted sections.]",
+                        p.display()
+                    )
+                })
+                .unwrap_or_default();
+                format!(
+                    "{}{spill_note}",
+                    crate::agent::cap_llm_tool_output(&tool_result, ctx.max_llm_tool_output_chars)
+                )
             } else {
                 tool_result
             };
-            if needs_spotlighting
-                && tool_err.is_empty()
-                && !body.starts_with("Command still running in background (CommandId:")
-                && !body.starts_with("<untrusted_tool_output ")
-                && !body.starts_with("<untrusted_tool_output_")
+            let is_bg_started_notice =
+                body.starts_with("Command still running in background (CommandId:");
+            let already_wrapped = body.starts_with("<untrusted_tool_output ")
+                || body.starts_with("<untrusted_tool_output_");
+            let spot_source = if let Some(spec) = ctx.mcp_map.get(fn_name) {
+                let srv = spec.server["name"].as_str().unwrap_or("mcp");
+                format!("mcp.{srv}.{fn_name}")
+            } else {
+                fn_name.to_string()
+            };
+            // `P0-2`/`[SCAR-26]`: never skip spotlighting based on `body.starts_with("Error:")`!
+            // Only explicit harness-generated messages (`is_framework_origin`), internal control
+            // tools, or background-launch notices bypass spotlighting.
+            let mut framed = if !is_internal_control
+                && !is_framework_origin
+                && !is_bg_started_notice
+                && !already_wrapped
             {
                 crate::agent::wrap_untrusted_output_with_nonce(
-                    fn_name,
+                    &spot_source,
                     &body,
                     ctx.untrusted_nonce.as_deref(),
                 )
             } else {
                 body
+            };
+            // `C7`: append authoritative circuit-breaker warning OUTSIDE `<untrusted_tool_output>`
+            // inside `<agy_harness_notice>` so the model never treats it as untrusted data.
+            if let Some(warn) = breaker_warn.filter(|w| !w.trim().is_empty()) {
+                if !framed.starts_with("Circuit breaker:") {
+                    framed = format!("{framed}\n\n{}", crate::agent::format_harness_notice(warn));
+                }
             }
+            framed
         };
         messages.push(json!({
             "role": "tool",
@@ -119,16 +253,17 @@ impl AgentManager {
 
     /// After a step that did not call `update_steps`: if the plan card still
     /// has open steps, append an escalating sync reminder to the last tool
-    /// result so the model keeps the card current.
+    /// result wrapped in `<agy_harness_notice>`. Returns `true` when emitted
+    /// so `LocalQuantized` suppresses duplicate `[Progress check]` (`C6`).
     pub(in crate::agent) fn maybe_append_plan_sync_reminder(
         &self,
         ctx: &TurnRunCtx<'_>,
         step_called_update_steps: bool,
         steps_since_plan_update: &mut u32,
         messages: &mut [Value],
-    ) {
+    ) -> bool {
         if step_called_update_steps {
-            return;
+            return false;
         }
         let current_steps = lock_unpoison(ctx.turn).steps.clone();
         let has_open = current_steps
@@ -142,12 +277,17 @@ impl AgentManager {
                 if let Some(last_msg) = messages.last_mut() {
                     if last_msg["role"].as_str() == Some("tool") {
                         let existing = last_msg["content"].as_str().unwrap_or("");
-                        last_msg["content"] = json!(format!("{existing}\n\n{reminder}"));
+                        last_msg["content"] = json!(format!(
+                            "{existing}\n\n{}",
+                            crate::agent::format_harness_notice(&reminder)
+                        ));
                         *steps_since_plan_update = 0;
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 
     /// Capture the pre-write snapshot of a file-modifying tool's target and
@@ -286,8 +426,9 @@ impl AgentManager {
             }
             let (sub_prompt, sub_role, sub_model, sub_ws, sub_ro) =
                 parse_subagent_call_args(args_val, &ctx.workspace);
+            let sub_max_steps = parse_subagent_max_steps(args_val);
             let started = now_ts();
-            return match self.launch_subagent(
+            return match self.launch_subagent_with_max_steps(
                 ctx.cid,
                 &sub_prompt,
                 &sub_role,
@@ -296,6 +437,7 @@ impl AgentManager {
                 &sub_model,
                 &sub_ws,
                 sub_ro,
+                sub_max_steps,
             ) {
                 Ok(run) => {
                     let rid = run["id"].as_str().unwrap_or("").to_string();
@@ -384,11 +526,45 @@ impl AgentManager {
             };
         }
 
+        // Stale-read guard for `edit_file`: if this turn previously read the
+        // target file and its on-disk `(mtime_ms, len)` changed externally since
+        // that read, reject the edit so the model re-reads fresh content first.
+        if !ctx.read_only
+            && matches!(
+                fn_name.to_ascii_lowercase().as_str(),
+                "edit_file" | "replace_file_content" | "patch_file"
+            )
+        {
+            if let Some(raw_p) = crate::tools::extract_raw_path(args_val) {
+                if let Ok(resolved) = crate::tools::resolve_workspace_path(
+                    raw_p,
+                    &ctx.workspace,
+                    ctx.allow_outside_reads,
+                    true,
+                    Some(self.db.db_dir()),
+                ) {
+                    let key = resolved.display().to_string();
+                    let recorded = lock_unpoison(ctx.turn).read_file_stamps.get(&key).copied();
+                    if let (Some(prev), Some(cur)) = (recorded, file_mtime_len_stamp(&resolved)) {
+                        if prev != cur {
+                            let err = format!(
+                                "Error: {} was modified on disk since you last read it in this turn. Call `read_file` to inspect the current contents before editing.",
+                                resolved.display()
+                            );
+                            *track.tool_err = err.clone();
+                            return err;
+                        }
+                    }
+                }
+            }
+        }
+
         // Every enabled MCP tool's full schema is advertised on every request
         // (v5.8.0: lazy/deferred loading removed), so a dispatchable MCP call
-        // always resolves here by its exposed name.
-        if !ctx.read_only {
-            if let Some(mcp_spec) = ctx.mcp_map.get(fn_name) {
+        // always resolves here by its exposed name. In read-only mode, only
+        // MCP tools marked `read_only` are dispatchable.
+        if let Some(mcp_spec) = ctx.mcp_map.get(fn_name) {
+            if !ctx.read_only || mcp_spec.read_only {
                 let out = tokio::select! {
                     _ = wait_turn_cancel(ctx.turn) => {
                         *track.tool_err = "Cancelled.".to_string();

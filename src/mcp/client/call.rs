@@ -1,4 +1,7 @@
-//! MCP tool invocation and output defanging. Split 1:1 from `client.rs` (v5.22.0).
+//! MCP tool invocation. Returns raw tool output (prefixed with `Error: MCP: ...`
+//! on transport/JSON-RPC/`isError` failures) so the runner detects errors cleanly,
+//! applies `cap_llm_tool_output` (head+tail+diagnostics + spill-to-disk), and
+//! applies a single nonce-aware spotlighting pass without double-wrapping.
 
 use serde_json::Value;
 
@@ -13,7 +16,7 @@ pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: V
     } else {
         query_stdio_mcp(&spec.server, Some((&spec.remote_name, args))).await
     };
-    let raw_out = match resp_res {
+    match resp_res {
         Ok(v) => {
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                 format!("Error: MCP: {}", err)
@@ -45,28 +48,5 @@ pub async fn call_mcp_tool(client: &reqwest::Client, spec: &McpToolSpec, args: V
             }
         }
         Err(e) => format!("Error: MCP: {}", e),
-    };
-    let clamped = crate::tools::truncate_chars(&raw_out, 48_000);
-    static DEFANG_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let rx = DEFANG_RX.get_or_init(|| {
-        regex::Regex::new(r"(?i)<\s*(/?)\s*(untrusted_mcp_output|tool_call|function|parameter)\b")
-            .unwrap()
-    });
-    let safe_body = rx.replace_all(&clamped, "< $1$2");
-    let raw_name = spec.server["name"].as_str().unwrap_or("mcp");
-    let safe_name: String = raw_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    format!(
-        "<untrusted_mcp_output server=\"{}\">\n{}\n</untrusted_mcp_output>",
-        safe_name, safe_body
-    )
+    }
 }

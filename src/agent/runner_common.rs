@@ -52,19 +52,38 @@ pub(super) const MAX_TERM_LRU: usize = 256;
 
 /// Classify a tool result string as an error (used to fail the tool entry and
 /// record `tool_err` without treating a plain success string as failure).
-/// Also catches non-zero shell exit codes (`ExitCode: N` where `N != 0`).
+/// Catches non-zero shell exit codes across foreground (`Command exited with
+/// status N.`), persistent (`Exit code: N`), and background (`ExitCode: N`)
+/// formats as well as policy/circuit-breaker blocks.
 pub(super) fn is_tool_error_output(out: &str) -> bool {
     if out.starts_with("Error:")
         || out.starts_with("Error ")
         || out.starts_with("Tool panicked:")
         || out.starts_with("Circuit breaker:")
+        || out.starts_with("Policy block:")
     {
         return true;
     }
-    if let Some(rest) = out.lines().find_map(|l| l.trim().strip_prefix("ExitCode:")) {
-        let code_tok = rest.split_whitespace().next().unwrap_or("");
-        if let Ok(code) = code_tok.parse::<i32>() {
-            return code != 0;
+    for line in out.lines().take(6) {
+        let t = line.trim();
+        if let Some(rest) = t
+            .strip_prefix("ExitCode:")
+            .or_else(|| t.strip_prefix("Exit code:"))
+        {
+            let code_tok = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(code) = code_tok.parse::<i32>() {
+                return code != 0;
+            }
+        }
+        if let Some(rest) = t.strip_prefix("Command exited with status ") {
+            let code_tok = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.');
+            if let Ok(code) = code_tok.parse::<i32>() {
+                return code != 0;
+            }
         }
     }
     false
@@ -82,30 +101,44 @@ pub(super) fn validate_tool_call_args(fn_name: &str, args: &Value) -> Option<Str
                 .unwrap_or(false)
         })
     };
+    let has_path = crate::tools::extract_raw_path(args).is_some();
     match low.as_str() {
         "read_file" | "view_file" | "delete_file" | "remove_file" => {
-            if !has_any_nonempty_str(&["path", "Path", "file_path", "TargetFile"]) {
+            if !has_path {
                 return Some(format!(
                     "Error: `{fn_name}` requires a non-empty `path` string argument."
                 ));
             }
         }
         "edit_file" | "replace_file_content" | "patch_file" => {
-            if !has_any_nonempty_str(&["path", "Path", "file_path", "TargetFile"]) {
+            if !has_path {
                 return Some(format!(
                     "Error: `{fn_name}` requires a non-empty `path` string argument."
                 ));
             }
-            let has_single = args.get("Target").or_else(|| args.get("target")).is_some()
+            let has_single = (args.get("Target").or_else(|| args.get("target")).is_some()
                 && args
                     .get("Replacement")
                     .or_else(|| args.get("replacement"))
-                    .is_some();
+                    .is_some())
+                || (args
+                    .get("TargetContent")
+                    .or_else(|| args.get("target_content"))
+                    .is_some()
+                    && args
+                        .get("ReplacementContent")
+                        .or_else(|| args.get("replacement_content"))
+                        .is_some());
             let has_edits = args
                 .get("Edits")
                 .or_else(|| args.get("edits"))
-                .and_then(|v| v.as_array())
-                .map(|a| !a.is_empty())
+                .or_else(|| args.get("ReplacementChunks"))
+                .or_else(|| args.get("replacement_chunks"))
+                .map(|v| match v {
+                    Value::Array(a) => !a.is_empty(),
+                    Value::String(s) => !s.trim().is_empty(),
+                    _ => false,
+                })
                 .unwrap_or(false);
             if !has_single && !has_edits {
                 return Some(format!(
@@ -114,7 +147,7 @@ pub(super) fn validate_tool_call_args(fn_name: &str, args: &Value) -> Option<Str
             }
         }
         "create_file" | "write_to_file" => {
-            if !has_any_nonempty_str(&["path", "Path", "file_path", "TargetFile"]) {
+            if !has_path {
                 return Some(format!(
                     "Error: `{fn_name}` requires a non-empty `path` string argument."
                 ));
@@ -122,6 +155,7 @@ pub(super) fn validate_tool_call_args(fn_name: &str, args: &Value) -> Option<Str
             if args
                 .get("Content")
                 .or_else(|| args.get("content"))
+                .or_else(|| args.get("CodeContent"))
                 .is_none()
             {
                 return Some(format!(
@@ -230,7 +264,7 @@ pub(super) fn is_parallel_read_fs_tool(low: &str) -> bool {
 }
 
 /// Parse the tolerant `invoke_subagent` argument shape (Pascal/camel/snake
-/// aliases) into (prompt, role, model, workspace, read_only).
+/// aliases) into (prompt, role, model, workspace, read_only, max_steps).
 pub(super) fn parse_subagent_call_args(
     args_val: &Value,
     default_ws: &str,
@@ -263,6 +297,15 @@ pub(super) fn parse_subagent_call_args(
     (sub_prompt, sub_role, sub_model, sub_ws, sub_ro)
 }
 
+pub(super) fn parse_subagent_max_steps(args_val: &Value) -> Option<u32> {
+    args_val
+        .get("MaxSteps")
+        .or_else(|| args_val.get("max_steps"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(200) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,17 +322,35 @@ mod tests {
         assert!(is_tool_error_output("ExitCode: 1\nboom"));
         assert!(is_tool_error_output("output\nExitCode: 127"));
         assert!(!is_tool_error_output("ExitCode: 0\nok"));
+        assert!(is_tool_error_output("Command exited with status 1.\nfail"));
+        assert!(!is_tool_error_output("Command exited with status 0.\nok"));
+        assert!(is_tool_error_output("TerminalID: t1\nExit code: 2\nerr"));
+        assert!(!is_tool_error_output("TerminalID: t1\nExit code: 0\nok"));
         assert!(is_tool_error_output("Circuit breaker: blocked"));
+        assert!(is_tool_error_output("Policy block: disallowed"));
     }
 
     #[test]
     fn validate_tool_call_args_catches_missing_required_keys() {
         assert!(validate_tool_call_args("read_file", &json!({})).is_some());
         assert!(validate_tool_call_args("read_file", &json!({"path": "a.rs"})).is_none());
+        assert!(
+            validate_tool_call_args("read_file", &json!({"AbsolutePath": "/ws/a.rs"})).is_none()
+        );
         assert!(validate_tool_call_args("edit_file", &json!({"path": "a.rs"})).is_some());
         assert!(validate_tool_call_args(
             "edit_file",
             &json!({"path": "a.rs", "Target": "x", "Replacement": "y"})
+        )
+        .is_none());
+        assert!(validate_tool_call_args(
+            "edit_file",
+            &json!({"TargetFile": "a.rs", "TargetContent": "x", "ReplacementContent": "y"})
+        )
+        .is_none());
+        assert!(validate_tool_call_args(
+            "create_file",
+            &json!({"TargetFile": "a.rs", "CodeContent": "hi"})
         )
         .is_none());
         assert!(validate_tool_call_args("run_command", &json!({"CommandLine": "  "})).is_some());

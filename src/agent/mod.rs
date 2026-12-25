@@ -51,13 +51,16 @@ pub use loop_detector::{
     LOOP_SENTENCE_REPEATS, LOOP_SENTENCE_SIMILARITY,
 };
 pub use prompt::{
-    build_golden_system_prompt, build_golden_system_prompt_for, build_static_prefix_for_db,
-    default_compaction_threshold, detect_prompt_profile, max_llm_tool_output_chars,
-    PromptBuildOptions, PromptProfile, COMPACTION_PROTOCOL, COMPACT_MARKER, INITIAL_REQUEST_MARKER,
+    build_golden_system_prompt, build_golden_system_prompt_for,
+    build_golden_system_prompt_with_mcp, build_static_prefix_for_db, default_compaction_threshold,
+    detect_prompt_profile, max_llm_tool_output_chars, max_resume_note_chars, PromptBuildOptions,
+    PromptProfile, COMPACTION_ANCHOR_NOTE, COMPACTION_PROTOCOL, COMPACT_MARKER,
+    INITIAL_REQUEST_MARKER,
 };
 pub use sanitize::{
     cap_llm_tool_output, clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup,
-    floor_char_boundary, format_clean_chat_title, parse_chat_meta_tag, strip_chat_meta_tags,
+    floor_char_boundary, format_clean_chat_title, format_harness_notice, neutralize_harness_tags,
+    neutralize_user_harness_tags, parse_chat_meta_tag, strip_chat_meta_tags,
     strip_complete_leaked_calls_from_turn, strip_leaked_atem_outside_fences,
     strip_leaked_tool_call_from_turn, strip_thinking_blocks, wrap_untrusted_output,
     wrap_untrusted_output_with_nonce, StreamMetaParser,

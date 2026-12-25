@@ -1,4 +1,7 @@
-//! Tier 4 — Model-class prompt profiles sharing one immutable Tier 1 core.
+//! Tier 2.4 — Model-class prompt profiles sharing one immutable Tier 1 core.
+//! Placed inside the static prefix BEFORE Tier 2.5 (`<mandatory_notes>`) and
+//! Tier 3 (`<session_context>`) so profile deltas are baked into llama.cpp
+//! golden slot 0 and included in Anthropic/OpenRouter static cache blocks.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptProfile {
@@ -6,20 +9,20 @@ pub enum PromptProfile {
     FrontierReasoning,
     /// Fast / non-reasoning remote models (concise explicit planning & check scaffold).
     FrontierFast,
-    /// Local / quantized runtimes (tighter budget, omit optional modules, anti-loop delta).
+    /// Local / quantized runtimes (tighter budget, flat syntax, small edit chunks).
     LocalQuantized,
 }
 
-pub const FRONTIER_FAST_DELTA: &str = "<fast_profile>\n\
-Before multi-step edits, briefly identify the exact files to inspect and the scoped check you will run afterward; batch independent reads.\n\
-</fast_profile>";
+pub const FRONTIER_FAST_DELTA: &str = "<profile_fast>\n\
+Before multi-step edits, list the target files and scoped verification check internally, batch independent reads, then apply edits and run the check.\n\
+</profile_fast>";
 
-pub const LOCAL_QUANTIZED_DELTA: &str = "<local_q4_profile>\n\
-- Batch independent read-only lookups in one turn; keep mutating calls focused and small (`edit_file`: 1-2 chunks per call).\n\
-- Copy exact lines from tool output when citing or editing; diagnose errors internally before retrying with changed arguments or tool.\n\
-- After editing, run the narrowest check that proves the fix.\n\
-- Deliver plain, concise output without unrequested extras.\n\
-</local_q4_profile>";
+pub const LOCAL_QUANTIZED_DELTA: &str = "<profile_local_q4>\n\
+- Emit empty assistant text whenever calling tools (no narration preambles); batch independent read-only lookups in one turn and keep mutating calls small (`edit_file`: 1-2 chunks per call).\n\
+- When a request is ambiguous or requests an irreversible production change without details, call `ask_user` first instead of guessing or running commands.\n\
+- Copy exact observed lines when citing or editing; on any error, change arguments or tool before retrying.\n\
+- Run the narrowest check that proves the edit, then deliver a plain, concise answer.\n\
+</profile_local_q4>";
 
 /// Default auto-compaction threshold for a prompt profile (tokens).
 pub fn default_compaction_threshold(profile: PromptProfile) -> usize {
@@ -30,12 +33,20 @@ pub fn default_compaction_threshold(profile: PromptProfile) -> usize {
 }
 
 /// Default per-tool-output character cap for LLM-facing history (preserving
-/// full preview in UI). Caps oversized logs/MCP dumps before forcing costly
-/// history compaction that invalidates prompt caching and erodes rule adherence.
+/// full preview in UI).
 pub fn max_llm_tool_output_chars(profile: PromptProfile) -> usize {
     match profile {
         PromptProfile::LocalQuantized => 24_000,
         PromptProfile::FrontierReasoning | PromptProfile::FrontierFast => 48_000,
+    }
+}
+
+/// Profile-aware character cap on `<resume_note>` injected into Tier 3 so a
+/// giant persisted note cannot blow Local Q4's compaction window on Turn 1.
+pub fn max_resume_note_chars(profile: PromptProfile) -> usize {
+    match profile {
+        PromptProfile::LocalQuantized => 4_000,
+        PromptProfile::FrontierReasoning | PromptProfile::FrontierFast => 12_000,
     }
 }
 
@@ -68,7 +79,15 @@ pub fn detect_prompt_profile(
         return PromptProfile::LocalQuantized;
     }
 
-    if matches!(lvl.as_str(), "off" | "none" | "low" | "minimal") {
+    let explicit_low_reasoning = matches!(lvl.as_str(), "off" | "none" | "low" | "minimal");
+    let looks_non_reasoning_fast = (mid.contains("haiku")
+        || mid.contains("flash-lite")
+        || mid.contains("gpt-4o-mini")
+        || mid.contains("gpt-4.1-mini")
+        || mid.contains("gpt-4.1-nano"))
+        && !matches!(lvl.as_str(), "high" | "xhigh" | "max");
+
+    if explicit_low_reasoning || looks_non_reasoning_fast {
         return PromptProfile::FrontierFast;
     }
 

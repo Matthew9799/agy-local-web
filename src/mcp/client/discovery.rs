@@ -9,8 +9,9 @@ use super::super::registry::list_servers;
 use super::http::query_http_mcp;
 use super::stdio::query_stdio_mcp;
 use super::{
-    mcp_discovery_cache, sanitize_mcp_tool_name, McpToolSpec, RawToolMeta, MAX_MCP_DESC_CHARS,
-    MAX_MCP_PARAMS_BYTES, MCP_DISCOVERY_CACHE_TTL, MCP_NEGATIVE_CACHE_TTL,
+    is_known_read_only_mcp_tool, mcp_discovery_cache, sanitize_mcp_tool_name, McpToolSpec,
+    RawToolMeta, MAX_MCP_DESC_CHARS, MAX_MCP_PARAMS_BYTES, MCP_DISCOVERY_CACHE_TTL,
+    MCP_NEGATIVE_CACHE_TTL,
 };
 use crate::db::Database;
 use crate::util::lock_unpoison;
@@ -50,10 +51,16 @@ pub(super) async fn probe_single_server(
         } else {
             json!({"type": "object", "properties": {}})
         };
+        let read_only = t
+            .get("annotations")
+            .and_then(|a| a.get("readOnlyHint").or_else(|| a.get("read_only_hint")))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| is_known_read_only_mcp_tool(remote_name));
         out.push(RawToolMeta {
             remote_name: remote_name.to_string(),
             description,
             params,
+            read_only,
         });
     }
     Some(out)
@@ -191,12 +198,32 @@ pub async fn discover_enabled_mcp_tools_checked(
     .into_iter()
     .map(String::from)
     .collect();
+    let serena_allow_writes = db
+        .get_setting("serena_allow_writes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     for (srv, metas_opt) in servers.into_iter().zip(per_server_raw) {
         let Some(metas) = metas_opt else {
             continue;
         };
         let sid = srv["id"].as_str().unwrap_or("mcp").to_string();
+        let is_serena_srv = sid.to_ascii_lowercase().contains("serena")
+            || srv["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("serena");
         for meta in metas {
+            // `M15`/`[SCAR-10]`: filter untrusted Serena file-editing tools
+            // deterministically in code instead of advertising them and relying
+            // on negative prompt prose (opt-in via `serena_allow_writes=true`).
+            if should_filter_serena_write_tool(
+                is_serena_srv,
+                serena_allow_writes,
+                &meta.remote_name,
+            ) {
+                continue;
+            }
             let safe_remote = sanitize_mcp_tool_name(&meta.remote_name);
             let safe_sid = sanitize_mcp_tool_name(&sid);
             let mut exposed = if seen_names.contains(&safe_remote.to_ascii_lowercase()) {
@@ -248,8 +275,52 @@ pub async fn discover_enabled_mcp_tools_checked(
                         "parameters": params,
                     }
                 }),
+                read_only: meta.read_only,
             });
         }
     }
     (specs, failed_enabled)
+}
+
+fn should_filter_serena_write_tool(
+    is_serena_srv: bool,
+    serena_allow_writes: bool,
+    remote_name: &str,
+) -> bool {
+    is_serena_srv
+        && !serena_allow_writes
+        && matches!(
+            remote_name.trim().to_ascii_lowercase().as_str(),
+            "replace_symbol_body"
+                | "insert_after_symbol"
+                | "insert_before_symbol"
+                | "replace_regex"
+                | "rename_symbol"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_filter_serena_write_tool;
+
+    #[test]
+    fn serena_write_tools_filtered_unless_opted_in() {
+        for tool in [
+            "replace_symbol_body",
+            "insert_after_symbol",
+            "insert_before_symbol",
+            "replace_regex",
+            "rename_symbol",
+        ] {
+            assert!(should_filter_serena_write_tool(true, false, tool));
+            assert!(!should_filter_serena_write_tool(true, true, tool));
+            assert!(!should_filter_serena_write_tool(false, false, tool));
+        }
+        assert!(!should_filter_serena_write_tool(true, false, "find_symbol"));
+        assert!(!should_filter_serena_write_tool(
+            true,
+            false,
+            "get_diagnostics_for_file"
+        ));
+    }
 }

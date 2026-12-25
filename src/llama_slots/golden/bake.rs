@@ -76,14 +76,9 @@ pub async fn bake_golden_slot_for(db: &Database, client: &reqwest::Client, level
         return json!({"ok": false, "skipped": true, "reason": "slot 0 is currently busy"});
     }
 
-    let prefix = static_system_prefix_for(db, &norm_level);
-    if prefix.trim().is_empty() {
-        return json!({"ok": false, "skipped": true});
-    }
-    // Include the exact built-in + enabled MCP tool schemas so llama-server's
-    // chat template renders and caches BOTH the full system prompt AND the
-    // full tool definitions (which live inside the system block on models
-    // like Muse-Glimmer / Llama / Qwen).
+    // Discover enabled MCP tools BEFORE building the golden prefix so `prefix`
+    // resolves MCP capability modules (`find_symbol`, `web_search`, etc.) by
+    // exact advertised tool names — identical to runtime `request.rs` (`[KV-BUG-4]`).
     let (mcp_tools, failed_mcp) =
         crate::mcp::discover_enabled_mcp_tools_checked(client, db, &[]).await;
     if failed_mcp > 0 {
@@ -96,6 +91,11 @@ pub async fn bake_golden_slot_for(db: &Database, client: &reqwest::Client, level
             "skipped": true,
             "reason": format!("{failed_mcp} enabled MCP server(s) unreachable during golden bake")
         });
+    }
+    let mcp_tool_names: Vec<String> = mcp_tools.iter().map(|t| t.exposed_name.clone()).collect();
+    let prefix = crate::agent::build_golden_system_prompt_with_mcp(db, Some(&mcp_tool_names));
+    if prefix.trim().is_empty() {
+        return json!({"ok": false, "skipped": true});
     }
     let max_p = db
         .get_setting("subagents_max_parallel")

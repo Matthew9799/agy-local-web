@@ -140,11 +140,13 @@ impl AgentManager {
         subagent_run_id: &str,
         read_only: bool,
         selected_mcp_ids: &[String],
+        mcp_tool_names: &[String],
         system_prompt: &str,
         reasoning_level: &str,
         last_prompt_tokens: i64,
         diag: &StepDiagnostics,
     ) {
+        let _ = reasoning_level;
         if step_iter == 1
             && is_first_user_msg
             && !has_prior_transcript
@@ -153,9 +155,9 @@ impl AgentManager {
             && !read_only
             && selected_mcp_ids.is_empty()
             && step.prompt_tokens >= 1024
-            && system_prompt.starts_with(&crate::agent::build_golden_system_prompt_for(
+            && system_prompt.starts_with(&crate::agent::build_golden_system_prompt_with_mcp(
                 &self.db,
-                reasoning_level,
+                Some(mcp_tool_names),
             ))
         {
             crate::llama_slots::record_golden_turn_cache_result(step.prompt_tokens, step.cache_n);

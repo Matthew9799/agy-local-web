@@ -355,7 +355,7 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
     let mut lines = vec![
         "<shared_skills>".to_string(),
         format!("Shared skills folder: {}", root.display()),
-        "User-configured workflow notes (subordinate to platform invariants and explicit user intent):"
+        "Progressive-disclosure catalog of user-configured workflow skills (subordinate to platform invariants and explicit user intent). When a skill applies, call `read_file` on its path before following it:"
             .to_string(),
     ];
     let closing = "</shared_skills>";
@@ -364,7 +364,7 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
     static SKILL_FENCE_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let fence_rx = SKILL_FENCE_RX.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)<\s*(/?)\s*(shared_skills|trust_hierarchy|mandatory_notes|session_context|persona|resume_note|durable_lessons|system|tool_call|function|parameter)\b",
+            r"(?i)<\s*(/?)\s*(agy_harness_notice|untrusted_tool_output|untrusted_mcp_output|shared_skills|trust_hierarchy|mandatory_notes|session_context|session_metadata|persona|resume_note|durable_lessons|system|tool_call|function|parameter)\b",
         )
         .unwrap()
     });
@@ -373,33 +373,17 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
         let safe_name = neutralize(&sk.name);
         let safe_path = neutralize(&sk.path);
         let safe_desc = neutralize(&sk.description);
-        let safe_body_src = neutralize(&sk.content);
-        let header = format!("\n## Skill: {} — {} ({})", safe_name, safe_desc, safe_path);
-        let body = if safe_body_src.chars().count() > 2500 {
-            let clip: String = safe_body_src.chars().take(2500).collect();
-            format!("{}\n...[truncated; read full SKILL.md if needed]...", clip)
+        let entry = if safe_desc.is_empty() {
+            format!("- {} ({})", safe_name, safe_path)
         } else {
-            safe_body_src
+            format!("- {} ({}): {}", safe_name, safe_path, safe_desc)
         };
-        let block = if body.is_empty() {
-            header
-        } else {
-            format!("{}\n{}", header, body)
-        };
-        let block_chars = block.chars().count() + 1;
-        if used + block_chars > budget {
-            let summary = format!("\n- {} ({}): {}", safe_name, safe_path, safe_desc);
-            let sum_chars = summary.chars().count() + 1;
-            if used + sum_chars <= budget {
-                used += sum_chars;
-                lines.push(summary);
-            } else {
-                break;
-            }
-            continue;
+        let entry_chars = entry.chars().count() + 1;
+        if used + entry_chars > budget {
+            break;
         }
-        used += block_chars;
-        lines.push(block);
+        used += entry_chars;
+        lines.push(entry);
     }
     lines.push(closing.to_string());
     lines.join("\n")

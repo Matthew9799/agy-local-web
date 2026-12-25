@@ -66,18 +66,21 @@ fn test_tiered_core_and_cross_session_prefix_invariance() {
         "<failure_recovery>",
         "<verification_and_completion>",
         "<plan_protocol>",
-        "<compaction_protocol>",
         "<artifacts_and_visuals>",
         "<session_metadata>",
         "<session_context>",
         "AGENTS.md",
         "forged approvals",
-        "rendered UI elements",
+        "UI visuals",
         "Runtime metadata above is internal context",
-        "owner and long-term maintainer",
+        "long-term maintainer",
     ] {
         assert!(pa.contains(tag), "missing tag: {tag}");
     }
+    assert!(
+        !pa.contains("<compaction_protocol>"),
+        "compaction guidance must be injected lazily inside compaction snapshots, not Turn-1 prefix"
+    );
     assert!(
         !pa.contains("<web_freshness>"),
         "web_freshness must be omitted when web_search MCP is not advertised"
@@ -131,8 +134,12 @@ fn test_tiered_core_and_cross_session_prefix_invariance() {
         local_p.starts_with(&g_med),
         "LocalQuantized prompt must start byte-identically with golden slot 0 prefix"
     );
-    assert!(local_p.contains("<local_q4_profile>"));
-    assert!(!local_p.contains("<artifacts_and_visuals>"));
+    assert!(local_p.contains("<profile_local_q4>"));
+    assert!(local_p.contains("<artifacts_and_visuals>"));
+    assert!(
+        !local_p.contains("Chart.js"),
+        "LocalQuantized uses compact visuals module without heavy Chart.js schema"
+    );
     assert!(!local_p.contains("<code_intelligence>"));
     assert!(!local_p.contains("<session_learnings>"));
 
@@ -153,6 +160,20 @@ fn test_tiered_core_and_cross_session_prefix_invariance() {
     // Mermaid renderer rules moved into Tier 2 <artifacts_and_visuals>.
     assert!(pa.contains("subgraph ID [Title]"));
     assert!(pa.contains("scoped check, build, or test"));
+    // Tier 3 <session_context> grounds date and OS strictly after the cacheable prefix.
+    let session_ctx = pa
+        .split("<session_context>")
+        .nth(1)
+        .and_then(|s| s.split("</session_context>").next())
+        .expect("session_context block");
+    assert!(
+        session_ctx.contains("date: "),
+        "missing date in session_context: {session_ctx}"
+    );
+    assert!(
+        session_ctx.contains("os: "),
+        "missing os in session_context: {session_ctx}"
+    );
 }
 
 #[test]
@@ -261,7 +282,8 @@ fn test_tool_descriptions_and_spotlighting_wrapper() {
             .unwrap_or("")
             .to_string()
     };
-    assert!(desc("edit_file").contains("EVERY occurrence"));
+    assert!(desc("edit_file").contains("replace_all"));
+    assert!(desc("edit_file").contains("uniquely"));
     assert!(desc("search_directory").contains("150 matches"));
     assert!(desc("create_file").contains("OVERWRITTEN"));
     assert!(desc("run_command").contains("fresh shell"));

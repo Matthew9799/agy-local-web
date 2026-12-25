@@ -151,6 +151,7 @@ impl AgentManager {
         let tool_schemas = request_setup.tool_schemas;
         let system_prompt = request_setup.system_prompt;
         let selected_mcp_ids = request_setup.selected_mcp_ids;
+        let mcp_tool_names = request_setup.mcp_tool_names;
         let compaction_limit = request_setup.compaction_limit;
         let is_local_quantized =
             request_setup.profile == super::super::prompt::PromptProfile::LocalQuantized;
@@ -167,7 +168,9 @@ impl AgentManager {
             thought_meta_buf: String::new(),
             content_loop_reported: false,
         };
-        let max_turn_steps = self.max_turn_steps();
+        let max_turn_steps = crate::util::lock_unpoison(turn)
+            .max_steps_override
+            .or_else(|| self.max_turn_steps_for(!subagent_run_id.is_empty()));
         let mut step_iter: u32 = 0;
         let mut silent_local_tool_steps: u32 = 0;
         // Loop state before the first iteration: each break assigns the
@@ -204,10 +207,11 @@ impl AgentManager {
                 break;
             }
 
-            // M18: on the final allowed step, strip `tools` so the model must
-            // synthesize a verified text answer instead of failing on step limit.
+            // M04 / P0-3: on the final allowed step, keep `tool_schemas` intact
+            // so the KV prefix stays warm and enforce text-only synthesis via
+            // `tool_choice: "none"` / Gemini `mode: "NONE"` (`force_no_tools`).
             let is_final_allowed_step = max_turn_steps.is_some_and(|limit| step_iter == limit);
-            let effective_tools = if is_final_allowed_step {
+            if is_final_allowed_step {
                 let already_notified = messages
                     .last()
                     .and_then(|m| m["content"].as_str())
@@ -215,13 +219,13 @@ impl AgentManager {
                 if !already_notified {
                     messages.push(serde_json::json!({
                         "role": "user",
-                        "content": "System notice: Final allowed step reached. Tools are disabled for this response; summarize verified progress and state anything incomplete."
+                        "content": super::super::sanitize::format_harness_notice(
+                            "Final allowed step reached. Tools are disabled for this response; summarize verified progress and state anything incomplete."
+                        )
                     }));
                 }
-                &[][..]
-            } else {
-                &tool_schemas[..]
-            };
+            }
+            let effective_tools = &tool_schemas[..];
             let diag = self.fingerprint_request(
                 cid,
                 turn_gen_snap,
@@ -247,6 +251,7 @@ impl AgentManager {
                     &model_id,
                     &mut messages,
                     effective_tools,
+                    is_final_allowed_step,
                     &mut meta_ctx,
                     &reasoning_level,
                     turn_reasoning_opts.as_ref(),
@@ -285,6 +290,7 @@ impl AgentManager {
                 subagent_run_id,
                 read_only,
                 &selected_mcp_ids,
+                &mcp_tool_names,
                 &system_prompt,
                 &reasoning_level,
                 acc.last_prompt_tokens,
@@ -306,7 +312,7 @@ impl AgentManager {
                     .handle_no_tool_calls(
                         cid,
                         turn,
-                        &run_ctx.workspace,
+                        &run_ctx,
                         step_iter,
                         step,
                         &mut messages,
@@ -323,20 +329,21 @@ impl AgentManager {
                 continue;
             }
 
-            self.process_step_tool_calls(
-                &run_ctx,
-                &step,
-                &mut messages,
-                &mut acc.active_bg_cmds,
-                &mut acc.bg_shell_states,
-                &mut acc.steps_since_plan_update,
-                &mut tool_breaker,
-            )
-            .await;
-            // M17: forced 1-line progress nudge on LocalQuantized after 4 silent
-            // tool-calling steps (appended at tail of last tool result; KV-safe).
+            let plan_sync_emitted = self
+                .process_step_tool_calls(
+                    &run_ctx,
+                    &step,
+                    &mut messages,
+                    &mut acc.active_bg_cmds,
+                    &mut acc.bg_shell_states,
+                    &mut acc.steps_since_plan_update,
+                    &mut tool_breaker,
+                )
+                .await;
+            // M17 / C6: forced 1-line progress nudge on LocalQuantized after 4 silent
+            // tool-calling steps (suppressed if `[Plan sync]` already fired on this step).
             if is_local_quantized {
-                if !step.text.trim().is_empty() {
+                if !step.text.trim().is_empty() || plan_sync_emitted {
                     silent_local_tool_steps = 0;
                 } else {
                     silent_local_tool_steps += 1;
@@ -344,9 +351,11 @@ impl AgentManager {
                         if let Some(last_msg) = messages.last_mut() {
                             if last_msg["role"].as_str() == Some("tool") {
                                 let existing = last_msg["content"].as_str().unwrap_or("");
-                                last_msg["content"] = serde_json::json!(format!(
-                                    "{existing}\n\n[Progress check: {silent_local_tool_steps} tool steps elapsed. Briefly note what is done and your exact next action before calling another tool.]"
+                                let nudge = super::super::sanitize::format_harness_notice(&format!(
+                                    "[Progress check: {silent_local_tool_steps} tool steps elapsed. Re-anchor on your active goal (call `update_steps` if tracking a plan), avoid redundant reads, and proceed directly with the next tool call or final answer.]"
                                 ));
+                                last_msg["content"] =
+                                    serde_json::json!(format!("{existing}\n\n{nudge}"));
                                 silent_local_tool_steps = 0;
                             }
                         }

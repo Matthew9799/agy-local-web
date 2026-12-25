@@ -1,14 +1,16 @@
-//! System prompt construction and prompt protocol constants (modular Tier 1-4
-//! cache-first architecture).
+//! System prompt construction and prompt protocol constants (modular Tier 1-3
+//! cache-first architecture with static Tier 2.4 profile deltas and Tier 2.5
+//! mandatory notes strictly ahead of the volatile Tier 3 envelope).
 
 pub mod core;
 pub mod envelope;
 pub mod modules;
 pub mod profiles;
 
-pub use modules::COMPACTION_PROTOCOL;
+pub use modules::{COMPACTION_ANCHOR_NOTE, COMPACTION_PROTOCOL};
 pub use profiles::{
-    default_compaction_threshold, detect_prompt_profile, max_llm_tool_output_chars, PromptProfile,
+    default_compaction_threshold, detect_prompt_profile, max_llm_tool_output_chars,
+    max_resume_note_chars, PromptProfile,
 };
 
 use serde_json::Value;
@@ -22,27 +24,22 @@ pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
 /// Setting key for the mandatory-notes injection toggle (default ON).
 pub const MANDATORY_NOTES_SETTING_KEY: &str = "mandatory_notes_enabled";
 
-/// Bookkeeping ask for in-context push-notification summary generation.
-pub(super) const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT call any tools, do NOT address the user, and do NOT repeat any prior work.\n\
-     Using the conversation above, reply with ONLY one JSON object (no markdown fences, no extra text) with exactly these keys:\n\
-     {\"title\": \"<3-5 word Title-Case chat title naming the user's core ask>\", \"summary\": \"<one-line sidebar summary of the conversation so far, <=100 chars>\", \"push\": \"<ONE sentence push notification, <=110 chars, stating the concrete outcome of the most recent assistant turn>\"}\n\
-     Style rules:\n\
-     - Direct, authoritative, properly capitalized; preserve technical acronyms/names (Docker, FFmpeg, GPU, SSH, API).\n\
-     - No markdown, no inner quotes, no trailing punctuation in title, no conversational filler.\n\
-     - Reference push tone: Installed Sportarr Docker container and confirmed web UI on port 8989.\n\
-     Reply with ONLY the JSON object.";
+/// Bookkeeping ask for legacy in-context push-notification summary generation.
+pub(super) const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request: reply with ONLY one JSON object (no markdown fences, no prose, no tool calls) with keys:\n\
+     {\"title\": \"<3-5 word Title-Case chat title naming the user's core ask>\", \"summary\": \"<one-line sidebar summary, <=100 chars>\", \"push\": \"<ONE sentence push notification, <=110 chars, stating the concrete outcome of the latest assistant turn>\"}\n\
+     Preserve technical acronyms (Docker, FFmpeg, GPU, SSH, API). Reference push tone: Installed Sportarr Docker container and confirmed web UI on port 8989.";
 
 /// Marker prefix for the pinned root request message injected after the system prompt.
 pub const INITIAL_REQUEST_MARKER: &str = "<initial_user_request>";
 
-/// Options controlling conditional Tier 2 module assembly.
+/// Options controlling conditional Tier 2/3 module assembly.
 #[derive(Debug, Clone, Copy)]
 pub struct PromptBuildOptions<'a> {
     pub profile: PromptProfile,
     /// When `Some`, exact advertised MCP tool names gate `code_intelligence`
-    /// (`find_symbol`) and `session_learnings` (`note_search`/`note_store`).
-    /// When `None`, falls back to enabled MCP server IDs in DB (`serena`,
-    /// `agent_notes`).
+    /// (`find_symbol`), `session_learnings` (`note_search`/`note_store`), and
+    /// `web_freshness` (`web_search`/`web_fetch`).
+    /// When `None`, falls back to enabled MCP server IDs in DB.
     pub mcp_tool_names: Option<&'a [String]>,
     pub allow_ai_title: bool,
 }
@@ -162,9 +159,10 @@ fn resolve_mcp_flags(db: &Database, mcp_tool_names: Option<&[String]>) -> (bool,
     (has_serena, has_notes, has_web)
 }
 
-/// Build the cacheable Tier 1 + Tier 2 + Tier 2.5 (`<mandatory_notes>`) prefix.
-/// Byte-identical across all users, workspaces, personas, and reasoning levels
-/// for the same tool/profile configuration (single llama.cpp golden slot!).
+/// Build the cacheable Tier 1 + Tier 2 + Tier 2.4 (profile delta) + Tier 2.5
+/// (`<mandatory_notes>`) prefix. Byte-identical across all users, workspaces,
+/// personas, reasoning levels, AND Turn 1 vs Turn 2+ (`allow_ai_title` no
+/// longer mutates the static prefix!).
 #[allow(clippy::too_many_arguments)]
 pub fn build_static_prefix_for_db(
     db: &Database,
@@ -199,14 +197,16 @@ pub fn build_static_prefix_for_db(
         sections.push(modules::PLAN_PROTOCOL_MODULE.to_string());
     }
 
-    sections.push(modules::COMPACTION_PROTOCOL.to_string());
-
     if is_main && native_subagents && !orchestrator_only {
         sections.push(modules::subagent_orchestration_module(max_p));
     }
 
-    if is_main && !is_local {
-        sections.push(modules::ARTIFACTS_AND_VISUALS_MODULE.to_string());
+    if is_main {
+        if is_local {
+            sections.push(modules::LOCAL_VISUALS_COMPACT_MODULE.to_string());
+        } else {
+            sections.push(modules::ARTIFACTS_AND_VISUALS_MODULE.to_string());
+        }
     }
 
     if is_main && has_notes && !is_local {
@@ -217,8 +217,10 @@ pub fn build_static_prefix_for_db(
         sections.push(modules::WEB_SEARCH_MODULE.to_string());
     }
 
-    if is_main && opts.allow_ai_title {
-        sections.push(modules::SESSION_METADATA_MODULE.to_string());
+    // Tier 2.4: Model-class profile delta (strictly BEFORE Tier 2.5 / Tier 3
+    // so it is baked into llama.cpp golden slot 0 and Anthropic static cache!)
+    if let Some(delta) = profiles::profile_delta(opts.profile) {
+        sections.push(delta.to_string());
     }
 
     // Tier 2.5: Host-stable mandatory notes (sorted by id ASC in db/agent_state.rs)
@@ -234,23 +236,31 @@ pub fn build_static_prefix_for_db(
 
 /// Build the single shared, conversation-independent system prompt prefix used
 /// for llama.cpp golden slot 0 baking and prefix hashing (Tier 1 + Tier 2 +
-/// Tier 2.5, omitting per-session Tier 3 envelope so all workspaces, personas,
-/// and reasoning levels share the single slot 0 prefix).
-pub fn build_golden_system_prompt(db: &Database) -> String {
+/// Tier 2.4 + Tier 2.5). Accepting optional discovered `mcp_tool_names` lets
+/// `bake.rs` match runtime `request.rs` byte-for-byte even for custom-named
+/// MCP servers (`[KV-BUG-4]`).
+pub fn build_golden_system_prompt_with_mcp(
+    db: &Database,
+    mcp_tool_names: Option<&[String]>,
+) -> String {
     build_static_prefix_for_db(
         db,
         false,
         "",
         PromptBuildOptions {
             profile: PromptProfile::LocalQuantized,
-            mcp_tool_names: None,
-            allow_ai_title: true,
+            mcp_tool_names,
+            allow_ai_title: false,
         },
     )
 }
 
+pub fn build_golden_system_prompt(db: &Database) -> String {
+    build_golden_system_prompt_with_mcp(db, None)
+}
+
 /// Compatibility wrapper — single llama.cpp slot means the golden prefix is
-/// now independent of `reasoning_level` (moved to Tier 3 `<session_context>`).
+/// independent of `reasoning_level` (moved to Tier 3 `<session_context>`).
 pub fn build_golden_system_prompt_for(db: &Database, _reasoning_level: &str) -> String {
     build_golden_system_prompt(db)
 }
@@ -273,7 +283,7 @@ fn build_system_prompt_for_db(
         opts,
     )];
 
-    // Tier 3: Late-bound session envelope (strictly after cache boundary)
+    // Tier 3: Late-bound volatile session envelope (strictly after cache boundary)
     parts.extend(envelope::build_session_envelope(
         db,
         cid,
@@ -282,12 +292,8 @@ fn build_system_prompt_for_db(
         read_only,
         subagent_role,
         reflection_block,
+        opts,
     ));
-
-    // Tier 4: Targeted model-class delta
-    if let Some(delta) = profiles::profile_delta(opts.profile) {
-        parts.push(delta.to_string());
-    }
 
     parts.join("\n\n")
 }

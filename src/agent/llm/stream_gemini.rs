@@ -27,11 +27,17 @@ impl AgentManager {
         api_key: &str,
         messages: &[Value],
         tools: &[Value],
+        force_no_tools: bool,
         turn: &Arc<Mutex<LiveTurn>>,
         meta_ctx: &mut StreamStepMetaCtx,
         reasoning_level: &str,
     ) -> Result<StepOutcome, String> {
         let mut payload = build_gemini_payload(messages, tools);
+        if force_no_tools && !tools.is_empty() {
+            payload["toolConfig"] = json!({
+                "functionCallingConfig": {"mode": "NONE"}
+            });
+        }
         let has_thinking_cfg =
             if let Some(tc) = build_gemini_thinking_config(model, reasoning_level) {
                 if !payload

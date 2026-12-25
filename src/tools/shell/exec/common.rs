@@ -75,17 +75,80 @@ pub fn wrap_host_command(cmd: &str, workdir: &str) -> String {
     )
 }
 
+/// Head + rolling tail limits for background command output so verbose builds/tests
+/// never lose their failure summary at the tail while keeping memory strictly bounded.
+pub(super) const BG_HEAD_CAP: usize = 64_000;
+pub(super) const BG_TAIL_CAP: usize = 128_000;
+
 pub struct BgCmdState {
     pub command: String,
     pub owner_scope: String,
     pub done: bool,
     pub exit_code: Option<i32>,
     pub output: String,
+    pub tail_output: String,
+    pub omitted_bytes: usize,
     pub stdin: Arc<Mutex<Option<ChildStdin>>>,
     pub pid: Option<u32>,
+    pub done_notify: Arc<(Mutex<()>, Condvar)>,
     /// v5.3.7: creation & finish timestamps — `sweep_bg_tasks()` prunes finished entries after BG_TASK_GRACE.
     pub created_at: Instant,
     pub finished_at: Option<Instant>,
+}
+
+impl BgCmdState {
+    pub(super) fn push_output(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.tail_output.is_empty() && self.omitted_bytes == 0 {
+            if self.output.len() + chunk.len() <= BG_HEAD_CAP {
+                self.output.push_str(chunk);
+                return;
+            }
+            let rem = BG_HEAD_CAP.saturating_sub(self.output.len());
+            let mut split = rem.min(chunk.len());
+            while split > 0 && !chunk.is_char_boundary(split) {
+                split -= 1;
+            }
+            self.output.push_str(&chunk[..split]);
+            let rest = &chunk[split..];
+            if !rest.is_empty() {
+                self.push_tail(rest);
+            }
+        } else {
+            self.push_tail(chunk);
+        }
+    }
+
+    fn push_tail(&mut self, chunk: &str) {
+        self.tail_output.push_str(chunk);
+        if self.tail_output.len() > BG_TAIL_CAP {
+            let target_drop = self.tail_output.len().saturating_sub(BG_TAIL_CAP);
+            let mut drop_at = target_drop;
+            while drop_at < self.tail_output.len() && !self.tail_output.is_char_boundary(drop_at) {
+                drop_at += 1;
+            }
+            self.omitted_bytes = self.omitted_bytes.saturating_add(drop_at);
+            self.tail_output.drain(..drop_at);
+        }
+    }
+
+    pub(super) fn rendered_output(&self) -> String {
+        if self.tail_output.is_empty() && self.omitted_bytes == 0 {
+            return self.output.clone();
+        }
+        if self.omitted_bytes == 0 {
+            let mut combined = String::with_capacity(self.output.len() + self.tail_output.len());
+            combined.push_str(&self.output);
+            combined.push_str(&self.tail_output);
+            return combined;
+        }
+        format!(
+            "{}\n\n[... {} bytes omitted from live shell buffer ...]\n\n{}",
+            self.output, self.omitted_bytes, self.tail_output
+        )
+    }
 }
 
 /// Finished bg commands / idle persistent terminals older than this are pruned (1h window).

@@ -93,9 +93,10 @@ pub const LOOP_SCAN_INTERVAL_CHARS: usize = 48;
 pub const LOOP_DETECTION_THRESHOLD: f64 = 0.75;
 /// Cooldown between repeat alerts for the SAME ongoing loop episode.
 pub const LOOP_DETECTION_COOLDOWN_SECS: f64 = 20.0;
-/// System notice prepended to the NEXT LLM request when thinking was detected
-/// looping mid-turn (hidden restart — never rendered in the UI).
-pub const LOOP_RESTART_NOTICE: &str = "[LOOP-RECOVERY NOTICE] Your previous response detected that your thinking output had entered a repetition loop (the same phrase/cycle repeated many times within the last few hundred characters). Do NOT resume that line of thought: restate the current task state in one or two fresh sentences, then proceed directly with a concrete next step (a tool call or a concise answer). Never repeat text you already produced.";
+/// System notice appended to the NEXT LLM request when thinking/content was
+/// detected looping mid-turn (positively reframed to avoid negative-constraint
+/// priming `M07`, wrapped in `<agy_harness_notice>` at injection time).
+pub const LOOP_RESTART_NOTICE: &str = "[LOOP-RECOVERY NOTICE] Repetition was detected in your prior output. State your current verified goal in one fresh sentence, then immediately invoke one concrete next tool call or deliver a concise final answer.";
 
 /// Result of a confident repetition scan over the rolling thinking window.
 #[derive(Debug, Clone)]

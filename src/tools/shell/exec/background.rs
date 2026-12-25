@@ -15,7 +15,7 @@ use crate::tools::truncate_chars;
 use crate::util::lock_unpoison;
 use serde_json::Value;
 
-use super::super::guards::{detect_shell_file_crud, kill_pgid_or_pid, BG_OUTPUT_CAP};
+use super::super::guards::{detect_shell_file_crud, kill_pgid_or_pid};
 use super::common::{
     spawn_pipe_reader_notifying, wrap_host_command, BgCmdState, BG_TASK_GRACE, MAX_BG_TASKS,
 };
@@ -172,14 +172,18 @@ impl ShellPool {
         let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let done_notify = Arc::new((Mutex::new(()), Condvar::new()));
         let state = Arc::new(Mutex::new(BgCmdState {
             command: cmd.to_string(),
             owner_scope: owner_scope.to_string(),
             done: false,
             exit_code: None,
             output: String::new(),
+            tail_output: String::new(),
+            omitted_bytes: 0,
             stdin,
             pid: Some(pid),
+            done_notify: done_notify.clone(),
             created_at: Instant::now(),
             finished_at: None,
         }));
@@ -193,22 +197,19 @@ impl ShellPool {
             let st = state.clone();
             move |line| {
                 let mut guard = lock_unpoison(&st);
-                if guard.output.len() < BG_OUTPUT_CAP {
-                    guard.output.push_str(line);
-                }
+                guard.push_output(line);
             }
         });
         let _err_handle = spawn_pipe_reader_notifying(stderr, Some(readers_done.clone()), {
             let st = state.clone();
             move |line| {
                 let mut guard = lock_unpoison(&st);
-                if guard.output.len() < BG_OUTPUT_CAP {
-                    guard.output.push_str(line);
-                }
+                guard.push_output(line);
             }
         });
 
         let st_wait = state.clone();
+        let notify_wait = done_notify.clone();
         std::thread::spawn(move || {
             let exit = child.wait().ok().and_then(|s| s.code());
             // Clear PID and close stdin immediately after wait() returns to avoid PID reuse kills.
@@ -239,39 +240,50 @@ impl ShellPool {
                 }
             }
             drop(count);
-            let mut guard = lock_unpoison(&st_wait);
-            guard.done = true;
-            guard.finished_at = Some(Instant::now());
+            {
+                let mut guard = lock_unpoison(&st_wait);
+                guard.done = true;
+                guard.finished_at = Some(Instant::now());
+            }
+            let _n = lock_unpoison(&notify_wait.0);
+            notify_wait.1.notify_all();
         });
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut wait_lock = lock_unpoison(&done_notify.0);
         loop {
             {
                 let guard = lock_unpoison(&state);
                 if guard.done {
                     let code = guard.exit_code.unwrap_or(-1);
+                    let rendered = guard.rendered_output();
                     let mut text = format!("Command exited with status {code}.\n");
-                    if !guard.output.is_empty() {
-                        text.push_str(&truncate_chars(&guard.output, 32_000));
+                    if !rendered.is_empty() {
+                        text.push_str(&rendered);
                     } else {
                         text.push_str("(no output)");
                     }
                     drop(guard);
+                    drop(wait_lock);
                     lock_unpoison(&self.bg_tasks).remove(&bg_id);
                     return (text, None);
                 }
             }
-            if Instant::now() >= deadline {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 let guard = lock_unpoison(&state);
-                let preview = truncate_chars(&guard.output, 16_000);
+                let preview = guard.rendered_output();
                 return (
                     format!(
                         "Command still running in background (CommandId: {bg_id}). Use `command_status` to check progress.\nOutput so far:\n{preview}"
                     ),
                     None,
                 );
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            };
+            let (wl, _) = match done_notify.1.wait_timeout(wait_lock, rem) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            wait_lock = wl;
         }
     }
 
@@ -301,19 +313,28 @@ impl ShellPool {
             .unwrap_or(15)
             .min(120);
         if wait_secs > 0 {
+            let notify = lock_unpoison(&state).done_notify.clone();
             let deadline = Instant::now() + Duration::from_secs(wait_secs);
-            while Instant::now() < deadline {
-                if lock_unpoison(&state).done {
+            let mut wl = lock_unpoison(&notify.0);
+            while !lock_unpoison(&state).done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                let (next_wl, _) = match notify.1.wait_timeout(wl, rem) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                wl = next_wl;
             }
         }
         let g = lock_unpoison(&state);
         let st = if g.done { "done" } else { "running" };
-        let tail = truncate_chars(&g.output, 24_000);
+        let rendered = g.rendered_output();
         format!(
-            "CommandId: {id}\nStatus: {st}\nExitCode: {}\nOutput:\n{tail}",
+            "CommandId: {id}\nStatus: {st}\nExitCode: {}\nOutput:\n{rendered}",
             g.exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "running".to_string())
@@ -375,7 +396,11 @@ impl ShellPool {
     pub fn bg_status_snapshot(&self, id: &str) -> Option<(bool, Option<i32>, String)> {
         let state = lock_unpoison(&self.bg_tasks).get(id).cloned()?;
         let g = lock_unpoison(&state);
-        Some((g.done, g.exit_code, truncate_chars(&g.output, 24_000)))
+        Some((
+            g.done,
+            g.exit_code,
+            truncate_chars(&g.rendered_output(), 24_000),
+        ))
     }
 
     pub fn terminate_turn_bg(&self, turn_id: &str) -> usize {

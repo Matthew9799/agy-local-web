@@ -1,4 +1,7 @@
 //! OpenAI function-calling schemas for native and MCP agent tools.
+//! Returned canonically sorted by `function.name` (`M02`/`[KV-BUG-1]`) so
+//! golden slot baking (`bake.rs`) and runtime turns (`request.rs`) always
+//! serialize byte-identical tool prefixes.
 
 use serde_json::{json, Value};
 
@@ -26,48 +29,53 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "read_file",
-                "Read a text file by line range. Returns at most 800 lines per call (default: 400 lines from StartLine). Page through large files with StartLine/EndLine instead of re-reading from the top; use search_directory first to locate the relevant lines. Also accepts alias view_file.",
+                "Read a text file by line range (default: 400 lines from StartLine; max 800 per call). Page with StartLine/EndLine; locate lines with search_directory first.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "File path to read (workspace-relative or absolute)"},
+                        "path": {"type": "string", "description": "Workspace-relative or absolute file path"},
                         "StartLine": {"type": "integer", "description": "1-based start line (default 1)"},
-                        "EndLine": {"type": "integer", "description": "1-based inclusive end line (default: StartLine + 399; capped at StartLine + 799)"}
+                        "EndLine": {"type": "integer", "description": "1-based inclusive end line (default StartLine+399; max StartLine+799)"}
                     },
                     "required": ["path"]
                 }),
             ),
             fn_schema(
                 "list_directory",
-                "List the immediate entries of one directory (non-recursive; subdirectories first; first 400 entries). Use find_file for recursive name lookups.",
+                "List immediate entries of one directory (non-recursive; max 400). Use find_file for recursive lookup.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "DirectoryPath": {"type": "string", "description": "Directory path to list (defaults to workspace root)"}
+                        "DirectoryPath": {"type": "string", "description": "Directory path (default: workspace root)"}
                     }
                 }),
             ),
             fn_schema(
                 "find_file",
-                "Find files/directories by NAME (substring or glob) recursively under a root path. Skips .git, node_modules, target and __pycache__. To search file CONTENTS use search_directory.",
+                "Recursively find files/directories by name substring or glob (`*.rs`, `src/**/*.rs`), sorted newest-first, respecting .gitignore. Use search_directory for file contents.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "SearchDirectory": {"type": "string", "description": "Root directory to search"},
-                        "Pattern": {"type": "string", "description": "Filename substring or glob, e.g. `*.rs` or `schema`"}
+                        "SearchDirectory": {"type": "string", "description": "Root directory"},
+                        "Pattern": {"type": "string", "description": "Name substring or relative path glob"},
+                        "MaxResults": {"type": "integer", "description": "Max paths (default 200, max 500)"}
                     },
                     "required": ["Pattern"]
                 }),
             ),
             fn_schema(
                 "search_directory",
-                "Search file CONTENTS line by line with a regex (falls back to a literal match if the pattern is not valid regex). Returns up to 150 matches as `path:line:text` (lines truncated to 240 chars); skips .git, node_modules, target, __pycache__, binary files and files over 1 MB. Narrow SearchPath or make Query more specific if results are truncated.",
+                "Search file contents line by line (regex with literal fallback; up to 150 matches by default; skips binary and >2 MB files). Use OutputMode=`files_with_matches` for broad discovery.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "SearchPath": {"type": "string", "description": "Directory or single file to search (defaults to the workspace root)"},
-                        "Query": {"type": "string", "description": "Regex or literal text to find (matched per line)"},
-                        "MatchPerLine": {"type": "boolean", "description": "Accepted for compatibility; results are always one line per match."}
+                        "SearchPath": {"type": "string", "description": "Directory or file (default: workspace root)"},
+                        "Query": {"type": "string", "description": "Regex or literal text to find"},
+                        "Glob": {"type": "string", "description": "Optional glob filter (e.g. `*.rs`)"},
+                        "CaseInsensitive": {"type": "boolean", "description": "Case-insensitive match (default false)"},
+                        "OutputMode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "`content` (default), `files_with_matches`, or `count`"},
+                        "ContextLines": {"type": "integer", "description": "Context lines before/after match (0-5, default 0)"},
+                        "MaxResults": {"type": "integer", "description": "Max matches/files (default 150, max 500)"}
                     },
                     "required": ["Query"]
                 }),
@@ -77,41 +85,30 @@ pub fn builtin_tool_schemas(
     tools.extend([
         fn_schema(
             "update_steps",
-            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed by the CURRENT plan's 1-based `index` (`add` / `update` / `delete`); an index-less `update` list replaces the whole plan. Call it live at each stage transition, in parallel with the next stage's first tool call, never batched at the end of the turn. Steps run in order: exactly one is `in_progress`, and marking it `done` auto-starts the next `pending` one. The result echoes the full numbered plan with indexes. Use it for multi-stage work only, not for single quick actions.",
+            "Create or update the persisted task card via `operations` keyed by 1-based `index` (`add`/`update`/`delete`; omit `index` on `update` to replace the whole card). Marking the active step `done` auto-starts the next `pending` step. Multi-stage work only.",
             json!({
                 "type": "object",
                 "properties": {
                     "operations": {
                         "type": "array",
-                        "description": "Ordered row operations. Each item: {op, index, title, status}. op = add|update|delete (default update). index = 1-based position in the CURRENT plan (omit index on an update to replace the whole card with the listed rows). title = 3-6 word Title-Case label (preserve acronyms). status = pending|in_progress|done|skipped|failed.",
+                        "description": "Ordered row operations `{op, index, title, status}`.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "op": {"type": "string", "enum": ["add", "update", "delete"], "description": "Row operation. add inserts, update writes title/status, delete removes. Default update."},
-                                "index": {"type": "integer", "description": "1-based index into the current plan. Omit on an update to replace the whole card with the listed rows; omit on an add to append at the end."},
-                                "title": {"type": "string", "description": "Confident, succinct 3-6 word Title-Case task label (e.g. 'Run Docker FFmpeg Version'). Preserve acronyms; no filler or trailing periods."},
+                                "op": {"type": "string", "enum": ["add", "update", "delete"], "description": "Default `update`"},
+                                "index": {"type": "integer", "description": "1-based row index (omit on `update` to replace card; omit on `add` to append)"},
+                                "title": {"type": "string", "description": "3-6 word Title-Case label (preserve acronyms; no trailing period)"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
                             }
                         }
-                    },
-                    "steps": {
-                        "type": "array",
-                        "description": "LEGACY full-card form (still accepted): the complete ordered plan array of {title, status}. Equivalent to a single index-less update that replaces the whole card.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "title": {"type": "string"},
-                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]}
-                            },
-                            "required": ["title", "status"]
-                        }
                     }
-                }
+                },
+                "required": ["operations"]
             }),
         ),
         fn_schema(
             "get_steps",
-            "Read the persisted task-card plan for this conversation from the database: every step with its 1-based index, current status, and the overall progress. Use it whenever you need the authoritative plan state (after a compaction, resume, or when unsure which stages remain) and to get the indexes you must reference for update_steps operations. It never modifies anything.",
+            "Read the persisted task-card plan (1-based indexes and statuses) from the database. Read-only.",
             json!({
                 "type": "object",
                 "properties": {},
@@ -123,75 +120,46 @@ pub fn builtin_tool_schemas(
     if enable_ask_user {
         tools.push(fn_schema(
             "ask_user",
-            "Prompt the user interactively mid-turn when you are genuinely blocked by missing requirements, an ambiguous decision, or a preference choice that cannot be safely inferred from the workspace. Renders an interactive prompt card in the UI (choice buttons and/or text input) and pauses until the user submits or skips. Use sparingly for real decisions — do not ask trivial yes/no questions unless destructive or ambiguous.",
+            "Render an interactive question card and pause for user input when blocked by genuine ambiguity or an unauthorized irreversible/outward-facing action. Put recommended options first with `(Recommended)`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Optional short 2-6 word card title (e.g. 'Database Selection', 'Deployment Options')."
-                    },
+                    "title": {"type": "string", "description": "Short 2-6 word card title"},
                     "questions": {
                         "type": "array",
-                        "description": "1 to 6 questions to show together in the interactive prompt card.",
+                        "description": "1-6 focused questions.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "Optional stable ID (e.g. 'db', 'q1')."},
-                                "question": {"type": "string", "description": "Clear question text for the user."},
+                                "id": {"type": "string", "description": "Optional stable ID"},
+                                "question": {"type": "string", "description": "Question text"},
                                 "options": {
                                     "type": "array",
-                                    "description": "Optional selectable choices (strings or {label, description}). Put recommended choices first with '(Recommended)'.",
+                                    "description": "Optional choices (strings or `{label, description}`)",
                                     "items": {}
                                 },
-                                "multi_select": {"type": "boolean", "description": "Allow selecting multiple options (default false)."},
-                                "allow_custom": {"type": "boolean", "description": "Allow a custom free-text input alongside options (default true)."},
-                                "placeholder": {"type": "string", "description": "Optional input placeholder hint."}
+                                "multi_select": {"type": "boolean", "description": "Allow multiple choices (default false)"},
+                                "allow_custom": {"type": "boolean", "description": "Allow custom text alongside options (default true)"},
+                                "placeholder": {"type": "string", "description": "Optional input placeholder"}
                             },
                             "required": ["question"]
                         }
-                    },
-                    "question": {
-                        "type": "string",
-                        "description": "Single-question shorthand if asking just one question without the `questions` array."
-                    },
-                    "options": {
-                        "type": "array",
-                        "description": "Selectable choices for single-question shorthand.",
-                        "items": {}
-                    },
-                    "multi_select": {"type": "boolean"},
-                    "placeholder": {"type": "string"}
-                }
+                    }
+                },
+                "required": ["questions"]
             }),
         ));
         tools.push(fn_schema(
             "share_file",
-            "Share a downloadable, previewable file card directly with the user inside the chat window. Use this whenever delivering reports, CSV/JSON exports, scripts, archives, images, PDFs, or any file the user should view or download — prefer this over emailing files unless the user explicitly asks for email. Provide either `path` (an existing file in the workspace) OR `filename` + `content` (to create and share a file directly without cluttering the workspace).",
+            "Share a downloadable file card in chat. Supply `path` (existing file) OR `filename`+`content`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to an existing file in the workspace to share as an immutable downloadable snapshot."
-                    },
-                    "filename": {
-                        "type": "string",
-                        "description": "Display/download filename (required when supplying `content`; optional override when sharing `path`, e.g. 'audit-report.md')."
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "File content to create and share directly in chat (UTF-8 text by default, or base64 when `encoding` is 'base64')."
-                    },
-                    "encoding": {
-                        "type": "string",
-                        "enum": ["utf8", "base64"],
-                        "description": "Encoding of `content` (default 'utf8')."
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Optional short caption shown on the shared file card in chat."
-                    }
+                    "path": {"type": "string", "description": "Existing workspace file path"},
+                    "filename": {"type": "string", "description": "Download filename (required with `content`; optional override for `path`)"},
+                    "content": {"type": "string", "description": "File content to share directly"},
+                    "encoding": {"type": "string", "enum": ["utf8", "base64"], "description": "Content encoding (default `utf8`)"},
+                    "description": {"type": "string", "description": "Optional short card caption"}
                 }
             }),
         ));
@@ -201,21 +169,23 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "edit_file",
-                "Edit an existing file by exact text replacement. Use `Target`+`Replacement` for one change, or `Edits` (array of {Target, Replacement}) for several in one atomic call (all must match or nothing is written). Target must match the file exactly, including whitespace and indentation, so read the file first; include enough surrounding context to be unambiguous. CAUTION: with the single Target form EVERY occurrence is replaced; with `Edits` each target replaces only its FIRST occurrence, applied in order. An error such as \"Target text not found\" means your Target is stale or inexact: re-read the file rather than retrying the same text. Use create_file for new files and delete_file for deletions.",
+                "Edit an existing file via exact replacement: `Target`+`Replacement` for one change, or atomic `Edits` array. `Target` must match uniquely (including whitespace) unless `replace_all: true`. On mismatch/ambiguity, re-read or add surrounding context. Use create_file for new files and delete_file for deletions.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "File to edit (workspace-relative or absolute)"},
-                        "Target": {"type": "string", "description": "Exact existing text to replace (single-edit form; replaces every occurrence)"},
-                        "Replacement": {"type": "string", "description": "Text to put in place of Target"},
+                        "path": {"type": "string", "description": "File path to edit"},
+                        "Target": {"type": "string", "description": "Exact existing text (must match uniquely unless replace_all is true)"},
+                        "Replacement": {"type": "string", "description": "Replacement text"},
+                        "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)"},
                         "Edits": {
                             "type": "array",
-                            "description": "Multiple {Target, Replacement} edits applied in order, atomically (first occurrence of each Target)",
+                            "description": "Atomic ordered `{Target, Replacement, replace_all?}` list",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "Target": {"type": "string"},
-                                    "Replacement": {"type": "string"}
+                                    "Replacement": {"type": "string"},
+                                    "replace_all": {"type": "boolean"}
                                 },
                                 "required": ["Target", "Replacement"]
                             }
@@ -226,67 +196,67 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "create_file",
-                "Create a file with Content, creating parent directories automatically. By default an existing file is OVERWRITTEN (Overwrite defaults to true); set Append: true to add to the end instead. Prefer edit_file for changing part of an existing file.",
+                "Create or overwrite a file (creates parent dirs; existing files OVERWRITTEN by default; set `Append: true` to append). Prefer edit_file for partial edits.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "File to write (workspace-relative or absolute)"},
-                        "Content": {"type": "string", "description": "Full text to write (or append)"},
-                        "Overwrite": {"type": "boolean", "description": "Replace an existing file (default true)"},
-                        "Append": {"type": "boolean", "description": "Append Content to the end of the file instead of replacing it (default false)"}
+                        "path": {"type": "string", "description": "File path to write"},
+                        "Content": {"type": "string", "description": "Text to write or append"},
+                        "Overwrite": {"type": "boolean", "description": "Replace existing file (default true)"},
+                        "Append": {"type": "boolean", "description": "Append to end instead of replacing (default false)"}
                     },
                     "required": ["path", "Content"]
                 }),
             ),
             fn_schema(
                 "delete_file",
-                "Delete a file or directory on disk. Single files: just pass path. Directories: pass Recursive: true to remove the directory and all its contents (this is tracked; preferred over shell rm). Bulk tree removal of build artifacts via `run_command` rm -rf is still permitted.",
+                "Delete a file or directory (`Recursive: true` for directories). Tracked by UI diffs; preferred over shell `rm`.",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "File or directory to delete"},
-                        "Recursive": {"type": "boolean", "description": "Delete a directory and all its contents."}
+                        "Recursive": {"type": "boolean", "description": "Delete directory recursively"}
                     },
                     "required": ["path"]
                 }),
             ),
             fn_schema(
                 "run_command",
-                "Run a non-interactive bash command (in workspace unless Cwd is set) and return output and exit code. Each call is a fresh shell unless RunPersistent is set; chain dependent steps with && or pass Cwd. If still running after WaitMsBeforeAsync (default 45000 ms), returns a background CommandId — poll `command_status` until Status is `done`. Pass WaitMsBeforeAsync=2000-5000 for slow builds/CI/tests. Use dedicated file tools for single-file CRUD (shell CRUD is rejected so the UI tracks diffs).",
+                "Run a non-interactive bash command in a fresh shell (unless `RunPersistent: true`; chain steps with `&&` or pass `Cwd`). Pass `WaitMsBeforeAsync` 2000-5000 for slow builds/tests; if backgrounded, poll `command_status` until `Status: done`. Shell file CRUD is rejected.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "CommandLine": {"type": "string", "description": "The bash command to run"},
-                        "Cwd": {"type": "string", "description": "Working directory (default: the workspace)"},
-                        "toolSummary": {"type": "string", "description": "Optional brief 2-5 word summary of this command"},
-                        "WaitMsBeforeAsync": {"type": "integer", "description": "Milliseconds to wait synchronously (200-180000, default 45000)"},
-                        "RunPersistent": {"type": "boolean", "description": "Run in a persistent shell session so cwd/env changes carry over to later calls (default false)"},
-                        "RequestedTerminalID": {"type": "string", "description": "Reuse a specific persistent terminal by id (implies RunPersistent)"}
+                        "CommandLine": {"type": "string", "description": "Bash command"},
+                        "Cwd": {"type": "string", "description": "Working directory (default: workspace)"},
+                        "toolSummary": {"type": "string", "description": "Optional 2-5 word summary"},
+                        "WaitMsBeforeAsync": {"type": "integer", "description": "Sync wait ms (200-180000, default 45000)"},
+                        "RunPersistent": {"type": "boolean", "description": "Reuse persistent shell cwd/env (default false)"},
+                        "RequestedTerminalID": {"type": "string", "description": "Reuse specific persistent terminal ID"}
                     },
                     "required": ["CommandLine"]
                 }),
             ),
             fn_schema(
                 "command_status",
-                "Check a background run_command by CommandId, waiting up to WaitDurationSeconds for it to finish. Returns Status (running/done), exit code and output. A command is only finished when Status is `done`: for tests and builds, keep polling and read the exit code before reporting success.",
+                "Poll a background `run_command` by `CommandId` until `Status: done`, returning exit code and output.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "CommandId": {"type": "string", "description": "CommandId returned by run_command"},
-                        "WaitDurationSeconds": {"type": "integer", "description": "Seconds to wait for completion (default 15, max 120)"}
+                        "CommandId": {"type": "string", "description": "Background CommandId"},
+                        "WaitDurationSeconds": {"type": "integer", "description": "Seconds to wait (default 15, max 120)"}
                     },
                     "required": ["CommandId"]
                 }),
             ),
             fn_schema(
                 "send_command_input",
-                "Send text to the stdin of a running background command (e.g. answer a prompt; include a trailing newline), or set Terminate: true to stop it.",
+                "Write stdin to a running background command (include trailing newline), or set `Terminate: true` to stop it.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "CommandId": {"type": "string", "description": "CommandId of the running command"},
+                        "CommandId": {"type": "string", "description": "Running CommandId"},
                         "Input": {"type": "string", "description": "Text to write to stdin"},
-                        "Terminate": {"type": "boolean", "description": "Stop the command instead of sending input"}
+                        "Terminate": {"type": "boolean", "description": "Stop the command"}
                     },
                     "required": ["CommandId"]
                 }),
@@ -296,9 +266,9 @@ pub fn builtin_tool_schemas(
 
     if enable_subagents {
         let subagent_desc = if delegate_only {
-            "Delegate workspace, shell, or MCP work to an autonomous subagent (orchestrator-only mode disables direct tools). Emit all independent invoke_subagent calls in the SAME turn; the runtime queues additional workers across slots automatically."
+            "Delegate workspace, shell, or MCP work to an autonomous subagent (direct tools disabled). Emit independent calls in the same turn."
         } else {
-            "Delegate a subtask to an autonomous subagent ONLY when warranted: parallel fan-out across 2+ independent targets/subsystems, broad/noisy exploration or large logs, or isolated read-only verification. Handle single-file lookups and linear dependent steps directly. When warranted, emit all independent invoke_subagent calls in the SAME turn; the runtime queues extra workers automatically."
+            "Delegate a subtask for parallel multi-domain fan-out, noisy exploration/logs, or isolated read-only verification. Pass `ReadOnly: true` for parallel researchers/auditors."
         };
         tools.push(fn_schema(
             "invoke_subagent",
@@ -306,29 +276,33 @@ pub fn builtin_tool_schemas(
             json!({
                 "type": "object",
                 "properties": {
-                    "Prompt": {"type": "string", "description": "Clear, self-contained task prompt (subagents do not see parent chat), including exact paths, scope, and what to return"},
-                    "Role": {"type": "string", "description": "Confident, succinct 2-5 word Title-Case job role (e.g. 'Docker Config Auditor', 'Server Log Troubleshooter')"},
+                    "Prompt": {"type": "string", "description": "Self-contained task prompt with exact paths, scope, and deliverables"},
+                    "Role": {"type": "string", "description": "2-5 word Title-Case role (e.g. 'Docker Config Auditor')"},
                     "Model": {"type": "string", "description": "Optional model override"},
                     "Workspace": {"type": "string", "description": "Optional workspace override"},
-                    "ReadOnly": {"type": "boolean", "description": "Set true for read-only exploration, auditing, or review workers so parallel workers never conflict on edits"}
+                    "ReadOnly": {"type": "boolean", "description": "Enforce read-only tools (read-only MCPs remain available)"},
+                    "MaxSteps": {"type": "integer", "description": "Optional tool-step cap (default 40, max 200)"}
                 },
                 "required": ["Prompt", "Role"]
             }),
         ));
     }
 
-    // v5.8.0: every enabled MCP tool's full schema is advertised on every
-    // request. Lazy/deferred loading (v5.5.8..v5.7.1) is removed: the engine
-    // matches its KV cache on the rendered prompt prefix and the tools array
-    // renders ahead of all messages, so churn in the advertised tools SET
-    // (deferring, then activating a schema mid-turn) forces a full re-prefill.
-    // With a small MCP tool inventory, advertising everything is far cheaper
-    // than the re-prefill it caused. See /home/matt/prefill_probe/FINDINGS_R2.md.
-    if !read_only && !delegate_only {
+    if !delegate_only {
         for mt in mcp_tools {
-            tools.push(mt.openai_schema.clone());
+            if !read_only || mt.read_only {
+                tools.push(mt.openai_schema.clone());
+            }
         }
     }
+
+    // Canonical deterministic sort (`M02`/`[KV-BUG-1]`): guarantees golden bake
+    // (`bake.rs`) and runtime turns (`request.rs`) always render identical tool prefixes.
+    tools.sort_by(|a, b| {
+        let na = a["function"]["name"].as_str().unwrap_or("");
+        let nb = b["function"]["name"].as_str().unwrap_or("");
+        na.cmp(nb)
+    });
 
     tools
 }

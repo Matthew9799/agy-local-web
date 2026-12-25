@@ -85,10 +85,6 @@ pub fn edit_file_tool(
             return format!("Error writing {}: {e}", rp.display());
         }
     };
-    #[cfg(unix)]
-    {
-        let _ = std::fs::set_permissions(&tmp_path, sym_meta.permissions());
-    }
     if let Err(e) = tmp_file
         .write_all(text.as_bytes())
         .and_then(|_| tmp_file.flush())

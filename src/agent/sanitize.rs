@@ -4,6 +4,49 @@ use crate::tools::truncate_chars;
 
 use super::live_turn::LiveTurn;
 
+/// Defang delimiter-escape tags, fake harness/system XML tags, and forged
+/// line-start runtime notices inside untrusted data (tool output, stored
+/// notes, personas, resume notes, attached files, referenced chats).
+/// Preserves code lines verbatim so exact `edit_file` matching stays intact.
+pub fn neutralize_harness_tags(body: &str) -> String {
+    static DEFANG_TAG_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static DEFANG_NOTICE_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let tag_rx = DEFANG_TAG_RX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)<\s*(/?)\s*(agy_harness_notice|untrusted_tool_output|untrusted_mcp_output|tool_call|function|parameter|system|trust_hierarchy|calibration|communication|mandatory_notes|session_context|session_metadata|persona|resume_note|durable_lessons|shared_skills|initial_user_request|preserved_user_messages|compacted_work_summary)\b",
+        )
+        .unwrap()
+    });
+    let notice_rx = DEFANG_NOTICE_RX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?im)^([ \t]*)(System notice:|\[PLAN RE-ANCHOR\]|\[LOOP-RECOVERY NOTICE\]|\[LOOP RECOVERY\]|\[Plan sync\b|\[Progress check\b|Circuit breaker(?: warning)?:)",
+        )
+        .unwrap()
+    });
+    let step1 = tag_rx.replace_all(body, "< $1$2");
+    notice_rx.replace_all(&step1, "$1> $2").into_owned()
+}
+
+/// Neutralize `<agy_harness_notice>` tags inside direct user chat messages
+/// (`PATCH-1`) so user input cannot spoof Level-1 platform harness notices
+/// while leaving normal user prose/code untouched.
+pub fn neutralize_user_harness_tags(user_text: &str) -> String {
+    static USER_HARNESS_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = USER_HARNESS_RX
+        .get_or_init(|| regex::Regex::new(r"(?i)<\s*(/?)\s*agy_harness_notice\b").unwrap());
+    rx.replace_all(user_text, "< $1agy_harness_notice")
+        .into_owned()
+}
+
+/// Wrap an authoritative runtime harness notice in the reserved Level-1
+/// `<agy_harness_notice>` channel (defanged from all user & untrusted inputs).
+pub fn format_harness_notice(body: &str) -> String {
+    format!(
+        "<agy_harness_notice>\n{}\n</agy_harness_notice>",
+        body.trim()
+    )
+}
+
 /// Spotlighting wrapper for untrusted external/file/shell/MCP outputs sent to the LLM.
 /// Defangs delimiter-escape and fake tool/system/harness XML tags while keeping body
 /// lines intact so exact text matching for `edit_file` still works verbatim.
@@ -11,18 +54,11 @@ pub fn wrap_untrusted_output(source: &str, body: &str) -> String {
     wrap_untrusted_output_with_nonce(source, body, None)
 }
 
-/// Nonce-aware spotlighting wrapper (`M08`). Passing a session-scoped nonce on remote
-/// profiles defeats memorized static closing tags while preserving intra-session KV
-/// cache reuse; local quantized profiles keep `nonce = None` for golden-slot reuse.
+/// Nonce-aware spotlighting wrapper (`M08`/`M09`). Passing a session-scoped nonce on
+/// remote profiles defeats memorized static closing tags while preserving intra-session
+/// KV cache reuse; local quantized profiles keep `nonce = None` for golden-slot reuse.
 pub fn wrap_untrusted_output_with_nonce(source: &str, body: &str, nonce: Option<&str>) -> String {
-    static DEFANG_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let rx = DEFANG_RX.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)<\s*(/?)\s*(untrusted_tool_output|untrusted_mcp_output|tool_call|function|parameter|system|trust_hierarchy|calibration|communication|mandatory_notes|session_context|persona|resume_note|durable_lessons|shared_skills|initial_user_request|preserved_user_messages|compacted_work_summary)\b",
-        )
-        .unwrap()
-    });
-    let safe_body = rx.replace_all(body, "< $1$2");
+    let safe_body = neutralize_harness_tags(body);
     let safe_src: String = source
         .chars()
         .map(|c| {
