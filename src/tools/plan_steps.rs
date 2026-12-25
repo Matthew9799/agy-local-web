@@ -396,11 +396,10 @@ fn cap_one_active(rows: Vec<Value>) -> Vec<Value> {
     cap_one_active_prefer(rows, None)
 }
 
-/// v5.5.2: concise mid-turn drift nudge appended at the tail of a tool result
+/// Concise mid-turn drift nudge appended at the tail of a tool result
 /// (KV-cache safe) when `stale_turns >= 2` tool-calling steps have elapsed with
-/// open plan steps and no `update_steps` call. v5.5.2: threshold tightened 3->2,
-/// the reminder now names the active step as a hard constraint ("STAY ON STEP N")
-/// and appends the full numbered card so ordering drift is visible at the call site.
+/// open plan steps and no `update_steps` call. Names the active step and
+/// embeds the persisted card so ordering drift is visible at the call site.
 pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<String> {
     if steps.is_empty() || stale_turns < 2 {
         return None;

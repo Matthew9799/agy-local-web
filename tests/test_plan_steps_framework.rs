@@ -884,12 +884,12 @@ fn test_format_plan_sync_reminder_triggers_after_two_stale_turns_v5_5_2() {
     assert!(format_plan_sync_reminder(&open, 1).is_none());
     let msg =
         format_plan_sync_reminder(&open, 2).expect("reminder expected at 2 stale turns (v5.5.2)");
-    assert!(msg.contains("STAY ON STEP 2/3"), "{msg}");
+    assert!(msg.contains("Step 2/3"), "{msg}");
     assert!(msg.contains("Apply Fixes"), "{msg}");
     assert!(msg.contains("update_steps"), "{msg}");
-    // v5.5.2: the reminder names the active step as a hard constraint and embeds the card.
-    assert!(msg.contains("STAY ON STEP 2/3"), "{msg}");
-    assert!(msg.contains("mandated execution order"), "{msg}");
+    // Reminder names the active step, asks to finish or transition before pending work, and embeds the card.
+    assert!(msg.contains("in_progress for 2 tool steps"), "{msg}");
+    assert!(msg.contains("before starting pending work"), "{msg}");
     assert!(
         msg.contains("Persisted plan for this conversation"),
         "{msg}"
