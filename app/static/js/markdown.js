@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   const Agy = window.Agy;
-  const { iconSvg, escapeHtml, showToast, loadScriptOnce, scheduleIdle } = Agy;
+  const { iconSvg, escapeHtml, sanitizeHtml, showToast, loadScriptOnce, scheduleIdle } = Agy;
 
   function formatInline(s) {
     const clean = String(s ?? "").replace(/\u0000/g, "");
@@ -177,7 +177,7 @@
       const cls = blk.lang && blk.lang !== "text" ? `language-${escapeHtml(blk.lang)}` : "";
       return `<div class="code-block"><div class="code-header"><span>${escapeHtml(blk.lang)}</span><button type="button" class="code-copy">Copy</button></div><pre><code class="${cls}">${escapeHtml(blk.code)}</code></pre></div>`;
     });
-    return html;
+    return sanitizeHtml ? sanitizeHtml(html) : html;
   }
 
   function enhanceRenderedMarkdown(container) {

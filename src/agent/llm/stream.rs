@@ -675,13 +675,13 @@ impl AgentManager {
         indices.sort_unstable();
         let tool_calls: Vec<Value> = indices
             .into_iter()
-            .map(|idx| {
-                let (id, name, args) = tool_acc.remove(&idx).unwrap();
-                json!({
+            .filter_map(|idx| {
+                let (id, name, args) = tool_acc.remove(&idx)?;
+                Some(json!({
                     "id": id,
                     "type": "function",
                     "function": {"name": name, "arguments": if args.is_empty() { "{}".to_string() } else { args }},
-                })
+                }))
             })
             .collect();
 

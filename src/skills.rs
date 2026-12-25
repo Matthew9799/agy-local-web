@@ -72,7 +72,8 @@ fn parse_frontmatter(raw: &str) -> (BTreeMap<String, String>, String) {
             }
         }
     }
-    let body = raw[cap.get(0).unwrap().end()..].to_string();
+    let body_start = cap.get(0).map(|m| m.end()).unwrap_or(0);
+    let body = raw[body_start..].to_string();
     (meta, body)
 }
 

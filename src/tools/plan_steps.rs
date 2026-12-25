@@ -381,9 +381,10 @@ fn cap_one_active_prefer(mut rows: Vec<Value>, preferred: Option<usize>) -> Vec<
     if active.len() <= 1 {
         return rows;
     }
-    let keep = preferred
-        .filter(|p| active.contains(p))
-        .unwrap_or_else(|| *active.last().unwrap());
+    let Some(&fallback) = active.last() else {
+        return rows;
+    };
+    let keep = preferred.filter(|p| active.contains(p)).unwrap_or(fallback);
     for idx in active {
         if idx != keep {
             rows[idx]["status"] = json!(if idx < keep { "done" } else { "pending" });

@@ -346,8 +346,15 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn kill_pgid_or_pid(pid: u32, sig: libc::c_int) {
+    // Reject PID 0, PID 1 (init), and values overflowing pid_t (i32) so
+    // negating `p` can never pass `0` (own process group) or `-1` (all procs).
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
+    let p = pid as libc::pid_t;
+    // SAFETY: `p` is validated to be in `2..=i32::MAX`, so `-p` targets only
+    // the spawned child's dedicated process group created via `setpgid(0, 0)`.
     unsafe {
-        let p = pid as i32;
         if libc::kill(-p, sig) != 0 {
             let _ = libc::kill(p, sig);
         }

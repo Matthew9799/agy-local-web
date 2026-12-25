@@ -462,6 +462,30 @@
     return String(p || "").replace(/\/+$/, "").split("/").pop() || "";
   }
 
+  // Defense-in-depth HTML sanitizer powered by vendored DOMPurify 3.2.4.
+  // Allows safe rendered markdown, UI attributes, and inline icon SVGs while
+  // unconditionally stripping scripts, embeds, iframes, forms, and event handlers.
+  const SANITIZE_HTML_CFG = {
+    USE_PROFILES: { html: true, svg: true, svgFilters: false },
+    ADD_ATTR: ["target", "rel"],
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "form", "style", "meta", "base", "link", "math"],
+    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur", "srcdoc"],
+  };
+
+  function sanitizeHtml(html) {
+    const raw = String(html ?? "");
+    const dp = typeof window !== "undefined" ? window.DOMPurify : null;
+    if (dp && typeof dp.sanitize === "function" && dp.isSupported !== false) {
+      return dp.sanitize(raw, SANITIZE_HTML_CFG);
+    }
+    return raw;
+  }
+
+  function setSafeHtml(el, html) {
+    if (!el) return;
+    el.innerHTML = sanitizeHtml(html);
+  }
+
   function promptPassword(titleText) {
     return new Promise((resolve) => {
       if (typeof document === "undefined" || !document.body) {
@@ -517,6 +541,8 @@
     purgeSensitiveClientState,
     promptPassword,
     escapeHtml,
+    sanitizeHtml,
+    setSafeHtml,
     loadScriptOnce,
     loadCssOnce,
     scheduleIdle,

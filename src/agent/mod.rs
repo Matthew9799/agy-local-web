@@ -57,6 +57,7 @@ pub use prompt::{
     PromptProfile, COMPACTION_ANCHOR_NOTE, COMPACTION_PROTOCOL, COMPACT_MARKER,
     INITIAL_REQUEST_MARKER,
 };
+pub use runner_common::tool_blocking_semaphore;
 pub use sanitize::{
     cap_llm_tool_output, clean_push_text, contains_leaked_meta_tag, contains_leaked_tool_markup,
     floor_char_boundary, format_clean_chat_title, format_harness_notice, neutralize_harness_tags,

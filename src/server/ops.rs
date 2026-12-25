@@ -329,8 +329,12 @@ async fn ops_run_script_handler(
         Err(_) => {
             #[cfg(unix)]
             if let Some(pid) = child_pid {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
+                if pid > 1 && pid <= i32::MAX as u32 {
+                    // SAFETY: `pid` is validated in `2..=i32::MAX`; `-pid`
+                    // signals only the timed-out script's own process group.
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
                 }
             }
             let _ = child.kill().await;

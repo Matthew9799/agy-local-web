@@ -134,7 +134,7 @@ pub(super) fn clear_session_cookie_header(headers: &HeaderMap) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"
     ))
-    .unwrap()
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 pub(super) fn user_is_root(db: &crate::db::Database, username: &str) -> bool {

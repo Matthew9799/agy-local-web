@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { JSDOM } from "jsdom";
 
 // Minimal browser stubs so core.js can load without a full JSDOM mount.
 function stubBrowserGlobals() {
@@ -161,7 +162,7 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
   const files = fs.readdirSync(jsDir).filter((f) => f.endsWith(".js"));
   const offenders = [];
   const SAFE_FN_RE =
-    /^(?:escapeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass)\s*\(/;
+    /^(?:escapeHtml|sanitizeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass)\s*\(/;
   const SAFE_DATE_RE =
     /^new\s+Date\([^)]*\)\.(?:toLocaleString|toLocaleDateString|toLocaleTimeString)\s*\(\s*\)$/;
   const isSafeCall = (expr) => {
@@ -170,7 +171,7 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
     return SAFE_DATE_RE.test(expr);
   };
   const SAFE_CALL_RE =
-    /\b(?:escapeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass|toLocaleString|toLocaleDateString|toLocaleTimeString)\s*\(/;
+    /\b(?:escapeHtml|sanitizeHtml|renderMarkdown|iconSvg|buildStepsCardHtml|buildToolCardHtml|buildSubagentGroupHtml|buildSubagentsProgressPanelHtml|buildHunkLinesHtml|formatUnifiedDiffHtml|wfStatusBadge|safeStatusClass|roleClass|toLocaleString|toLocaleDateString|toLocaleTimeString)\s*\(/;
   const SINK_RE =
     /\.innerHTML\s*\+?=|\.outerHTML\s*=|insertAdjacentHTML\s*\(|\.srcdoc\s*=|document\.write(?:ln)?\s*\(|createContextualFragment\s*\(/g;
 
@@ -687,4 +688,48 @@ test("HTML sink sites validate every interpolation individually (tripwire)", () 
     [],
     `HTML sink sites with unescaped or unverified interpolations:\n${offenders.join("\n")}`
   );
+});
+
+test("vendored DOMPurify 3.2.4 powers Agy.sanitizeHtml and strips active XSS payloads", () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://agy.local/",
+    runScripts: "outside-only",
+  });
+  const purifySrc = fs.readFileSync(path.resolve("app/static/vendor/purify.min.js"), "utf-8");
+  const coreSrc = fs.readFileSync(path.resolve("app/static/js/core.js"), "utf-8");
+  const mdSrc = fs.readFileSync(path.resolve("app/static/js/markdown.js"), "utf-8");
+  dom.window.eval(purifySrc);
+  dom.window.eval(coreSrc);
+  dom.window.eval(mdSrc);
+
+  const { sanitizeHtml, setSafeHtml, renderMarkdown, iconSvg } = dom.window.Agy;
+  assert.ok(dom.window.DOMPurify && dom.window.DOMPurify.isSupported, "DOMPurify must load");
+
+  const dirty = [
+    '<script>alert("xss")</script>',
+    '<img src="x" onerror="alert(1)">',
+    '<svg onload="alert(1)"><circle r="5"/></svg>',
+    '<iframe srcdoc="<script>alert(1)</script>"></iframe>',
+    '<a href="javascript:alert(1)">bad</a>',
+    '<form action="https://evil.test"><input name="pw"></form>',
+    '<p>safe <strong>text</strong></p>',
+  ].join("");
+
+  const clean = sanitizeHtml(dirty);
+  assert.ok(!/<script/i.test(clean), `script leaked: ${clean}`);
+  assert.ok(!/<iframe/i.test(clean), `iframe leaked: ${clean}`);
+  assert.ok(!/<form/i.test(clean), `form leaked: ${clean}`);
+  assert.ok(!/\son[a-z]+\s*=/i.test(clean), `event handler leaked: ${clean}`);
+  assert.ok(!/javascript:/i.test(clean), `javascript: URL leaked: ${clean}`);
+  assert.ok(clean.includes("safe <strong>text</strong>"), `safe markup stripped: ${clean}`);
+
+  // Inline UI icon SVG + rendered markdown links/tables survive intact.
+  const safeUi = `${iconSvg("bolt")}${renderMarkdown("See [docs](https://example.com) and `code`.")}`;
+  const el = dom.window.document.createElement("div");
+  setSafeHtml(el, safeUi);
+  assert.ok(el.querySelector("svg.agy-ic-bolt"), "UI SVG icon must survive DOMPurify");
+  const link = el.querySelector("a");
+  assert.equal(link?.getAttribute("href"), "https://example.com");
+  assert.equal(link?.getAttribute("target"), "_blank");
+  assert.equal(link?.getAttribute("rel"), "noopener noreferrer");
 });

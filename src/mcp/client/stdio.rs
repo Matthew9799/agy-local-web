@@ -39,8 +39,13 @@ const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
 
 fn kill_child_pgid(pid_opt: Option<u32>) {
     if let Some(pid) = pid_opt {
+        if pid <= 1 || pid > i32::MAX as u32 {
+            return;
+        }
+        let p = pid as libc::pid_t;
+        // SAFETY: `p` is validated in `2..=i32::MAX`; `-p` targets only the
+        // child MCP server's own process group established in `pre_exec`.
         unsafe {
-            let p = pid as i32;
             if libc::kill(-p, libc::SIGKILL) != 0 {
                 let _ = libc::kill(p, libc::SIGKILL);
             }
@@ -153,6 +158,8 @@ async fn spawn_stdio_session(server: &Value) -> Result<StdioMcpSession> {
             cmd.env(key, val);
         }
     }
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and runs
+    // in the forked child before `exec` to isolate the MCP process group.
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);

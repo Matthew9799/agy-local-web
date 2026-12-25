@@ -56,17 +56,21 @@ fn default_static_dir() -> PathBuf {
 }
 
 fn main() {
-    // Review fix (P3): make the tokio pool tunable instead of hardcoded, so a
-    // constrained box (or a load test) can retune without a rebuild.
-    let parse_threads = |key: &str, default: usize| -> usize {
+    // Review fix (P3 / blocking-pool starvation hardening): give Tokio's
+    // blocking pool generous headroom (default 64, tunable up to 512) while
+    // `agent::runner_common::tool_blocking_semaphore()` caps concurrent tool
+    // `spawn_blocking` tasks at 24 by default — guaranteeing at least 40
+    // blocking threads always remain free for auth/PBKDF2, UI file ops, and
+    // sweeps even under saturated subagent + shell tool bursts.
+    let parse_threads = |key: &str, default: usize, max: usize| -> usize {
         std::env::var(key)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| (1..=64).contains(n))
+            .filter(|n| (1..=max).contains(n))
             .unwrap_or(default)
     };
-    let workers = parse_threads("AGY_TOKIO_WORKER_THREADS", 4);
-    let blocking = parse_threads("AGY_TOKIO_BLOCKING_THREADS", 8);
+    let workers = parse_threads("AGY_TOKIO_WORKER_THREADS", 4, 64);
+    let blocking = parse_threads("AGY_TOKIO_BLOCKING_THREADS", 64, 512);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .max_blocking_threads(blocking)

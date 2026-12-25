@@ -4,7 +4,7 @@
 //! no behavior changes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -12,6 +12,21 @@ use crate::mcp::McpToolSpec;
 use crate::tools::PreShellFileState;
 
 use super::live_turn::LiveTurn;
+
+/// Bounded semaphore guarding synchronous tool `spawn_blocking` tasks so even a
+/// burst of parallel subagent/shell/search tools can never exhaust Tokio's
+/// blocking thread pool (default 64) and starve PBKDF2 auth, file UI, or sweeps.
+pub fn tool_blocking_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::env::var("AGY_MAX_CONCURRENT_BLOCKING_TOOLS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=256).contains(n))
+            .unwrap_or(24);
+        tokio::sync::Semaphore::new(permits)
+    })
+}
 
 /// Per-step bookkeeping threaded through tool execution so side channels
 /// (background-command maps, plan-step counters, subagent metadata) stay
@@ -438,5 +453,31 @@ mod tests {
         assert_eq!(role, "Researcher");
         assert_eq!(ws, "/ws");
         assert!(!ro);
+    }
+
+    #[tokio::test]
+    async fn tool_blocking_semaphore_bounds_tools_without_starving_runtime_blocking_pool() {
+        use std::time::{Duration, Instant};
+
+        let sem = tool_blocking_semaphore();
+        let total_permits = sem.available_permits();
+        assert!(
+            (1..=256).contains(&total_permits),
+            "unexpected permit count: {total_permits}"
+        );
+        let mut held = Vec::with_capacity(total_permits);
+        for _ in 0..total_permits {
+            held.push(sem.acquire().await.expect("acquire permit"));
+        }
+        assert_eq!(sem.available_permits(), 0);
+        let t0 = Instant::now();
+        let ui_res = tokio::task::spawn_blocking(|| 42u32).await.expect("join");
+        assert_eq!(ui_res, 42);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "independent spawn_blocking starved behind saturated tool permits"
+        );
+        drop(held);
+        assert_eq!(sem.available_permits(), total_permits);
     }
 }

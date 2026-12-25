@@ -95,7 +95,10 @@ fn worker_loop(
                 }
             }
         }
-        let c = client.as_mut().unwrap();
+        let Some(c) = client.as_mut() else {
+            let _ = job.reply.send(Err(anyhow!("postgres client unavailable")));
+            continue;
+        };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.f)(c)));
         match res {
             Ok(out) => {

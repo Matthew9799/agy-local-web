@@ -53,9 +53,7 @@ fn fenced_code_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut pos = 0usize;
     for chunk in text.split_inclusive('\n') {
         let trimmed = chunk.trim_start();
-        let lead = trimmed.chars().next();
-        if matches!(lead, Some('`') | Some('~')) {
-            let fc = lead.unwrap();
+        if let Some(fc @ ('`' | '~')) = trimmed.chars().next() {
             let count = trimmed.chars().take_while(|&c| c == fc).count();
             if count >= 3 {
                 if let Some((start, open_ch, open_len)) = open {
@@ -201,21 +199,30 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
             continue;
         }
 
-        let mut p_cursor = after_open + trim_offset + fn_cap.get(0).unwrap().end();
+        let Some(fn_m) = fn_cap.get(0) else {
+            cursor = fallback_advance;
+            continue;
+        };
+        let mut p_cursor = after_open + trim_offset + fn_m.end();
         let mut args_map = serde_json::Map::new();
         let mut parsed_fn_end: Option<usize> = None;
 
         loop {
             let rem = &text[p_cursor..];
             if let Some(fc) = fn_close_rx.captures(rem) {
-                parsed_fn_end = Some(p_cursor + fc.get(0).unwrap().end());
+                if let Some(m) = fc.get(0) {
+                    parsed_fn_end = Some(p_cursor + m.end());
+                }
                 break;
             }
             let Some(po) = param_open_rx.captures(rem) else {
                 break;
             };
-            let key = po.get(1).unwrap().as_str().trim().to_string();
-            let val_start = p_cursor + po.get(0).unwrap().end();
+            let (Some(po_full), Some(po_key)) = (po.get(0), po.get(1)) else {
+                break;
+            };
+            let key = po_key.as_str().trim().to_string();
+            let val_start = p_cursor + po_full.end();
             let after_key = &text[val_start..];
             let after_trim = after_key.trim_start();
             let ws_before = after_key.len() - after_trim.len();
@@ -260,10 +267,10 @@ pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<Value>) {
                 continue;
             }
 
-            let Some(cm_cap) = boundary_close_rx.captures(after_key) else {
+            let Some(close_tag) = boundary_close_rx.captures(after_key).and_then(|c| c.get(1))
+            else {
                 break;
             };
-            let close_tag = cm_cap.get(1).unwrap();
             let raw_slice = &after_key[..close_tag.start()];
             let clean_str = raw_slice
                 .strip_prefix("\r\n")

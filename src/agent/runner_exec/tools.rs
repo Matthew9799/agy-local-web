@@ -249,6 +249,10 @@ impl AgentManager {
                         None
                     };
                     let handle = tokio::spawn(async move {
+                        let _tool_permit = super::super::runner_common::tool_blocking_semaphore()
+                            .acquire()
+                            .await
+                            .ok();
                         let (out, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
                             let mut turn_scope = turn_scope;
                             let pre_shell = if is_run_cmd && !read_only {

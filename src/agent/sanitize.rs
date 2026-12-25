@@ -212,9 +212,7 @@ pub fn strip_leaked_atem_outside_fences(raw: &str) -> String {
     };
     for line in raw.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        let lead = trimmed.chars().next();
-        if matches!(lead, Some('`') | Some('~')) {
-            let fc = lead.unwrap();
+        if let Some(fc @ ('`' | '~')) = trimmed.chars().next() {
             let count = trimmed.chars().take_while(|&c| c == fc).count();
             if count >= 3 {
                 if !in_fence {
