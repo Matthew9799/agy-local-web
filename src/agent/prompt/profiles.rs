@@ -15,10 +15,9 @@ Before multi-step edits, briefly identify the exact files to inspect and the sco
 </fast_profile>";
 
 pub const LOCAL_QUANTIZED_DELTA: &str = "<local_q4_profile>\n\
-- Issue one focused action per step; keep tool arguments minimal, valid JSON, and small (`edit_file`: 1-2 chunks per call).\n\
-- Before editing or retrying, name the exact root cause and line from observed output in one phrase; after editing, run the narrowest check that proves the fix.\n\
-- Copy exact lines from tool output when citing or editing.\n\
-- After any tool error, change the arguments or tool instead of retrying identically.\n\
+- Batch independent read-only lookups in one turn; keep mutating calls focused and small (`edit_file`: 1-2 chunks per call).\n\
+- Copy exact lines from tool output when citing or editing; diagnose errors internally before retrying with changed arguments or tool.\n\
+- After editing, run the narrowest check that proves the fix.\n\
 - Deliver plain, concise output without unrequested extras.\n\
 </local_q4_profile>";
 
