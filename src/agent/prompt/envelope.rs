@@ -46,6 +46,9 @@ pub(super) fn build_session_envelope(
             "subagent_role: {subagent_role} — stay strictly within assigned scope, verify findings with tools, and return a concise structured report (exact paths, lines, outputs, recommendations)."
         ));
     }
+    ctx_lines.push(
+        "note: Runtime metadata above is internal context; cite it only when relevant.".to_string(),
+    );
     sections.push(format!(
         "<session_context>\n{}\n</session_context>",
         ctx_lines.join("\n")

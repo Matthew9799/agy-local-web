@@ -29,6 +29,16 @@ pub fn default_compaction_threshold(profile: PromptProfile) -> usize {
     }
 }
 
+/// Default per-tool-output character cap for LLM-facing history (preserving
+/// full preview in UI). Caps oversized logs/MCP dumps before forcing costly
+/// history compaction that invalidates prompt caching and erodes rule adherence.
+pub fn max_llm_tool_output_chars(profile: PromptProfile) -> usize {
+    match profile {
+        PromptProfile::LocalQuantized => 24_000,
+        PromptProfile::FrontierReasoning | PromptProfile::FrontierFast => 48_000,
+    }
+}
+
 /// Detect the appropriate prompt profile from backend type, model identifier,
 /// and conversation reasoning level.
 pub fn detect_prompt_profile(

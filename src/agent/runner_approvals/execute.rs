@@ -84,23 +84,30 @@ impl AgentManager {
 
         let llm_content = {
             let low = fn_name.to_ascii_lowercase();
-            let needs_spotlighting = matches!(
+            let is_internal_control = matches!(
                 low.as_str(),
-                "read_file"
-                    | "view_file"
-                    | "search_directory"
-                    | "grep_search"
-                    | "run_command"
-                    | "command_status"
+                "update_steps" | "get_steps" | "ask_user" | "share_file"
             );
-            if needs_spotlighting
-                && tool_err.is_empty()
-                && !tool_result.starts_with("Command still running in background (CommandId:")
-                && !tool_result.starts_with("<untrusted_tool_output ")
-            {
-                crate::agent::wrap_untrusted_output(fn_name, &tool_result)
+            let is_paginated_reader = matches!(low.as_str(), "read_file" | "view_file");
+            let needs_spotlighting = !is_internal_control;
+            let body = if !is_internal_control && !is_paginated_reader && tool_err.is_empty() {
+                crate::agent::cap_llm_tool_output(&tool_result, ctx.max_llm_tool_output_chars)
             } else {
                 tool_result
+            };
+            if needs_spotlighting
+                && tool_err.is_empty()
+                && !body.starts_with("Command still running in background (CommandId:")
+                && !body.starts_with("<untrusted_tool_output ")
+                && !body.starts_with("<untrusted_tool_output_")
+            {
+                crate::agent::wrap_untrusted_output_with_nonce(
+                    fn_name,
+                    &body,
+                    ctx.untrusted_nonce.as_deref(),
+                )
+            } else {
+                body
             }
         };
         messages.push(json!({

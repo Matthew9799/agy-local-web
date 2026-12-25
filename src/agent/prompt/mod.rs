@@ -7,7 +7,9 @@ pub mod modules;
 pub mod profiles;
 
 pub use modules::COMPACTION_PROTOCOL;
-pub use profiles::{default_compaction_threshold, detect_prompt_profile, PromptProfile};
+pub use profiles::{
+    default_compaction_threshold, detect_prompt_profile, max_llm_tool_output_chars, PromptProfile,
+};
 
 use serde_json::Value;
 

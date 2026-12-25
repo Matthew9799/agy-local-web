@@ -117,7 +117,7 @@ impl AgentManager {
                 messages.push(json!({
                     "role": "user",
                     "content": format!(
-                        "[PLAN RE-ANCHOR] Context was compacted. This is the authoritative persisted plan — work strictly in this row order and call `get_steps` if you need to confirm state:\n{}",
+                        "[PLAN RE-ANCHOR] Context was compacted. Authoritative persisted plan — follow this row order and call `get_steps` if you need to confirm state:\n{}",
                         format_plan_status(&plan_steps)
                     ),
                 }));

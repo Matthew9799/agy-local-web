@@ -173,10 +173,14 @@ impl AgentManager {
             } else {
                 0.0
             };
-            let unexpected_miss = upstream["type"].as_str() == Some("llama_cpp")
+            let unexpected_local_miss = upstream["type"].as_str() == Some("llama_cpp")
                 && step.prompt_tokens >= 1024
                 && (step.cache_n == 0 || (prev_pt > 0 && step.cache_n + 256 < prev_pt));
-            if unexpected_miss {
+            let unexpected_remote_miss = upstream["type"].as_str() != Some("llama_cpp")
+                && step.prompt_tokens >= 1024
+                && prev_pt > 0
+                && step.cache_n + 256 < prev_pt;
+            if unexpected_local_miss {
                 let live_slot_after = crate::llama_slots::snapshot_slot_0_diag(&self.db).await;
                 crate::llama_slots::record_slot_event(
                     "kv_cache_miss",
@@ -209,6 +213,22 @@ impl AgentManager {
                     live_slot_after = %live_slot_after,
                     recent_slot_events = ?crate::llama_slots::recent_slot_events(24),
                     "kv_diag: KV_CACHE_MISS detected"
+                );
+            } else if unexpected_remote_miss {
+                tracing::warn!(
+                    fn_name = "execute_single_turn",
+                    cid = %cid,
+                    turn_gen = turn_gen_snap,
+                    step = step_iter,
+                    provider = upstream["type"].as_str().unwrap_or("unknown"),
+                    prompt_tokens = step.prompt_tokens,
+                    cache_n = step.cache_n,
+                    prev_prompt_tokens = prev_pt,
+                    re_prefilled_tokens = re_prefilled,
+                    hit_pct = format!("{hit_pct:.1}%"),
+                    prefix_mutated = diag.prefix_diff.is_mutated(),
+                    mutated_fields = ?diag.prefix_diff.mutated_fields,
+                    "kv_diag: REMOTE_CACHE_MISS detected"
                 );
             } else if step_iter == 1 || re_prefilled >= 2048 {
                 tracing::info!(

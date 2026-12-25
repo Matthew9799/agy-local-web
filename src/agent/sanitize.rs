@@ -4,14 +4,21 @@ use crate::tools::truncate_chars;
 
 use super::live_turn::LiveTurn;
 
-/// Spotlighting wrapper for untrusted external/file/shell outputs sent to the LLM.
-/// Defangs delimiter-escape and fake tool/system XML tags while keeping body lines
-/// intact so exact text matching for `edit_file` still works verbatim.
+/// Spotlighting wrapper for untrusted external/file/shell/MCP outputs sent to the LLM.
+/// Defangs delimiter-escape and fake tool/system/harness XML tags while keeping body
+/// lines intact so exact text matching for `edit_file` still works verbatim.
 pub fn wrap_untrusted_output(source: &str, body: &str) -> String {
+    wrap_untrusted_output_with_nonce(source, body, None)
+}
+
+/// Nonce-aware spotlighting wrapper (`M08`). Passing a session-scoped nonce on remote
+/// profiles defeats memorized static closing tags while preserving intra-session KV
+/// cache reuse; local quantized profiles keep `nonce = None` for golden-slot reuse.
+pub fn wrap_untrusted_output_with_nonce(source: &str, body: &str, nonce: Option<&str>) -> String {
     static DEFANG_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let rx = DEFANG_RX.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)<\s*(/?)\s*(untrusted_tool_output|untrusted_mcp_output|tool_call|function|parameter|system)\b",
+            r"(?i)<\s*(/?)\s*(untrusted_tool_output|untrusted_mcp_output|tool_call|function|parameter|system|trust_hierarchy|calibration|communication|mandatory_notes|session_context|persona|resume_note|durable_lessons|shared_skills|initial_user_request|preserved_user_messages|compacted_work_summary)\b",
         )
         .unwrap()
     });
@@ -27,7 +34,48 @@ pub fn wrap_untrusted_output(source: &str, body: &str) -> String {
         })
         .take(64)
         .collect();
-    format!("<untrusted_tool_output source=\"{safe_src}\">\n{safe_body}\n</untrusted_tool_output>")
+    match nonce.filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let safe_nonce: String = n
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            if safe_nonce.is_empty() {
+                format!(
+                    "<untrusted_tool_output source=\"{safe_src}\">\n{safe_body}\n</untrusted_tool_output>"
+                )
+            } else {
+                let tag = format!("untrusted_tool_output_{safe_nonce}");
+                let safe_nonce_body = safe_body.replace(&tag, "untrusted_tool_output_redacted");
+                format!("<{tag} source=\"{safe_src}\">\n{safe_nonce_body}\n</{tag}>")
+            }
+        }
+        None => format!(
+            "<untrusted_tool_output source=\"{safe_src}\">\n{safe_body}\n</untrusted_tool_output>"
+        ),
+    }
+}
+
+/// Cap oversized LLM-facing tool output while keeping 70% head + 30% tail and an
+/// explicit omitted-character notice (`M21`/`M30`). Leaves outputs within
+/// `max_chars` byte-identical. UI previews keep their own path.
+pub fn cap_llm_tool_output(body: &str, max_chars: usize) -> String {
+    let total = body.chars().count();
+    if max_chars == 0 || total <= max_chars {
+        return body.to_string();
+    }
+    let head_chars = (max_chars * 7) / 10;
+    let tail_chars = max_chars.saturating_sub(head_chars).saturating_sub(120);
+    let head: String = body.chars().take(head_chars).collect();
+    let tail: String = body
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+    format!(
+        "{head}\n\n[... output truncated for context hygiene: {omitted} chars omitted out of {total} total ...]\n\n{tail}"
+    )
 }
 
 /// Return the largest prefix of `s` that ends on a UTF-8 char boundary at or before `pos`.

@@ -43,6 +43,9 @@ pub(super) struct TurnRunCtx<'a> {
     pub prompt: &'a str,
     pub assistant_msg_id: String,
     pub subagent_run_id: &'a str,
+    pub max_llm_tool_output_chars: usize,
+    pub blocked_shell_patterns: Vec<String>,
+    pub untrusted_nonce: Option<String>,
 }
 
 pub(super) const MAX_TERM_LRU: usize = 256;
@@ -159,6 +162,52 @@ pub(super) fn validate_tool_call_args(fn_name: &str, args: &Value) -> Option<Str
     None
 }
 
+/// Deterministic `PreToolUse` policy gate (`M19` / ARCBench): enforces
+/// unambiguous must-never shell constraints in code rather than relying solely
+/// on prompt prose that degrades after compaction.
+pub(super) fn check_pre_tool_policy(
+    fn_name: &str,
+    args: &Value,
+    blocked_shell_patterns: &[String],
+) -> Option<String> {
+    if !fn_name.eq_ignore_ascii_case("run_command") {
+        return None;
+    }
+    let cmd = args
+        .get("CommandLine")
+        .or_else(|| args.get("command"))
+        .or_else(|| args.get("cmd"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if cmd.is_empty() {
+        return None;
+    }
+    let low = cmd.to_ascii_lowercase();
+    let allow_tmp_override = low.contains("agy_allow_tmp_build=1")
+        || std::env::var("AGY_ALLOW_TMP_BUILD").ok().as_deref() == Some("1");
+    if !allow_tmp_override
+        && (low.contains("cargo_target_dir=/tmp")
+            || low.contains("cargo_target_dir=\"/tmp")
+            || low.contains("cargo_target_dir='/tmp")
+            || low.contains("--target-dir /tmp")
+            || low.contains("--target-dir=/tmp"))
+    {
+        return Some(
+            "Policy block: pointing Cargo builds at /tmp is disabled (tmpfs exhaustion risk). Use a workspace-local target dir on persistent disk, or set AGY_ALLOW_TMP_BUILD=1 if explicitly required."
+                .to_string(),
+        );
+    }
+    for pat in blocked_shell_patterns {
+        let p = pat.trim();
+        if !p.is_empty() && low.contains(&p.to_ascii_lowercase()) {
+            return Some(format!(
+                "Policy block: command matched configured `blocked_shell_patterns` entry `{p}`."
+            ));
+        }
+    }
+    None
+}
+
 /// Plan-card bookkeeping tools never block parallel pre-launch ordering.
 pub(super) fn is_plan_bookkeeping_tool(low: &str) -> bool {
     matches!(low, "update_steps" | "get_steps")
@@ -245,6 +294,41 @@ mod tests {
         .is_none());
         assert!(validate_tool_call_args("run_command", &json!({"CommandLine": "  "})).is_some());
         assert!(validate_tool_call_args("run_command", &json!({"CommandLine": "ls"})).is_none());
+    }
+
+    #[test]
+    fn check_pre_tool_policy_blocks_tmp_cargo_and_configured_patterns() {
+        assert!(check_pre_tool_policy(
+            "run_command",
+            &json!({"CommandLine": "CARGO_TARGET_DIR=/tmp/tgt cargo check"}),
+            &[]
+        )
+        .is_some());
+        assert!(check_pre_tool_policy(
+            "run_command",
+            &json!({"CommandLine": "cargo test --target-dir=/tmp/out"}),
+            &[]
+        )
+        .is_some());
+        assert!(check_pre_tool_policy(
+            "run_command",
+            &json!({"CommandLine": "AGY_ALLOW_TMP_BUILD=1 CARGO_TARGET_DIR=/tmp/tgt cargo check"}),
+            &[]
+        )
+        .is_none());
+        let blocked = vec!["docker compose up".to_string()];
+        assert!(check_pre_tool_policy(
+            "run_command",
+            &json!({"CommandLine": "docker compose up -d"}),
+            &blocked
+        )
+        .is_some());
+        assert!(check_pre_tool_policy(
+            "read_file",
+            &json!({"path": "docker compose up"}),
+            &blocked
+        )
+        .is_none());
     }
 
     #[test]

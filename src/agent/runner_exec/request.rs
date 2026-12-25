@@ -13,7 +13,8 @@ use crate::tools::builtin_tool_schemas;
 use crate::util::lock_unpoison;
 
 use super::super::prompt::{
-    default_compaction_threshold, detect_prompt_profile, PromptBuildOptions, PromptProfile,
+    default_compaction_threshold, detect_prompt_profile, max_llm_tool_output_chars,
+    PromptBuildOptions, PromptProfile,
 };
 use super::super::runner_common::TurnRunCtx;
 use super::super::transcript::{prepare_continuation_messages, sanitize_live_transcript};
@@ -97,13 +98,20 @@ impl AgentManager {
 
         // v5.8.0: every enabled MCP tool's FULL schema is advertised on every
         // request to keep the rendered prefix stable (no mid-turn tool churn).
-        let tool_schemas = builtin_tool_schemas(
+        // Sort deterministically by function name (`M22`) so multi-server MCP
+        // discovery order can never jitter the cached prefix.
+        let mut tool_schemas = builtin_tool_schemas(
             read_only,
             allow_subagents,
             subagent_run_id.is_empty(),
             orchestrator_only,
             &mcp_tools,
         );
+        tool_schemas.sort_by(|a, b| {
+            let na = a["function"]["name"].as_str().unwrap_or("");
+            let nb = b["function"]["name"].as_str().unwrap_or("");
+            na.cmp(nb)
+        });
 
         let is_gemini = upstream["type"].as_str() == Some("gemini");
         let conn_type = upstream["type"].as_str().unwrap_or("openai").to_string();
@@ -250,6 +258,24 @@ impl AgentManager {
                 allow_ai_title: allow_ai_title && subagent_run_id.is_empty(),
             },
         );
+        let blocked_shell_patterns: Vec<String> = self
+            .db
+            .get_setting("blocked_shell_patterns")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let untrusted_nonce = if profile == PromptProfile::LocalQuantized {
+            None
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(cid.as_bytes());
+            let d = h.finalize();
+            Some(format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]))
+        };
         let run_ctx = TurnRunCtx {
             cid,
             turn,
@@ -264,6 +290,9 @@ impl AgentManager {
             prompt,
             assistant_msg_id: assistant_msg_id.to_string(),
             subagent_run_id,
+            max_llm_tool_output_chars: max_llm_tool_output_chars(profile),
+            blocked_shell_patterns,
+            untrusted_nonce,
         };
         let messages = self.build_initial_messages_for_ctx(
             &run_ctx,

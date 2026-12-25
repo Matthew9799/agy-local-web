@@ -14,8 +14,9 @@ use crate::util::{lock_unpoison, now_ts};
 use super::super::live_turn::wait_turn_cancel;
 use super::super::llm::StepOutcome;
 use super::super::runner_common::{
-    is_parallel_read_fs_tool, is_plan_bookkeeping_tool, is_tool_error_output,
-    parse_subagent_call_args, validate_tool_call_args, ToolStepTrack, TurnRunCtx,
+    check_pre_tool_policy, is_parallel_read_fs_tool, is_plan_bookkeeping_tool,
+    is_tool_error_output, parse_subagent_call_args, validate_tool_call_args, ToolStepTrack,
+    TurnRunCtx,
 };
 use super::super::runner_recovery::ToolLoopBreaker;
 use super::super::AgentManager;
@@ -181,6 +182,8 @@ impl AgentManager {
                     continue;
                 };
                 if tool_breaker.check_blocked(&fn_name, &args_val).is_some()
+                    || check_pre_tool_policy(&fn_name, &args_val, &ctx.blocked_shell_patterns)
+                        .is_some()
                     || validate_tool_call_args(&fn_name, &args_val).is_some()
                 {
                     break;
@@ -339,6 +342,7 @@ impl AgentManager {
                 Ok(v) => {
                     let guard_err = tool_breaker
                         .check_blocked(&fn_name, &v)
+                        .or_else(|| check_pre_tool_policy(&fn_name, &v, &ctx.blocked_shell_patterns))
                         .or_else(|| validate_tool_call_args(&fn_name, &v));
                     (v, guard_err)
                 }

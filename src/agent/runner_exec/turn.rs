@@ -169,6 +169,7 @@ impl AgentManager {
         };
         let max_turn_steps = self.max_turn_steps();
         let mut step_iter: u32 = 0;
+        let mut silent_local_tool_steps: u32 = 0;
         // Loop state before the first iteration: each break assigns the
         // terminal values, so the initial values are only placeholders.
         // `#[allow(unused_assignments)]` — the initial values are never read
@@ -203,6 +204,24 @@ impl AgentManager {
                 break;
             }
 
+            // M18: on the final allowed step, strip `tools` so the model must
+            // synthesize a verified text answer instead of failing on step limit.
+            let is_final_allowed_step = max_turn_steps.is_some_and(|limit| step_iter == limit);
+            let effective_tools = if is_final_allowed_step {
+                let already_notified = messages
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .is_some_and(|c| c.contains("Final allowed step reached."));
+                if !already_notified {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": "System notice: Final allowed step reached. Tools are disabled for this response; summarize verified progress and state anything incomplete."
+                    }));
+                }
+                &[][..]
+            } else {
+                &tool_schemas[..]
+            };
             let diag = self.fingerprint_request(
                 cid,
                 turn_gen_snap,
@@ -212,7 +231,7 @@ impl AgentManager {
                 &upstream,
                 subagent_run_id,
                 &messages,
-                &tool_schemas,
+                effective_tools,
                 turn_reasoning_opts.as_ref(),
             );
             self.arm_step_text_reset(turn);
@@ -227,7 +246,7 @@ impl AgentManager {
                     &extra_headers,
                     &model_id,
                     &mut messages,
-                    &tool_schemas,
+                    effective_tools,
                     &mut meta_ctx,
                     &reasoning_level,
                     turn_reasoning_opts.as_ref(),
@@ -314,6 +333,26 @@ impl AgentManager {
                 &mut tool_breaker,
             )
             .await;
+            // M17: forced 1-line progress nudge on LocalQuantized after 4 silent
+            // tool-calling steps (appended at tail of last tool result; KV-safe).
+            if is_local_quantized {
+                if !step.text.trim().is_empty() {
+                    silent_local_tool_steps = 0;
+                } else {
+                    silent_local_tool_steps += 1;
+                    if silent_local_tool_steps >= 4 {
+                        if let Some(last_msg) = messages.last_mut() {
+                            if last_msg["role"].as_str() == Some("tool") {
+                                let existing = last_msg["content"].as_str().unwrap_or("");
+                                last_msg["content"] = serde_json::json!(format!(
+                                    "{existing}\n\n[Progress check: {silent_local_tool_steps} tool steps elapsed. Briefly note what is done and your exact next action before calling another tool.]"
+                                ));
+                                silent_local_tool_steps = 0;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if !completed_naturally && final_status == "done" {
