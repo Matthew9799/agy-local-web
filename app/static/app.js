@@ -1140,7 +1140,7 @@
         input.style.height = Math.min(input.scrollHeight, 180) + "px";
         return;
       }
-      if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 900) { ev.preventDefault(); hideSlashPopover(); $("composer").requestSubmit(); }
+      if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 900 && !ev.isComposing) { ev.preventDefault(); hideSlashPopover(); $("composer").requestSubmit(); }
     });
     let _sending = false;
     $("composer").addEventListener("submit", async (ev) => {

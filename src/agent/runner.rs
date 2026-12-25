@@ -29,7 +29,12 @@ pub(super) const MAX_LIVE_TRANSCRIPTS: usize = 128;
 pub(super) const MAX_TURN_GENS: usize = 1024;
 pub(super) const MAX_WF_CANCELLED: usize = 256;
 pub(super) const MAX_RETAINED_FINISHED_TURNS: usize = 128;
-pub(super) const MAX_TURN_STEPS: Option<u32> = None;
+/// Default hard cap on tool-call steps per turn. Without a cap, a model
+/// emitting endless tool calls can run indefinitely (runaway GPU/cost).
+/// The cap is a ceiling, not a target: normal turns finish long before it,
+/// and the final allowed step strips tools so the model synthesizes an
+/// answer instead of failing. `AGY_MAX_TURN_STEPS` overrides it.
+pub(super) const MAX_TURN_STEPS: Option<u32> = Some(64);
 pub(super) const DONE_HISTORY_CAP: usize = 64;
 
 impl AgentManager {

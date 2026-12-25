@@ -311,6 +311,17 @@ impl AgentManager {
         self.cancel_turn_inner(cid, true)
     }
 
+    /// Cancel every unfinished turn (shutdown drain). Reuses `cancel_turn`,
+    /// which flags the turn, notifies `cancel_notify`, terminates background
+    /// shells, and resolves pending approvals/questions. No tombstones are
+    /// recorded, so a restart never self-cancels a fresh turn.
+    pub fn cancel_all_turns(&self) {
+        let cids: Vec<String> = lock_unpoison(&self.turns).keys().cloned().collect();
+        for cid in cids {
+            self.cancel_turn_inner(&cid, false);
+        }
+    }
+
     pub(super) fn cancel_turn_inner(&self, cid: &str, record_tombstone: bool) -> bool {
         let mut visited = std::collections::HashSet::new();
         self.cancel_turn_visited(cid, record_tombstone, &mut visited)

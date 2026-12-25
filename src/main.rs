@@ -411,6 +411,10 @@ async fn async_main() {
     .await
     .expect("server error");
 
+    // Drain in-flight turns before joining background tasks: flag every
+    // unfinished LiveTurn so upstream LLM streams and background shells stop
+    // instead of running to completion after the listener closes.
+    manager.cancel_all_turns();
     let _ = shutdown_tx.send(true);
     for h in bg_handles {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
