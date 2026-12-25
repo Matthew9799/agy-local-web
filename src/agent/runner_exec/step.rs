@@ -55,8 +55,8 @@ impl StepAccumulator {
 
 impl AgentManager {
     pub(in crate::agent) fn max_turn_steps(&self) -> Option<u32> {
-        // Default cap (MAX_TURN_STEPS) bounds runaway tool loops; set
-        // AGY_MAX_TURN_STEPS to a positive integer to override it.
+        // No step limit by default; set AGY_MAX_TURN_STEPS to a positive
+        // integer only to re-impose an explicit cap.
         std::env::var("AGY_MAX_TURN_STEPS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -486,10 +486,10 @@ mod tests {
     use super::MAX_TURN_STEPS;
 
     #[test]
-    fn default_turn_step_cap_is_bounded() {
-        // Regression: the default must be a finite cap so a model emitting
-        // endless tool calls cannot run indefinitely. AGY_MAX_TURN_STEPS
-        // overrides it, but the fallback must never be None.
-        assert_eq!(MAX_TURN_STEPS, Some(64));
+    fn default_turn_steps_are_unlimited() {
+        // Intentional: no default step cap — turns run until the model
+        // finishes or the user cancels. AGY_MAX_TURN_STEPS may still
+        // re-impose an explicit cap.
+        assert_eq!(MAX_TURN_STEPS, None);
     }
 }
