@@ -2785,8 +2785,10 @@ fn test_thinking_loop_scan_final_counts_last_fragment_v5_6_9() {
     // scan_final() (stream boundary) includes it. Feed exactly enough complete
     // sentences so that WITHOUT the trailing fragment the count is below the
     // threshold, but WITH it the threshold is reached.
-    let base = "Let me confirm the final integration points before implementing.";
-    let tail = "Let me confirm the final integration details before implementing";
+    let base =
+        "Let me confirm the final integration points and edge cases carefully before implementing.";
+    let tail =
+        "Let me confirm the final integration details and edge cases carefully before implementing";
     let mut d = ThinkingLoopDetector::new();
     // 3 complete copies of `base` (each followed by a period => complete frags),
     // plus `tail` WITHOUT a trailing period (incomplete mid-stream fragment).
@@ -3431,7 +3433,7 @@ async fn test_file_changes_captures_direct_shell_git_subagent_and_emits_once_at_
                 let (code, ct, resp_body) = if path.ends_with("/chat/completions")
                     && !body.contains("\"stream\":false")
                 {
-                    if body.contains("Your assigned subagent role:") {
+                    if body.contains("subagent_role:") {
                         let s_idx = sub_c.fetch_add(1, Ordering::SeqCst);
                         if s_idx == 0 {
                             let tcs = vec![
