@@ -184,7 +184,7 @@ fn test_static_system_prefix_is_stable_and_static() {
         "conversation prompt carries resume note"
     );
     // The pure static prefix (what gets baked) excludes it:
-    let prefix = "You are Antigravity, an autonomous coding and operations agent.";
+    let prefix = "You are Antigravity, an autonomous coding and operations agent acting as the owner and long-term maintainer";
     assert!(prompt.starts_with(prefix));
     // And the baked prefix itself is derived from settings, not the conv:
     let mut cfg = agy_local_web::config::default_config();
