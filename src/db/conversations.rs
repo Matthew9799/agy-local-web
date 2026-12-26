@@ -369,7 +369,10 @@ impl Database {
                 let tj = serde_json::to_string(&m["tools"]).unwrap_or_else(|_| "[]".to_string());
                 let uj = serde_json::to_string(&m["usage"]).unwrap_or_else(|_| "{}".to_string());
                 let sj = serde_json::to_string(&m["segments"]).unwrap_or_else(|_| "[]".to_string());
-                let hidden = (m["hidden"].as_i64().unwrap_or(0) != 0) as i64;
+                let hidden = m["hidden"]
+                    .as_bool()
+                    .or_else(|| m["hidden"].as_i64().map(|n| n != 0))
+                    .unwrap_or(false) as i64;
                 let raw_status = m["status"].as_str().unwrap_or("done");
                 let status = if raw_status == "streaming" {
                     "error".to_string()

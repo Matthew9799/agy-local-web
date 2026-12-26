@@ -1,107 +1,95 @@
-// TypeScript declarations mirroring `src/contracts.rs` and `app/static/js/contracts.js`.
-// Verified against backend contracts by `tests/test_contracts.rs`.
+// TypeScript declarations — AUTO-GENERATED from src/contracts.rs.
+// DO NOT EDIT BY HAND. Run: make gen-contracts
+// Enforced byte-for-byte by tests/test_contracts.rs.
 
 export interface ChatReq {
-  prompt?: string;
-  message?: string;
-  force_compact?: boolean;
   compact?: boolean;
   context_conversation_ids?: string[];
+  force_compact?: boolean;
+  message?: string;
+  prompt?: string;
+}
+
+export interface ConnectionConfigReq {
+  api_key?: string;
+  base_url?: string;
+  clear_api_key?: boolean;
+  extra_headers?: unknown;
+  label?: string;
+  lms2_proxy_url?: string;
+  lms_proxy_url?: string;
+  model?: string;
+  strata_host?: string;
+  strata_mac?: string;
+  strata_port?: number;
+  type?: string;
+}
+
+export interface ConversationRow {
+  allow_all_tools: boolean;
+  allow_outside_reads: boolean;
+  backend: string;
+  context_used: number;
+  created_at: number;
+  id: string;
+  lightweight: boolean;
+  mcp_servers: string[];
+  model: string;
+  owner_username: string;
+  persona_id: string;
+  pinned: boolean;
+  proxy_mode: string;
+  reasoning_level: string;
+  review_file_edits: boolean;
+  sdk_conversation_id?: string | null;
+  summary: string;
+  summary_updated_at: number;
+  title: string;
+  updated_at: number;
+  workspace: string;
 }
 
 export interface CreateConversationReq {
-  title?: string;
-  workspace?: string;
-  proxy_mode?: string;
-  backend?: string;
-  model?: string;
-  persona_id?: string;
-  lightweight?: boolean;
   allow_all_tools?: boolean;
   allow_outside_reads?: boolean;
-  review_file_edits?: boolean;
-  mcp_servers?: string[];
-  reasoning_level?: string;
-}
-
-export interface RefreshSummaryReq {
-  force?: boolean;
-}
-
-export interface ForkConversationReq {
-  message_id?: string;
-}
-
-export interface PasskeyRegBeginReq {
-  current_password?: string;
-  password?: string;
-}
-
-export interface StrataLoadReq {
-  model?: string;
-  idle_unload_minutes?: number;
-  [key: string]: unknown;
-}
-
-export interface StrataUnloadReq {
-  model?: string;
-  [key: string]: unknown;
-}
-
-export interface PatchConversationReq {
-  title?: string;
-  workspace?: string;
-  proxy_mode?: string;
   backend?: string;
+  lightweight?: boolean;
+  mcp_servers?: string[];
   model?: string;
   persona_id?: string;
-  lightweight?: boolean;
-  pinned?: boolean;
-  allow_all_tools?: boolean;
-  allow_outside_reads?: boolean;
-  review_file_edits?: boolean;
-  mcp_servers?: string[];
+  proxy_mode?: string;
   reasoning_level?: string;
-}
-
-export interface PutResumeNoteReq {
-  note: string;
-}
-
-export interface ResolveApprovalReq {
-  approved?: boolean;
-  allow?: boolean;
-}
-
-export interface ResolveQuestionReq {
-  skipped?: boolean;
-  skip?: boolean;
-  answers?: unknown;
-  answer?: unknown;
-  text?: string;
+  review_file_edits?: boolean;
+  title?: string;
+  workspace?: string;
 }
 
 export interface CreateScheduleReq {
-  name?: string;
-  cron_expr?: string;
-  cron?: string;
-  prompt?: string;
-  workspace?: string;
   backend?: string;
-  persona_id?: string;
+  cron?: string;
+  cron_expr?: string;
   enabled?: boolean;
+  name?: string;
+  persona_id?: string;
+  prompt?: string;
   steps?: unknown[];
+  workspace?: string;
 }
 
-export type PatchScheduleReq = Partial<CreateScheduleReq>;
+export interface CreateSubagentBatchReq {
+  items?: unknown[];
+  max_parallel?: number;
+  tasks?: unknown[];
+}
 
-export interface CreateWorkflowReq {
+export interface CreateSubagentReq {
+  batch_id?: string;
+  model?: string;
+  prompt?: string;
+  read_only?: boolean;
+  role?: string;
   title?: string;
-  steps?: unknown[];
-}
-
-export interface SteerTextReq {
-  text?: string;
+  workspace?: string;
 }
 
 export interface CreateWfTemplateReq {
@@ -109,48 +97,66 @@ export interface CreateWfTemplateReq {
   steps?: unknown[];
 }
 
-export type PatchWfTemplateReq = Partial<CreateWfTemplateReq>;
+export interface CreateWorkflowReq {
+  steps?: unknown[];
+  title?: string;
+}
+
+export interface Fail2BanUnbanReq {
+  ip?: string;
+  jail?: string;
+}
+
+export interface ForkConversationReq {
+  message_id?: string;
+}
 
 export interface LaunchWfTemplateReq {
   conversation_id?: string;
 }
 
-export interface PatchSkillReq {
-  description?: string;
-  content?: string;
-  enabled?: boolean;
+export interface McpScanDirsReq {
+  dirs?: string[];
+  scan_dirs?: string[];
 }
 
-export interface PutSubagentSettingsReq {
-  enabled?: boolean;
-  native_enabled?: boolean;
-  orchestrator_only?: boolean;
-  max_parallel?: number;
-}
-
-export interface CreateSubagentReq {
-  prompt?: string;
-  title?: string;
-  batch_id?: string;
-  role?: string;
-  model?: string;
-  workspace?: string;
-  read_only?: boolean;
-}
-
-export interface CreateSubagentBatchReq {
-  items?: unknown[];
-  tasks?: unknown[];
-  max_parallel?: number;
-}
-
-export interface Fail2BanUnbanReq {
-  jail?: string;
-  ip?: string;
+export interface MessageRow {
+  content: string;
+  conversation_id: string;
+  created_at: number;
+  hidden: boolean;
+  id: string;
+  role: string;
+  segments: unknown[];
+  seq: number;
+  status: string;
+  thoughts: string;
+  tools: unknown[];
+  usage: Record<string, unknown>;
 }
 
 export interface OpsRunScriptReq {
+  name?: string;
   script?: string;
+}
+
+export interface PasskeyLoginBeginReq {
+  username?: string;
+}
+
+export interface PasskeyLoginCompleteReq {
+  challenge_id?: string;
+  credential?: Record<string, unknown>;
+  username?: string;
+}
+
+export interface PasskeyRegBeginReq {
+  current_password?: string;
+  password?: string;
+}
+
+export interface PasskeyRegCompleteReq {
+  credential?: Record<string, unknown>;
   name?: string;
 }
 
@@ -158,18 +164,117 @@ export interface PatchAutoResumeReq {
   enabled?: boolean;
 }
 
+export interface PatchConversationReq {
+  allow_all_tools?: boolean;
+  allow_outside_reads?: boolean;
+  backend?: string;
+  lightweight?: boolean;
+  mcp_servers?: string[];
+  model?: string;
+  persona_id?: string;
+  pinned?: boolean;
+  proxy_mode?: string;
+  reasoning_level?: string;
+  review_file_edits?: boolean;
+  title?: string;
+  workspace?: string;
+}
+
+export interface PatchScheduleReq {
+  backend?: string;
+  cron?: string;
+  cron_expr?: string;
+  enabled?: boolean;
+  name?: string;
+  persona_id?: string;
+  prompt?: string;
+  steps?: unknown[];
+  workspace?: string;
+}
+
+export interface PatchSkillReq {
+  content?: string;
+  description?: string;
+  enabled?: boolean;
+}
+
+export interface PatchWfTemplateReq {
+  name?: string;
+  steps?: unknown[];
+}
+
+export interface PushKeysDto {
+  auth: string;
+  p256dh: string;
+}
+
 export interface PushSubscribeReq {
   endpoint: string;
-  keys?: { p256dh: string; auth: string };
+  keys?: Record<string, unknown>;
 }
 
 export interface PushUnsubscribeReq {
   endpoint?: string;
 }
 
-export interface McpScanDirsReq {
-  dirs?: string[];
-  scan_dirs?: string[];
+export interface PutResumeNoteReq {
+  note: string;
+}
+
+export interface PutSubagentSettingsReq {
+  enabled?: boolean;
+  max_parallel?: number;
+  native_enabled?: boolean;
+  orchestrator_only?: boolean;
+}
+
+export interface RefreshSummaryReq {
+  force?: boolean;
+}
+
+export interface ResolveApprovalReq {
+  allow?: boolean;
+  approved?: boolean;
+}
+
+export interface ResolveQuestionReq {
+  answer?: unknown;
+  answers?: unknown;
+  skip?: boolean;
+  skipped?: boolean;
+  text?: string;
+}
+
+export interface ScheduleRow {
+  backend: string;
+  created_at: number;
+  cron_expr: string;
+  enabled: boolean;
+  id: string;
+  last_conversation_id?: string | null;
+  last_output: string;
+  last_run_at?: number | null;
+  last_status: string;
+  name: string;
+  next_run_at?: number | null;
+  persona_id: string;
+  prompt: string;
+  steps: unknown[];
+  workflow_id: string;
+  workspace: string;
+}
+
+export interface SteerTextReq {
+  text?: string;
+}
+
+export interface StrataLoadReq {
+  idle_unload_minutes?: number;
+  model?: string;
+}
+
+export interface StrataUnloadReq {
+  model?: string;
 }
 
 export interface TerminalRunReq {
@@ -178,94 +283,7 @@ export interface TerminalRunReq {
 }
 
 export interface WriteFileReq {
+  content: string;
   path: string;
-  content: string;
 }
 
-export interface PasskeyRegCompleteReq {
-  name?: string;
-  credential?: Record<string, unknown>;
-}
-
-export interface PasskeyLoginBeginReq {
-  username?: string;
-}
-
-export interface PasskeyLoginCompleteReq {
-  username?: string;
-  challenge_id?: string;
-  credential?: Record<string, unknown>;
-}
-
-export interface ConnectionConfigReq {
-  type?: string;
-  base_url?: string;
-  api_key?: string;
-  clear_api_key?: boolean;
-  model?: string;
-  label?: string;
-  strata_host?: string;
-  strata_port?: number;
-  strata_mac?: string;
-  lms_proxy_url?: string;
-  lms2_proxy_url?: string;
-  extra_headers?: unknown;
-}
-
-export interface ConversationRow {
-  id: string;
-  title: string;
-  workspace: string;
-  proxy_mode: string;
-  backend: string;
-  model: string;
-  persona_id: string;
-  lightweight: boolean;
-  allow_all_tools: boolean;
-  mcp_servers: string[];
-  sdk_conversation_id?: string | null;
-  created_at: number;
-  updated_at: number;
-  pinned: boolean;
-  allow_outside_reads: boolean;
-  review_file_edits: boolean;
-  summary: string;
-  summary_updated_at: number;
-  reasoning_level: string;
-  context_used: number;
-  owner_username: string;
-}
-
-export interface MessageRow {
-  id: string;
-  conversation_id: string;
-  role: string;
-  content: string;
-  thoughts: string;
-  tools: unknown[];
-  usage: Record<string, unknown>;
-  segments: unknown[];
-  status: string;
-  created_at: number;
-  hidden: boolean;
-  seq: number;
-}
-
-export interface ScheduleRow {
-  id: string;
-  name: string;
-  cron_expr: string;
-  prompt: string;
-  workspace: string;
-  backend: string;
-  persona_id: string;
-  enabled: boolean;
-  last_run_at?: number | null;
-  last_status: string;
-  last_output: string;
-  last_conversation_id?: string | null;
-  next_run_at?: number | null;
-  created_at: number;
-  workflow_id: string;
-  steps: unknown[];
-}

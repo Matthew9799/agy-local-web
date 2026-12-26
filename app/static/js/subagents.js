@@ -146,7 +146,7 @@
       if (nativeEl) body.native_enabled = nativeEl.checked;
       const orchOnlyEl = $("subagents-orchestrator-only");
       if (orchOnlyEl) body.orchestrator_only = orchOnlyEl.checked;
-      const res = await api("/api/subagents/settings", { method: "PUT", body: JSON.stringify(body) });
+      const res = await Agy.typedApi("PutSubagentSettingsReq", "/api/subagents/settings", body, { method: "PUT" });
       statusEl.textContent = "Saved ✓";
       _orchMaxParallel = Number(res.max_parallel ?? 2);
       _orchActiveCount = Number(res.active ?? 0);
@@ -465,7 +465,7 @@
     });
     if (!tasks.length) { showToast("Add at least one task prompt"); return; }
     try {
-      const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/subagents/batch`, { method: "POST", body: JSON.stringify({ tasks }) });
+      const res = await Agy.typedApi("CreateSubagentBatchReq", `/api/conversations/${encodeURIComponent(state.activeConvId)}/subagents/batch`, { tasks }, { method: "POST" });
       $("orch-batch-pop")?.classList.add("hidden");
       showToast(`Batch launched: ${res.runs.length} workers`);
       refreshOrchBoard();

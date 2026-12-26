@@ -419,10 +419,7 @@
 
     if (state.streaming) {
       try {
-        const res = await api(`/api/conversations/${encodeURIComponent(cid)}/chat`, {
-          method: "POST",
-          body: JSON.stringify({ prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }),
-        });
+        const res = await Agy.typedApi("ChatReq", `/api/conversations/${encodeURIComponent(cid)}/chat`, { prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }, { method: "POST" });
         if (res && res.queued) {
           state.queue = res.queue || [];
           if (res.gen != null) state.turnGen = Number(res.gen);

@@ -9,6 +9,6 @@ ignore = [
     # Re-check on the next dependency bump; migrate off chrono when a release lands.
     "RUSTSEC-2026-0543",
     # Transitive via lopdf 0.42 (lopdf -> ttf-parser). PDF text extraction only,
-    # no untrusted-font rendering path. No fixed upgrade (RUSTSEC-2026-0192).
+    # no untrusted-font rendering path. No fixed upgrade (RUSTSEC-2026-0192, reviewed 2026-12-15).
     "RUSTSEC-2026-0192",
 ]

@@ -22,8 +22,10 @@ struct PtyFds {
 }
 
 fn set_cloexec(fd: RawFd) {
+    // SAFETY: `fd` is a freshly opened valid descriptor owned by the caller.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags >= 0 {
+        // SAFETY: `fd` is valid and `F_SETFD` with `FD_CLOEXEC` only updates descriptor flags.
         unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
     }
 }
@@ -31,6 +33,7 @@ fn set_cloexec(fd: RawFd) {
 fn open_pty_pair() -> std::io::Result<PtyFds> {
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
+    // SAFETY: `master` and `slave` are valid writable out-pointers; optional pointers are null.
     let rc = unsafe {
         libc::openpty(
             &mut master,
@@ -45,21 +48,27 @@ fn open_pty_pair() -> std::io::Result<PtyFds> {
     }
     set_cloexec(master);
     set_cloexec(slave);
+    // SAFETY: `master` was returned open by a successful `openpty` call.
     let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
     if flags >= 0 {
+        // SAFETY: `master` is valid and setting `O_NONBLOCK` is required for `AsyncFd`.
         unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     }
     Ok(PtyFds {
+        // SAFETY: `openpty` transferred unique ownership of `master` to this function.
         master: unsafe { OwnedFd::from_raw_fd(master) },
+        // SAFETY: `openpty` transferred unique ownership of `slave` to this function.
         slave: unsafe { OwnedFd::from_raw_fd(slave) },
     })
 }
 
 fn dup_owned_fd(raw: RawFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: `raw` is a live fd borrowed from `PtyFds::slave`.
     let duped = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `F_DUPFD_CLOEXEC` returned a new unique fd owned by the caller.
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
@@ -70,6 +79,7 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16) {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: `fd` is the live PTY master descriptor and `&ws` is a valid initialized `winsize`.
     unsafe {
         libc::ioctl(fd, libc::TIOCSWINSZ, &ws);
     }
@@ -152,6 +162,8 @@ fn spawn_pty_child(
         .stdout(Stdio::from(stdout_fd))
         .stderr(Stdio::from(stderr_fd));
 
+    // SAFETY: `pre_exec` calls only async-signal-safe `setsid`, `ioctl(TIOCSCTTY)`,
+    // and `io::Error::last_os_error`; `slave_raw` remains open until after `spawn()`.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
@@ -179,6 +191,8 @@ async fn write_pty_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) {
             match guard.try_io(|inner| {
                 let fd = inner.get_ref().as_raw_fd();
                 loop {
+                    // SAFETY: `fd` is owned by `inner` (valid PTY master) and the slice
+                    // `bytes[written..]` stays live for the duration of `libc::write`.
                     let rc = unsafe {
                         libc::write(
                             fd,
@@ -253,6 +267,8 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
             match guard.try_io(|inner| {
                 let fd = inner.get_ref().as_raw_fd();
                 loop {
+                    // SAFETY: `fd` is owned by `inner` (valid PTY master) and `buf` is a
+                    // live writable 4096-byte stack buffer for the duration of `libc::read`.
                     let n =
                         unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n < 0 {
@@ -338,27 +354,31 @@ async fn bridge_ws_pty(ws: WebSocket, async_master: Arc<AsyncFd<OwnedFd>>, mut c
     }
     let child_pid = child.id();
     drop(async_master);
-    if let Some(pid) = child_pid {
+    if let Some(pid) = child_pid.filter(|&p| p > 1 && p <= i32::MAX as u32) {
+        let pid_i32 = pid as i32;
+        // SAFETY: `pid_i32` is validated in `2..=i32::MAX`; we signal the child's own
+        // process group only when it differs from our own group.
         unsafe {
-            let pgid = libc::getpgid(pid as i32);
-            if pgid == pid as i32 && pgid != libc::getpgrp() {
+            let pgid = libc::getpgid(pid_i32);
+            if pgid == pid_i32 && pgid != libc::getpgrp() {
                 libc::killpg(pgid, libc::SIGHUP);
                 libc::killpg(pgid, libc::SIGTERM);
             } else {
-                libc::kill(pid as i32, libc::SIGHUP);
-                libc::kill(pid as i32, libc::SIGTERM);
+                libc::kill(pid_i32, libc::SIGHUP);
+                libc::kill(pid_i32, libc::SIGTERM);
             }
         }
         let exited = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
             .await
             .is_ok();
         if !exited {
+            // SAFETY: `pid_i32` is validated in `2..=i32::MAX` and `child` has not exited yet.
             unsafe {
-                let pgid = libc::getpgid(pid as i32);
-                if pgid == pid as i32 && pgid != libc::getpgrp() {
+                let pgid = libc::getpgid(pid_i32);
+                if pgid == pid_i32 && pgid != libc::getpgrp() {
                     libc::killpg(pgid, libc::SIGKILL);
                 } else {
-                    libc::kill(pid as i32, libc::SIGKILL);
+                    libc::kill(pid_i32, libc::SIGKILL);
                 }
             }
             let _ = child.kill().await;
@@ -390,8 +410,8 @@ pub async fn handle_terminal_ws(mut ws: WebSocket, cwd: String) {
         return;
     };
 
-    // Audit L1 fix (v5.1.1): AsyncFd::with_interest is deprecated upstream;
-    // register_with_interest owns `master_fd` directly so raw fd borrows are safe.
+    // SAFETY: `master_fd` is a valid non-blocking PTY master `OwnedFd`; registering it
+    // transfers ownership into `AsyncFd` so it cannot be closed while registered.
     let reg_result = unsafe {
         AsyncFd::register_with_interest(master_fd, Interest::READABLE | Interest::WRITABLE)
     };

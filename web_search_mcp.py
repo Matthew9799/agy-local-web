@@ -178,12 +178,15 @@ def _clamp_int(value, default, minimum, maximum=None):
 
 
 def sanitize_url(url, limit=MAX_URL_CHARS):
-    """Strip control chars, neutralize XML tool tags, and clamp without defanging scheme."""
+    """Strip control chars, neutralize XML tool tags, restrict to http(s), and clamp."""
     if not url:
         return ""
     text = _CONTROL_RE.sub("", str(url))
     text = _XML_TOOL_RE.sub(r"< \1\2", text)
     text = re.sub(r"\s+", "", text).strip()
+    low = text.lower()
+    if not low.startswith(("http://", "https://", "hxxp://", "hxxps://")):
+        return ""
     if len(text) > limit:
         return text[:limit]
     return text

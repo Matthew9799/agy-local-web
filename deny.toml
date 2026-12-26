@@ -1,0 +1,40 @@
+# cargo-deny configuration for supply-chain, duplicate, and license hygiene.
+# Reviewed 2026-12-25.
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Direct dep, no replacement release yet (RUSTSEC-2026-0543, reviewed 2026-09-14).
+    "RUSTSEC-2026-0543",
+    # Transitive via lopdf 0.42 -> ttf-parser (RUSTSEC-2026-0192, reviewed 2026-12-15).
+    "RUSTSEC-2026-0192",
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "OpenSSL",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+skip = [
+    # Intentional dual version: ed25519-dalek/rand_core 0.6 vs p256/rand_core 0.10.
+    { name = "rand_core", version = "0.6" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

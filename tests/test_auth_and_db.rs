@@ -428,7 +428,7 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
         .unwrap();
     assert_eq!(
         hidden["hidden"],
-        json!(1),
+        json!(true),
         "hidden flag persisted on insert"
     );
 
@@ -444,7 +444,7 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|m| m["hidden"].as_i64().unwrap_or(0) == 0));
+        .all(|m| !m["hidden"].as_bool().unwrap_or(false)));
 
     // Fork preserves the hidden flag so the forked transcript keeps its
     // bookkeeping rows intact for LLM context replay.
@@ -460,7 +460,7 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
         .db
         .get_messages(fid)
         .iter()
-        .any(|m| m["hidden"].as_i64().unwrap_or(0) == 1));
+        .any(|m| m["hidden"].as_bool().unwrap_or(false)));
 
     // Regenerate deletes the last VISIBLE pair — and, as of v5.1.6, the
     // trailing hidden bookkeeping row(s) written after that pair too, so a
@@ -581,7 +581,7 @@ async fn test_hidden_messages_ui_filtering_and_preservation_v5_1_5() {
             "done",
         )
         .unwrap();
-    assert_eq!(plain["hidden"], json!(0));
+    assert_eq!(plain["hidden"], json!(false));
 }
 
 // ---------- v5.1.6: in-context bookkeeping replay ----------

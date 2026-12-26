@@ -1,6 +1,6 @@
 {
   "name": "agy-local-web",
-  "version": "5.16.0",
+  "version": "5.24.1",
   "description": "Self-hosted agentic web console for local and cloud LLM providers with a Rust backend and zero-build vanilla JS/CSS PWA frontend.",
   "private": true,
   "main": "index.js",
@@ -9,7 +9,9 @@
   },
   "scripts": {
     "test": "node --test tests/frontend/*.test.mjs",
-    "coverage": "c8 --include=app/static/** node --test tests/frontend/*.test.mjs"
+    "lint": "eslint -c .eslintrc.json app/static/js/*.js app/static/sw.js",
+    "coverage": "c8 --include=app/static/** node --test tests/frontend/*.test.mjs",
+    "coverage:check": "c8 --check-coverage --lines 80 --functions 70 --branches 60 --include='app/static/js/**' --exclude='app/static/js/types.d.ts' node --test tests/frontend/*.test.mjs"
   },
   "repository": {
     "type": "git",

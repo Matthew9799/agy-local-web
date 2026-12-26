@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$PATH"
+PYTHON=".venv/bin/python"
+[ -x "$PYTHON" ] || PYTHON="python3"
+
+echo "[pre-commit] repo standards & secret scan..."
+"$PYTHON" scripts/check_repo_standards.py
+
+echo "[pre-commit] rustfmt --check..."
+if command -v cargo >/dev/null 2>&1; then
+  cargo fmt --check
+fi
+
+echo "[pre-commit] JS syntax check..."
+if command -v node >/dev/null 2>&1; then
+  for f in app/static/js/*.js app/static/app.js app/static/sw.js; do
+    node --check "$f"
+  done
+fi
+
+echo "[pre-commit] Python syntax check..."
+"$PYTHON" -m py_compile salvage.py web_search_mcp.py scripts/check_repo_standards.py

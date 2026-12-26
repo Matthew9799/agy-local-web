@@ -241,7 +241,7 @@
       ev.stopPropagation();
       const next = !c.pinned;
       try {
-        await api(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "PATCH", body: JSON.stringify({ pinned: next }) });
+        await Agy.typedApi("PatchConversationReq", `/api/conversations/${encodeURIComponent(c.id)}`, { pinned: next }, { method: "PATCH" });
         c.pinned = next;
         await loadConversations($("conv-search").value);
       } catch (e) { showToast(e.message || "Failed to pin conversation", 4000); }
@@ -251,7 +251,7 @@
       const name = prompt("Rename conversation:", c.title);
       if (name && name.trim()) {
         try {
-          await api(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "PATCH", body: JSON.stringify({ title: name.trim() }) });
+          await Agy.typedApi("PatchConversationReq", `/api/conversations/${encodeURIComponent(c.id)}`, { title: name.trim() }, { method: "PATCH" });
           c.title = name.trim();
           renderConversations();
         } catch (e) { showToast(e.message || "Failed to rename conversation", 4000); }
@@ -341,21 +341,18 @@
     $("child-parent-banner")?.classList.add("hidden");
     const pendingModel = state.pendingModel || undefined;
     state.pendingModel = null;
-    const data = await api("/api/conversations", {
-      method: "POST",
-      body: JSON.stringify({
-        workspace: getSelectedWorkspace(),
-        backend: $("backend-select").value,
-        ...(pendingModel ? { model: pendingModel } : {}),
-        proxy_mode: $("proxy-select").value,
-        persona_id: $("persona-select").value || "default",
-        lightweight: $("toggle-lightweight").checked,
-        allow_all_tools: $("toggle-allow-all").checked,
-        allow_outside_reads: $("toggle-outside-reads").checked,
-        review_file_edits: $("toggle-review-edits").checked,
-        mcp_servers: state.selectedMcp,
-      }),
-    });
+    const data = await Agy.typedApi("CreateConversationReq", "/api/conversations", {
+      workspace: getSelectedWorkspace(),
+      backend: $("backend-select").value,
+      ...(pendingModel ? { model: pendingModel } : {}),
+      proxy_mode: $("proxy-select").value,
+      persona_id: $("persona-select").value || "default",
+      lightweight: $("toggle-lightweight").checked,
+      allow_all_tools: $("toggle-allow-all").checked,
+      allow_outside_reads: $("toggle-outside-reads").checked,
+      review_file_edits: $("toggle-review-edits").checked,
+      mcp_servers: state.selectedMcp,
+    }, { method: "POST" });
     const conv = data.conversation;
     state.conversations.unshift(conv);
     state.activeConvId = conv.id;

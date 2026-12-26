@@ -1,18 +1,20 @@
 # AGENTS.md
 
-Canonical agent instructions for `agy-local-web` (Antigravity Local Web Console: Rust + Axum + SQLite backend, zero-build vanilla JS/CSS PWA frontend, Playwright E2E harness).
+Canonical agent instructions for `agy-local-web` (Antigravity Local Web Console: Rust + Axum + Postgres backend, zero-build vanilla JS/CSS PWA frontend, Playwright E2E harness).
 
 ## Build, Test & Run Commands
 
-Ensure Cargo is on `PATH` (`export PATH="$HOME/.cargo/bin:$PATH"`).
+Ensure Cargo is on `PATH` (`export PATH="$HOME/.cargo/bin:$PATH"`). Use `make` targets for canonical workflows:
 
-- **Rust integration & unit tests (nextest, parallel):**
-  `cargo nextest run --locked` *(process-per-test scheduling across all cores; env-mutating tests serialize on `ENV_LOCK`/`ENV_TEST_LOCK` in `tests/common/mod.rs`. Legacy fallback: `cargo test --locked -- --test-threads=1`.)*
-  *(CI installs cargo-nextest on demand; same 149 tests, ~7x faster wall time.)*
+- **Fast local compliance check:** `make check-fast` *(repo standards, secret scan, `rustfmt --check`, strict `clippy`, `node --check`, `eslint`, JS tests, Python syntax & unit tests)*
+- **Rust integration & unit tests (nextest, parallel, Postgres required):**
+  `cargo nextest run --locked` *(process-per-test scheduling across all cores; env-mutating tests serialize on `ENV_LOCK`/`ENV_TEST_LOCK` in `tests/common/mod.rs`. Requires `AGY_PG_URL`/`AGY_PG_TEST_URL` pointing at a Postgres 16 test instance.)*
+- **Regenerate JS/TS API contracts from Rust source of truth:**
+  `make gen-contracts` *(runs `UPDATE_CONTRACTS=1 cargo test --locked --test test_contracts test_generated_contracts_js_and_dts_are_up_to_date`)*
 - **Release binary build (required before E2E tests):**
   `cargo build --release --locked`
-- **Frontend JS unit tests (`node --test` + `jsdom`):**
-  `npm test` *(coverage: `npm run coverage`)*
+- **Frontend JS unit tests & coverage (`node --test` + `jsdom` + `c8`):**
+  `npm test` *(coverage check: `npm run coverage:check`, lint: `npm run lint`)*
 - **UI contract, CSS & JS syntax tests:**
   `.venv/bin/pytest tests/test_ui.py -v`
 - **Playwright E2E suite (runs against `target/release/agy-local-web` + mock LLM):**
@@ -43,13 +45,17 @@ Load these on-demand skills from `.agents/skills/` for multi-step workflows:
 - **E2E static coverage gate:** `tests/e2e/test_e2e_coverage.py` parses `app/static/index.html` for every interactive control `id` (`button`, `input`, `select`, `textarea`, `form`) and fails CI if any control lacks coverage in `tests/e2e/test_e2e_*.py` (or a documented entry in `EXCLUDED`).
 - **Cache-buster lockstep:** `tests/test_ui.py` asserts exact version parity (`?v=<N>` / `agy-local-v<N>`) across `index.html`, `sw.js`, and `tests/test_ui.py`. Update all three if adding/renaming assets or bumping the cache version.
 - **Strict CSP:** `src/server/middleware.rs` enforces `script-src 'self'`. Never introduce inline `<script>` tags or `on*=` attributes in HTML or JS templates.
-- **Version sync:** Release versions must match across `Cargo.toml`, `Cargo.lock`, and the `org.opencontainers.image.version` label in `Dockerfile`.
+- **Typed API/DB contracts (single source of truth):** `src/contracts.rs` defines all request DTOs (strict `#[serde(deny_unknown_fields)]` on non-`flatten` structs), core DB row DTOs, and `contract_specs()`. Never use raw `Json<Value>` or `Option<Json<Value>>` extractors in `src/server/` (use `OptionalJson<T>` in `src/server/common/mod.rs` so invalid JSON returns `422`). Never edit `app/static/js/contracts.js` or `app/static/js/types.d.ts` by hand — run `make gen-contracts`. Use `Agy.typedApi(...)` for new frontend JSON mutations.
+- **Version sync:** Release versions must match across `Cargo.toml`, `Cargo.lock`, `package.json`, and the `org.opencontainers.image.version` label in `Dockerfile`. Enforced by `scripts/check_repo_standards.py`.
+- **Strict Clippy & safety comments:** CI enforces `-D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D clippy::await_holding_lock`. Every `unsafe` block requires a preceding `// SAFETY:` comment.
+- **Secret scanning & standards check:** Run `python3 scripts/check_repo_standards.py` (also wired into `.githooks/pre-commit` via `make install-hooks` and CI).
 - **Vendored frontend assets:** `app/static/vendor/*` are committed with pinned SHA-256 checksums in `app/static/vendor/VENDOR_CHECKSUMS.sha256`; the Dockerfile verifies them at build time (`sha256sum -c`). Never re-introduce CDN `curl` downloads of frontend assets, and update the checksum manifest whenever a vendor file changes.
 - **Never commit runtime artifacts:** Leave `.env`, `data/`, `target/`, `reports/`, `coverage/`, and `app/static/BUILD_ID` untracked/ignored.
 - **Renderer-safe Mermaid in chat/docs:** When emitting `mermaid` blocks (chat responses, docs, diagrams), the app renderer fails on: `<br/>` line breaks inside node labels, `&` multi-target edge chains (`A --> B & C`), `{{ }}` braces in labels, middot/exotic punctuation in labels, nested parentheses inside labels, and unquoted labels. Always quote every node label, keep one edge per statement, keep labels single-line and plain, and use `subgraph ID [Simple Title]` without parentheses.
 
 ## Verification Checklist (Before Finishing)
 
-1. Run the suites matching your touched layers (`cargo test --locked -- --test-threads=1`, `npm test`, `.venv/bin/pytest tests/test_ui.py`).
-2. If you modified Rust code and plan to run E2E, run `cargo build --release --locked` first (`tests/e2e/conftest.py` executes `target/release/agy-local-web`).
-3. If you added or renamed interactive HTML IDs or static JS/CSS files, run `.venv/bin/pytest tests/test_ui.py tests/e2e/test_e2e_coverage.py -v`.
+1. Run `make check-fast` (or the suites matching your touched layers: `cargo nextest run --locked` against Postgres, `npm run lint && npm test`, `.venv/bin/pytest tests/test_ui.py`).
+2. If you modified `src/contracts.rs`, run `make gen-contracts` and verify `tests/test_contracts.rs` passes.
+3. If you modified Rust code and plan to run E2E, run `cargo build --release --locked` first (`tests/e2e/conftest.py` executes `target/release/agy-local-web`).
+4. If you added or renamed interactive HTML IDs or static JS/CSS files, run `.venv/bin/pytest tests/test_ui.py tests/e2e/test_e2e_coverage.py -v`.

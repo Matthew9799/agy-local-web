@@ -173,10 +173,7 @@
     if (btn?.disabled) return;
     if (btn) btn.disabled = true;
     try {
-      const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/workflows`, {
-        method: "POST",
-        body: JSON.stringify({ title: $("wf-title").value.trim(), steps }),
-      });
+      const res = await Agy.typedApi("CreateWorkflowReq", `/api/conversations/${encodeURIComponent(state.activeConvId)}/workflows`, { title: $("wf-title").value.trim(), steps }, { method: "POST" });
       $("workflow-modal").classList.add("hidden");
       showToast(`⧉ Workflow launched: ${res.steps.length} step${res.steps.length === 1 ? "" : "s"}`);
       _wfOpenWid = res.workflow.id;
@@ -212,7 +209,7 @@
         const stepNo = btn.dataset.stepNo || btn.dataset.wfSteerStep.split(":")[1];
         const text = (window.prompt(`Steer step ${stepNo} — send a new instruction to the running step:`) || "").trim();
         if (!text) return;
-        await api(`/api/workflows/${encodeURIComponent(wid)}/steps/${encodeURIComponent(stepNo)}/steer`, { method: "POST", body: JSON.stringify({ text }) });
+        await Agy.typedApi("SteerTextReq", `/api/workflows/${encodeURIComponent(wid)}/steps/${encodeURIComponent(stepNo)}/steer`, { text }, { method: "POST" });
         showToast("Steering instruction sent");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfRetryStep) {
@@ -321,14 +318,11 @@
     const cron = (window.prompt(`Run "${name}" on a cron schedule.\n5-field expression (e.g. '0 8 * * *' for 8 AM daily):`, "0 8 * * *") || "").trim();
     if (!cron) return;
     try {
-      await api("/api/schedules", {
-        method: "POST",
-        body: JSON.stringify({
-          name, cron_expr: cron, steps,
-          workspace: getSelectedWorkspace(),
-          backend: $("backend-select")?.value || "primary",
-        }),
-      });
+      await Agy.typedApi("CreateScheduleReq", "/api/schedules", {
+        name, cron_expr: cron, steps,
+        workspace: getSelectedWorkspace(),
+        backend: $("backend-select")?.value || "primary",
+      }, { method: "POST" });
       showToast(`⏱ Scheduled: ${name}`);
     } catch (e) { showToast(`Schedule failed: ${e.message}`); }
   }

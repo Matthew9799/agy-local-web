@@ -128,6 +128,7 @@ pub(super) fn row_to_conv(row: &Row) -> Value {
 }
 
 pub(super) fn map_to_msg(mut map: serde_json::Map<String, Value>) -> Value {
+    normalize_bool_field(&mut map, "hidden", false);
     let tools_raw = map
         .remove("tools_json")
         .and_then(|v| v.as_str().map(String::from))

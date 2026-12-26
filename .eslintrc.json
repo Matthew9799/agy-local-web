@@ -1,0 +1,42 @@
+{
+  "env": {
+    "browser": true,
+    "es6": true,
+    "serviceworker": true
+  },
+  "parserOptions": {
+    "ecmaVersion": 2020,
+    "sourceType": "script"
+  },
+  "globals": {
+    "Agy": "writable",
+    "DOMPurify": "readonly",
+    "Chart": "readonly",
+    "mermaid": "readonly",
+    "hljs": "readonly",
+    "caches": "readonly",
+    "clients": "readonly",
+    "self": "readonly",
+    "window": "readonly",
+    "document": "readonly",
+    "AbortSignal": "readonly",
+    "globalThis": "readonly"
+  },
+  "rules": {
+    "no-eval": "error",
+    "no-implied-eval": "error",
+    "no-new-func": "error",
+    "no-debugger": "error",
+    "no-unreachable": "error",
+    "no-dupe-keys": "error",
+    "no-dupe-args": "error",
+    "no-duplicate-case": "error",
+    "no-redeclare": "error",
+    "no-self-assign": "error",
+    "no-sparse-arrays": "error",
+    "no-unsafe-negation": "error",
+    "valid-typeof": "error",
+    "no-constant-condition": ["error", { "checkLoops": false }],
+    "use-isnan": "error"
+  }
+}

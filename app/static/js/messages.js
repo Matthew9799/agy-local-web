@@ -52,7 +52,7 @@
         if (state.streaming || !state.activeConvId || forkBtn.disabled) return;
         forkBtn.disabled = true;
         try {
-          const data = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/fork`, { method: "POST", body: JSON.stringify({ up_to_message_id: m.id }) });
+          const data = await Agy.typedApi("ForkConversationReq", `/api/conversations/${encodeURIComponent(state.activeConvId)}/fork`, { message_id: m.id }, { method: "POST" });
           state.conversations.unshift(data.conversation);
           await Agy.selectConversation(data.conversation.id);
           $("prompt-input").value = parsed.cleanText || m.content;

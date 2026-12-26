@@ -26,6 +26,7 @@ pub struct PasskeyRegCompleteReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PasskeyLoginBeginReq {
     #[serde(default)]
     pub username: Option<String>,
@@ -44,6 +45,7 @@ pub struct PasskeyLoginCompleteReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateScheduleReq {
     #[serde(default)]
     pub name: Option<String>,
@@ -66,6 +68,7 @@ pub struct CreateScheduleReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchScheduleReq {
     #[serde(default)]
     pub name: Option<String>,
@@ -88,6 +91,7 @@ pub struct PatchScheduleReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Fail2BanUnbanReq {
     #[serde(default)]
     pub jail: Option<String>,
@@ -96,6 +100,7 @@ pub struct Fail2BanUnbanReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpsRunScriptReq {
     #[serde(default)]
     pub script: Option<String>,
@@ -104,6 +109,7 @@ pub struct OpsRunScriptReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateWorkflowReq {
     #[serde(default)]
     pub title: Option<String>,
@@ -112,12 +118,14 @@ pub struct CreateWorkflowReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SteerTextReq {
     #[serde(default)]
     pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateWfTemplateReq {
     #[serde(default)]
     pub name: Option<String>,
@@ -126,6 +134,7 @@ pub struct CreateWfTemplateReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchWfTemplateReq {
     #[serde(default)]
     pub name: Option<String>,
@@ -134,12 +143,14 @@ pub struct PatchWfTemplateReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchWfTemplateReq {
     #[serde(default)]
     pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchSkillReq {
     #[serde(default)]
     pub description: Option<String>,
@@ -150,6 +161,7 @@ pub struct PatchSkillReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PutSubagentSettingsReq {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -162,6 +174,7 @@ pub struct PutSubagentSettingsReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSubagentReq {
     #[serde(default)]
     pub prompt: Option<String>,
@@ -180,6 +193,7 @@ pub struct CreateSubagentReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSubagentBatchReq {
     #[serde(default)]
     pub items: Option<Vec<Value>>,
@@ -190,6 +204,7 @@ pub struct CreateSubagentBatchReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchAutoResumeReq {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -206,6 +221,7 @@ pub struct PushSubscribeReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PushKeysDto {
     #[serde(default)]
     pub p256dh: String,
@@ -214,6 +230,7 @@ pub struct PushKeysDto {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PushUnsubscribeReq {
     #[serde(default)]
     pub endpoint: Option<String>,
@@ -254,6 +271,7 @@ pub struct McpImportReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpScanDirsReq {
     #[serde(default)]
     pub dirs: Option<Vec<String>>,
@@ -323,6 +341,7 @@ pub struct SaveProfileReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchConversationReq {
     #[serde(default)]
     pub title: Option<String>,
@@ -353,6 +372,7 @@ pub struct PatchConversationReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolveApprovalReq {
     #[serde(default)]
     pub approved: Option<bool>,
@@ -377,6 +397,7 @@ pub struct ResolveQuestionReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatReq {
     #[serde(default)]
     pub prompt: Option<String>,
@@ -391,11 +412,13 @@ pub struct ChatReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PutResumeNoteReq {
     pub note: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerminalRunReq {
     #[serde(default)]
     pub command: Option<String>,
@@ -404,12 +427,14 @@ pub struct TerminalRunReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriteFileReq {
     pub path: String,
     pub content: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateConversationReq {
     #[serde(default)]
     pub title: Option<String>,
@@ -438,18 +463,21 @@ pub struct CreateConversationReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RefreshSummaryReq {
     #[serde(default)]
     pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkConversationReq {
     #[serde(default)]
     pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PasskeyRegBeginReq {
     #[serde(default)]
     pub current_password: Option<String>,
@@ -540,9 +568,28 @@ pub struct ScheduleRow {
     pub steps: Vec<Value>,
 }
 
+impl ConversationRow {
+    pub fn try_from_value(v: &Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(v.clone())
+    }
+}
+
+impl MessageRow {
+    pub fn try_from_value(v: &Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(v.clone())
+    }
+}
+
+impl ScheduleRow {
+    pub fn try_from_value(v: &Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(v.clone())
+    }
+}
+
 // ===========================================================================
 // Machine-Readable Cross-Language Contract Registry
-// (verified by `tests/test_contracts.rs` against both Postgres & `contracts.js`)
+// (single source of truth: `UPDATE_CONTRACTS=1 cargo test --test test_contracts`
+//  regenerates `app/static/js/contracts.js` and `app/static/js/types.d.ts`)
 // ===========================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +785,10 @@ pub fn contract_specs() -> BTreeMap<&'static str, BTreeMap<&'static str, FieldSp
         &[("script", f("string", false)), ("name", f("string", false))],
     );
     insert("PatchAutoResumeReq", &[("enabled", f("bool", false))]);
+    insert(
+        "PushKeysDto",
+        &[("p256dh", f("string", true)), ("auth", f("string", true))],
+    );
     insert(
         "PushSubscribeReq",
         &[

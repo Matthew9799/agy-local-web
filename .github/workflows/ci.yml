@@ -43,12 +43,30 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --quiet
 
-      - name: Run Rust fmt & clippy
+      - name: Run repository standards, secret scan & doc-drift checks
+        run: python3 scripts/check_repo_standards.py
+
+      - name: Run Rust fmt & strict clippy
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           unset CARGO_BUILD_JOBS
           cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --locked -- \
+            -D warnings \
+            -D clippy::dbg_macro \
+            -D clippy::todo \
+            -D clippy::unimplemented \
+            -D clippy::undocumented_unsafe_blocks \
+            -D clippy::await_holding_lock
+
+      - name: Optional external linters (when installed on runner)
+        run: |
+          command -v gitleaks >/dev/null 2>&1 && gitleaks detect --no-git --source . --redact || echo "skip: gitleaks not installed"
+          command -v actionlint >/dev/null 2>&1 && actionlint || echo "skip: actionlint not installed"
+          command -v ruff >/dev/null 2>&1 && ruff check salvage.py web_search_mcp.py scripts/ tests/ || echo "skip: ruff not installed"
+          command -v shellcheck >/dev/null 2>&1 && shellcheck scripts/*.sh .githooks/pre-commit || echo "skip: shellcheck not installed"
+          command -v hadolint >/dev/null 2>&1 && hadolint Dockerfile || echo "skip: hadolint not installed"
+          command -v cargo-deny >/dev/null 2>&1 && cargo deny check || echo "skip: cargo-deny not installed"
 
       # cargo-audit is persistent on this runner; the install fallback exists
       # only so a wiped runner still bootstraps (rare).
@@ -100,6 +118,12 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           unset CARGO_BUILD_JOBS
           cargo build --profile ci --locked
+          BIN_BYTES=$(stat -c%s target/ci/agy-local-web)
+          echo "CI binary size: ${BIN_BYTES} bytes"
+          if [ "$BIN_BYTES" -gt 62914560 ]; then
+            echo "Binary size exceeded 60 MiB ceiling: $BIN_BYTES" >&2
+            exit 1
+          fi
 
       - name: Verify vendored frontend asset checksums
         run: (cd app/static/vendor && sha256sum -c VENDOR_CHECKSUMS.sha256)
@@ -117,7 +141,9 @@ jobs:
           # Review fix v5.5.9 (P3-7): make the audit gate real — fail on high or
           # critical advisories instead of swallowing the result with `|| true`.
           npm audit --audit-level=high
+          npm run lint
           npm test
+          npm run coverage:check
 
       # Playwright's chromium install is a no-op when the browser revision is
       # already present, so this is ~1s warm / one-time cold.
@@ -134,10 +160,11 @@ jobs:
             printf '%s\n' "$REQ_HASH" > "$STAMP"
           fi
 
-      - name: Run salvage recovery regression test & Python helper syntax check
+      - name: Run salvage recovery regression test & Python helper syntax/unit checks
         run: |
-          .venv/bin/python -m py_compile salvage.py web_search_mcp.py
+          .venv/bin/python -m py_compile salvage.py web_search_mcp.py scripts/check_repo_standards.py
           .venv/bin/python scripts/test_salvage.py
+          .venv/bin/pytest tests/test_web_search_mcp.py -v
 
       - name: Run UI contract & Playwright E2E UX suite against Rust binary
         run: |

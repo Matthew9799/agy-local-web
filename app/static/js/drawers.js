@@ -287,10 +287,13 @@
         const promptTxt = prompt("Prompt to run:");
         if (!promptTxt) return;
         try {
-          await api("/api/schedules", {
-            method: "POST",
-            body: JSON.stringify({ name, cron_expr, prompt: promptTxt, workspace: getSelectedWorkspace(), backend: $("backend-select").value }),
-          });
+          await Agy.typedApi("CreateScheduleReq", "/api/schedules", {
+            name,
+            cron_expr,
+            prompt: promptTxt,
+            workspace: getSelectedWorkspace(),
+            backend: $("backend-select").value,
+          }, { method: "POST" });
           showToast("Schedule created!");
           loadOpsPanel();
         } catch (e) { showToast(e.message, 4500); }
@@ -326,7 +329,7 @@
           if (openBtn) openBtn.addEventListener("click", () => selectConversation(sc.last_conversation_id));
           row.querySelector(".sc-tog").addEventListener("click", async () => {
             try {
-              await api(`/api/schedules/${encodeURIComponent(sc.id)}`, { method: "PATCH", body: JSON.stringify({ enabled: !sc.enabled }) });
+              await Agy.typedApi("PatchScheduleReq", `/api/schedules/${encodeURIComponent(sc.id)}`, { enabled: !sc.enabled }, { method: "PATCH" });
               loadOpsPanel();
             } catch (e) { showToast(e.message || "Failed to update schedule", 4000); }
           });
@@ -444,7 +447,7 @@
     }
     const content = $("preview-editor").value;
     try {
-      await api("/api/files/write", { method: "PUT", body: JSON.stringify({ path: state.previewPath, content }) });
+      await Agy.typedApi("WriteFileReq", "/api/files/write", { path: state.previewPath, content }, { method: "PUT" });
       state.previewText = content;
       $("preview-content").textContent = content;
       setFileEditMode(false);

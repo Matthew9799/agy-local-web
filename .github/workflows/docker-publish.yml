@@ -83,3 +83,11 @@ jobs:
           tags: |
             mattlew42/agy-local-web:${{ steps.meta.outputs.version }}
             mattlew42/agy-local-web:latest
+
+      - name: Container vulnerability scan (when trivy is installed)
+        run: |
+          if command -v trivy >/dev/null 2>&1; then
+            trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "mattlew42/agy-local-web:${{ steps.meta.outputs.version }}"
+          else
+            echo "skip: trivy not installed on runner"
+          fi

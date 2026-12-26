@@ -1,17 +1,16 @@
 """E2E fixtures: live Rust agy-local-web binary on a real port, isolated
-SQLite DB, a scripted fake OpenAI-compatible LLM (no real ML traffic), and a
+Postgres schema, a scripted fake OpenAI-compatible LLM (no real ML traffic), and a
 logged-in Playwright browser.
 
-The whole session shares one server + DB. Each test gets a fresh browser
+The whole session shares one server + Postgres schema. Each test gets a fresh browser
 *context* (clean cookies/localStorage) but the DB persists so cross-test
 state (conversations, templates, personas) is observable.
 
 NOTE: all environment isolation happens INSIDE the session-scoped `e2e_env`
 fixture (and is restored on teardown) — never at module import time. The
-`tests.e2e.db_helpers` module is imported only as a test-side SQLite helper to
+`tests.e2e.db_helpers` module is imported only as a test-side Postgres helper to
 seed the shared database the Rust server reads (the Python FastAPI backend and
-its `app/{db,auth,...}` modules were removed in the v5.0.0 Rust rewrite —
-review fix v5.5.9 P3-8 corrected this stale docstring).
+its `app/{db,auth,...}` modules were removed in the v5.0.0 Rust rewrite).
 """
 
 from __future__ import annotations
@@ -393,6 +392,12 @@ def client(e2e_env):
 def _start_page_logging(page):
     _RESPONSE_LOG.clear()
     _CONSOLE_LOG.clear()
+    page.add_init_script(
+        "window.__agyCspViolations = [];"
+        "document.addEventListener('securitypolicyviolation', (e) => {"
+        "  window.__agyCspViolations.push(`${e.violatedDirective}:${e.blockedURI}`);"
+        "});"
+    )
     page.on("response", lambda r: _RESPONSE_LOG.append(f"{r.status} {r.url}"))
     page.on("console", lambda m: _CONSOLE_LOG.append(f"{m.type}:{m.text[:200]}") if m.type == "error" else None)
     page.on("pageerror", lambda e: _CONSOLE_LOG.append(f"PAGEERR:{str(e)[:200]}"))
@@ -498,4 +503,14 @@ def page(browser_ctx, request):
             p.screenshot(path=str(shot_dir / f"{request.node.name}__02_after.png"))
         except Exception:
             pass
+    # Fail loudly on uncaught JS exceptions or CSP violations in any E2E test.
+    if not request.node.get_closest_marker("allow_pageerror"):
+        page_errs = [msg for msg in _CONSOLE_LOG if msg.startswith("PAGEERR:")]
+        assert not page_errs, f"Uncaught pageerror(s) during {request.node.name}: {page_errs}"
+    if not request.node.get_closest_marker("allow_csp_violation"):
+        try:
+            csp = p.evaluate("() => window.__agyCspViolations || []")
+        except Exception:
+            csp = []
+        assert not csp, f"CSP violation(s) during {request.node.name}: {csp}"
 

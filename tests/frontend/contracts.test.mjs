@@ -16,7 +16,6 @@ function loadContracts(apiImpl) {
     },
   };
   sandbox.window = sandbox;
-  sandbox.Agy = sandbox.Agy;
   sandbox.window.Agy = sandbox.Agy;
   const code = fs.readFileSync(path.resolve("app/static/js/contracts.js"), "utf-8");
   vm.runInNewContext(code, sandbox, { filename: "contracts.js" });
@@ -70,6 +69,10 @@ test("Contracts.validateContract rejects wrong types and unknown keys", () => {
     /unexpected unknown field 'typo_field'/
   );
   assert.throws(
+    () => Agy.Contracts.validateContract("ForkConversationReq", { up_to_message_id: "m1" }),
+    /unexpected unknown field 'up_to_message_id'/
+  );
+  assert.throws(
     () => Agy.Contracts.validateContract("NonExistentReq", {}),
     /Unknown contract/
   );
@@ -88,4 +91,25 @@ test("typedApi validates before calling Agy.api and serializes body", async () =
   assert.equal(calls[0].url, "/api/conversations/c1/resume-note");
   assert.equal(calls[0].opts.method, "PUT");
   assert.equal(calls[0].opts.body, JSON.stringify({ note: "ok" }));
+});
+
+test("ratchet: Agy.typedApi adoption and cap on raw untyped JSON mutations", () => {
+  const jsDir = path.resolve("app/static/js");
+  const files = fs.readdirSync(jsDir).filter((f) => f.endsWith(".js") && f !== "contracts.js");
+  let typedCalls = 0;
+  let rawJsonMutations = 0;
+  const rawRe = /\bapi\([^;\n]*JSON\.stringify/g;
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(jsDir, f), "utf-8");
+    typedCalls += (src.match(/Agy\.typedApi\(/g) || []).length;
+    rawJsonMutations += (src.match(rawRe) || []).length;
+  }
+  assert.ok(
+    typedCalls >= 13,
+    `expected >= 13 Agy.typedApi call sites in app/static/js/, got ${typedCalls}`
+  );
+  assert.ok(
+    rawJsonMutations <= 11,
+    `raw untyped api(... JSON.stringify) count in app/static/js/ regressed to ${rawJsonMutations} (ceiling: 11); use Agy.typedApi instead`
+  );
 });

@@ -99,7 +99,13 @@ impl AgentManager {
         };
         let root_id: Option<String> = msgs
             .iter()
-            .find(|m| m["role"].as_str() == Some("user") && m["hidden"].as_i64().unwrap_or(0) == 0)
+            .find(|m| {
+                m["role"].as_str() == Some("user")
+                    && !m["hidden"]
+                        .as_bool()
+                        .or_else(|| m["hidden"].as_i64().map(|n| n != 0))
+                        .unwrap_or(false)
+            })
             .or_else(|| msgs.iter().find(|m| m["role"].as_str() == Some("user")))
             .and_then(|m| m["id"].as_str().map(str::to_string));
         let mut exclude = HashSet::new();
@@ -125,7 +131,11 @@ impl AgentManager {
             }
         }
         for m in &msgs {
-            if m["role"].as_str() != Some("user") || m["hidden"].as_i64().unwrap_or(0) != 0 {
+            let is_hidden = m["hidden"]
+                .as_bool()
+                .or_else(|| m["hidden"].as_i64().map(|n| n != 0))
+                .unwrap_or(false);
+            if m["role"].as_str() != Some("user") || is_hidden {
                 continue;
             }
             if root_id.as_deref() == m["id"].as_str() {
