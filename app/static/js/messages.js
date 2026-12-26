@@ -285,12 +285,13 @@
       showToast(ok ? "Copied Markdown" : "Failed to copy Markdown");
     });
     footer.querySelector(".act-artifact").addEventListener("click", async () => {
-      if (!state.activeConvId) return;
+      const targetCid = state.activeConvId;
+      if (!targetCid) return;
       const firstLine = (m.content || "").split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 60) || "Saved Output";
       const title = await Agy.promptText("Artifact title:", firstLine);
       if (!title) return;
       try {
-        await api("/api/artifacts", { method: "POST", body: JSON.stringify({ conversation_id: state.activeConvId, title, content: m.content || "" }) });
+        await api("/api/artifacts", { method: "POST", body: JSON.stringify({ conversation_id: targetCid, title, content: m.content || "" }) });
         showToast("Saved to Artifacts!");
         Agy.loadArtifacts?.();
       } catch (e) {
@@ -311,7 +312,9 @@
           state.totalMessages = typeof res.total === "number" ? res.total : state.messages.length;
           state.oldestMsgId = res.oldest_id || state.messages[0]?.id || null;
           renderMessages();
-          await Agy.sendPrompt?.(res.prompt);
+          if (typeof res?.prompt === "string" && res.prompt.trim()) {
+            await Agy.sendPrompt?.(res.prompt);
+          }
         } catch (e) {
           showToast(e.message || "Failed to regenerate response");
         } finally {

@@ -11,7 +11,7 @@ Fast Rust runtime · Postgres state · Zero-build PWA · KV-cache-faithful promp
 [![Version](https://img.shields.io/badge/version-5.24.1-3b82f6)](https://github.com/Matthew9799/agy-local-web/releases)
 [![Backend](https://img.shields.io/badge/backend-Rust%20%2B%20Axum%20%2B%20Postgres-orange)](Cargo.toml)
 [![Frontend](https://img.shields.io/badge/frontend-Zero--build%20PWA-22c55e)](app/static/)
-[![Tests](https://img.shields.io/badge/tests-266%20Rust%20%7C%20146%20JS%20%7C%20112%20E2E-10b981)](#testing-coverage--quality-gates)
+[![Tests](https://img.shields.io/badge/tests-285%20Rust%20%7C%20168%20JS%20%7C%20112%20E2E-10b981)](#testing-coverage--quality-gates)
 [![JS Coverage](https://img.shields.io/badge/JS%20line%20coverage-86.9%25-16a34a)](#testing-coverage--quality-gates)
 
 [Quick Start](#quick-start-60-seconds) · [Screenshots](#screenshots) · [Why It Exists](#why-this-exists) · [How It Works](#how-it-works) · [Testing & Coverage](#testing-coverage--quality-gates) · [Security](#security-by-default)
@@ -28,7 +28,7 @@ Running capable coding and ops agents shouldn't mean choosing between a locked-d
 
 - **Actually fast on local hardware:** Multi-turn conversations keep a byte-stable KV-cache prefix across turns, bookkeeping calls, compaction, and cold resumes — backed by a 16-scenario KV-prefix invariance test harness so regressions fail CI instead of quietly tanking your prompt-processing speed.
 - **Built like a real ops console, not just a chat box:** Persistent plan cards, parallel subagents with a live inspector, deterministic multi-level workflows, interactive `ask_user` prompts, in-chat file sharing, PTY web terminal, file editor, git diffs, Docker controls, log tailing, and cron schedules all live in one installable PWA.
-- **Zero-build simplicity, serious engineering underneath:** A single Rust binary (~53.6k LOC) backed by Postgres serves a vanilla JS/CSS frontend (~13.6k LOC, no bundler, no transpiler) with strict CSP, vendored & checksum-pinned assets, and auto-generated typed API contracts bridging Rust, Postgres, and JavaScript.
+- **Zero-build simplicity, serious engineering underneath:** A single Rust binary (~53.6k LOC) backed by Postgres serves a vanilla JS/CSS frontend (~11.3k LOC JS + ~2.7k LOC CSS, no bundler, no transpiler) with strict CSP, vendored & checksum-pinned assets, and auto-generated typed API contracts bridging Rust, Postgres, and JavaScript.
 
 ---
 
@@ -196,9 +196,9 @@ This repo takes automated verification seriously — both locally (`make check-f
 
 | Layer | Current Suite | What It Enforces |
 | --- | --- | --- |
-| **Rust Integration & Unit** | **266 passing** (`22` suites, `cargo nextest`) | Router, auth, multi-user isolation, Postgres pool/queries, prompt hygiene, **16 parallel KV-prefix invariance tests** (Mock `llama.cpp`), legacy schema upgrade migrations, and strict API/DB contracts (`422` on wrong types & unknown keys). |
-| **Frontend JS Unit & Coverage** | **146 passing** (`26` suites, `node --test` + `jsdom`) | **86.9% lines · 75.3% functions · 64.9% branches** (`c8` enforced floor: `80% / 70% / 60%`), real DOMPurify XSS tests, `innerHTML` sink tripwire, `Agy.typedApi` adoption ratchet, and full Service Worker coverage. |
-| **UI & Playwright E2E** | **112 E2E** (`15` suites) + **14 Python unit/UI** | Live Rust binary + isolated Postgres + scripted mock LLM. Global assertions fail on any uncaught `pageerror` or **CSP violation**, plus static button-coverage gate (`test_e2e_coverage.py`) and cache-buster parity (`?v=99`). |
+| **Rust Integration & Unit** | **285 passing** (`23` suites, `cargo nextest`) | Router, auth, multi-user isolation, Postgres pool/queries, prompt hygiene, **16 parallel KV-prefix invariance tests** (Mock `llama.cpp`), legacy schema upgrade migrations, and strict API/DB contracts (`422` on wrong types & unknown keys). |
+| **Frontend JS Unit & Coverage** | **168 passing** (`28` suites, `node --test` + `jsdom`) | **86.9% lines · 75.3% functions · 64.9% branches** (`c8` enforced floor: `80% / 70% / 60%`), real DOMPurify XSS tests, `innerHTML` sink tripwire, `Agy.typedApi` adoption ratchet, and full Service Worker coverage. |
+| **UI & Playwright E2E** | **112 E2E** (`15` suites) + **18 Python unit/UI** | Live Rust binary + isolated Postgres + scripted mock LLM. Global assertions fail on any uncaught `pageerror` or **CSP violation**, plus static button-coverage gate (`test_e2e_coverage.py`) and cache-buster parity (`?v=99`). |
 | **Static, Supply-Chain & Standards** | `check_repo_standards.py` + strict `clippy` + `eslint` | Zero-dep secret scan, version parity (`Cargo.toml` ↔ `package.json`), `AGENTS.md` doc-drift checks, `audit.toml` review-date stamps, `unwrap`/`unsafe`/prompt/JS-bundle ceilings, `60 MiB` binary ceiling, `cargo-audit`, `npm audit --audit-level=high`, and `// SAFETY:` enforcement on every `unsafe` block. |
 
 ### Measured JS Coverage (`app/static/js/`)
@@ -210,7 +210,7 @@ This repo takes automated verification seriously — both locally (`make check-f
 
 ### Releases & Deployment
 - **Current version:** **`v5.24.1`** (version-synced across `Cargo.toml` and `package.json`; published Docker tags carry both `:<version>` and `:latest`).
-- **Release flow:** Push to `main` → `AGY Local Web CI` (full suite + `ci` release build) → `Publish Docker Image` (isolated Buildx push to Docker Hub + optional Trivy scan) → Watchtower polls every 5 minutes and swaps the live container cleanly.
+- **Release flow:** Push to `main` → `AGY Local Web CI` (full suite + `ci` release build) → `Publish Docker Image` (tarball export + mandatory Trivy CRITICAL scan before push + isolated Buildx push + registry-side `:latest` promotion) → Watchtower polls every 5 minutes and swaps the live container cleanly.
 - Browse past milestones in [GitHub Releases](https://github.com/Matthew9799/agy-local-web/releases).
 
 ---

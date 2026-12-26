@@ -5,12 +5,36 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 import sys
+import types
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Stub optional `mcp` package for minimal CI venvs (mirrors test_web_search_mcp.py).
+if "mcp" not in sys.modules:
+    _mcp_mod = types.ModuleType("mcp")
+    _server_mod = types.ModuleType("mcp.server")
+    _fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
+
+    class _StubFastMCP:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def tool(self, *_a, **_kw):
+            return lambda fn: fn
+
+        def run(self, *_a, **_kw):
+            pass
+
+    _fastmcp_mod.FastMCP = _StubFastMCP
+    _server_mod.fastmcp = _fastmcp_mod
+    _mcp_mod.server = _server_mod
+    sys.modules["mcp"] = _mcp_mod
+    sys.modules["mcp.server"] = _server_mod
+    sys.modules["mcp.server.fastmcp"] = _fastmcp_mod
 
 import salvage  # noqa: E402
 import web_search_mcp  # noqa: E402

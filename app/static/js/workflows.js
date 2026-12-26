@@ -89,14 +89,17 @@
 
   async function refreshWorkflowPanel() {
     if (!state.user || _wfPollInFlight) return;
+    const epoch = Agy.getSessionEpoch?.();
     _wfPollInFlight = true;
     try {
       const { workflows } = await api("/api/workflows");
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       const list = workflows || [];
       const detailed = await Promise.all(list.slice(0, 20).map(async (wf) => {
         try { return await api(`/api/workflows/${encodeURIComponent(wf.id)}`); }
         catch { return { workflow: wf, steps: [], stats: {} }; }
       }));
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       _wfCache = detailed;
       renderWorkflowChip();
       if (!$("workflow-list-pop")?.classList.contains("hidden")) renderWorkflowList();
@@ -239,10 +242,15 @@
   }
 
   async function refreshWorkflowTemplates() {
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const { templates } = await api("/api/workflow-templates");
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       _wfTplCache = templates || [];
-    } catch { _wfTplCache = []; }
+    } catch {
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
+      _wfTplCache = [];
+    }
     renderWorkflowTemplates();
     renderTemplateSelect();
   }

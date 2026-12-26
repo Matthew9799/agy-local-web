@@ -48,6 +48,9 @@ impl AgentManager {
         }
         let mut runs = Vec::new();
         for item in items {
+            if active_now + runs.len() >= eff_max {
+                break;
+            }
             let prompt = item["prompt"].as_str().unwrap_or("").trim();
             if prompt.is_empty() {
                 continue;

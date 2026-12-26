@@ -14,15 +14,19 @@ export interface ConnectionConfigReq {
   api_key?: string;
   base_url?: string;
   clear_api_key?: boolean;
+  compaction_token_threshold?: number;
   extra_headers?: unknown;
   label?: string;
   lms2_proxy_url?: string;
   lms_proxy_url?: string;
   model?: string;
+  proxy_mode?: string;
   strata_host?: string;
   strata_mac?: string;
   strata_port?: number;
   type?: string;
+  wol_broadcasts?: string[];
+  wol_enabled?: boolean;
 }
 
 export interface ConversationRow {

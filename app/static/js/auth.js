@@ -200,6 +200,8 @@
   }
 
   function showLogin() {
+    Agy.bumpSessionEpoch?.();
+    Agy.dismissOpenDialogs?.();
     teardownApp();
     Agy.purgeSensitiveClientState?.();
     try { navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_CACHE" }); } catch {}
@@ -209,10 +211,10 @@
     $("login-error")?.classList.add("hidden");
     if ($("login-error")) $("login-error").textContent = "";
     document.querySelectorAll(".modal-overlay").forEach((el) => el.classList.add("hidden"));
-    ["workflow-list-pop", "floating-agent-pill", "templates-popover", "slash-popover", "tools-drawer"].forEach((id) => {
+    ["workflow-list-pop", "floating-agent-pill", "templates-popover", "slash-popover", "tools-drawer", "file-preview", "artifact-viewer"].forEach((id) => {
       $(id)?.classList.add("hidden");
     });
-    ["uv-body", "diff-review-body", "sessions-list", "passkeys-list", "totp-qr", "totp-secret-text"].forEach((id) => {
+    ["uv-body", "diff-review-body", "sessions-list", "passkeys-list", "totp-qr", "totp-secret-text", "admin-users-list", "shared-skills-list", "mcp-table-body", "conn-profiles-list"].forEach((id) => {
       const el = $(id);
       if (el) el.innerHTML = "";
     });
@@ -223,7 +225,7 @@
         history.replaceState({}, "", u.pathname + (u.search || "") + (u.hash || ""));
       }
     } catch {}
-    ["conn-api-key", "conn-extra-headers", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input", "admin-new-password", "reg-pass", "reg-pass-confirm"].forEach((id) => {
+    ["conn-api-key", "conn-extra-headers", "conn-base-url", "conn-strata-host", "conn-lms2-url", "conn-lms-url", "conn-model", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input", "admin-new-password", "reg-pass", "reg-pass-confirm"].forEach((id) => {
       const el = $(id);
       if (el && "value" in el) el.value = "";
     });

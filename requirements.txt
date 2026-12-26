@@ -1,5 +1,5 @@
 # Runtime deps for the agy-local-web E2E test harness.
-# The server itself is a compiled Rust binary (see Dockerfile), and E2E SQLite
-# helpers use Python stdlib (tests/e2e/db_helpers.py) with no legacy Python app shims.
+# The server itself is a compiled Rust binary (see Dockerfile); E2E DB helpers
+# talk to Postgres via psycopg (tests/e2e/db_helpers.py).
 
 httpx>=0.27.0           # e2e harness HTTP client

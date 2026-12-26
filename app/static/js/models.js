@@ -531,11 +531,14 @@
     }
   }
 
+  let _reasoningSeq = 0;
   async function setReasoningLevel(level) {
     const clean = resolveEffectiveReasoningLevel(level);
     const targetCid = state.activeConvId;
+    const mySeq = ++_reasoningSeq;
     const prevLevel = state.reasoningLevel;
     const activeIdx = state.conversations.findIndex((c) => c.id === targetCid);
+    const hadConvLevel = activeIdx >= 0 && Object.prototype.hasOwnProperty.call(state.conversations[activeIdx], "reasoning_level");
     const prevConvLevel = activeIdx >= 0 ? state.conversations[activeIdx].reasoning_level : undefined;
     state.reasoningLevel = clean;
     if (activeIdx >= 0) {
@@ -549,14 +552,19 @@
           method: "PATCH",
           body: JSON.stringify({ reasoning_level: clean }),
         });
+        if (mySeq !== _reasoningSeq) return;
         const idx = state.conversations.findIndex((c) => c.id === targetCid);
         if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
         syncComposerModelChip();
       } catch (e) {
+        if (mySeq !== _reasoningSeq) return;
         if (state.activeConvId === targetCid) state.reasoningLevel = prevLevel;
         const idx = state.conversations.findIndex((c) => c.id === targetCid);
-        if (idx >= 0 && prevConvLevel !== undefined) {
-          state.conversations[idx] = { ...state.conversations[idx], reasoning_level: prevConvLevel };
+        if (idx >= 0) {
+          const nextConv = { ...state.conversations[idx] };
+          if (hadConvLevel) nextConv.reasoning_level = prevConvLevel;
+          else delete nextConv.reasoning_level;
+          state.conversations[idx] = nextConv;
         }
         syncComposerModelChip();
         renderModelSheetList();

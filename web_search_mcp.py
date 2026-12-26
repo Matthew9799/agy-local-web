@@ -104,8 +104,14 @@ FETCH_UA = {
 }
 
 # SearXNG concurrency protection (local container handles concurrent queries easily)
-MAX_CONCURRENT = int(os.environ.get("SEARXNG_MAX_CONCURRENT", "8"))
-MIN_INTERVAL = float(os.environ.get("SEARXNG_MIN_INTERVAL", "0.0"))
+try:
+    MAX_CONCURRENT = max(1, int(os.environ.get("SEARXNG_MAX_CONCURRENT", "8")))
+except ValueError:
+    MAX_CONCURRENT = 8
+try:
+    MIN_INTERVAL = max(0.0, float(os.environ.get("SEARXNG_MIN_INTERVAL", "0.0")))
+except ValueError:
+    MIN_INTERVAL = 0.0
 _queue_lock = threading.Lock()
 _semaphore = threading.BoundedSemaphore(MAX_CONCURRENT)
 _last_request = 0.0
@@ -307,8 +313,8 @@ def _tavily_api_key():
     (/home/<user>) if AGY_HOST_USER is a valid simple username.
     """
     global _TAVILY_KEY_CACHE
-    if _TAVILY_KEY_CACHE is not None:
-        return _TAVILY_KEY_CACHE or None
+    if _TAVILY_KEY_CACHE:
+        return _TAVILY_KEY_CACHE
     key = os.environ.get("TAVILY_API_KEY", "").strip()
     if not key:
         candidates = []
@@ -326,7 +332,8 @@ def _tavily_api_key():
                 key = ""
             if key:
                 break
-    _TAVILY_KEY_CACHE = key
+    if key:
+        _TAVILY_KEY_CACHE = key
     return key or None
 
 
@@ -661,7 +668,13 @@ def fetch_url(url, max_chars=MAX_CONTENT_CHARS):
                 host_header = f"{host_header}:{port}"
             req_headers = {"Host": host_header}
             if cur_parsed.scheme.lower() == "https":
-                req_ext = {"sni_hostname": host}
+                try:
+                    ipaddress.ip_address(host)
+                    is_ip_literal = True
+                except ValueError:
+                    is_ip_literal = False
+                if not is_ip_literal:
+                    req_ext = {"sni_hostname": host}
 
         with client.stream("GET", request_url, headers=req_headers, extensions=req_ext) as resp:
             if resp.is_redirect and "location" in resp.headers:

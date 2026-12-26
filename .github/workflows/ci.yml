@@ -164,7 +164,7 @@ jobs:
         run: |
           .venv/bin/python -m py_compile salvage.py web_search_mcp.py scripts/check_repo_standards.py
           .venv/bin/python scripts/test_salvage.py
-          .venv/bin/pytest tests/test_web_search_mcp.py -v
+          .venv/bin/pytest tests/test_web_search_mcp.py tests/test_final_review_py.py -v
 
       - name: Run UI contract & Playwright E2E UX suite against Rust binary
         run: |

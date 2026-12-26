@@ -310,7 +310,7 @@ impl AgentManager {
             .filter(|m| m["role"].as_str() == Some("user"))
         {
             if let Some(txt) = last["content"].as_str() {
-                if txt.contains("[Attached file:") && !txt.contains("<untrusted_tool_output") {
+                if txt.contains("[Attached file:") {
                     let spotlighted =
                         spotlight_attached_file_blocks(txt, run_ctx.untrusted_nonce.as_deref());
                     last["content"] = json!(spotlighted);
@@ -402,12 +402,56 @@ impl AgentManager {
 }
 
 fn spotlight_attached_file_blocks(text: &str, nonce: Option<&str>) -> String {
-    static ATTACH_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let rx = ATTACH_RX.get_or_init(|| {
-        regex::Regex::new(r"(?ms)^\[Attached file:[^\n]+\]\r?\n```[^\n]*\r?\n[\s\S]*?```").unwrap()
-    });
-    rx.replace_all(text, |caps: &regex::Captures<'_>| {
-        super::super::sanitize::wrap_untrusted_output_with_nonce("attached_file", &caps[0], nonce)
-    })
-    .into_owned()
+    // Parse exact matching backtick fence lengths so inner triple-backticks inside
+    // attached Markdown/code files cannot prematurely close the spotlight wrapper.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("[Attached file:") {
+        let at_line_start = pos == 0 || rest.as_bytes()[pos - 1] == b'\n';
+        if !at_line_start {
+            let cut = pos + "[Attached file:".len();
+            out.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let candidate = &rest[pos..];
+        let Some(header_end) = candidate.find('\n') else {
+            out.push_str(candidate);
+            return out;
+        };
+        let after_header = &candidate[header_end + 1..];
+        let fence_len = after_header.bytes().take_while(|&b| b == b'`').count();
+        if fence_len < 3 {
+            out.push_str(&candidate[..header_end + 1]);
+            rest = after_header;
+            continue;
+        }
+        let Some(fence_line_end) = after_header.find('\n') else {
+            out.push_str(candidate);
+            return out;
+        };
+        let closing_fence = "`".repeat(fence_len);
+        let body = &after_header[fence_line_end + 1..];
+        let mut cursor = 0usize;
+        let mut block_end: Option<usize> = None;
+        for line in body.split_inclusive('\n') {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed == closing_fence {
+                block_end = Some(header_end + 1 + fence_line_end + 1 + cursor + line.len());
+                break;
+            }
+            cursor += line.len();
+        }
+        let end = block_end.unwrap_or(candidate.len());
+        let wrapped = super::super::sanitize::wrap_untrusted_output_with_nonce(
+            "attached_file",
+            &candidate[..end],
+            nonce,
+        );
+        out.push_str(&wrapped);
+        rest = &candidate[end..];
+    }
+    out.push_str(rest);
+    out
 }

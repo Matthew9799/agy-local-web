@@ -146,6 +146,8 @@ async fn patch_schedule_handler(
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid cron expression"));
         }
         map.insert("cron_expr".to_string(), json!(cron_str));
+        // Clear stale next_run_at so the scheduler immediately recomputes from the new cron.
+        map.insert("next_run_at".to_string(), json!(0.0));
     }
     let mut steps_empty = existing["steps"]
         .as_array()

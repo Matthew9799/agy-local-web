@@ -40,6 +40,7 @@
         clearTimeout(_ptyReconnectTimer);
         _ptyReconnectTimer = null;
       }
+      const epoch = Agy.getSessionEpoch?.();
       if (!window.Terminal) {
         try {
           loadCssOnce("/static/vendor/xterm.min.css");
@@ -50,6 +51,7 @@
           return;
         }
       }
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch) || $("tools-drawer")?.classList.contains("hidden")) return;
       if (!window.Terminal) return;
       if (!state.ptyTerm) {
         state.ptyTerm = new window.Terminal({
@@ -534,14 +536,18 @@
 
   async function loadLogSources() {
     const sel = $("log-source-select");
-    if (!sel || sel.options.length > 0) return;
+    if (!sel) return;
+    const prev = sel.value;
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const data = await api("/api/logs/sources");
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       sel.innerHTML = "";
       for (const s of data.sources || []) {
         const opt = document.createElement("option");
         opt.value = s.id; opt.textContent = s.label; sel.appendChild(opt);
       }
+      if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
     } catch (e) { showToast(e.message); }
   }
 

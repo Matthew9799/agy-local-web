@@ -238,23 +238,23 @@ pub struct PushUnsubscribeReq {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerUpsertReq {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<Map<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<Map<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -308,6 +308,14 @@ pub struct ConnectionConfigReq {
     pub lms2_proxy_url: Option<String>,
     #[serde(default)]
     pub extra_headers: Option<Value>,
+    #[serde(default)]
+    pub compaction_token_threshold: Option<u64>,
+    #[serde(default)]
+    pub wol_enabled: Option<bool>,
+    #[serde(default)]
+    pub wol_broadcasts: Option<Vec<String>>,
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -336,6 +344,14 @@ pub struct SaveProfileReq {
     pub lms2_proxy_url: Option<String>,
     #[serde(default)]
     pub extra_headers: Option<Value>,
+    #[serde(default)]
+    pub compaction_token_threshold: Option<u64>,
+    #[serde(default)]
+    pub wol_enabled: Option<bool>,
+    #[serde(default)]
+    pub wol_broadcasts: Option<Vec<String>>,
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -846,6 +862,10 @@ pub fn contract_specs() -> BTreeMap<&'static str, BTreeMap<&'static str, FieldSp
             ("lms_proxy_url", f("string", false)),
             ("lms2_proxy_url", f("string", false)),
             ("extra_headers", f("any", false)),
+            ("compaction_token_threshold", f("int", false)),
+            ("wol_enabled", f("bool", false)),
+            ("wol_broadcasts", f("string[]", false)),
+            ("proxy_mode", f("string", false)),
         ],
     );
 

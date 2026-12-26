@@ -415,8 +415,14 @@
     $("toggle-lightweight").addEventListener("change", syncActiveConvSettings);
     // v5.5.0: enabling Auto-approve (allow_all_tools) requires explicit confirmation.
     $("toggle-allow-all").addEventListener("change", async (ev) => {
-      if (ev.target.checked && !(await Agy.confirmDialog("Enable Auto-approve? Tools and commands will run WITHOUT human approval. Continue?", { title: "Auto-approve", danger: true, okLabel: "Enable" }))) {
-        ev.target.checked = false;
+      const targetCid = state.activeConvId;
+      const epoch = Agy.getSessionEpoch?.();
+      if (ev.target.checked) {
+        const ok = await Agy.confirmDialog("Enable Auto-approve? Tools and commands will run WITHOUT human approval. Continue?", { title: "Auto-approve", danger: true, okLabel: "Enable" });
+        if (!ok || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch) || state.activeConvId !== targetCid) {
+          ev.target.checked = false;
+          return;
+        }
       }
       syncActiveConvSettings();
     });
@@ -1238,6 +1244,7 @@
 
     restoreBootCache();
 
+    const epoch = Agy.getSessionEpoch?.();
     const bootSeq = getSelectConvSeq();
     const lastCid = getInitialConvId();
     const [cfgData, convsData, prefetchedConv] = await Promise.all([
@@ -1246,6 +1253,7 @@
       lastCid ? api(`/api/conversations/${encodeURIComponent(lastCid)}?limit=25`).catch(() => null) : Promise.resolve(null),
       refreshSubagentsEnabled(),
     ]);
+    if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
 
     applyConfigData(cfgData);
     refreshWorkflowTemplates();
@@ -1264,6 +1272,7 @@
         clearActiveConversationState();
       }
     }
+    if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
 
     if (cfgData?.needs_setup) {
       openSecurityModal("conn");
@@ -1299,7 +1308,11 @@
       if (!state.user || state.streaming || document.visibilityState !== "visible") return;
       if ((state.connection?.type || "") !== "llama_cpp") return;
       api("/api/llama-slots/status")
-        .then((ls) => { state.llamaSlots = ls; Agy.refreshGoldenPrefillPanel?.(); })
+        .then((ls) => {
+          if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
+          state.llamaSlots = ls;
+          Agy.refreshGoldenPrefillPanel?.();
+        })
         .catch(() => {});
     }, 20000);
     if (location.hash === "#mcp") {

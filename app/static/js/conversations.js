@@ -322,9 +322,10 @@
 
   let _loadConvsSeq = 0;
   async function loadConversations(q = "") {
+    const epoch = Agy.getSessionEpoch?.();
     const mySeq = ++_loadConvsSeq;
     const data = await api(q ? `/api/conversations?q=${encodeURIComponent(q)}` : "/api/conversations");
-    if (mySeq !== _loadConvsSeq) return;
+    if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch) || mySeq !== _loadConvsSeq) return;
     state.conversations = data.conversations || [];
     renderConversations();
     if (!q && !state.activeConvId && state.conversations.length > 0) {
@@ -333,7 +334,8 @@
   }
 
   async function createNewConversation() {
-    _selectConvSeq += 1;
+    const epoch = Agy.getSessionEpoch?.();
+    const mySeq = ++_selectConvSeq;
     if (state.abortController) { state.abortController.abort(); state.abortController = null; }
     Agy.setStreamingUi?.(false);
     const dock = $("approval-dock");
@@ -354,6 +356,7 @@
       review_file_edits: $("toggle-review-edits").checked,
       mcp_servers: state.selectedMcp,
     }, { method: "POST" });
+    if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch) || mySeq !== _selectConvSeq) return;
     const conv = data.conversation;
     state.conversations.unshift(conv);
     state.activeConvId = conv.id;

@@ -523,12 +523,23 @@
     return s.replace(/["\\\n\r\f]/g, "\\$&");
   }
 
+  let _sessionEpoch = 0;
+  const _openDialogDismissers = new Set();
+  function getSessionEpoch() { return _sessionEpoch; }
+  function bumpSessionEpoch() { _sessionEpoch += 1; return _sessionEpoch; }
+  function dismissOpenDialogs() {
+    for (const dismiss of [..._openDialogDismissers]) {
+      try { dismiss(); } catch {}
+    }
+  }
+
   function promptText(titleText, defaultValue = "", opts = {}) {
     return new Promise((resolve) => {
       if (typeof document === "undefined" || !document.body) {
         resolve(typeof prompt === "function" ? prompt(titleText, defaultValue) : null);
         return;
       }
+      const prevFocus = document.activeElement;
       const overlay = document.createElement("div");
       overlay.className = "modal-overlay";
       overlay.style.zIndex = "95";
@@ -548,14 +559,21 @@
       const input = overlay.querySelector('input[type="text"]');
       input.value = defaultValue == null ? "" : String(defaultValue);
       const form = overlay.querySelector("form");
+      let settled = false;
+      const dismiss = () => done(null);
       const done = (val) => {
+        if (settled) return;
+        settled = true;
+        _openDialogDismissers.delete(dismiss);
         overlay.remove();
         document.removeEventListener("keydown", onKey, true);
+        try { if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") prevFocus.focus(); } catch {}
         resolve(val);
       };
       const onKey = (ev) => {
         if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); done(null); }
       };
+      _openDialogDismissers.add(dismiss);
       overlay.querySelector(".dlg-cancel").addEventListener("click", () => done(null));
       overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(null); });
       form.addEventListener("submit", (ev) => { ev.preventDefault(); done(input.value); });
@@ -571,6 +589,7 @@
         resolve(typeof confirm === "function" ? confirm(message) : false);
         return;
       }
+      const prevFocus = document.activeElement;
       const overlay = document.createElement("div");
       overlay.className = "modal-overlay";
       overlay.style.zIndex = "95";
@@ -587,14 +606,21 @@
             </div>
           </div>
         </div>`;
+      let settled = false;
+      const dismiss = () => done(false);
       const done = (val) => {
+        if (settled) return;
+        settled = true;
+        _openDialogDismissers.delete(dismiss);
         overlay.remove();
         document.removeEventListener("keydown", onKey, true);
+        try { if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") prevFocus.focus(); } catch {}
         resolve(Boolean(val));
       };
       const onKey = (ev) => {
         if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); done(false); }
       };
+      _openDialogDismissers.add(dismiss);
       overlay.querySelector(".dlg-cancel").addEventListener("click", () => done(false));
       overlay.querySelector(".dlg-ok").addEventListener("click", () => done(true));
       overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(false); });
@@ -610,6 +636,7 @@
         resolve(typeof prompt === "function" ? prompt(titleText) : null);
         return;
       }
+      const prevFocus = document.activeElement;
       const overlay = document.createElement("div");
       overlay.className = "modal-overlay";
       overlay.style.zIndex = "95";
@@ -626,14 +653,21 @@
         </div>`;
       const input = overlay.querySelector('input[type="password"]');
       const form = overlay.querySelector("form");
+      let settled = false;
+      const dismiss = () => done(null);
       const done = (val) => {
+        if (settled) return;
+        settled = true;
+        _openDialogDismissers.delete(dismiss);
         overlay.remove();
         document.removeEventListener("keydown", onKey, true);
+        try { if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") prevFocus.focus(); } catch {}
         resolve(val);
       };
       const onKey = (ev) => {
         if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); done(null); }
       };
+      _openDialogDismissers.add(dismiss);
       overlay.querySelector(".pw-cancel").addEventListener("click", () => done(null));
       overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(null); });
       form.addEventListener("submit", (ev) => { ev.preventDefault(); done(input.value || null); });
@@ -657,6 +691,9 @@
     copyToClipboard,
     readSseFrames,
     purgeSensitiveClientState,
+    getSessionEpoch,
+    bumpSessionEpoch,
+    dismissOpenDialogs,
     cssEscape,
     promptText,
     confirmDialog,

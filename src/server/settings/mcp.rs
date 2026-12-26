@@ -65,12 +65,34 @@ pub(in crate::server) async fn patch_mcp_handler(
         return Err(api_err(StatusCode::NOT_FOUND, "MCP server not found"));
     };
     let prev = servers[pos].clone();
+    let prev_target = super::redact::mcp_server_target_key(&prev);
+    let mut explicitly_set_env = false;
+    let mut explicitly_set_headers = false;
     if let (Some(dst), Some(src)) = (servers[pos].as_object_mut(), body.as_object()) {
         for (k, v) in src {
-            if k == "id" {
+            if k == "id" || v.is_null() {
                 continue;
             }
+            if k == "env" {
+                explicitly_set_env = true;
+            }
+            if k == "headers" {
+                explicitly_set_headers = true;
+            }
             dst.insert(k.clone(), v.clone());
+        }
+    }
+    let same_target = super::redact::mcp_server_target_key(&servers[pos]) == prev_target;
+    if !same_target {
+        if !explicitly_set_env {
+            if let Some(dst) = servers[pos].as_object_mut() {
+                dst.insert("env".to_string(), json!({}));
+            }
+        }
+        if !explicitly_set_headers {
+            if let Some(dst) = servers[pos].as_object_mut() {
+                dst.remove("headers");
+            }
         }
     }
     restore_masked_mcp_env(&mut servers[pos], Some(&prev));

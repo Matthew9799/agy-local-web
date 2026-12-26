@@ -498,6 +498,12 @@ def logged_out(e2e_env, request):
             page.screenshot(path=str(shot_dir / f"{request.node.name}__02_after.png"))
         except Exception:
             pass
+    if not request.node.get_closest_marker("allow_pageerror"):
+        page_errs = [msg for msg in _CONSOLE_LOG if msg.startswith("PAGEERR:")]
+        assert not page_errs, f"Uncaught pageerror(s) during {request.node.name}: {page_errs}"
+    if not request.node.get_closest_marker("allow_csp_violation"):
+        csp = [] if page.is_closed() else page.evaluate("() => window.__agyCspViolations || []")
+        assert not csp, f"CSP violation(s) during {request.node.name}: {csp}"
     context.close()
     browser.close()
     pw.stop()

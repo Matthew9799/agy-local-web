@@ -13,7 +13,7 @@ pub fn neutralize_harness_tags(body: &str) -> String {
     static DEFANG_NOTICE_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let tag_rx = DEFANG_TAG_RX.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)<\s*(/?)\s*(agy_harness_notice|untrusted_tool_output|untrusted_mcp_output|tool_call|function|parameter|system|trust_hierarchy|calibration|communication|mandatory_notes|session_context|session_metadata|persona|resume_note|durable_lessons|shared_skills|initial_user_request|preserved_user_messages|compacted_work_summary)\b",
+            r"(?i)<\s*(/?)\s*(agy_harness_notice|untrusted_tool_output(?:_[a-z0-9]+)?|untrusted_mcp_output|tool_call|function|parameter|system|trust_hierarchy|calibration|communication|mandatory_notes|session_context|session_metadata|persona|resume_note|durable_lessons|shared_skills|initial_user_request|preserved_user_messages|compacted_work_summary)\b",
         )
         .unwrap()
     });
@@ -83,7 +83,13 @@ pub fn wrap_untrusted_output_with_nonce(source: &str, body: &str, nonce: Option<
                 )
             } else {
                 let tag = format!("untrusted_tool_output_{safe_nonce}");
-                let safe_nonce_body = safe_body.replace(&tag, "untrusted_tool_output_redacted");
+                let safe_nonce_body =
+                    match regex::Regex::new(&format!("(?i){}", regex::escape(&tag))) {
+                        Ok(rx) => rx
+                            .replace_all(&safe_body, "untrusted_tool_output_redacted")
+                            .into_owned(),
+                        Err(_) => safe_body.replace(&tag, "untrusted_tool_output_redacted"),
+                    };
                 format!("<{tag} source=\"{safe_src}\">\n{safe_nonce_body}\n</{tag}>")
             }
         }

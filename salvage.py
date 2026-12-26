@@ -2,9 +2,9 @@
 """Salvage a corrupt WAL-mode SQLite DB into a fresh, clean file.
 
 Strategy:
-- Caller must stop the app first and make a byte-copy of the db+wal+shm
-  (this script never touches a live DB; a copy taken while the app runs
-  may miss WAL frames and read torn state).
+- Caller must stop the app and checkpoint any WAL first (if possible), then
+  make a byte-copy of the db file (this script opens with `mode=ro&immutable=1`,
+  so uncheckpointed `-wal` frames are NOT replayed).
 - Read only via URI mode=ro with immutable=1 (no WAL replay, no writes).
 - Recreate schema from sqlite_master DDL (tables first, copy rows,
   then indexes/triggers), skipping FTS5 shadow tables which are rebuilt

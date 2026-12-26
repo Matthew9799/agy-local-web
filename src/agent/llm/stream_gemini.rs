@@ -273,7 +273,7 @@ impl AgentManager {
 
         // Stream boundary: one last scan including the final (now-complete)
         // fragment so a loop completing its last sentence is still caught.
-        if super::super::loop_detector::loop_detection_enabled() {
+        if super::super::loop_detector::loop_detection_enabled_for(false) {
             let mut g = lock_unpoison(turn);
             if !loop_reported {
                 if let Some(info) = g.loop_detector.scan_final() {

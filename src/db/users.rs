@@ -345,7 +345,7 @@ impl Database {
             // Lock all active roots first so concurrent promotions/demotions cannot race.
             let locked_roots = tx
                 .query(
-                    "SELECT lower(username) FROM users WHERE role = 'root' AND disabled = 0 FOR UPDATE",
+                    "SELECT lower(username) FROM users WHERE role = 'root' AND disabled = 0 ORDER BY lower(username) FOR UPDATE",
                     &[],
                 )
                 .map_err(|e| anyhow!("{e}"))?;
@@ -405,7 +405,7 @@ impl Database {
             let mut tx = c.transaction().map_err(|e| anyhow!("{e}"))?;
             let locked_roots = tx
                 .query(
-                    "SELECT lower(username) FROM users WHERE role = 'root' AND disabled = 0 FOR UPDATE",
+                    "SELECT lower(username) FROM users WHERE role = 'root' AND disabled = 0 ORDER BY lower(username) FOR UPDATE",
                     &[],
                 )
                 .map_err(|e| anyhow!("{e}"))?;

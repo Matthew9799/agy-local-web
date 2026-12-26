@@ -31,7 +31,7 @@ test-js:
 test-py:
 	$(PYTHON) -m py_compile salvage.py web_search_mcp.py scripts/check_repo_standards.py
 	$(PYTHON) scripts/test_salvage.py
-	$(PYTEST) tests/test_ui.py tests/test_web_search_mcp.py -v
+	$(PYTEST) tests/test_ui.py tests/test_web_search_mcp.py tests/test_final_review_py.py -v
 
 check-fast: standards lint test-js test-py
 	@echo "✓ check-fast passed"

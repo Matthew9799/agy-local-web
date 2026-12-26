@@ -357,14 +357,26 @@
   }
 
   async function openSecurityModal(defaultTab = "conn") {
+    const epoch = Agy.getSessionEpoch?.();
     $("security-modal").classList.remove("hidden");
     $("totp-setup-box").classList.add("hidden");
     switchSettingsTab(defaultTab);
-    const [me, connData] = await Promise.all([
-      api("/api/auth/me"),
-      api("/api/settings/connection").catch(() => null),
-    ]);
+    let me;
+    let connData;
+    try {
+      [me, connData] = await Promise.all([
+        api("/api/auth/me"),
+        api("/api/settings/connection").catch(() => null),
+      ]);
+    } catch (e) {
+      if (state.user && (epoch == null || Agy.getSessionEpoch?.() === epoch)) {
+        showToast(e?.message || "Failed to load settings");
+      }
+      return;
+    }
+    if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
     api("/api/build").then((b) => {
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       const badge = $("settings-build-badge");
       if (badge) {
         badge.textContent = `v${b.version}` + (b.build_id && b.build_id !== "unknown" ? ` · ${b.build_id}` : "");

@@ -316,7 +316,7 @@ pub(in crate::server) async fn test_connection_handler(
                 }
             }
             for (k, v) in obj {
-                if k == "api_key" && v.as_str() == Some(MASKED_SECRET) {
+                if k == "api_key" && (v.is_null() || v.as_str() == Some(MASKED_SECRET)) {
                     if !same_origin {
                         prov.insert("api_key".to_string(), json!(""));
                     }

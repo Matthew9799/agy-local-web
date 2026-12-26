@@ -209,24 +209,16 @@ impl AgentManager {
             } else {
                 tool_result
             };
-            let is_bg_started_notice =
-                body.starts_with("Command still running in background (CommandId:");
-            let already_wrapped = body.starts_with("<untrusted_tool_output ")
-                || body.starts_with("<untrusted_tool_output_");
             let spot_source = if let Some(spec) = ctx.mcp_map.get(fn_name) {
                 let srv = spec.server["name"].as_str().unwrap_or("mcp");
                 format!("mcp.{srv}.{fn_name}")
             } else {
                 fn_name.to_string()
             };
-            // `P0-2`/`[SCAR-26]`: never skip spotlighting based on `body.starts_with("Error:")`!
-            // Only explicit harness-generated messages (`is_framework_origin`), internal control
-            // tools, or background-launch notices bypass spotlighting.
-            let mut framed = if !is_internal_control
-                && !is_framework_origin
-                && !is_bg_started_notice
-                && !already_wrapped
-            {
+            // `P0-2`/`[SCAR-26]`: never skip spotlighting based on untrusted output prefixes!
+            // Only explicit harness-generated messages (`is_framework_origin`) or internal control
+            // tools bypass spotlighting.
+            let mut framed = if !is_internal_control && !is_framework_origin {
                 crate::agent::wrap_untrusted_output_with_nonce(
                     &spot_source,
                     &body,

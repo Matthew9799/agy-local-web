@@ -54,6 +54,9 @@ def test_root_users_tab_and_registration_flow(page, e2e_env):
         reg_ctx = page.context.browser.new_context()
         try:
             reg_page = reg_ctx.new_page()
+            from tests.e2e.conftest import _start_page_logging
+
+            _start_page_logging(reg_page)
             reg_page.goto(e2e_env["base_url"])
             reg_page.wait_for_selector("#login-view:not(.hidden)", timeout=10000)
             reg_page.wait_for_selector("#login-mode-toggle-wrap:not(.hidden)", timeout=5000)

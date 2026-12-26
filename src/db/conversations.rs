@@ -284,8 +284,13 @@ impl Database {
                 .map_err(|e| anyhow!("{e}"))?;
                 let k1 = format!("compaction_anchor:{target}");
                 let k2 = format!("live_transcript:{target}");
-                tx.execute("DELETE FROM settings WHERE key IN ($1, $2)", &[&k1, &k2])
-                    .map_err(|e| anyhow!("{e}"))?;
+                let k3 = format!("reflection_notes:{target}");
+                let k4 = format!("llama_conv_slot:{target}");
+                tx.execute(
+                    "DELETE FROM settings WHERE key IN ($1, $2, $3, $4)",
+                    &[&k1, &k2, &k3, &k4],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
             }
             let mut count = 0u64;
             for target in cids_to_del.iter().rev() {

@@ -201,7 +201,7 @@
   function parseUserMessageAttachments(rawText) {
     let text = String(rawText || "");
     const files = [];
-    text = text.replace(/^\[Attached file:\s*([^\n]+?)\s*\(([^\]\n]+)\)\]\r?\n```[^\n]*\r?\n[\s\S]*?```(?=\r?\n\r?\n|\[Attached|\s*$)/gm, (_m, fname, fpath) => {
+    text = text.replace(/^\[Attached file:\s*([^\n]+?)\s*\(([^\]\n]+)\)\]\r?\n(`{3,})[^\n]*\r?\n[\s\S]*?\r?\n\3(?=\r?\n\r?\n|\r?\n\[Attached|\s*$)/gm, (_m, fname, fpath) => {
       const cleanPath = String(fpath || "").trim();
       const stored = cleanPath.split("/").pop() || "";
       files.push({
@@ -274,11 +274,13 @@
   }
 
   async function uploadAttachments(files) {
+    const epoch = Agy.getSessionEpoch?.();
     for (const file of files) {
       const fd = new FormData();
       fd.append("file", file);
       try {
         const res = await api("/api/uploads", { method: "POST", body: fd });
+        if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
         const items = Array.isArray(res?.files) ? res.files : (res ? [res] : []);
         for (const item of items) {
           if (!item || typeof item !== "object") continue;
