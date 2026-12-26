@@ -11,7 +11,7 @@ Fast Rust runtime · Postgres state · Zero-build PWA · KV-cache-faithful promp
 [![Version](https://img.shields.io/badge/version-5.24.1-3b82f6)](https://github.com/Matthew9799/agy-local-web/releases)
 [![Backend](https://img.shields.io/badge/backend-Rust%20%2B%20Axum%20%2B%20Postgres-orange)](Cargo.toml)
 [![Frontend](https://img.shields.io/badge/frontend-Zero--build%20PWA-22c55e)](app/static/)
-[![Tests](https://img.shields.io/badge/tests-301%20Rust%20%7C%20185%20JS%20%7C%20112%20E2E-10b981)](#testing-coverage--quality-gates)
+[![Tests](https://img.shields.io/badge/tests-304%20Rust%20%7C%20188%20JS%20%7C%20112%20E2E-10b981)](#testing-coverage--quality-gates)
 [![JS Coverage](https://img.shields.io/badge/JS%20line%20coverage-86.9%25-16a34a)](#testing-coverage--quality-gates)
 
 [Quick Start](#quick-start-60-seconds) · [Screenshots](#screenshots) · [Why It Exists](#why-this-exists) · [How It Works](#how-it-works) · [Testing & Coverage](#testing-coverage--quality-gates) · [Security](#security-by-default)
@@ -196,8 +196,8 @@ This repo takes automated verification seriously — both locally (`make check-f
 
 | Layer | Current Suite | What It Enforces |
 | --- | --- | --- |
-| **Rust Integration & Unit** | **301 passing** (`27` suites, `cargo nextest`) | Router, auth, multi-user isolation, Postgres pool/queries, prompt hygiene, **16 parallel KV-prefix invariance tests** (Mock `llama.cpp`), legacy schema upgrade migrations, and strict API/DB contracts (`422` on wrong types & unknown keys). |
-| **Frontend JS Unit & Coverage** | **185 passing** (`31` suites, `node --test` + `jsdom`) | **86.9% lines · 75.3% functions · 64.9% branches** (`c8` enforced floor: `80% / 70% / 60%`), real DOMPurify XSS tests, `innerHTML` sink tripwire, `Agy.typedApi` adoption ratchet, and full Service Worker coverage. |
+| **Rust Integration & Unit** | **304 passing** (`28` suites, `cargo nextest`) | Router, auth, multi-user isolation, Postgres pool/queries, prompt hygiene, **16 parallel KV-prefix invariance tests** (Mock `llama.cpp`), legacy schema upgrade migrations, and strict API/DB contracts (`422` on wrong types & unknown keys). |
+| **Frontend JS Unit & Coverage** | **188 passing** (`32` suites, `node --test` + `jsdom`) | **86.9% lines · 75.3% functions · 64.9% branches** (`c8` enforced floor: `80% / 70% / 60%`), real DOMPurify XSS tests, `innerHTML` sink tripwire, `Agy.typedApi` adoption ratchet, and full Service Worker coverage. |
 | **UI & Playwright E2E** | **112 E2E** (`15` suites) + **20 Python unit/UI** | Live Rust binary + isolated Postgres + scripted mock LLM. Global assertions fail on any uncaught `pageerror` or **CSP violation**, plus static button-coverage gate (`test_e2e_coverage.py`) and cache-buster parity (`?v=99`). |
 | **Static, Supply-Chain & Standards** | `check_repo_standards.py` + strict `clippy` + `eslint` | Zero-dep secret scan, version parity (`Cargo.toml` ↔ `package.json`), `AGENTS.md` doc-drift checks, `audit.toml` review-date stamps, `unwrap`/`unsafe`/prompt/JS-bundle ceilings, `60 MiB` binary ceiling, `cargo-audit`, `npm audit --audit-level=high`, and `// SAFETY:` enforcement on every `unsafe` block. |
 

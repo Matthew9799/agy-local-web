@@ -132,7 +132,7 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
         let Some(cid) = conv["id"].as_str() else {
             continue;
         };
-        let Some(filename) = conv_slot_filename(cid) else {
+        let Some((filename, _prev_filename)) = next_conv_slot_filename(db, cid) else {
             continue;
         };
         let updated = conv["updated_at"].as_f64().unwrap_or(0.0);
@@ -267,13 +267,42 @@ async fn sweep_idle_conversation_slots_inner(db: &Database, client: &reqwest::Cl
         )
         .await
         {
-            if v["n_saved"].as_u64().unwrap_or(0) > 0 {
+            let n_saved = v["n_saved"].as_u64().unwrap_or(0);
+            if n_saved > 0 {
+                let n_bytes = v["n_written"].as_i64().unwrap_or(0);
+                let save_ms = v["timings"]["save_ms"].as_f64().unwrap_or(0.0);
+                let norm_level = db
+                    .get_conversation(&cid)
+                    .and_then(|c| c["reasoning_level"].as_str().map(normalize_golden_level))
+                    .unwrap_or_else(|| "medium".to_string());
+                let (model_alias, model_path) =
+                    super::super::golden::fetch_model_identity(&root, &api_key, &extra_headers)
+                        .await;
+                let prefix_hash = super::super::golden::golden_prefix_hash_for(db, &norm_level);
+                let _ = db.kv_snapshot_upsert(&crate::db::KvSnapshotInput {
+                    key: conv_kv_key(&cid),
+                    kind: "conversation".to_string(),
+                    conversation_id: cid.clone(),
+                    filename: filename.clone(),
+                    model_alias: model_alias.clone(),
+                    model_path,
+                    reasoning_level: norm_level.clone(),
+                    prefix_hash,
+                    n_tokens: n_saved as i64,
+                    n_bytes,
+                    save_ms,
+                    restore_ms: 0.0,
+                });
                 let _ = db.set_setting(
                     &format!("llama_conv_slot:{cid}"),
                     &json!({
                         "filename": filename,
                         "slot": slot_id,
-                        "n_saved": v["n_saved"],
+                        "n_saved": n_saved,
+                        "n_written": n_bytes,
+                        "save_ms": save_ms,
+                        "model_alias": model_alias,
+                        "reasoning_level": norm_level,
                         "ts": now_secs_f64(),
                     }),
                 );

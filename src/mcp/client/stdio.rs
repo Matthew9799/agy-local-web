@@ -177,9 +177,14 @@ async fn spawn_stdio_session(server: &Value) -> Result<StdioMcpSession> {
             "TAVILY_API_BASE",
             "WEB_SEARCH_DEFAULT",
             "ALLOW_LOCAL_FETCH",
+            "SEARXNG_URL",
             "SEARXNG_ENGINES",
+            "SEARXNG_MAX_CONCURRENT",
+            "SEARXNG_MIN_INTERVAL",
             "SEARCH_TIMEOUT",
             "FETCH_TIMEOUT",
+            "FETCH_USER_AGENT",
+            "AGY_HOST_USER",
         ] {
             if let Ok(val) = std::env::var(key) {
                 let trimmed = val.trim();

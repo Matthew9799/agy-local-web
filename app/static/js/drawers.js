@@ -525,7 +525,10 @@
     }
   }
 
+  let _gitDiffSeq = 0;
   async function loadGitDiff() {
+    const mySeq = ++_gitDiffSeq;
+    const epoch = Agy.getSessionEpoch?.();
     const ws = getSelectedWorkspace();
     const diffPath = $("diff-path");
     if (diffPath) diffPath.textContent = ws;
@@ -534,6 +537,7 @@
     view.innerHTML = '<div class="muted small">Loading git diff…</div>';
     try {
       const data = await api(`/api/git/diff?path=${encodeURIComponent(ws)}`);
+      if (mySeq !== _gitDiffSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       if (!data.is_git_repo) { view.innerHTML = `<div class="muted small">${escapeHtml(ws)} is not a Git repository.</div>`; return; }
       const parts = [];
       if (data.status) parts.push(`<div class="muted small" style="margin-bottom:6px">Status</div><pre class="tool-pre">${escapeHtml(data.status)}</pre>`);
@@ -549,7 +553,11 @@
         parts.push(`<div style="margin-top:8px">${linesHtml}</div>`);
       }
       view.innerHTML = parts.join("");
-    } catch (e) { view.innerHTML = `<div class="muted small">${escapeHtml(e.message)}</div>`; }
+    } catch (e) {
+      if (mySeq === _gitDiffSeq && state.user && (epoch == null || Agy.getSessionEpoch?.() === epoch)) {
+        view.innerHTML = `<div class="muted small">${escapeHtml(e.message)}</div>`;
+      }
+    }
   }
 
   let _logSourcesSeq = 0;

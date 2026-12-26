@@ -86,7 +86,7 @@
     if (metaEl) metaEl.textContent = fileMeta.size ? (fileMeta.size >= 1048576 ? (fileMeta.size / 1048576).toFixed(1) + " MB" : Math.ceil(fileMeta.size / 1024) + " KB") : "";
 
     const storedName = fileMeta.stored_name || fileMeta.filename || (fileMeta.path ? String(fileMeta.path).split("/").pop() : "");
-    const rawDirectUrl = fileMeta.url || fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}` : "");
+    const rawDirectUrl = fileMeta.url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}` : "") || fileMeta.preview_url || "";
     const directUrl = isSafeAssetUrl(rawDirectUrl) ? rawDirectUrl : "";
     const rawPreviewEndpoint = fileMeta.preview_url || (storedName ? `/api/uploads/${encodeURIComponent(storedName)}/preview` : "");
     const previewEndpoint = isSafeAssetUrl(rawPreviewEndpoint) ? rawPreviewEndpoint : "";

@@ -729,9 +729,10 @@
               renderQueueBanner();
             }
             settleLiveUi("done");
+            const doneEpoch = Agy.getSessionEpoch?.();
             setTimeout(() => {
-              if (!state.user) return;
-              loadConversations($("conv-search").value).catch(() => {});
+              if (!state.user || (doneEpoch != null && Agy.getSessionEpoch?.() !== doneEpoch)) return;
+              loadConversations($("conv-search")?.value || "").catch(() => {});
             }, 1200);
             return false;
           } else if (evName === "error") {
@@ -909,10 +910,12 @@
           const nextDepth = (window.__agyResyncDepth || 0) + 1;
           if (nextDepth <= 5) {
             window.__agyResyncDepth = nextDepth;
-            handingOffToQueue = true;
-            if (_reconnectCid === cid) _reconnectCid = null;
             await new Promise((r) => setTimeout(r, Math.min(5000, 500 * nextDepth)));
-            if (state.activeConvId === cid && !ac.signal.aborted) reconnectLiveTurn(cid);
+            if (state.activeConvId === cid && !ac.signal.aborted) {
+              handingOffToQueue = true;
+              if (_reconnectCid === cid) _reconnectCid = null;
+              reconnectLiveTurn(cid);
+            }
             return;
           }
           window.__agyResyncDepth = 0;

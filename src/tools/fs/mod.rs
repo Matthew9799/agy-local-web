@@ -11,10 +11,13 @@ pub mod read;
 pub mod search;
 pub mod write;
 
-pub use dispatch::{execute_sync_fs_tool, execute_sync_fs_tool_with_turn_scope};
+pub use dispatch::{
+    execute_sync_fs_tool, execute_sync_fs_tool_with_turn_scope,
+    execute_sync_fs_tool_with_turn_scope_and_cid,
+};
 
 pub(super) use edit::edit_file_tool;
-pub(super) use list::list_directory_tool;
-pub(super) use read::read_file_tool;
-pub(super) use search::{find_file_tool, search_directory_tool};
+pub(super) use list::list_directory_tool_for_conv;
+pub(super) use read::read_file_tool_for_conv;
+pub(super) use search::{find_file_tool_for_conv, search_directory_tool_for_conv};
 pub(super) use write::{create_file_tool, delete_file_tool};

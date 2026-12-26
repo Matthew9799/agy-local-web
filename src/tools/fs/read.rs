@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::super::path::{extract_raw_path, resolve_workspace_path};
+use super::super::path::extract_raw_path;
 use super::super::truncate_chars;
 use super::common::{open_nofollow_read, parse_pos_line, MAX_READ_FILE_BYTES};
 
@@ -82,8 +82,25 @@ pub fn read_file_tool(
     allow_outside_reads: bool,
     db_dir: Option<&Path>,
 ) -> String {
+    read_file_tool_for_conv(args, workspace, allow_outside_reads, db_dir, None)
+}
+
+pub fn read_file_tool_for_conv(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+    current_cid: Option<&str>,
+) -> String {
     let raw = extract_raw_path(args).unwrap_or("");
-    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, false, db_dir) {
+    let rp = match crate::tools::resolve_workspace_path_for_conv(
+        raw,
+        workspace,
+        allow_outside_reads,
+        false,
+        db_dir,
+        current_cid,
+    ) {
         Ok(p) => p,
         Err(e) => return e,
     };

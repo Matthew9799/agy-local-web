@@ -167,9 +167,17 @@ pub(super) fn walk_workspace_filtered_tracked(
     root: &Path,
     hit_limit: Arc<AtomicBool>,
     db_dir: Option<&Path>,
+    current_cid: Option<&str>,
 ) -> impl Iterator<Item = walkdir::DirEntry> {
     let gitignore = Arc::new(GitIgnoreMatcher::load_for_root(root));
     let db_canon = db_dir.and_then(|d| std::fs::canonicalize(d).ok());
+    let own_spill = current_cid
+        .filter(|c| !c.trim().is_empty())
+        .zip(db_canon.as_ref())
+        .map(|(c, dbc)| {
+            dbc.join("tool_spill")
+                .join(crate::tools::spill_subdir_name(c))
+        });
     let mut seen = 0usize;
     WalkDir::new(root)
         .follow_links(false)
@@ -177,15 +185,17 @@ pub(super) fn walk_workspace_filtered_tracked(
         .filter_entry(move |e| {
             if let Some(ref dbc) = db_canon {
                 let p = e.path();
-                if [
-                    "file_backups",
-                    "uploads",
-                    "shared",
-                    "sdk_sessions",
-                    "tool_spill",
-                ]
-                .iter()
-                .any(|sub| p.starts_with(dbc.join(sub)))
+                let is_own_spill = own_spill.as_ref().is_some_and(|os| p.starts_with(os));
+                if !is_own_spill
+                    && [
+                        "file_backups",
+                        "uploads",
+                        "shared",
+                        "sdk_sessions",
+                        "tool_spill",
+                    ]
+                    .iter()
+                    .any(|sub| p.starts_with(dbc.join(sub)))
                 {
                     return false;
                 }

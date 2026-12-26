@@ -298,9 +298,13 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
             .trim()
             .trim_matches(['[', ']']);
         let safe_host = !raw_host.is_empty()
-            && raw_host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+            && if raw_host.contains(':') {
+                raw_host.parse::<std::net::Ipv6Addr>().is_ok()
+            } else {
+                raw_host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            };
         if safe_host {
             let formatted_host = if raw_host.contains(':') {
                 format!("[{raw_host}]")

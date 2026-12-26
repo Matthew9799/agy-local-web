@@ -4,19 +4,34 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::super::path::resolve_workspace_path;
-
 pub fn list_directory_tool(
     args: &Value,
     workspace: &str,
     allow_outside_reads: bool,
     db_dir: Option<&Path>,
 ) -> String {
+    list_directory_tool_for_conv(args, workspace, allow_outside_reads, db_dir, None)
+}
+
+pub fn list_directory_tool_for_conv(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+    current_cid: Option<&str>,
+) -> String {
     let raw = ["DirectoryPath", "path", "dir_path"]
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
         .unwrap_or(workspace);
-    let rp = match resolve_workspace_path(raw, workspace, allow_outside_reads, false, db_dir) {
+    let rp = match crate::tools::resolve_workspace_path_for_conv(
+        raw,
+        workspace,
+        allow_outside_reads,
+        false,
+        db_dir,
+        current_cid,
+    ) {
         Ok(p) => p,
         Err(e) => return e,
     };

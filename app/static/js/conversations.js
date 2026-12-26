@@ -56,6 +56,7 @@
   let _statusSeq = 0;
   async function refreshStatus(opts = {}) {
     const mySeq = ++_statusSeq;
+    const epoch = Agy.getSessionEpoch?.();
     try {
       // If the last observed state was not fully online (yellow standby or red
       // offline), bypass the backend's short status cache so recovery shows on
@@ -70,7 +71,7 @@
       if (convModel) params.set("model", convModel);
       const qs = params.toString() ? `?${params.toString()}` : "";
       const st = await api(`/api/status${qs}`);
-      if (mySeq !== _statusSeq) return null;
+      if (mySeq !== _statusSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return null;
       state.geminiConfigured = Boolean(st.gemini_configured);
       if (st.model) state.liveModelName = String(st.model);
       if (Array.isArray(st.models) && st.models.length) {
@@ -144,7 +145,7 @@
       }
       return st;
     } catch (e) {
-      if (mySeq !== _statusSeq) return null;
+      if (mySeq !== _statusSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return null;
       $("status-dot").className = "status-dot offline";
       const sideDotErr = $("sidebar-status-dot");
       if (sideDotErr) sideDotErr.className = "status-dot offline";

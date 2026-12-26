@@ -384,6 +384,7 @@
   function updateNotifyButton() {
     const btn = $("btn-notify");
     btn.dataset.notifyState = state.notifyEnabled ? "on" : "off";
+    btn.setAttribute("aria-pressed", state.notifyEnabled ? "true" : "false");
     btn.innerHTML = state.notifyEnabled ? iconSvg("bell", "agy-ic-md") : iconSvg("bell-off", "agy-ic-md");
     btn.classList.toggle("active", state.notifyEnabled);
   }

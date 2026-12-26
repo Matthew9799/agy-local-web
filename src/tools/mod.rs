@@ -17,7 +17,10 @@ pub use diff::{
     compute_approval_diff, compute_approval_diff_with_policy, read_text_snapshot,
     PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
 };
-pub use fs::{execute_sync_fs_tool, execute_sync_fs_tool_with_turn_scope};
+pub use fs::{
+    execute_sync_fs_tool, execute_sync_fs_tool_with_turn_scope,
+    execute_sync_fs_tool_with_turn_scope_and_cid,
+};
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};
 pub(crate) use path::extract_raw_path;
 pub use path::{

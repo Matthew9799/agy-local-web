@@ -12,7 +12,6 @@ use std::time::UNIX_EPOCH;
 use regex::RegexBuilder;
 use serde_json::Value;
 
-use super::super::path::resolve_workspace_path;
 use super::super::truncate_chars;
 use super::common::{
     glob_match_ci, open_nofollow_read, path_glob_match, walk_workspace_filtered_tracked,
@@ -38,6 +37,16 @@ pub fn find_file_tool(
     allow_outside_reads: bool,
     db_dir: Option<&Path>,
 ) -> String {
+    find_file_tool_for_conv(args, workspace, allow_outside_reads, db_dir, None)
+}
+
+pub fn find_file_tool_for_conv(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+    current_cid: Option<&str>,
+) -> String {
     let raw_dir = ["SearchDirectory", "DirectoryPath", "path"]
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
@@ -57,7 +66,14 @@ pub fn find_file_tool(
     let is_path_glob = pat.contains('/') || pat.contains("**");
     let has_glob = pat.contains('*') || pat.contains('?');
     let pat_low = pat.to_ascii_lowercase();
-    let rp = match resolve_workspace_path(raw_dir, workspace, allow_outside_reads, false, db_dir) {
+    let rp = match crate::tools::resolve_workspace_path_for_conv(
+        raw_dir,
+        workspace,
+        allow_outside_reads,
+        false,
+        db_dir,
+        current_cid,
+    ) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -65,7 +81,7 @@ pub fn find_file_tool(
     let mut found: Vec<(u64, String)> = Vec::new();
     const MAX_CANDIDATES: usize = 2_000;
     let mut candidate_capped = false;
-    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone(), db_dir) {
+    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone(), db_dir, current_cid) {
         if entry.depth() == 0 {
             continue;
         }
@@ -150,6 +166,16 @@ pub fn search_directory_tool(
     allow_outside_reads: bool,
     db_dir: Option<&Path>,
 ) -> String {
+    search_directory_tool_for_conv(args, workspace, allow_outside_reads, db_dir, None)
+}
+
+pub fn search_directory_tool_for_conv(
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    db_dir: Option<&Path>,
+    current_cid: Option<&str>,
+) -> String {
     let raw_dir = ["SearchPath", "path", "DirectoryPath"]
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
@@ -193,7 +219,14 @@ pub fn search_directory_tool(
         .map(|n| (n as usize).clamp(1, 500))
         .unwrap_or(150);
 
-    let rp = match resolve_workspace_path(raw_dir, workspace, allow_outside_reads, false, db_dir) {
+    let rp = match crate::tools::resolve_workspace_path_for_conv(
+        raw_dir,
+        workspace,
+        allow_outside_reads,
+        false,
+        db_dir,
+        current_cid,
+    ) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -221,7 +254,7 @@ pub fn search_directory_tool(
     let mut results = Vec::new();
     let mut truncated = false;
 
-    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone(), db_dir) {
+    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone(), db_dir, current_cid) {
         if !entry.file_type().is_file() {
             continue;
         }

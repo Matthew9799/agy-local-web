@@ -583,6 +583,7 @@ impl AgentManager {
         let allow_outside = ctx.allow_outside_reads;
         let read_only = ctx.read_only;
         let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+        let cid_clone = ctx.cid.to_string();
         let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
         let is_shell_tool = matches!(
             fn_name.to_ascii_lowercase().as_str(),
@@ -614,7 +615,7 @@ impl AgentManager {
             } else {
                 None
             };
-            let (out, used_tid) = crate::tools::execute_sync_fs_tool_with_turn_scope(
+            let (out, used_tid) = crate::tools::execute_sync_fs_tool_with_turn_scope_and_cid(
                 &fn_clone,
                 &args_clone,
                 &ws_clone,
@@ -624,6 +625,7 @@ impl AgentManager {
                 def_tid.as_deref(),
                 Some(&db_dir_clone),
                 turn_scope.as_mut(),
+                Some(cid_clone.as_str()),
             );
             drop(turn_scope);
             (out, used_tid, pre_shell)

@@ -97,7 +97,13 @@ pub fn sanitize_live_transcript(messages: &[Value]) -> Vec<Value> {
                                 .all(|tc| tc["id"].as_str().is_some_and(|id| seen_ids.contains(id)))
                     });
             if !valid_owner {
-                if tool_end > 0 && out[tool_end - 1]["role"].as_str() == Some("assistant") {
+                let owner_has_tool_calls = tool_end > 0
+                    && out[tool_end - 1]["role"].as_str() == Some("assistant")
+                    && out[tool_end - 1]
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                if owner_has_tool_calls {
                     out.truncate(tool_end - 1);
                 } else {
                     out.truncate(tool_end);

@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use super::super::shell::ShellPool;
 use super::{
-    create_file_tool, delete_file_tool, edit_file_tool, find_file_tool, list_directory_tool,
-    read_file_tool, search_directory_tool,
+    create_file_tool, delete_file_tool, edit_file_tool, find_file_tool_for_conv,
+    list_directory_tool_for_conv, read_file_tool_for_conv, search_directory_tool_for_conv,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -30,6 +30,7 @@ pub fn execute_sync_fs_tool(
         shell_pool,
         default_persistent_tid,
         db_dir,
+        None,
         None,
     )
 }
@@ -56,6 +57,34 @@ pub fn execute_sync_fs_tool_with_turn_scope(
         default_persistent_tid,
         db_dir,
         turn_scope,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_fs_tool_with_turn_scope_and_cid(
+    name: &str,
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    read_only: bool,
+    shell_pool: &ShellPool,
+    default_persistent_tid: Option<&str>,
+    db_dir: Option<&Path>,
+    turn_scope: Option<&mut crate::tools::TurnShellScope>,
+    current_cid: Option<&str>,
+) -> (String, Option<String>) {
+    execute_sync_fs_tool_inner(
+        name,
+        args,
+        workspace,
+        allow_outside_reads,
+        read_only,
+        shell_pool,
+        default_persistent_tid,
+        db_dir,
+        turn_scope,
+        current_cid,
     )
 }
 
@@ -70,23 +99,30 @@ fn execute_sync_fs_tool_inner(
     default_persistent_tid: Option<&str>,
     db_dir: Option<&Path>,
     turn_scope: Option<&mut crate::tools::TurnShellScope>,
+    current_cid: Option<&str>,
 ) -> (String, Option<String>) {
     let norm = name.to_ascii_lowercase();
     match norm.as_str() {
         "view_file" | "read_file" => (
-            read_file_tool(args, workspace, allow_outside_reads, db_dir),
+            read_file_tool_for_conv(args, workspace, allow_outside_reads, db_dir, current_cid),
             None,
         ),
         "list_dir" | "list_directory" => (
-            list_directory_tool(args, workspace, allow_outside_reads, db_dir),
+            list_directory_tool_for_conv(args, workspace, allow_outside_reads, db_dir, current_cid),
             None,
         ),
         "find_by_name" | "find_file" => (
-            find_file_tool(args, workspace, allow_outside_reads, db_dir),
+            find_file_tool_for_conv(args, workspace, allow_outside_reads, db_dir, current_cid),
             None,
         ),
         "grep_search" | "search_directory" => (
-            search_directory_tool(args, workspace, allow_outside_reads, db_dir),
+            search_directory_tool_for_conv(
+                args,
+                workspace,
+                allow_outside_reads,
+                db_dir,
+                current_cid,
+            ),
             None,
         ),
         "update_steps" => ("Steps updated.".to_string(), None),

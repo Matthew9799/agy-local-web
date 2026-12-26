@@ -98,16 +98,17 @@ jobs:
             docker run --rm -v "${{ runner.temp }}/agy-scan.tar:/scan.tar:ro" aquasec/trivy:0.58.2 image --input /scan.tar --severity CRITICAL --ignore-unfixed --exit-code 1
           fi
 
-      - name: Load, push, and clean up exact scanned version tag
+      - name: Load and push exact scanned version tag
         run: |
           TAG="mattlew42/agy-local-web:${{ steps.meta.outputs.version }}"
           docker load -i "${{ runner.temp }}/agy-scan.tar"
           docker push "$TAG"
-          docker rmi "$TAG" || true
 
-      - name: Remove scan tarball
+      - name: Remove scan tarball and local version tag
         if: always()
-        run: rm -f "${{ runner.temp }}/agy-scan.tar"
+        run: |
+          rm -f "${{ runner.temp }}/agy-scan.tar"
+          docker rmi "mattlew42/agy-local-web:${{ steps.meta.outputs.version }}" || true
 
       - name: Promote :latest registry-side (main CI only)
         if: >-
