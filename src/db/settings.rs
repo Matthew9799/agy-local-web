@@ -19,6 +19,7 @@ fn is_encrypted_setting_key(key: &str) -> bool {
         "llm_connection"
             | "llm_profiles"
             | "gemini_api_key"
+            | "mcp_registry"
             | "totp_secret"
             | "totp_pending_secret"
             | "vapid_keys"
@@ -156,5 +157,45 @@ impl Database {
             crate::config::invalidate_config_cache();
         }
         Ok(())
+    }
+
+    /// Atomically advance a monotonic TOTP step counter inside a row-locked
+    /// Postgres transaction so concurrent 2FA logins cannot clobber each other.
+    /// Returns `Ok(true)` if `cand_step` was strictly greater than the persisted step.
+    pub(crate) fn advance_totp_step(&self, tag_short: &str, cand_step: i64) -> Result<bool> {
+        let tag = tag_short.to_string();
+        self.with_client(move |c| {
+            let mut tx = c.transaction().map_err(|e| anyhow!("pg totp tx: {e}"))?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('totp_last_step', '{}') ON CONFLICT (key) DO NOTHING",
+                &[],
+            )
+            .map_err(|e| anyhow!("pg totp seed: {e}"))?;
+            let raw: String = tx
+                .query_one(
+                    "SELECT value FROM settings WHERE key = 'totp_last_step' FOR UPDATE",
+                    &[],
+                )
+                .map_err(|e| anyhow!("pg totp lock: {e}"))?
+                .get(0);
+            let mut obj = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let cur = obj.get(&tag).and_then(|v| v.as_i64()).unwrap_or(-1);
+            if cand_step <= cur {
+                tx.commit().map_err(|e| anyhow!("pg totp commit: {e}"))?;
+                return Ok(false);
+            }
+            obj.insert(tag, Value::from(cand_step));
+            let serialized = serde_json::to_string(&Value::Object(obj))?;
+            tx.execute(
+                "UPDATE settings SET value = $1 WHERE key = 'totp_last_step'",
+                &[&serialized],
+            )
+            .map_err(|e| anyhow!("pg totp update: {e}"))?;
+            tx.commit().map_err(|e| anyhow!("pg totp commit: {e}"))?;
+            Ok(true)
+        })
     }
 }

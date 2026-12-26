@@ -122,6 +122,11 @@ pub(in crate::server) fn restore_masked_mcp_env(srv: &mut Value, prev: Option<&V
             }
         }
     }
+    if let Some(prev_hdrs) = prev_val.get("headers") {
+        if let Some(hdrs) = srv.get_mut("headers") {
+            restore_masked_headers(hdrs, prev_hdrs, same_target);
+        }
+    }
 }
 
 pub(in crate::server) fn restore_masked_headers(

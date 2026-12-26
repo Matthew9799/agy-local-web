@@ -217,7 +217,7 @@ pub fn get_client_ip(headers: &HeaderMap, peer_ip: &str) -> String {
     }
 }
 
-fn rate_limit_key(ip: &str) -> String {
+pub fn rate_limit_key(ip: &str) -> String {
     let trimmed = ip.trim();
     if let Ok(parsed) = trimmed.parse::<IpAddr>() {
         match parsed.to_canonical() {

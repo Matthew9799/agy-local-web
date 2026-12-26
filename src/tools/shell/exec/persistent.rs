@@ -141,7 +141,7 @@ impl ShellPool {
         let (stdin_arc, output_buf, output_notify) = {
             let mut pool = lock_unpoison(&self.terms);
             let Some(term) = pool.get_mut(tid) else {
-                return format!("Error: failed to start persistent terminal {tid}");
+                return format!("Error: failed to start persistent terminal {display_tid}");
             };
             term.last_used = Instant::now();
             lock_unpoison(&term.output_buf).clear();
@@ -165,7 +165,7 @@ impl ShellPool {
                 let _ = dead.child.kill();
                 let _ = dead.child.wait();
             }
-            return format!("Error writing to persistent terminal {tid}: {e}");
+            return format!("Error writing to persistent terminal {display_tid}: {e}");
         }
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -186,7 +186,7 @@ impl ShellPool {
                 }
                 if let Some((pos, code)) = matched {
                     let body = text[..pos].trim_end();
-                    return format!("TerminalID: {tid}\nExit code: {code}\n{body}");
+                    return format!("TerminalID: {display_tid}\nExit code: {code}\n{body}");
                 }
             }
             if let Some(status_opt) = {
@@ -197,7 +197,10 @@ impl ShellPool {
                 let code = status_opt.code().unwrap_or(-1);
                 lock_unpoison(&self.terms).remove(tid);
                 let text = lock_unpoison(&output_buf);
-                return format!("TerminalID: {tid}\nExit code: {code}\n{}", text.trim_end());
+                return format!(
+                    "TerminalID: {display_tid}\nExit code: {code}\n{}",
+                    text.trim_end()
+                );
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 drop(wait_lock);
@@ -208,7 +211,7 @@ impl ShellPool {
                     let _ = wedged.child.wait();
                 }
                 return format!(
-                    "TerminalID: {tid} (timed out after {wait_ms}ms; terminal terminated and reset)\n{}",
+                    "TerminalID: {display_tid} (timed out after {wait_ms}ms; terminal terminated and reset)\n{}",
                     truncate_chars(&text, 16_000)
                 );
             };

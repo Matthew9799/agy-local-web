@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 use crate::auth::{
     begin_passkey_login, begin_passkey_registration, check_login_rate_limit, clear_login_failures,
     complete_passkey_login, complete_passkey_registration, create_session_token, get_client_ip,
-    get_default_username, record_login_failure, verify_password,
+    get_default_username, get_user_totp_secret, is_user_totp_enabled, record_login_failure,
+    verify_password, verify_totp_code_for_db,
 };
 
 use crate::db::{ROLE_ROOT, ROLE_USER};
@@ -72,7 +73,24 @@ pub(super) async fn passkey_reg_begin_handler(
             "Current password required to register a passkey",
         ));
     }
-    clear_login_failures(&ip);
+    if is_user_totp_enabled(&st.db, &user) {
+        let code = body
+            .as_ref()
+            .and_then(|b| b.totp_code.as_deref())
+            .unwrap_or("")
+            .trim();
+        if code.is_empty() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "2FA code required to register a passkey",
+            ));
+        }
+        let secret = get_user_totp_secret(&st.db, &user);
+        if !verify_totp_code_for_db(&st.db, &secret, code, 1, true) {
+            record_login_failure(&ip);
+            return Err(api_err(StatusCode::BAD_REQUEST, "Invalid 2FA code"));
+        }
+    }
     Ok(Json(begin_passkey_registration(&st.db, &user, &headers)))
 }
 

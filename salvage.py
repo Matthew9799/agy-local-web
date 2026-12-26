@@ -174,6 +174,7 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
             except Exception as e:
                 print(f"{t}: READ FAILED {e}")
                 report["tables"][t] = {"status": "read-failed", "error": str(e)}
+                failed_tables.append(t)
                 continue
             ph = ",".join("?" * len(cols))
             col_list = ", ".join(_q(c) for c in cols)

@@ -18,20 +18,53 @@ struct HttpMcpSession {
     url: String,
     http: reqwest::Client,
     session_id: Option<String>,
+    extra_headers: Vec<(String, String)>,
     next_id: i64,
     last_used: Instant,
+}
+
+fn extract_http_headers(server: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(obj) = server.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let name = k.trim();
+            let val = v.as_str().unwrap_or("").trim();
+            if name.is_empty() || val.is_empty() {
+                continue;
+            }
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "host" | "content-length" | "transfer-encoding" | "connection"
+            ) {
+                continue;
+            }
+            out.push((name.to_string(), val.to_string()));
+        }
+    }
+    out
+}
+
+fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req
 }
 
 impl HttpMcpSession {
     async fn close(self) {
         if let Some(ref sid) = self.session_id {
-            let _ = self
-                .http
-                .delete(&self.url)
-                .timeout(Duration::from_secs(3))
-                .header("Mcp-Session-Id", sid)
-                .send()
-                .await;
+            let req = apply_extra_headers(
+                self.http
+                    .delete(&self.url)
+                    .timeout(Duration::from_secs(3))
+                    .header("Mcp-Session-Id", sid),
+                &self.extra_headers,
+            );
+            let _ = req.send().await;
         }
     }
 }
@@ -71,13 +104,16 @@ async fn establish_http_session(server: &Value) -> Result<HttpMcpSession> {
             .map_err(|e| anyhow::anyhow!("MCP HTTP client error: {e}"))?;
     let url_str = validated_url.to_string();
 
-    let init_resp = http
-        .post(&url_str)
-        .timeout(Duration::from_secs(10))
-        .header("Accept", "application/json, text/event-stream")
-        .json(&initialize_payload())
-        .send()
-        .await?;
+    let extra_headers = extract_http_headers(server);
+    let init_resp = apply_extra_headers(
+        http.post(&url_str)
+            .timeout(Duration::from_secs(10))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&initialize_payload()),
+        &extra_headers,
+    )
+    .send()
+    .await?;
     if !init_resp.status().is_success() {
         anyhow::bail!("MCP HTTP initialize failed (HTTP {})", init_resp.status());
     }
@@ -88,11 +124,13 @@ async fn establish_http_session(server: &Value) -> Result<HttpMcpSession> {
         .map(String::from);
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
-    let mut notif_req = http
-        .post(&url_str)
-        .timeout(Duration::from_secs(5))
-        .header("Accept", "application/json, text/event-stream")
-        .json(&notif);
+    let mut notif_req = apply_extra_headers(
+        http.post(&url_str)
+            .timeout(Duration::from_secs(5))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&notif),
+        &extra_headers,
+    );
     if let Some(ref sid) = session_id {
         notif_req = notif_req.header("Mcp-Session-Id", sid);
     }
@@ -102,6 +140,7 @@ async fn establish_http_session(server: &Value) -> Result<HttpMcpSession> {
         url: url_str,
         http,
         session_id,
+        extra_headers,
         next_id: 2,
         last_used: Instant::now(),
     })
@@ -159,12 +198,14 @@ async fn send_http_action(
 ) -> std::result::Result<Value, (Option<u16>, anyhow::Error)> {
     let req_id = sess.next_id;
     sess.next_id = sess.next_id.saturating_add(1);
-    let mut post = sess
-        .http
-        .post(&sess.url)
-        .timeout(Duration::from_secs(30))
-        .header("Accept", "application/json, text/event-stream")
-        .json(&action_payload_with_id(req_id, request_payload));
+    let mut post = apply_extra_headers(
+        sess.http
+            .post(&sess.url)
+            .timeout(Duration::from_secs(30))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&action_payload_with_id(req_id, request_payload)),
+        &sess.extra_headers,
+    );
     if let Some(ref sid) = sess.session_id {
         post = post.header("Mcp-Session-Id", sid);
     }

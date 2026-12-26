@@ -46,7 +46,9 @@
   }
 
   function hideSlashPopover() {
-    $("slash-popover").classList.add("hidden");
+    const pop = $("slash-popover");
+    pop.classList.add("hidden");
+    pop.innerHTML = "";
     state.slashMatches = [];
     state.slashIdx = 0;
   }
@@ -70,8 +72,11 @@
       el.setAttribute("role", "option");
       el.setAttribute("aria-selected", isSelected ? "true" : "false");
       el.innerHTML = `<span class="slash-cmd">${escapeHtml(c.cmd)}${c.args ? ` <span class="muted">${escapeHtml(c.args)}</span>` : ""}</span><span class="slash-desc">${escapeHtml(c.desc)}</span>`;
+      let picked = false;
       const pick = (ev) => {
         ev.preventDefault();
+        if (picked || pop.classList.contains("hidden")) return;
+        picked = true;
         const inp = $("prompt-input");
         inp.value = c.args ? `${c.cmd} ` : c.cmd;
         hideSlashPopover();
@@ -335,12 +340,24 @@
     if (!prompt && !state.attachments.length && !state.contextConversations.length) return;
     if (_preSendInFlight) return;
 
-    const targetCidBeforeAwait = state.activeConvId;
+    let targetCidBeforeAwait = state.activeConvId;
     const prevDraftRaw = rawPrompt;
+    let forceCompact = false;
+    if (prompt) {
+      const slashRes = await handleSlashCommand(prompt);
+      if (slashRes === true) return;
+      if (slashRes && typeof slashRes === "object") {
+        if (slashRes.rewrittenPrompt) prompt = slashRes.rewrittenPrompt;
+        if (slashRes.forceCompact) forceCompact = true;
+      }
+    }
+    if (prompt.startsWith("[AGY_COMPACT]")) {
+      prompt = prompt.slice("[AGY_COMPACT]".length).replace(/^\n+/, "");
+    }
     // v5.10.0: golden-prefill gate. When the active provider is llama.cpp and
     // the blocking pre-flight is ON, hold the first message until the golden
     // slot is baked/restored (banner + progress bar) so the turn never races a
-    // cold KV slot. Non-llama providers and a disabled toggle skip this.
+    // cold KV slot. Client-only slash commands (/help, /status, etc.) bypass it.
     const ls = state.llamaSlots || {};
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
     const activeBackend = activeConv?.backend || $("backend-select")?.value || "primary";
@@ -354,19 +371,6 @@
         _preSendInFlight = false;
       }
       if (state.activeConvId !== targetCidBeforeAwait) return;
-    }
-
-    let forceCompact = false;
-    if (prompt) {
-      const slashRes = await handleSlashCommand(prompt);
-      if (slashRes === true) return;
-      if (slashRes && typeof slashRes === "object") {
-        if (slashRes.rewrittenPrompt) prompt = slashRes.rewrittenPrompt;
-        if (slashRes.forceCompact) forceCompact = true;
-      }
-    }
-    if (prompt.startsWith("[AGY_COMPACT]")) {
-      prompt = prompt.slice("[AGY_COMPACT]".length).replace(/^\n+/, "");
     }
 
     const prevAttachments = [...state.attachments];
@@ -409,6 +413,9 @@
     if (!state.activeConvId) {
       try {
         await createNewConversation();
+        if (targetCidBeforeAwait === null && state.activeConvId) {
+          targetCidBeforeAwait = state.activeConvId;
+        }
       } catch (e) {
         restoreComposer();
         showToast(e.message || "Failed to create conversation", 4500);

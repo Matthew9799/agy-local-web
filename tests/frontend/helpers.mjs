@@ -33,7 +33,7 @@ export function sseBody(events) {
   };
 }
 
-export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubscribed = false, initialStorage = {} } = {}) {
+export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubscribed = false, initialStorage = {}, autoDialogs = true } = {}) {
   const url = initialCid ? `https://agy.local/?cid=${initialCid}` : "https://agy.local/";
   const dom = new JSDOM(INDEX_HTML, {
     url,
@@ -327,6 +327,38 @@ export function mountApp({ authed = true, routes = {}, initialCid = "", pushSubs
       win.eval(code);
     } else {
       vm.runInThisContext(code, { filename: absPath });
+    }
+  }
+  // Drive the real custom promptText / confirmDialog modals in legacy tests that
+  // rely on auto-answering dialogs (or globalThis.__promptOverride). Pass
+  // { autoDialogs: false } to interact with modals manually.
+  if (autoDialogs && win.Agy) {
+    const origPromptText = win.Agy.promptText;
+    const origConfirmDialog = win.Agy.confirmDialog;
+    if (typeof origPromptText === "function") {
+      win.Agy.promptText = (title, defVal = "", dOpts = {}) => {
+        const p = origPromptText(title, defVal, dOpts);
+        const ans = globalThis.__promptOverride ? globalThis.__promptOverride(title, defVal) : "My Profile";
+        const overlay = [...win.document.querySelectorAll(".modal-overlay")].pop();
+        if (overlay) {
+          if (ans === null) {
+            overlay.querySelector(".dlg-cancel")?.click();
+          } else {
+            const inp = overlay.querySelector('input[type="text"]');
+            if (inp) inp.value = String(ans);
+            overlay.querySelector("form")?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }));
+          }
+        }
+        return p;
+      };
+    }
+    if (typeof origConfirmDialog === "function") {
+      win.Agy.confirmDialog = (msg, dOpts = {}) => {
+        const p = origConfirmDialog(msg, dOpts);
+        const overlay = [...win.document.querySelectorAll(".modal-overlay")].pop();
+        if (overlay) overlay.querySelector(".dlg-ok")?.click();
+        return p;
+      };
     }
   }
 

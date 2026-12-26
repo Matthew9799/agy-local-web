@@ -9,7 +9,7 @@
   },
   "scripts": {
     "test": "node --test tests/frontend/*.test.mjs",
-    "lint": "eslint -c .eslintrc.json app/static/js/*.js app/static/sw.js",
+    "lint": "eslint -c .eslintrc.json app/static/js/*.js app/static/app.js app/static/sw.js",
     "coverage": "c8 --include=app/static/** node --test tests/frontend/*.test.mjs",
     "coverage:check": "c8 --check-coverage --lines 80 --functions 70 --branches 60 --include='app/static/js/**' --exclude='app/static/js/types.d.ts' node --test tests/frontend/*.test.mjs"
   },
@@ -26,6 +26,7 @@
   "homepage": "https://github.com/Matthew9799/agy-local-web#readme",
   "devDependencies": {
     "c8": "^12.0.0",
+    "eslint": "^8.57.1",
     "jsdom": "^31.0.1"
   }
 }

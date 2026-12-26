@@ -1,4 +1,4 @@
-# cargo-audit configuration (v5.5.9 review).
+# cargo-audit configuration (reviewed 2026-12-25, v5.24.1).
 # `cargo audit` fails the CI job on vulnerabilities only; unmaintained warnings
 # below are triaged, have no fixed upgrade available, and must be re-checked
 # whenever the dependency tree changes.

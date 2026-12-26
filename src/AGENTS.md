@@ -4,14 +4,16 @@ Rust backend rules for `agy-local-web` (Axum + Tokio + Postgres + `rust-embed`).
 
 ## Module Layout
 
-- `agent/` — Turn runner (`runner.rs`), prompt/protocol constants (`prompt.rs`), KV-prefix transcript persistence (`transcript.rs`), LLM clients (`llm.rs`), SSE pubsub (`live_turn.rs`), `StreamMetaParser` & sanitization (`sanitize.rs`), loop detection (`loop_detector.rs`), summaries (`summaries.rs`), subagents (`subagents.rs`), workflow bridge (`workflows_bridge.rs`).
-- `db/` — Postgres pool wrapper (`pg_pool.rs`, `mod.rs`), schema & idempotent migrations (`schema.rs`, v5.15.0+ Postgres-only), and domain queries (`auth`, `conversations`, `messages`, `workflows`, `subagents`, `schedules`, `library`, `recovery`, `agent_state`, `settings`, `backup`, `row_map`).
+- `agent/` — Turn runner (`runner.rs`, `runner_exec/`, `runner_approvals/`, `runner_state.rs`, `runner_context.rs`, `runner_bg.rs`, `runner_recovery.rs`), prompt/protocol modules (`prompt/`), KV-prefix transcript persistence (`transcript.rs`, `transcript/`), context hygiene & KV diagnostics (`context_hygiene.rs`, `kv_diag.rs`), LLM clients (`llm/`), SSE pubsub (`live_turn.rs`), `StreamMetaParser` & sanitization (`sanitize.rs`), loop detection (`loop_detector.rs`), summaries (`summaries.rs`), subagents (`subagents/`), workflow bridge (`workflows_bridge.rs`).
+- `db/` — Postgres pool wrapper (`pg_pool.rs`, `mod.rs`), schema & idempotent migrations (`schema.rs`, v5.15.0+ Postgres-only), and domain queries (`auth`, `users`, `conversations`, `messages`, `kv_cache`, `workflows`, `subagents`, `schedules`, `library`, `recovery`, `agent_state`, `settings`, `backup`, `row_map`).
+- `engines/` — Provider probing, model discovery, caps, dispatch, metrics, and lifecycle load/unload (`probe/`, `lifecycle/`).
+- `llama_slots/` — `llama.cpp` KV slot save/restore/sweep and golden-prefill baking (`conversations/`, `golden/`).
 - `contracts.rs` — Single source of truth for typed API request DTOs, core DB row DTOs, and `contract_specs()` (generates `app/static/js/contracts.js` and `app/static/js/types.d.ts`).
 - `server/` — Axum router (`mod.rs`), CSP/headers (`middleware.rs`), static fallback (`static_assets.rs`), and domain handlers (`auth`, `conversations`, `library`, `ops`, `proxy`, `schedules`, `settings`, `subagents`, `uploads`, `workflows`, `workspace`).
-- `tools/` — Native FS tools (`fs.rs`), path confinement (`path.rs`), approval & mutation policy (`policy.rs`), diffs (`diff.rs`), `update_steps`/`get_steps` state machine (`plan_steps.rs`), leaked tool-call stripping (`leaked_calls.rs`), persistent shell pool (`shell.rs`).
+- `tools/` — Native FS tools (`fs/`), path confinement (`path.rs`), approval & mutation policy (`policy.rs`), diffs (`diff/`), `update_steps`/`get_steps` state machine (`plan_steps.rs`), leaked tool-call stripping (`leaked_calls.rs`), persistent shell pool & background tasks (`shell.rs`, `shell/`).
 - `auth/` — Password hashing, signed sessions, TOTP, WebAuthn RP/origin checks.
-- `mcp/` — Registry, directory scanner, stdio/HTTP MCP client with TTL discovery cache.
-- Top-level: `config.rs`, `providers.rs`, `strata.rs`, `push.rs`, `pty.rs`, `skills.rs`, `backups.rs`, `extract.rs`, `workflows/`, `cache.rs`, `util.rs`.
+- `mcp/` — Registry, directory scanner, stdio/HTTP MCP client with TTL discovery cache (`client/`).
+- Top-level: `config/`, `providers.rs`, `strata/`, `scheduler.rs`, `push.rs`, `pty.rs`, `skills.rs`, `backups/`, `extract.rs`, `workflows/`, `cache.rs`, `util/`.
 
 ## Critical Backend Invariants
 

@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout tested commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
@@ -58,7 +58,7 @@ jobs:
           echo "Publishing agy-local-web:$VERSION and :latest (commit $SHORT_SHA)"
 
       - name: Docker Hub login
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: mattlew42
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -69,25 +69,35 @@ jobs:
       # garbage-collects the image the running agy-local-web container uses, and
       # Watchtower then fails with "no image info available" and never updates.
       - name: Set up isolated Buildx builder
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver: docker-container
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
+      - name: Build local image for scanning
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          push: true
+          load: true
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
           tags: |
-            mattlew42/agy-local-web:${{ steps.meta.outputs.version }}
-            mattlew42/agy-local-web:latest
+            agy-local-web-scan:${{ steps.meta.outputs.version }}
 
-      - name: Container vulnerability scan (when trivy is installed)
+      - name: Container vulnerability scan (before push)
         run: |
           if command -v trivy >/dev/null 2>&1; then
-            trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "mattlew42/agy-local-web:${{ steps.meta.outputs.version }}"
+            trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "agy-local-web-scan:${{ steps.meta.outputs.version }}"
           else
-            echo "skip: trivy not installed on runner"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.2 image --severity CRITICAL --ignore-unfixed --exit-code 1 "agy-local-web-scan:${{ steps.meta.outputs.version }}"
+          fi
+
+      - name: Push verified image
+        run: |
+          docker tag "agy-local-web-scan:${{ steps.meta.outputs.version }}" "mattlew42/agy-local-web:${{ steps.meta.outputs.version }}"
+          docker push "mattlew42/agy-local-web:${{ steps.meta.outputs.version }}"
+          if [ "${{ github.event_name }}" = "workflow_run" ] && [ "${{ github.event.workflow_run.conclusion }}" = "success" ] && [ "${{ github.event.workflow_run.head_branch }}" = "main" ]; then
+            docker tag "agy-local-web-scan:${{ steps.meta.outputs.version }}" "mattlew42/agy-local-web:latest"
+            docker push "mattlew42/agy-local-web:latest"
+          else
+            echo "Skipping :latest tag (not a passing main workflow_run)"
           fi

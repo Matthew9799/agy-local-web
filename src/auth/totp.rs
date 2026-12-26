@@ -143,24 +143,15 @@ fn verify_totp_code_inner(
                         map.insert(key, now);
                     }
 
-                    // Persist monotonic last_step outside in-memory mutexes.
+                    // Persist monotonic last_step atomically outside in-memory mutexes.
                     if let Some(database) = db {
-                        let mut obj = database
-                            .get_setting(TOTP_LAST_STEP_SETTING)
-                            .and_then(|v| v.as_object().cloned())
-                            .unwrap_or_default();
-                        let cur = obj.get(tag_short).and_then(|v| v.as_i64()).unwrap_or(-1);
-                        if cand_step > cur {
-                            obj.insert(tag_short.to_string(), serde_json::json!(cand_step));
-                            if let Err(e) = database.set_setting(
-                                TOTP_LAST_STEP_SETTING,
-                                &serde_json::Value::Object(obj),
-                            ) {
+                        match database.advance_totp_step(tag_short, cand_step) {
+                            Ok(true) => {}
+                            Ok(false) => return false,
+                            Err(e) => {
                                 tracing::error!(error = %e, "failed to persist totp_last_step");
                                 return false;
                             }
-                        } else {
-                            return false;
                         }
                     }
                 }

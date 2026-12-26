@@ -50,45 +50,46 @@ def test_root_users_tab_and_registration_flow(page, e2e_env):
     page.wait_for_timeout(150)
 
     # Use a fresh unauthenticated context sharing the same Playwright browser.
-    reg_ctx = page.context.browser.new_context()
     try:
-        reg_page = reg_ctx.new_page()
-        reg_page.goto(e2e_env["base_url"])
-        reg_page.wait_for_selector("#login-view:not(.hidden)", timeout=10000)
-        reg_page.wait_for_selector("#login-mode-toggle-wrap:not(.hidden)", timeout=5000)
-        reg_page.click("#btn-toggle-register")
-        reg_page.wait_for_selector("#register-form:not(.hidden)", timeout=5000)
+        reg_ctx = page.context.browser.new_context()
+        try:
+            reg_page = reg_ctx.new_page()
+            reg_page.goto(e2e_env["base_url"])
+            reg_page.wait_for_selector("#login-view:not(.hidden)", timeout=10000)
+            reg_page.wait_for_selector("#login-mode-toggle-wrap:not(.hidden)", timeout=5000)
+            reg_page.click("#btn-toggle-register")
+            reg_page.wait_for_selector("#register-form:not(.hidden)", timeout=5000)
 
-        for sel in ("#reg-user", "#reg-display", "#reg-pass", "#reg-pass-confirm", "#btn-reg-submit"):
-            assert reg_page.query_selector(sel) is not None, f"missing {sel}"
+            for sel in ("#reg-user", "#reg-display", "#reg-pass", "#reg-pass-confirm", "#btn-reg-submit"):
+                assert reg_page.query_selector(sel) is not None, f"missing {sel}"
 
-        reg_page.fill("#reg-user", "e2ealice")
-        reg_page.fill("#reg-display", "Alice E2E")
-        reg_page.fill("#reg-pass", "AlicePass-12345!")
-        reg_page.fill("#reg-pass-confirm", "AlicePass-12345!")
-        reg_page.click("#btn-reg-submit")
-        reg_page.wait_for_function(
-            "() => !document.getElementById('app-view').classList.contains('hidden')",
-            timeout=10000,
-        )
-        assert reg_page.text_content("#user-label").strip() == "e2ealice"
+            reg_page.fill("#reg-user", "e2ealice")
+            reg_page.fill("#reg-display", "Alice E2E")
+            reg_page.fill("#reg-pass", "AlicePass-12345!")
+            reg_page.fill("#reg-pass-confirm", "AlicePass-12345!")
+            reg_page.click("#btn-reg-submit")
+            reg_page.wait_for_function(
+                "() => !document.getElementById('app-view').classList.contains('hidden')",
+                timeout=10000,
+            )
+            assert reg_page.text_content("#user-label").strip() == "e2ealice"
 
-        # Non-root user must NOT see the Users tab in Settings.
-        reg_page.click("#btn-security")
-        reg_page.wait_for_selector("#security-modal:not(.hidden)", timeout=5000)
-        assert reg_page.evaluate(
-            "document.getElementById('stab-btn-users').classList.contains('hidden')"
-        )
-        reg_page.click("#btn-close-security")
+            # Non-root user must NOT see the Users tab in Settings.
+            reg_page.click("#btn-security")
+            reg_page.wait_for_selector("#security-modal:not(.hidden)", timeout=5000)
+            assert reg_page.evaluate(
+                "document.getElementById('stab-btn-users').classList.contains('hidden')"
+            )
+            reg_page.click("#btn-close-security")
+        finally:
+            reg_ctx.close()
     finally:
-        reg_ctx.close()
-
-    # Restore registration toggle to disabled so sibling tests start clean.
-    page.evaluate(
-        "if (document.getElementById('toggle-allow-registration').checked) document.getElementById('toggle-allow-registration').click()"
-    )
-    page.wait_for_function(
-        "() => (document.getElementById('registration-status-badge')?.textContent || '').includes('Disabled')",
-        timeout=5000,
-    )
-    page.click("#btn-close-security")
+        # Restore registration toggle to disabled so sibling tests start clean.
+        page.evaluate(
+            "if (document.getElementById('toggle-allow-registration').checked) document.getElementById('toggle-allow-registration').click()"
+        )
+        page.wait_for_function(
+            "() => (document.getElementById('registration-status-badge')?.textContent || '').includes('Disabled')",
+            timeout=5000,
+        )
+        page.click("#btn-close-security")

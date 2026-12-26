@@ -69,7 +69,7 @@
         }
       });
       tr.querySelector(".btn-mcp-del").addEventListener("click", async () => {
-        if (!confirm(`Remove MCP server "${s.name || s.id}"?`)) return;
+        if (!(await Agy.confirmDialog(`Remove MCP server "${s.name || s.id}"?`, { danger: true, okLabel: "Remove" }))) return;
         try {
           const res = await api(`/api/mcp/servers/${encodeURIComponent(s.id)}`, { method: "DELETE" });
           state.mcpCatalog = res.servers || [];
@@ -430,7 +430,7 @@
               <strong>${escapeHtml(u.username)}</strong>
               ${u.display_name && u.display_name !== u.username ? `<span class="muted"> (${escapeHtml(u.display_name)})</span>` : ""}
               <span class="badge ${isRootRole ? "badge-indigo" : ""}">${isRootRole ? "Root" : "User"}</span>
-              ${u.disabled ? '<span class="badge badge-danger">Disabled</span>' : '<span class="badge badge-green">Active</span>'}
+              ${u.disabled ? '<span class="badge badge-red">Disabled</span>' : '<span class="badge badge-green">Active</span>'}
               ${u.totp_enabled ? '<span class="badge">2FA</span>' : ""}
               ${isSelf ? '<span class="badge">You</span>' : ""}
             </div>
@@ -476,7 +476,7 @@
           } catch (e) { showToast(e.message || "Failed to update user status", 4500); }
         });
         row.querySelector(".btn-u-del")?.addEventListener("click", async () => {
-          if (!confirm(`Delete user "${u.username}" and revoke their sessions?`)) return;
+          if (!(await Agy.confirmDialog(`Delete user "${u.username}" and revoke their sessions?`, { danger: true, okLabel: "Delete" }))) return;
           try {
             await api(`/api/admin/users/${encodeURIComponent(u.username)}`, { method: "DELETE" });
             showToast(`Deleted user ${u.username}`);
@@ -501,7 +501,7 @@
         badge.className = "badge badge-green";
       } else {
         badge.textContent = "Postgres (Unreachable)";
-        badge.className = "badge badge-danger";
+        badge.className = "badge badge-red";
       }
       const counts = s.table_counts || {};
       const totalRows = Object.values(counts).reduce((a, b) => a + (Number(b) || 0), 0);

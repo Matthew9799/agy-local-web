@@ -153,6 +153,7 @@ export interface PasskeyLoginCompleteReq {
 export interface PasskeyRegBeginReq {
   current_password?: string;
   password?: string;
+  totp_code?: string;
 }
 
 export interface PasskeyRegCompleteReq {

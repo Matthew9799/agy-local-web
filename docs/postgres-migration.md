@@ -1,6 +1,8 @@
-# Postgres Migration (v5.13.0)
+# Postgres Migration (Historical — v5.13.0)
 
-## What shipped
+> **Superseded:** As of v5.15.0+, `agy-local-web` is **Postgres-only**. The SQLite backend, `src/db/pg_migrate.rs`, `src/db/pg_read.rs`, and `agy-pg-migrate` described below were removed. This document is kept solely as historical reference.
+
+## What shipped (v5.13.0)
 
 - **Postgres replica sync** (`src/db/pg_migrate.rs`): `migrate_sqlite_to_pg`
   creates the Postgres schema (idempotently), copies all 16 app tables

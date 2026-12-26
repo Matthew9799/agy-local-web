@@ -330,7 +330,6 @@ pub(super) async fn change_password_handler(
             "New password must be between 8 and 1024 characters",
         ));
     }
-    clear_login_failures(&ip);
     let new_pw = body.new_password.clone();
     let user_set = sess_user(&sess)?.to_string();
     let db_set = st.db.clone();

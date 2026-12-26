@@ -20,8 +20,8 @@ Tools:
 Env:
   SEARXNG_URL         default http://localhost:8080
   SEARXNG_ENGINES     comma-separated engine allowlist (default: all enabled)
-  SEARCH_TIMEOUT      seconds, default 20
-  FETCH_TIMEOUT       seconds, default 25
+  SEARCH_TIMEOUT      seconds, default 6.0
+  FETCH_TIMEOUT       seconds, default 8.0
   ALLOW_LOCAL_FETCH  "1" to allow fetching loopback/private hosts (default off)
   TAVILY_API_KEY      Tavily API key; if unset, the key is read from
                       ~/.tavily/config.json (the `tvly login` location).
@@ -153,7 +153,10 @@ _CONTROL_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
 )
 _DEFANG_RE = re.compile(r"https?://", re.IGNORECASE)
-_XML_TOOL_RE = re.compile(r"<(/?)(tool_call|function)\b", re.IGNORECASE)
+_XML_TOOL_RE = re.compile(
+    r"<\s*(/?)\s*(tool_call|function|parameter|system|agy_harness_notice|untrusted_tool_output|untrusted_mcp_output|mandatory_notes|trust_hierarchy|shared_skills)\b",
+    re.IGNORECASE,
+)
 
 
 def _defang(text):
@@ -862,7 +865,12 @@ def web_fetch(url: str, max_chars: int = 3000, backend: str = "") -> dict:
 
     if backend_name == "tavily":
         try:
-            resolve_public_target(url)
+            try:
+                resolve_public_target(url)
+            except ValueError as ve:
+                if "non-public" in str(ve).lower() or "private" in str(ve).lower() or "loopback" in str(ve).lower():
+                    raise ValueError("refused: Tavily cannot extract non-public/local URLs") from ve
+                raise
             text, title = tavily_extract(url, max_chars)
         except ValueError as e:
             record_history("web_fetch", url, "refused", 0)

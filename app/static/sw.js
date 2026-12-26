@@ -22,6 +22,7 @@ const SHELL = [
   "/static/js/attachments.js?v=99",
   "/static/js/tools-ui.js?v=99",
   "/static/js/messages.js?v=99",
+  "/static/js/approval-dock.js?v=99",
   "/static/js/streaming.js?v=99",
   "/static/js/composer.js?v=99",
   "/static/js/drawers.js?v=99",
@@ -64,7 +65,7 @@ self.addEventListener("fetch", (ev) => {
     ev.respondWith(
       caches.open(CACHE).then((cache) =>
         cache.match(cacheKey).then((cached) => {
-          const network = fetch(ev.request)
+          const network = fetch(ev.request, { cache: "no-cache" })
             .then((res) => {
               if (isCacheableResponse(res, url.origin)) {
                 cache.put(cacheKey, res.clone());

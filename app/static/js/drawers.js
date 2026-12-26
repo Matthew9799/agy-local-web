@@ -234,7 +234,7 @@
         row.className = "ops-row";
         row.innerHTML = `<span>${escapeHtml(s.label)} <code class="small muted">${escapeHtml(s.script)}</code></span><div class="docker-btns"><button class="btn btn-primary btn-xs btn-run-sc">${iconSvg("play", "agy-ic-xs")}Run</button><button class="btn btn-ghost btn-xs btn-log-sc">Log</button></div>`;
         row.querySelector(".btn-run-sc").addEventListener("click", async () => {
-          if (!confirm(`Run ${s.script} now?`)) return;
+          if (!(await Agy.confirmDialog(`Run ${s.script} now?`, { okLabel: "Run" }))) return;
           try {
             await api("/api/ops/run-script", { method: "POST", body: JSON.stringify({ script: s.script }) });
             showToast(`Started ${s.script} in background`);
@@ -280,11 +280,11 @@
       const sb = $("ops-schedules");
       sb.innerHTML = `<div class="sec-head"><h4>Scheduled Prompts (Cron)</h4><button id="btn-new-sched" class="btn btn-primary btn-xs">+ New</button></div>`;
       sb.querySelector("#btn-new-sched").addEventListener("click", async () => {
-        const name = prompt("Schedule name (e.g. Daily Docker Check):");
+        const name = await Agy.promptText("Schedule name (e.g. Daily Docker Check):");
         if (!name) return;
-        const cron_expr = prompt("5-field cron expression (e.g. '0 8 * * *' for 8 AM daily):", "0 8 * * *");
+        const cron_expr = await Agy.promptText("5-field cron expression (e.g. '0 8 * * *' for 8 AM daily):", "0 8 * * *");
         if (!cron_expr) return;
-        const promptTxt = prompt("Prompt to run:");
+        const promptTxt = await Agy.promptText("Prompt to run:");
         if (!promptTxt) return;
         try {
           await Agy.typedApi("CreateScheduleReq", "/api/schedules", {
@@ -378,7 +378,7 @@
         const rst = card.querySelector(".d-restart");
         if (rst) {
           rst.addEventListener("click", async () => {
-            if (!confirm(`Restart container "${c.name}"?`)) return;
+            if (!(await Agy.confirmDialog(`Restart container "${c.name}"?`, { danger: true, okLabel: "Restart" }))) return;
             try {
               await api(`/api/docker/containers/${encodeURIComponent(c.name)}/restart`, { method: "POST" });
               showToast(`Restarted ${c.name}`);
@@ -455,10 +455,16 @@
     } catch (e) { showToast(`Save failed: ${e.message}`, 4500); }
   }
 
+  let _filePreviewSeq = 0;
+  let _filePreviewAppendInFlight = false;
   async function openFilePreview(path, offsetLine = 1, append = false) {
+    if (append && _filePreviewAppendInFlight) return;
+    const mySeq = ++_filePreviewSeq;
+    if (append) _filePreviewAppendInFlight = true;
     try {
       const limit = 400;
       const data = await api(`/api/files/read?path=${encodeURIComponent(path)}&offset_line=${offsetLine}&limit_lines=${limit}`);
+      if (mySeq !== _filePreviewSeq) return;
       state.previewPath = data.path;
       state.previewBinary = Boolean(data.binary);
       if (append && !data.binary) {
@@ -494,6 +500,9 @@
       setFileEditMode(false);
       $("file-preview").classList.remove("hidden");
     } catch (e) { showToast(e.message); }
+    finally {
+      if (append) _filePreviewAppendInFlight = false;
+    }
   }
 
   async function loadGitDiff() {

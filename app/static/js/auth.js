@@ -21,15 +21,18 @@
 
   async function registerPasskey() {
     if (!window.PublicKeyCredential) { showToast("Passkeys not supported on this browser"); return; }
-    const devName = prompt("Name this passkey device (e.g. Matt's iPhone Face ID):", navigator.platform || "Face ID / Passkey");
+    const devName = await Agy.promptText("Name this passkey device (e.g. Matt's iPhone Face ID):", navigator.platform || "Face ID / Passkey");
     if (!devName) return;
-    const currentPassword = await (Agy.promptPassword ? Agy.promptPassword("Confirm your current password to register a passkey:") : prompt("Confirm your current password to register a passkey:"));
+    const currentPassword = await Agy.promptPassword("Confirm your current password to register a passkey:");
     if (!currentPassword) return;
+    const body = { current_password: currentPassword };
+    if (state.totpEnabled) {
+      const code = await Agy.promptText("Enter your 6-digit authenticator (2FA) code:", "", { placeholder: "123456" });
+      if (!code || !code.trim()) return;
+      body.totp_code = code.trim();
+    }
     try {
-      const opts = await api("/api/auth/passkey/register/options", {
-        method: "POST",
-        body: JSON.stringify({ current_password: currentPassword }),
-      });
+      const opts = await Agy.typedApi("PasskeyRegBeginReq", "/api/auth/passkey/register/options", body, { method: "POST" });
       opts.challenge = b64uToBuf(opts.challenge);
       opts.user.id = b64uToBuf(opts.user.id);
       if (opts.excludeCredentials) {
@@ -206,7 +209,7 @@
     $("login-error")?.classList.add("hidden");
     if ($("login-error")) $("login-error").textContent = "";
     document.querySelectorAll(".modal-overlay").forEach((el) => el.classList.add("hidden"));
-    ["workflow-list-pop", "floating-agent-pill", "templates-popover", "slash-popover", "orch-batch-pop", "tools-drawer"].forEach((id) => {
+    ["workflow-list-pop", "floating-agent-pill", "templates-popover", "slash-popover", "tools-drawer"].forEach((id) => {
       $(id)?.classList.add("hidden");
     });
     ["uv-body", "diff-review-body", "sessions-list", "passkeys-list", "totp-qr", "totp-secret-text"].forEach((id) => {

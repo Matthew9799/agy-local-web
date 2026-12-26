@@ -144,6 +144,7 @@
       }
       return st;
     } catch (e) {
+      if (mySeq !== _statusSeq) return null;
       $("status-dot").className = "status-dot offline";
       const sideDotErr = $("sidebar-status-dot");
       if (sideDotErr) sideDotErr.className = "status-dot offline";
@@ -182,7 +183,7 @@
     setTimeout(() => {
       if (_metaFlashCids.get(cid) === expiry) {
         _metaFlashCids.delete(cid);
-        const row = document.querySelector(`.conv-item[data-conv-id="${CSS?.escape ? CSS.escape(cid) : cid}"]`);
+        const row = document.querySelector(`.conv-item[data-conv-id="${Agy.cssEscape(cid)}"]`);
         if (row) row.classList.remove("is-meta-updated");
       }
     }, 1450);
@@ -248,7 +249,7 @@
     });
     item.querySelector(".ren").addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      const name = prompt("Rename conversation:", c.title);
+      const name = await Agy.promptText("Rename conversation:", c.title);
       if (name && name.trim()) {
         try {
           await Agy.typedApi("PatchConversationReq", `/api/conversations/${encodeURIComponent(c.id)}`, { title: name.trim() }, { method: "PATCH" });
@@ -264,7 +265,7 @@
     const delBtn = item.querySelector(".del");
     delBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      if (!window.confirm(`Delete conversation "${c.title || c.id}"?`)) return;
+      if (!(await Agy.confirmDialog(`Delete conversation "${c.title || c.id}"?`, { danger: true, okLabel: "Delete" }))) return;
       delBtn.disabled = true;
       try {
         await api(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "DELETE" });
@@ -571,7 +572,6 @@
     Agy.setStreamingUi?.(false);
     const dock = $("approval-dock");
     if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
-    $("orch-batch-pop")?.classList.add("hidden");
     let data = prefetchedData;
     if (!data) {
       try {
@@ -693,15 +693,16 @@
       mcp_servers: state.selectedMcp,
     };
     if (opts && opts.model != null) body.model = opts.model;
+    const targetCid = state.activeConvId;
     try {
-      const data = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+      const data = await api(`/api/conversations/${encodeURIComponent(targetCid)}`, {
         method: "PATCH",
         body: JSON.stringify(body),
       });
-      const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+      const idx = state.conversations.findIndex((c) => c.id === targetCid);
       if (idx >= 0) state.conversations[idx] = { ...state.conversations[idx], ...data.conversation };
       renderConversations();
-      if (data.conversation) {
+      if (data.conversation && state.activeConvId === targetCid) {
         renderApprovalModePill(
           data.conversation.allow_all_tools && !(data.conversation.review_file_edits == null ? true : Boolean(data.conversation.review_file_edits)) ? "yolo" : "standard",
           {

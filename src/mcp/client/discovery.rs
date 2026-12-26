@@ -25,6 +25,7 @@ pub(super) fn mcp_server_fingerprint(srv: &Value) -> String {
         "command": srv["command"],
         "args": srv["args"],
         "env": srv["env"],
+        "headers": srv["headers"],
     })
     .to_string()
 }

@@ -311,13 +311,14 @@
       state.availableModels = [];
       const bSel = $("backend-select");
       if (bSel) bSel.value = "primary";
-      if (state.activeConvId) {
+      const targetCid = state.activeConvId;
+      if (targetCid) {
         try {
-          const convRes = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+          const convRes = await api(`/api/conversations/${encodeURIComponent(targetCid)}`, {
             method: "PATCH",
             body: JSON.stringify({ backend: "primary", model: "auto" }),
           });
-          const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+          const idx = state.conversations.findIndex((c) => c.id === targetCid);
           if (idx >= 0 && convRes?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...convRes.conversation };
         } catch {}
       } else {
@@ -490,12 +491,13 @@
             state.availableModels = [];
             const sel = $("backend-select");
             if (sel) sel.value = "primary";
-            if (state.activeConvId) {
-              const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+            const targetCid = state.activeConvId;
+            if (targetCid) {
+              const res = await api(`/api/conversations/${encodeURIComponent(targetCid)}`, {
                 method: "PATCH",
                 body: JSON.stringify({ backend: "primary", model: "auto" }),
               });
-              const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+              const idx = state.conversations.findIndex((c) => c.id === targetCid);
               if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
             } else {
               state.pendingModel = "auto";
@@ -506,12 +508,13 @@
           } else {
             const sel = $("backend-select");
             if (sel) sel.value = item.backend === "gemini" ? "gemini" : "primary";
-            if (state.activeConvId) {
-              const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+            const targetCid = state.activeConvId;
+            if (targetCid) {
+              const res = await api(`/api/conversations/${encodeURIComponent(targetCid)}`, {
                 method: "PATCH",
                 body: JSON.stringify({ backend: item.backend === "gemini" ? "gemini" : "primary", model: item.model || "auto" }),
               });
-              const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+              const idx = state.conversations.findIndex((c) => c.id === targetCid);
               if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
             } else {
               state.pendingModel = item.model || "auto";
@@ -530,23 +533,35 @@
 
   async function setReasoningLevel(level) {
     const clean = resolveEffectiveReasoningLevel(level);
+    const targetCid = state.activeConvId;
+    const prevLevel = state.reasoningLevel;
+    const activeIdx = state.conversations.findIndex((c) => c.id === targetCid);
+    const prevConvLevel = activeIdx >= 0 ? state.conversations[activeIdx].reasoning_level : undefined;
     state.reasoningLevel = clean;
-    const activeIdx = state.conversations.findIndex((c) => c.id === state.activeConvId);
     if (activeIdx >= 0) {
       state.conversations[activeIdx] = { ...state.conversations[activeIdx], reasoning_level: clean };
     }
     syncComposerModelChip();
     renderModelSheetList();
-    if (state.activeConvId) {
+    if (targetCid) {
       try {
-        const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}`, {
+        const res = await api(`/api/conversations/${encodeURIComponent(targetCid)}`, {
           method: "PATCH",
           body: JSON.stringify({ reasoning_level: clean }),
         });
-        const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
+        const idx = state.conversations.findIndex((c) => c.id === targetCid);
         if (idx >= 0 && res?.conversation) state.conversations[idx] = { ...state.conversations[idx], ...res.conversation };
         syncComposerModelChip();
-      } catch (e) { showToast(e.message); }
+      } catch (e) {
+        if (state.activeConvId === targetCid) state.reasoningLevel = prevLevel;
+        const idx = state.conversations.findIndex((c) => c.id === targetCid);
+        if (idx >= 0 && prevConvLevel !== undefined) {
+          state.conversations[idx] = { ...state.conversations[idx], reasoning_level: prevConvLevel };
+        }
+        syncComposerModelChip();
+        renderModelSheetList();
+        showToast(e.message);
+      }
     }
   }
 

@@ -303,7 +303,7 @@ impl ShellPool {
         };
         if !owner_scope.is_empty() {
             let own = lock_unpoison(&state).owner_scope.clone();
-            if !own.is_empty() && own != owner_scope {
+            if own != owner_scope {
                 return format!("Error: unknown CommandId '{id}'");
             }
         }
@@ -357,7 +357,7 @@ impl ShellPool {
         };
         if !owner_scope.is_empty() {
             let own = lock_unpoison(&state).owner_scope.clone();
-            if !own.is_empty() && own != owner_scope {
+            if own != owner_scope {
                 return format!("Error: unknown CommandId '{id}'");
             }
         }

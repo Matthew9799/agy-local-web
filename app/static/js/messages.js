@@ -287,7 +287,7 @@
     footer.querySelector(".act-artifact").addEventListener("click", async () => {
       if (!state.activeConvId) return;
       const firstLine = (m.content || "").split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 60) || "Saved Output";
-      const title = prompt("Artifact title:", firstLine);
+      const title = await Agy.promptText("Artifact title:", firstLine);
       if (!title) return;
       try {
         await api("/api/artifacts", { method: "POST", body: JSON.stringify({ conversation_id: state.activeConvId, title, content: m.content || "" }) });
@@ -301,9 +301,11 @@
     if (regenBtn) {
       regenBtn.addEventListener("click", async () => {
         if (state.streaming || !state.activeConvId || regenBtn.disabled) return;
+        const targetCid = state.activeConvId;
         regenBtn.disabled = true;
         try {
-          const res = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/regenerate`, { method: "POST" });
+          const res = await api(`/api/conversations/${encodeURIComponent(targetCid)}/regenerate`, { method: "POST" });
+          if (state.activeConvId !== targetCid) return;
           state.messages = res.messages || [];
           state.hasMoreMessages = Boolean(res.has_more);
           state.totalMessages = typeof res.total === "number" ? res.total : state.messages.length;

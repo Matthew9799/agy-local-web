@@ -14,6 +14,17 @@ const BINARY_SNIFF_BYTES: usize = 8192;
 const MAX_LINE_CHARS: usize = 2_000;
 const MAX_OUTPUT_BYTES: usize = 45_000;
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 fn format_lines_window(
     text: &str,
     s_line: usize,
@@ -41,7 +52,7 @@ fn format_lines_window(
                 out.push_str(&format!("{lineno}: {raw_line}"));
             }
             if out.len() > MAX_OUTPUT_BYTES {
-                out = truncate_chars(&out, MAX_OUTPUT_BYTES);
+                out = truncate_utf8_bytes(&out, MAX_OUTPUT_BYTES);
                 out.push_str("\n...[truncated]...");
                 truncated = true;
             }
@@ -184,7 +195,7 @@ pub fn read_file_tool(
                 out.push_str(&format!("{total}: {line}"));
             }
             if out.len() > MAX_OUTPUT_BYTES {
-                out = truncate_chars(&out, MAX_OUTPUT_BYTES);
+                out = truncate_utf8_bytes(&out, MAX_OUTPUT_BYTES);
                 out.push_str("\n...[truncated]...");
                 truncated = true;
             }

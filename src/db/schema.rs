@@ -492,6 +492,8 @@ const PG_INDEXES: &[(&str, &str)] = &[
     ("idx_file_owners_owner", "CREATE INDEX IF NOT EXISTS idx_file_owners_owner ON file_owners(owner_username)"),
     ("idx_llama_kv_kind_used", "CREATE INDEX IF NOT EXISTS idx_llama_kv_kind_used ON llama_kv_snapshots(kind, last_used_at)"),
     ("idx_llama_kv_conv", "CREATE INDEX IF NOT EXISTS idx_llama_kv_conv ON llama_kv_snapshots(conversation_id) WHERE conversation_id <> ''"),
+    ("idx_users_lower_username", "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_lower_username ON users(lower(username))"),
+    ("idx_conversations_lower_owner", "CREATE INDEX IF NOT EXISTS idx_conversations_lower_owner ON conversations(lower(owner_username))"),
 ];
 
 fn create_table_sql(t: &PgTable) -> String {
@@ -539,6 +541,11 @@ impl Database {
         let schema = self.pool.schema().to_string();
         let now = now_ts();
         self.pool.with_client(move |client| {
+            let lock_key = format!("agy_schema:{schema}");
+            client
+                .execute("SELECT pg_advisory_lock(hashtext($1))", &[&lock_key])
+                .map_err(|e| anyhow!("pg advisory lock: {e}"))?;
+            let res: Result<()> = (|| {
             let exists_mig: Option<i64> = client
                 .query_opt(
                     "SELECT 1::bigint FROM information_schema.tables WHERE table_schema = $1 AND table_name = '_schema_migrations'",
@@ -702,6 +709,9 @@ impl Database {
                     .map_err(|e| anyhow!("pg seed template {tid}: {e}"))?;
             }
             Ok(())
+            })();
+            let _ = client.execute("SELECT pg_advisory_unlock(hashtext($1))", &[&lock_key]);
+            res
         })
     }
 }

@@ -32,6 +32,7 @@ JS_MODULES = (
     "attachments.js",
     "tools-ui.js",
     "messages.js",
+    "approval-dock.js",
     "streaming.js",
     "composer.js",
     "drawers.js",

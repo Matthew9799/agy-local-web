@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # CI-only toolchain deps. nextest replaces `cargo test`: it compiles the
       # same test binaries but runs each test in its own process, scheduled
@@ -178,7 +178,7 @@ jobs:
         run: docker rm -f agy-ci-pg >/dev/null 2>&1 || true
 
       - name: Publish E2E test results
-        uses: dorny/test-reporter@v1
+        uses: dorny/test-reporter@3eeb9fc888e82e8be2fb356bbeec2750231672bc # v1
         if: always()
         with:
           name: AGY E2E UX Results

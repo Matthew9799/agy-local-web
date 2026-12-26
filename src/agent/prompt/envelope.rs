@@ -139,7 +139,7 @@ pub(super) fn build_session_envelope(
                     neutralize_harness_tags(&body.replace(['<', '>'], ""))
                 )
             })
-            .unwrap_or_else(|| reflection_block.to_string());
+            .unwrap_or_else(|| neutralize_harness_tags(reflection_block));
         sections.push(inner);
     }
 

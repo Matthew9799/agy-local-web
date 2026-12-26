@@ -141,6 +141,7 @@ const CONTRACT_SPECS = Object.freeze({
     PasskeyRegBeginReq: {
       current_password: { ty: "string", required: false },
       password: { ty: "string", required: false },
+      totp_code: { ty: "string", required: false },
     },
     PasskeyRegCompleteReq: {
       credential: { ty: "object", required: false },

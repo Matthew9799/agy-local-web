@@ -483,6 +483,8 @@ pub struct PasskeyRegBeginReq {
     pub current_password: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -651,6 +653,7 @@ pub fn contract_specs() -> BTreeMap<&'static str, BTreeMap<&'static str, FieldSp
         &[
             ("current_password", f("string", false)),
             ("password", f("string", false)),
+            ("totp_code", f("string", false)),
         ],
     );
     insert(

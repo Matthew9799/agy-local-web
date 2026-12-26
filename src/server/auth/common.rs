@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::auth::{get_rp_info, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS};
+use crate::auth::{get_rp_info, rate_limit_key, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS};
 
 use crate::util::{env_truthy, lock_unpoison};
 
@@ -13,17 +13,22 @@ static PASSKEY_BEGIN_RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant
     OnceLock::new();
 static REGISTER_RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
 
-pub(super) fn check_register_rate_limit(ip: &str) -> Result<(), u64> {
-    const WINDOW_SECS: f64 = 3600.0;
-    const MAX_REQUESTS: usize = 10;
+fn check_window_rate_limit(
+    lock_cell: &OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    ip: &str,
+    window_secs: f64,
+    max_requests: usize,
+    default_wait: u64,
+) -> Result<(), u64> {
     const MAX_IPS: usize = 4096;
-    let lock = REGISTER_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = rate_limit_key(ip);
+    let lock = lock_cell.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock_unpoison(lock);
     let now = Instant::now();
-    if map.len() >= MAX_IPS && !map.contains_key(ip) {
+    if map.len() >= MAX_IPS && !map.contains_key(&key) {
         map.retain(|_, q| {
             q.back()
-                .map(|t| now.duration_since(*t).as_secs_f64() <= WINDOW_SECS)
+                .map(|t| now.duration_since(*t).as_secs_f64() <= window_secs)
                 .unwrap_or(false)
         });
         while map.len() >= MAX_IPS {
@@ -38,75 +43,35 @@ pub(super) fn check_register_rate_limit(ip: &str) -> Result<(), u64> {
             }
         }
     }
-    let q = map.entry(ip.to_string()).or_default();
+    let q = map.entry(key).or_default();
     while let Some(&front) = q.front() {
-        if now.duration_since(front).as_secs_f64() > WINDOW_SECS {
+        if now.duration_since(front).as_secs_f64() > window_secs {
             q.pop_front();
         } else {
             break;
         }
     }
-    if q.len() >= MAX_REQUESTS {
+    if q.len() >= max_requests {
         let rem = q
             .front()
             .map(|&oldest| {
-                (WINDOW_SECS - now.duration_since(oldest).as_secs_f64())
+                (window_secs - now.duration_since(oldest).as_secs_f64())
                     .max(1.0)
                     .ceil() as u64
             })
-            .unwrap_or(60);
+            .unwrap_or(default_wait);
         return Err(rem);
     }
     q.push_back(now);
     Ok(())
 }
 
+pub(super) fn check_register_rate_limit(ip: &str) -> Result<(), u64> {
+    check_window_rate_limit(&REGISTER_RATE_LIMIT, ip, 3600.0, 10, 60)
+}
+
 pub(super) fn check_passkey_begin_rate_limit(ip: &str) -> Result<(), u64> {
-    const WINDOW_SECS: f64 = 60.0;
-    const MAX_REQUESTS: usize = 20;
-    const MAX_IPS: usize = 4096;
-    let lock = PASSKEY_BEGIN_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = lock_unpoison(lock);
-    let now = Instant::now();
-    if map.len() >= MAX_IPS && !map.contains_key(ip) {
-        map.retain(|_, q| {
-            q.back()
-                .map(|t| now.duration_since(*t).as_secs_f64() <= WINDOW_SECS)
-                .unwrap_or(false)
-        });
-        while map.len() >= MAX_IPS {
-            if let Some(oldest_k) = map
-                .iter()
-                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_k);
-            } else {
-                break;
-            }
-        }
-    }
-    let q = map.entry(ip.to_string()).or_default();
-    while let Some(&front) = q.front() {
-        if now.duration_since(front).as_secs_f64() > WINDOW_SECS {
-            q.pop_front();
-        } else {
-            break;
-        }
-    }
-    if q.len() >= MAX_REQUESTS {
-        let rem = q
-            .front()
-            .map(|&oldest| {
-                (WINDOW_SECS - now.duration_since(oldest).as_secs_f64())
-                    .max(1.0)
-                    .ceil() as u64
-            })
-            .unwrap_or(1);
-        return Err(rem);
-    }
-    q.push_back(now);
-    Ok(())
+    check_window_rate_limit(&PASSKEY_BEGIN_RATE_LIMIT, ip, 60.0, 20, 1)
 }
 
 pub(super) fn cookie_secure_suffix(headers: &HeaderMap) -> &'static str {

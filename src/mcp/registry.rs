@@ -165,7 +165,14 @@ pub fn normalize_server(raw: &Value) -> Value {
     };
     let mut env_clean = json_string_map(&raw["env"]);
     env_clean.retain(|k, _| !is_blocked_mcp_env_key(k));
-    json!({
+    let mut headers_clean = json_string_map(&raw["headers"]);
+    headers_clean.retain(|k, _| {
+        !matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        )
+    });
+    let mut out = json!({
         "id": sid,
         "name": name,
         "transport": transport,
@@ -177,7 +184,13 @@ pub fn normalize_server(raw: &Value) -> Value {
         "enabled": raw["enabled"].as_bool().unwrap_or(false),
         "source": raw["source"].as_str().unwrap_or("manual").trim(),
         "source_path": raw["source_path"].as_str().unwrap_or("").trim(),
-    })
+    });
+    if !headers_clean.is_empty() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("headers".to_string(), json!(headers_clean));
+        }
+    }
+    out
 }
 
 pub fn seed_defaults() -> Vec<Value> {
@@ -563,6 +576,7 @@ pub fn import_mcp_json_config(data: &Value, source_path: &str, auto_enable: bool
             "args": obj.get("args").cloned().unwrap_or_else(|| json!([])),
             "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(""),
             "env": obj.get("env").cloned().unwrap_or_else(|| json!({})),
+            "headers": obj.get("headers").cloned().unwrap_or_else(|| json!({})),
             "description": desc,
             "enabled": auto_enable,
             "source": if !source_path.is_empty() { "scanned" } else { "manual" },

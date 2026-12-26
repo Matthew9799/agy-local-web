@@ -362,14 +362,7 @@ pub fn build_skills_prompt_block(db: &Database, max_chars: usize) -> String {
     let closing = "</shared_skills>";
     let budget = max_chars.saturating_sub(closing.len() + 2);
     let mut used: usize = lines.iter().map(|s| s.chars().count() + 1).sum();
-    static SKILL_FENCE_RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let fence_rx = SKILL_FENCE_RX.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)<\s*(/?)\s*(agy_harness_notice|untrusted_tool_output|untrusted_mcp_output|shared_skills|trust_hierarchy|mandatory_notes|session_context|session_metadata|persona|resume_note|durable_lessons|system|tool_call|function|parameter)\b",
-        )
-        .unwrap()
-    });
-    let neutralize = |s: &str| fence_rx.replace_all(s, "< $1$2").into_owned();
+    let neutralize = crate::agent::neutralize_harness_tags;
     for sk in skills {
         let safe_name = neutralize(&sk.name);
         let safe_path = neutralize(&sk.path);

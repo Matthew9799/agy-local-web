@@ -13,31 +13,24 @@ def test_golden_panel_hidden_for_non_llama_provider(page, e2e_env):
     visible (the inverse check)."""
     # The e2e env is configured with provider.type=llama_cpp, so the panel
     # should be visible after boot.
-    page.wait_for_timeout(500)
-    panel = page.query_selector("#golden-prefill-panel")
-    assert panel is not None, "golden-prefill-panel element must exist in the DOM"
-    # With llama_cpp provider + slot caching ON (default), the panel should be
-    # visible (not .hidden).
+    page.wait_for_selector("#golden-prefill-panel", state="attached", timeout=5000)
     is_hidden = page.evaluate(
         "document.getElementById('golden-prefill-panel')?.classList.contains('hidden')"
     )
-    # The panel may be hidden if the status probe hasn't returned yet or the
-    # fake LLM doesn't support slots. Either way, no crash.
-    assert isinstance(is_hidden, bool), "panel hidden state must be a boolean"
+    assert is_hidden is False, "golden-prefill-panel should be shown for llama_cpp provider"
 
 
 def test_golden_panel_state_badge_renders(page, e2e_env):
     """The panel's state badge (#golden-prefill-state) must render with a
     non-empty text value after the status probe completes."""
-    page.wait_for_timeout(1500)
+    page.wait_for_function(
+        "() => { const el = document.getElementById('golden-prefill-state'); const t = (el?.textContent || '').trim(); return t.length > 0 && t !== '—'; }",
+        timeout=5000,
+    )
     badge = page.query_selector("#golden-prefill-state")
     assert badge is not None, "golden-prefill-state badge must exist"
     text = (badge.text_content() or "").strip()
-    # The badge should have SOME text (Ready, Not baked, Stale, Warm, Failed,
-    # or a phase label). Empty means the panel didn't render.
-    # It's acceptable for the badge to be "—" initially if the status probe
-    # hasn't completed, but after 1.5s it should have resolved.
-    assert len(text) > 0, f"golden-prefill-state badge must have text, got '{text}'"
+    assert text and text != "—", f"golden-prefill-state badge stayed placeholder: '{text}'"
 
 
 def test_golden_regen_button_exists_and_clickable(page, e2e_env):
@@ -105,27 +98,18 @@ def test_golden_panel_reflects_status_after_toggle(page, e2e_env):
     toggle — we don't assert exact visibility because the fake LLM may not
     support slots and the status refresh cycle may not complete within the
     test window."""
-    page.wait_for_timeout(1000)
-    # Open sidebar if needed
+    page.wait_for_selector("#toggle-llama-slots", state="attached", timeout=5000)
     page.evaluate("document.getElementById('sidebar')?.classList.add('open')")
-    page.wait_for_timeout(200)
-    # Find the slot-caching toggle
     toggle = page.query_selector("#toggle-llama-slots")
     assert toggle is not None, "toggle-llama-slots must exist"
-    # Toggle OFF
-    page.evaluate("document.getElementById('toggle-llama-slots').click()")
-    page.wait_for_timeout(2000)
-    # Panel state should be a boolean (either hidden or visible)
-    is_hidden_off = page.evaluate(
-        "document.getElementById('golden-prefill-panel')?.classList.contains('hidden')"
-    )
-    assert isinstance(is_hidden_off, bool), "panel hidden state must be boolean after toggle off"
-    # Toggle back ON
-    page.evaluate("document.getElementById('toggle-llama-slots').click()")
-    page.wait_for_timeout(2000)
-    is_hidden_on = page.evaluate(
-        "document.getElementById('golden-prefill-panel')?.classList.contains('hidden')"
-    )
-    assert isinstance(is_hidden_on, bool), "panel hidden state must be boolean after toggle on"
-    # The key assertion: no crash, no undefined state. The panel should be
-    # in a consistent boolean state after each toggle.
+    # Toggle OFF and verify the backing checkbox state & settings PATCH round-trip.
+    before = page.is_checked("#toggle-llama-slots")
+    with page.expect_response(lambda r: "/api/settings" in r.url and r.request.method == "PATCH", timeout=5000) as resp_off:
+        page.evaluate("document.getElementById('toggle-llama-slots').click()")
+    assert resp_off.value.status == 200
+    assert page.is_checked("#toggle-llama-slots") is (not before)
+    # Restore original toggle state.
+    with page.expect_response(lambda r: "/api/settings" in r.url and r.request.method == "PATCH", timeout=5000) as resp_on:
+        page.evaluate("document.getElementById('toggle-llama-slots').click()")
+    assert resp_on.value.status == 200
+    assert page.is_checked("#toggle-llama-slots") is before

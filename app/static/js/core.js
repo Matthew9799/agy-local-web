@@ -359,8 +359,6 @@
     if (dock) { dock.innerHTML = ""; dock.classList.add("hidden"); }
     const qb = $("queue-banner");
     if (qb) qb.classList.add("hidden");
-    const ob = $("orch-board");
-    if (ob) ob.classList.add("hidden");
     const wf = $("btn-workflows");
     if (wf) wf.classList.add("hidden");
     if ($("prompt-input")) $("prompt-input").value = "";
@@ -387,7 +385,7 @@
         }
       }
       timer = setTimeout(() => {
-        ac.abort(new DOMException ? new DOMException("Request timed out", "TimeoutError") : new Error("Request timed out"));
+        ac.abort(typeof DOMException === "function" ? new DOMException("Request timed out", "TimeoutError") : new Error("Request timed out"));
       }, effectiveTimeout);
     }
     try {
@@ -517,6 +515,95 @@
     el.innerHTML = sanitizeHtml(html);
   }
 
+  function cssEscape(value) {
+    const s = String(value == null ? "" : value);
+    if (typeof CSS !== "undefined" && CSS && typeof CSS.escape === "function") {
+      return CSS.escape(s);
+    }
+    return s.replace(/["\\\n\r\f]/g, "\\$&");
+  }
+
+  function promptText(titleText, defaultValue = "", opts = {}) {
+    return new Promise((resolve) => {
+      if (typeof document === "undefined" || !document.body) {
+        resolve(typeof prompt === "function" ? prompt(titleText, defaultValue) : null);
+        return;
+      }
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay";
+      overlay.style.zIndex = "95";
+      const okLabel = opts.okLabel || "OK";
+      const placeholder = opts.placeholder || "";
+      overlay.innerHTML = `
+        <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-label="${escapeHtml(titleText)}">
+          <div class="modal-head"><h3>${escapeHtml(titleText)}</h3></div>
+          <form class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+            <input type="text" class="input-text" placeholder="${escapeHtml(placeholder)}" />
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn btn-ghost btn-sm dlg-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary btn-sm dlg-ok">${escapeHtml(okLabel)}</button>
+            </div>
+          </form>
+        </div>`;
+      const input = overlay.querySelector('input[type="text"]');
+      input.value = defaultValue == null ? "" : String(defaultValue);
+      const form = overlay.querySelector("form");
+      const done = (val) => {
+        overlay.remove();
+        document.removeEventListener("keydown", onKey, true);
+        resolve(val);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); done(null); }
+      };
+      overlay.querySelector(".dlg-cancel").addEventListener("click", () => done(null));
+      overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(null); });
+      form.addEventListener("submit", (ev) => { ev.preventDefault(); done(input.value); });
+      document.addEventListener("keydown", onKey, true);
+      document.body.appendChild(overlay);
+      try { input.focus(); input.select?.(); } catch {}
+    });
+  }
+
+  function confirmDialog(message, opts = {}) {
+    return new Promise((resolve) => {
+      if (typeof document === "undefined" || !document.body) {
+        resolve(typeof confirm === "function" ? confirm(message) : false);
+        return;
+      }
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay";
+      overlay.style.zIndex = "95";
+      const okLabel = opts.okLabel || "Confirm";
+      const okClass = opts.danger ? "btn btn-danger btn-sm dlg-ok" : "btn btn-primary btn-sm dlg-ok";
+      overlay.innerHTML = `
+        <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-label="Confirmation">
+          <div class="modal-head"><h3>${escapeHtml(opts.title || "Confirm")}</h3></div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:14px;">
+            <p class="small" style="margin:0;white-space:pre-wrap;">${escapeHtml(message)}</p>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn btn-ghost btn-sm dlg-cancel">Cancel</button>
+              <button type="button" class="${okClass}">${escapeHtml(okLabel)}</button>
+            </div>
+          </div>
+        </div>`;
+      const done = (val) => {
+        overlay.remove();
+        document.removeEventListener("keydown", onKey, true);
+        resolve(Boolean(val));
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); done(false); }
+      };
+      overlay.querySelector(".dlg-cancel").addEventListener("click", () => done(false));
+      overlay.querySelector(".dlg-ok").addEventListener("click", () => done(true));
+      overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(false); });
+      document.addEventListener("keydown", onKey, true);
+      document.body.appendChild(overlay);
+      try { overlay.querySelector(".dlg-ok").focus(); } catch {}
+    });
+  }
+
   function promptPassword(titleText) {
     return new Promise((resolve) => {
       if (typeof document === "undefined" || !document.body) {
@@ -541,7 +628,7 @@
       const form = overlay.querySelector("form");
       const done = (val) => {
         overlay.remove();
-        document.removeEventListener("keydown", onKey);
+        document.removeEventListener("keydown", onKey, true);
         resolve(val);
       };
       const onKey = (ev) => {
@@ -550,7 +637,7 @@
       overlay.querySelector(".pw-cancel").addEventListener("click", () => done(null));
       overlay.addEventListener("click", (ev) => { if (ev.target === overlay) done(null); });
       form.addEventListener("submit", (ev) => { ev.preventDefault(); done(input.value || null); });
-      document.addEventListener("keydown", onKey);
+      document.addEventListener("keydown", onKey, true);
       document.body.appendChild(overlay);
       try { input.focus(); } catch {}
     });
@@ -570,6 +657,9 @@
     copyToClipboard,
     readSseFrames,
     purgeSensitiveClientState,
+    cssEscape,
+    promptText,
+    confirmDialog,
     promptPassword,
     escapeHtml,
     sanitizeHtml,

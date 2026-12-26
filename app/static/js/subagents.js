@@ -423,73 +423,11 @@
     await inspectSubagentRun(rid, true);
   }
 
-  function orchBatchRow(title = "", prompt = "", role = "researcher") {
-    const row = document.createElement("div");
-    row.className = "orch-batch-row";
-    row.innerHTML = `
-      <select class="input-select orch-row-role" style="max-width:105px;">
-        <option value="researcher" ${role === "researcher" ? "selected" : ""}>Researcher</option>
-        <option value="implementer" ${role === "implementer" ? "selected" : ""}>Implementer</option>
-        <option value="reviewer" ${role === "reviewer" ? "selected" : ""}>Reviewer</option>
-        <option value="worker" ${role === "worker" ? "selected" : ""}>Worker</option>
-      </select>
-      <input class="input-text orch-row-title" placeholder="Task title" value="${escapeHtml(title)}" style="max-width:120px;" />
-      <input class="input-text orch-row-prompt" placeholder="Scoped prompt for this worker…" value="${escapeHtml(prompt)}" />
-      <button type="button" class="btn btn-ghost btn-xs orch-row-del" title="Remove task">✕</button>`;
-    row.querySelector(".orch-row-del").addEventListener("click", () => row.remove());
-    const rowsBox = $("orch-batch-rows");
-    if (!rowsBox) return;
-    rowsBox.appendChild(row);
-    row.querySelector(".orch-row-prompt").focus();
-  }
-
-  function openOrchBatchPop() {
-    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
-    const pop = $("orch-batch-pop");
-    const rowsBox = $("orch-batch-rows");
-    if (!pop || !rowsBox) return;
-    if (!pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
-    rowsBox.innerHTML = "";
-    orchBatchRow(); orchBatchRow();
-    pop.classList.remove("hidden");
-  }
-
-  async function launchOrchBatch() {
-    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
-    const tasks = [];
-    document.querySelectorAll("#orch-batch-rows .orch-batch-row").forEach((row) => {
-      const t = row.querySelector(".orch-row-title").value.trim();
-      const p = row.querySelector(".orch-row-prompt").value.trim();
-      const role = row.querySelector(".orch-row-role")?.value || "worker";
-      if (p) tasks.push({ title: t, prompt: p, role, read_only: role === "researcher" || role === "planner" });
-    });
-    if (!tasks.length) { showToast("Add at least one task prompt"); return; }
-    try {
-      const res = await Agy.typedApi("CreateSubagentBatchReq", `/api/conversations/${encodeURIComponent(state.activeConvId)}/subagents/batch`, { tasks }, { method: "POST" });
-      $("orch-batch-pop")?.classList.add("hidden");
-      showToast(`Batch launched: ${res.runs.length} workers`);
-      refreshOrchBoard();
-    } catch (e) { showToast(`Batch launch failed: ${e.message}`); }
-  }
-
-  function openSubagentSpawnModal() {
-    if (!state.activeConvId) { showToast("Open a conversation first"); return; }
-    const modal = $("subagent-spawn-modal");
-    if (!modal) return;
-    $("sub-spawn-error").textContent = "";
-    $("sub-spawn-slots").textContent = `${_orchActiveCount}/${_orchMaxParallel} slots`;
-    modal.classList.remove("hidden");
-    $("sub-spawn-prompt")?.focus();
-  }
-
-  function launchSubagentFromChat() {
-    openSubagentSpawnModal();
-  }
-
   function updateSubagentBadge() {
-    const btn = $("btn-subagents-launch");
-    if (btn) btn.classList.toggle("hidden", !state.subagentsEnabled);
-    if (!state.subagentsEnabled && !_orchRunsCache.length) { $("orch-board")?.classList.add("hidden"); stopOrchPoll(); stopOrchTick(); }
+    if (!state.subagentsEnabled && !_orchRunsCache.length) {
+      stopOrchPoll();
+      stopOrchTick();
+    }
   }
 
   async function refreshSubagentsEnabled() {
@@ -532,11 +470,6 @@
     inspectSubagentRun,
     attachSubagentInspectorStream,
     openOrchSteer,
-    orchBatchRow,
-    openOrchBatchPop,
-    launchOrchBatch,
-    openSubagentSpawnModal,
-    launchSubagentFromChat,
     updateSubagentBadge,
     refreshSubagentsEnabled,
     getOrchRunsCache: () => _orchRunsCache,

@@ -52,6 +52,20 @@ def _errors_for_versions() -> list[str]:
     pkg_ver = str(pkg.get("version", ""))
     if pkg_ver != cargo_ver:
         errs.append(f"Version drift: Cargo.toml={cargo_ver} vs package.json={pkg_ver}")
+
+    dockerfile = ROOT / "Dockerfile"
+    if dockerfile.is_file():
+        df_text = dockerfile.read_text(encoding="utf-8")
+        dm = re.search(r'^ARG\s+VERSION\s*=\s*"?([^"\s]+)"?', df_text, re.MULTILINE)
+        if dm and dm.group(1) != cargo_ver:
+            errs.append(f"Version drift: Cargo.toml={cargo_ver} vs Dockerfile ARG VERSION={dm.group(1)}")
+
+    cargo_lock = ROOT / "Cargo.lock"
+    if cargo_lock.is_file():
+        lock_text = cargo_lock.read_text(encoding="utf-8")
+        lm = re.search(r'name = "agy-local-web"\nversion = "([^"]+)"', lock_text)
+        if lm and lm.group(1) != cargo_ver:
+            errs.append(f"Version drift: Cargo.toml={cargo_ver} vs Cargo.lock={lm.group(1)}")
     return errs
 
 
@@ -167,6 +181,8 @@ def _errors_for_js_eval() -> list[str]:
         text = p.read_text(encoding="utf-8")
         if re.search(r"(?<![A-Za-z0-9_.$])eval\s*\(", text) or "new Function(" in text:
             errs.append(f"Security gate: forbidden eval()/new Function() in {p.relative_to(ROOT)}")
+        if re.search(r"\b(?:setTimeout|setInterval)\s*\(\s*['\"`]", text):
+            errs.append(f"Security gate: forbidden string-eval timer in {p.relative_to(ROOT)}")
     return errs
 
 

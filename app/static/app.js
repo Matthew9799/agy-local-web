@@ -82,12 +82,9 @@
     saveSubagentSettings,
     refreshOrchBoard,
     inspectSubagentRun,
-    launchSubagentFromChat,
     refreshSubagentsEnabled,
     getOrchRunsCache,
     getInspectedRunId,
-    isOrchCollapsed,
-    setOrchCollapsed,
     renderWorkflowList,
     openWorkflowModal,
     wfRow,
@@ -237,16 +234,12 @@
         if (modelSheet && !modelSheet.classList.contains("hidden")) { modelSheet.classList.add("hidden"); return; }
         const wfModal = $("workflow-modal");
         if (wfModal && !wfModal.classList.contains("hidden")) { wfModal.classList.add("hidden"); return; }
-        const subModal = $("subagent-spawn-modal");
-        if (subModal && !subModal.classList.contains("hidden")) { subModal.classList.add("hidden"); return; }
         const secModal = $("security-modal");
         if (secModal && !secModal.classList.contains("hidden")) { secModal.classList.add("hidden"); return; }
         const wfPop = $("workflow-list-pop");
         if (wfPop && !wfPop.classList.contains("hidden")) { wfPop.classList.add("hidden"); return; }
         const tplPop = $("templates-popover");
         if (tplPop && !tplPop.classList.contains("hidden")) { tplPop.classList.add("hidden"); return; }
-        const orchPop = $("orch-batch-pop");
-        if (orchPop && !orchPop.classList.contains("hidden")) { orchPop.classList.add("hidden"); return; }
       }
     });
 
@@ -363,16 +356,22 @@
         }
       }
     }, true);
+    let _lastMsgScrollTop = msgBox.scrollTop;
     msgBox.addEventListener("scroll", () => {
-      if (Date.now() < getProgrammaticScrollUntil()) return;
-      const gap = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight;
-      if (gap > 8) {
-        setUserScrolledUp(true);
-        state.autoScroll = false;
-      } else {
+      if (Date.now() < getProgrammaticScrollUntil()) {
+        _lastMsgScrollTop = msgBox.scrollTop;
+        return;
+      }
+      const top = msgBox.scrollTop;
+      const gap = msgBox.scrollHeight - top - msgBox.clientHeight;
+      if (gap <= 8) {
         setUserScrolledUp(false);
         state.autoScroll = true;
+      } else if (top < _lastMsgScrollTop - 2) {
+        setUserScrolledUp(true);
+        state.autoScroll = false;
       }
+      _lastMsgScrollTop = top;
       updateJumpButton();
     }, { passive: true });
     $("btn-jump-bottom").addEventListener("click", () => scrollToBottom(true));
@@ -415,8 +414,8 @@
     $("proxy-select").addEventListener("change", syncActiveConvSettings);
     $("toggle-lightweight").addEventListener("change", syncActiveConvSettings);
     // v5.5.0: enabling Auto-approve (allow_all_tools) requires explicit confirmation.
-    $("toggle-allow-all").addEventListener("change", (ev) => {
-      if (ev.target.checked && !window.confirm("Enable Auto-approve? Tools and commands will run WITHOUT human approval. Continue?")) {
+    $("toggle-allow-all").addEventListener("change", async (ev) => {
+      if (ev.target.checked && !(await Agy.confirmDialog("Enable Auto-approve? Tools and commands will run WITHOUT human approval. Continue?", { title: "Auto-approve", danger: true, okLabel: "Enable" }))) {
         ev.target.checked = false;
       }
       syncActiveConvSettings();
@@ -514,9 +513,9 @@
 
     $("btn-templates").addEventListener("click", () => $("templates-popover").classList.toggle("hidden"));
     $("btn-add-template").addEventListener("click", async () => {
-      const name = prompt("Template name:");
+      const name = await Agy.promptText("Template name:");
       if (!name) return;
-      const body = prompt("Template prompt text:");
+      const body = await Agy.promptText("Template prompt text:");
       if (!body) return;
       try {
         const res = await api("/api/templates", { method: "POST", body: JSON.stringify({ name, prompt: body }) });
@@ -712,20 +711,8 @@
     });
     $("mcp-search")?.addEventListener("input", renderMcpTable);
     $("mcp-filter")?.addEventListener("change", renderMcpTable);
-    $("btn-subagents-launch")?.addEventListener("click", launchSubagentFromChat);
     $("btn-subagents-save")?.addEventListener("click", saveSubagentSettings);
     $("btn-subagents-refresh")?.addEventListener("click", loadSubagentRuns);
-    $("orch-head")?.addEventListener("click", (ev) => {
-      if (ev.target.closest("button")) return;
-      const next = !isOrchCollapsed();
-      setOrchCollapsed(next);
-      $("orch-board")?.classList.toggle("collapsed", next);
-    });
-    $("btn-orch-toggle")?.addEventListener("click", () => {
-      const next = !isOrchCollapsed();
-      setOrchCollapsed(next);
-      $("orch-board")?.classList.toggle("collapsed", next);
-    });
     $("btn-live-agents")?.addEventListener("click", () => {
       const runs = getOrchRunsCache();
       const runningRun = runs.find((r) => r.status === "running" || r.status === "queued") || runs[0];
@@ -924,7 +911,7 @@
     $("btn-conn-save").addEventListener("click", saveConnectionSettings);
     $("btn-conn-save-profile")?.addEventListener("click", async () => {
       const defName = $("conn-type").options[$("conn-type").selectedIndex]?.text.split("(")[0].trim() || "My LLM";
-      const name = prompt("Profile name (e.g. Desktop Strata, Local llama.cpp, OpenRouter):", defName);
+      const name = await Agy.promptText("Profile name (e.g. Desktop Strata, Local llama.cpp, OpenRouter):", defName);
       if (!name || !name.trim()) return;
       try {
         const payload = collectConnectionPayload();
@@ -942,7 +929,7 @@
     });
     $("btn-save-gemini-key").addEventListener("click", async () => {
       const val = $("gemini-key-input").value.trim();
-      if (!val && state.geminiConfigured && !window.confirm("Clear stored Gemini API key?")) return;
+      if (!val && state.geminiConfigured && !(await Agy.confirmDialog("Clear stored Gemini API key?", { danger: true, okLabel: "Clear" }))) return;
       try {
         const res = await api("/api/settings", { method: "PATCH", body: JSON.stringify({ gemini_api_key: val }) });
         state.geminiConfigured = Boolean(res.gemini_configured);
@@ -1220,12 +1207,15 @@
   async function cancelActiveTurn() {
     const cid = state.activeConvId;
     const ac = state.abortController;
+    const wasActive = Boolean(state.streaming || ac);
     if (ac) {
       ac.abort();
       if (state.abortController === ac) state.abortController = null;
     }
-    settleActiveCancelledUi();
-    Agy.setStreamingUi?.(false);
+    if (wasActive) {
+      settleActiveCancelledUi();
+      Agy.setStreamingUi?.(false);
+    }
     let cancelOk = true;
     if (cid) {
       try {
@@ -1233,7 +1223,7 @@
       } catch {
         cancelOk = false;
       }
-      if (state.activeConvId === cid && !state.streaming) {
+      if (cancelOk && state.activeConvId === cid && !state.streaming) {
         state.turnGen += 1;
         refreshLiveContext(true);
       }

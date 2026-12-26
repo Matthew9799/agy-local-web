@@ -277,6 +277,11 @@ impl Database {
                     &[target],
                 )
                 .map_err(|e| anyhow!("{e}"))?;
+                tx.execute(
+                    "DELETE FROM llama_kv_snapshots WHERE conversation_id = $1",
+                    &[target],
+                )
+                .map_err(|e| anyhow!("{e}"))?;
                 let k1 = format!("compaction_anchor:{target}");
                 let k2 = format!("live_transcript:{target}");
                 tx.execute("DELETE FROM settings WHERE key IN ($1, $2)", &[&k1, &k2])

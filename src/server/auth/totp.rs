@@ -12,10 +12,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{
-    build_totp_uri, check_login_rate_limit, clear_login_failures, generate_totp_secret,
-    get_client_ip, get_default_username, get_user_totp_pending, get_user_totp_secret,
-    is_user_totp_enabled, record_login_failure, render_qr_svg, verify_password,
-    verify_totp_code_for_db,
+    build_totp_uri, check_login_rate_limit, generate_totp_secret, get_client_ip,
+    get_default_username, get_user_totp_pending, get_user_totp_secret, is_user_totp_enabled,
+    record_login_failure, render_qr_svg, verify_password, verify_totp_code_for_db,
 };
 
 use crate::AppState;
@@ -42,9 +41,21 @@ pub(super) async fn totp_setup_handler(
         ));
     }
     let secret = generate_totp_secret();
-    let _ = st.db.set_user_totp_pending(user, &secret);
+    st.db.set_user_totp_pending(user, &secret).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to persist 2FA setup: {e}"),
+        )
+    })?;
     if user.eq_ignore_ascii_case(&get_default_username()) {
-        let _ = st.db.set_setting("totp_pending_secret", &json!(secret));
+        st.db
+            .set_setting("totp_pending_secret", &json!(secret))
+            .map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to persist legacy 2FA setup: {e}"),
+                )
+            })?;
     }
     let uri = build_totp_uri(user, &secret);
     let qr_svg = render_qr_svg(&uri);
@@ -115,13 +126,43 @@ pub(super) async fn totp_enable_handler(
             "Invalid verification code",
         ));
     }
-    clear_login_failures(&ip);
-    let _ = st.db.set_user_totp_enabled(&user, true, &pending);
-    let _ = st.db.set_user_totp_pending(&user, "");
+    st.db
+        .set_user_totp_enabled(&user, true, &pending)
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to enable 2FA: {e}"),
+            )
+        })?;
+    st.db.set_user_totp_pending(&user, "").map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to clear pending 2FA secret: {e}"),
+        )
+    })?;
     if user.eq_ignore_ascii_case(&get_default_username()) {
-        let _ = st.db.set_setting("totp_secret", &json!(pending));
-        let _ = st.db.set_setting("totp_enabled", &json!(true));
-        let _ = st.db.delete_setting("totp_pending_secret");
+        st.db
+            .set_setting("totp_secret", &json!(pending))
+            .map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to persist legacy 2FA secret: {e}"),
+                )
+            })?;
+        st.db
+            .set_setting("totp_enabled", &json!(true))
+            .map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to persist legacy 2FA state: {e}"),
+                )
+            })?;
+        st.db.delete_setting("totp_pending_secret").map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to clear legacy pending 2FA secret: {e}"),
+            )
+        })?;
     }
     Ok(Json(
         json!({"ok": true, "enabled": true, "totp_enabled": true}),
@@ -183,11 +224,27 @@ pub(super) async fn totp_disable_handler(
             return Err(api_err(StatusCode::BAD_REQUEST, "Invalid 2FA code"));
         }
     }
-    clear_login_failures(&ip);
-    let _ = st.db.set_user_totp_enabled(&user, false, "");
+    st.db.set_user_totp_enabled(&user, false, "").map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to disable 2FA: {e}"),
+        )
+    })?;
     if user.eq_ignore_ascii_case(&get_default_username()) {
-        let _ = st.db.set_setting("totp_enabled", &json!(false));
-        let _ = st.db.delete_setting("totp_secret");
+        st.db
+            .set_setting("totp_enabled", &json!(false))
+            .map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to persist legacy 2FA state: {e}"),
+                )
+            })?;
+        st.db.delete_setting("totp_secret").map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to delete legacy 2FA secret: {e}"),
+            )
+        })?;
     }
     // v5.5.0 security fix: revoke every OTHER session so a hijacked cookie
     // cannot survive the 2FA teardown.

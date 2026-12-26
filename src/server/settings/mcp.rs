@@ -152,8 +152,16 @@ pub(in crate::server) async fn scan_mcp_handler(
     State(st): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let db = st.db.clone();
-    let out = tokio::task::spawn_blocking(move || scan_directories(&db, None, 3))
+    let mut out = tokio::task::spawn_blocking(move || scan_directories(&db, None, 3))
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for key in ["added", "servers"] {
+        if let Some(arr) = out.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for srv in arr.iter_mut() {
+                let raw = std::mem::take(srv);
+                *srv = redact_mcp_server(raw);
+            }
+        }
+    }
     Ok(Json(out))
 }

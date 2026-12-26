@@ -4,10 +4,7 @@
 # v5.3.2 reliability: never let an inherited/empty CARGO_BUILD_JOBS (leaked
 # from a CI runner service environment) reach cargo — it panics the build with
 # "failed to execute command: No such file or directory". Unset it explicitly.
-FROM rust:1-slim-bookworm AS builder
-
-RUN apt-get update && apt-get install -y --no-install-recommends make \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 
 WORKDIR /build
 
@@ -43,7 +40,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp /target-cache/release/agy-local-web /build/target/release/agy-local-web'
 
 # --- Stage 2: Minimal Debian Bookworm runtime ---------------------------------
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 ARG VERSION=5.24.1
 LABEL org.opencontainers.image.title="agy-local-web" \
@@ -81,7 +78,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get purge -y --auto-remove python3-venv \
     && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/*
 
-COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=builder /build/target/release/agy-local-web /usr/local/bin/agy-local-web
 
 WORKDIR /opt/agy-local-web

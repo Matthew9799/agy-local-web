@@ -49,6 +49,7 @@ _E2E_ENV_KEYS = (
     "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "STRATA_API_KEY",
     "AGY_WEB_PASSWORD_HASH", "GEMINI_API_KEY", "IN_DOCKER",
     "STRATA_HOST", "STRATA_PORT", "STRATA_MAC", "UPSTREAM_API_KEY",
+    "AGY_PG_URL", "AGY_PG_SCHEMA", "AGY_STATIC_DIR", "AGY_SHARED_SKILLS_DIR",
 )
 
 
@@ -230,21 +231,29 @@ def e2e_env(tmp_path_factory):
     MockAgent.reset()
 
     repo_root = Path(__file__).resolve().parents[2]
-    # v5.6.6: CI builds the test binary under [profile.ci] (target/ci/) —
-    # same opt-level/strip as release but parallel codegen + incremental for
-    # speed. Local dev builds still land in target/release/. Prefer ci when
-    # present, fall back to release.
-    rust_bin = repo_root / "target" / "ci" / "agy-local-web"
-    if not rust_bin.is_file():
-        rust_bin = repo_root / "target" / "release" / "agy-local-web"
+    # Prefer explicit AGY_E2E_BIN; otherwise pick the newest built binary across
+    # target/ci, target/release, and target-agent/release to avoid stale-binary traps.
+    override_bin = os.environ.get("AGY_E2E_BIN", "").strip()
+    if override_bin:
+        rust_bin = Path(override_bin)
+    else:
+        candidates = [
+            repo_root / "target" / "ci" / "agy-local-web",
+            repo_root / "target" / "release" / "agy-local-web",
+            repo_root / "target-agent" / "release" / "agy-local-web",
+        ]
+        existing = [p for p in candidates if p.is_file()]
+        rust_bin = max(existing, key=lambda p: p.stat().st_mtime) if existing else candidates[1]
     assert rust_bin.is_file(), f"Missing Rust release binary at {rust_bin}"
 
+    server_log_path = e2e_tmp / "server.log"
+    server_log = open(server_log_path, "w+", encoding="utf-8")
     proc = subprocess.Popen(
         [str(rust_bin)],
         cwd=str(repo_root),
         env=os.environ.copy(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=server_log,
+        stderr=subprocess.STDOUT,
     )
 
     # Wait for health
@@ -261,7 +270,11 @@ def e2e_env(tmp_path_factory):
             time.sleep(0.05)
     else:
         proc.kill()
-        raise RuntimeError("Rust E2E server never became healthy")
+        server_log.flush()
+        server_log.seek(0)
+        tail = server_log.read()[-2000:]
+        server_log.close()
+        raise RuntimeError(f"Rust E2E server never became healthy; log tail:\n{tail}")
 
     yield {
         "base_url": base,
@@ -277,14 +290,17 @@ def e2e_env(tmp_path_factory):
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
+    server_log.close()
     fake_llm.shutdown()
     shutil.rmtree(e2e_tmp, ignore_errors=True)
     from tests.e2e import db_helpers as _db
 
     try:
         _db.drop_schema(pg_schema)
-    except Exception:
-        pass
+    except Exception as exc:
+        import warnings
+
+        warnings.warn(f"Failed to drop E2E Postgres schema {pg_schema}: {exc}")
     _db.DB_PATH = Path(orig_env.get("AGY_DATA_DIR") or "/data")
     _db.PG_SCHEMA = orig_env.get("AGY_PG_SCHEMA") or "public"
     for k, v in orig_env.items():
@@ -466,6 +482,7 @@ def logged_out(e2e_env, request):
     context.set_default_timeout(8000)
     context.clear_cookies()
     page = context.new_page()
+    _start_page_logging(page)
     page.goto(e2e_env["base_url"])
     page.wait_for_selector("#login-view:not(.hidden)", timeout=15000)
     shot_dir = Path(__file__).resolve().parents[2] / "reports" / "e2e_screenshots" if os.environ.get("AGY_E2E_SCREENSHOTS") == "1" else None
@@ -508,9 +525,6 @@ def page(browser_ctx, request):
         page_errs = [msg for msg in _CONSOLE_LOG if msg.startswith("PAGEERR:")]
         assert not page_errs, f"Uncaught pageerror(s) during {request.node.name}: {page_errs}"
     if not request.node.get_closest_marker("allow_csp_violation"):
-        try:
-            csp = p.evaluate("() => window.__agyCspViolations || []")
-        except Exception:
-            csp = []
+        csp = [] if p.is_closed() else p.evaluate("() => window.__agyCspViolations || []")
         assert not csp, f"CSP violation(s) during {request.node.name}: {csp}"
 

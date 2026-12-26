@@ -207,7 +207,7 @@
       } else if (btn.dataset.wfSteerStep) {
         const wid = btn.dataset.wfId || btn.dataset.wfSteerStep.split(":")[0];
         const stepNo = btn.dataset.stepNo || btn.dataset.wfSteerStep.split(":")[1];
-        const text = (window.prompt(`Steer step ${stepNo} — send a new instruction to the running step:`) || "").trim();
+        const text = ((await Agy.promptText(`Steer step ${stepNo} — send a new instruction to the running step:`)) || "").trim();
         if (!text) return;
         await Agy.typedApi("SteerTextReq", `/api/workflows/${encodeURIComponent(wid)}/steps/${encodeURIComponent(stepNo)}/steer`, { text }, { method: "POST" });
         showToast("Steering instruction sent");
@@ -229,7 +229,7 @@
         $("workflow-list-pop")?.classList.remove("hidden");
         refreshWorkflowPanel();
       } else if (btn.dataset.wfTplDel) {
-        if (!confirm("Delete this workflow template?")) return;
+        if (!(await Agy.confirmDialog("Delete this workflow template?", { danger: true, okLabel: "Delete" }))) return;
         await api(`/api/workflow-templates/${encodeURIComponent(btn.dataset.wfTplDel)}`, { method: "DELETE" });
         showToast("Template deleted");
         refreshWorkflowTemplates();
@@ -303,7 +303,7 @@
   }
 
   async function saveCurrentAsTemplate() {
-    const name = ($("wf-title").value.trim() || window.prompt("Template name:") || "").trim();
+    const name = ($("wf-title").value.trim() || (await Agy.promptText("Template name:")) || "").trim();
     if (!name) { showToast("Template needs a name"); return; }
     const steps = wfRowsToSteps();
     if (!steps.length) { showToast("Add at least one step prompt first"); return; }
@@ -315,7 +315,7 @@
   }
 
   async function scheduleTemplateSteps(steps, name) {
-    const cron = (window.prompt(`Run "${name}" on a cron schedule.\n5-field expression (e.g. '0 8 * * *' for 8 AM daily):`, "0 8 * * *") || "").trim();
+    const cron = ((await Agy.promptText(`Run "${name}" on a cron schedule.\n5-field expression (e.g. '0 8 * * *' for 8 AM daily):`, "0 8 * * *")) || "").trim();
     if (!cron) return;
     try {
       await Agy.typedApi("CreateScheduleReq", "/api/schedules", {
@@ -353,7 +353,7 @@
         await scheduleTemplateSteps(steps, $("wf-title").value.trim() || "Workflow schedule");
       } else if (btn.id === "btn-wf-tpl-del") {
         if (!tpl) { showToast("Pick a template first"); return; }
-        if (!confirm(`Delete template "${tpl.name}"?`)) return;
+        if (!(await Agy.confirmDialog(`Delete template "${tpl.name}"?`, { danger: true, okLabel: "Delete" }))) return;
         await api(`/api/workflow-templates/${encodeURIComponent(tpl.id)}`, { method: "DELETE" });
         showToast("Template deleted");
         await refreshWorkflowTemplates();
