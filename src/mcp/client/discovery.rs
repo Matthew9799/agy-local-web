@@ -215,9 +215,11 @@ pub async fn discover_enabled_mcp_tools_checked(
                 .to_ascii_lowercase()
                 .contains("serena");
         for meta in metas {
-            // `M15`/`[SCAR-10]`: filter untrusted Serena file-editing tools
-            // deterministically in code instead of advertising them and relying
-            // on negative prompt prose (opt-in via `serena_allow_writes=true`).
+            // `M15`/`[SCAR-10]`: filter Serena's sidecar shell/dashboard tools
+            // unconditionally (so models use built-in host-aware `run_command`
+            // instead of running inside the isolated Serena container) and
+            // filter Serena file-editing tools deterministically in code unless
+            // opted in via `serena_allow_writes=true`.
             if should_filter_serena_write_tool(
                 is_serena_srv,
                 serena_allow_writes,
@@ -288,15 +290,25 @@ fn should_filter_serena_write_tool(
     serena_allow_writes: bool,
     remote_name: &str,
 ) -> bool {
-    is_serena_srv
-        && !serena_allow_writes
+    if !is_serena_srv {
+        return false;
+    }
+    let name = remote_name.trim().to_ascii_lowercase();
+    if matches!(name.as_str(), "execute_shell_command" | "open_dashboard") {
+        return true;
+    }
+    !serena_allow_writes
         && matches!(
-            remote_name.trim().to_ascii_lowercase().as_str(),
+            name.as_str(),
             "replace_symbol_body"
                 | "insert_after_symbol"
                 | "insert_before_symbol"
                 | "replace_regex"
+                | "replace_content"
+                | "replace_in_files"
+                | "create_text_file"
                 | "rename_symbol"
+                | "safe_delete_symbol"
         )
 }
 
@@ -311,10 +323,21 @@ mod tests {
             "insert_after_symbol",
             "insert_before_symbol",
             "replace_regex",
+            "replace_content",
+            "replace_in_files",
+            "create_text_file",
             "rename_symbol",
+            "safe_delete_symbol",
         ] {
             assert!(should_filter_serena_write_tool(true, false, tool));
             assert!(!should_filter_serena_write_tool(true, true, tool));
+            assert!(!should_filter_serena_write_tool(false, false, tool));
+        }
+        // Sidecar shell and dashboard tools must never be exposed on Serena,
+        // even when `serena_allow_writes` is enabled.
+        for tool in ["execute_shell_command", "open_dashboard"] {
+            assert!(should_filter_serena_write_tool(true, false, tool));
+            assert!(should_filter_serena_write_tool(true, true, tool));
             assert!(!should_filter_serena_write_tool(false, false, tool));
         }
         assert!(!should_filter_serena_write_tool(true, false, "find_symbol"));
