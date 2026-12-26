@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import ipaddress
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# CI runner venv omits the optional `mcp` server dependency; stub FastMCP so
+# pure offline security/sanitization helpers in web_search_mcp.py stay testable.
+try:
+    import mcp.server.fastmcp  # noqa: F401
+except ModuleNotFoundError:
+    _mcp = types.ModuleType("mcp")
+    _mcp_srv = types.ModuleType("mcp.server")
+    _mcp_fast = types.ModuleType("mcp.server.fastmcp")
+
+    class _StubFastMCP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def tool(self, *args, **kwargs):
+            return lambda fn: fn
+
+    _mcp_fast.FastMCP = _StubFastMCP
+    sys.modules.setdefault("mcp", _mcp)
+    sys.modules.setdefault("mcp.server", _mcp_srv)
+    sys.modules.setdefault("mcp.server.fastmcp", _mcp_fast)
 
 import web_search_mcp as wsm  # noqa: E402
 
