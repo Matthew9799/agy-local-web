@@ -136,14 +136,17 @@ def _fetch_rows(src, table, cols, pk):
 def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> dict:
     src_uri = f"file:{urllib.parse.quote(os.path.abspath(src_path), safe='/:')}?mode=ro&immutable=1"
     src = sqlite3.connect(src_uri, uri=True)
-    dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
-    fd, tmp_path = tempfile.mkstemp(prefix=".salvage-", suffix=".tmp", dir=dest_dir)
-    os.close(fd)
-    os.chmod(tmp_path, 0o600)
-    dst = sqlite3.connect(tmp_path)
+    tmp_path = None
+    dst = None
+    renamed = False
     report = {"source": src_path, "dest": dest_path, "tables": {}}
     failed_tables = []
     try:
+        dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".salvage-", suffix=".tmp", dir=dest_dir)
+        os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        dst = sqlite3.connect(tmp_path)
         dst.execute("PRAGMA journal_mode=DELETE")
         dst.execute("PRAGMA synchronous=FULL")
         objects = src.execute(
@@ -279,13 +282,20 @@ def salvage(src_path: str, dest_path: str, report_path: str | None = None) -> di
             raise RuntimeError(f"salvage verification failed: {report}")
         dst.close()
         os.replace(tmp_path, dest_path)
+        renamed = True
         report["status"] = "ok"
         return report
     finally:
-        try:
-            dst.close()
-        except Exception:
-            pass
+        if dst is not None:
+            try:
+                dst.close()
+            except Exception:
+                pass
+        if not renamed and tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         src.close()
 
 

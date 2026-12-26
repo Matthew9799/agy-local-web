@@ -50,10 +50,19 @@ pub fn is_pinned_root_message(m: &Value) -> bool {
 }
 
 /// v5.4.0: strip trailing dangling `assistant` messages with unfulfilled `tool_calls`.
-/// Round 4: also strips an `assistant(tool_calls)` block whose trailing `role: "tool"`
-/// responses cover only a subset of the emitted `tool_call_id`s (e.g., mid-step steer).
+/// Round 4/5: also strips orphaned trailing `role: "tool"` entries and incomplete
+/// `assistant(tool_calls)` blocks (even immediately preceding trailing steer `user` messages).
 pub fn sanitize_live_transcript(messages: &[Value]) -> Vec<Value> {
     let mut out = messages.to_vec();
+    let mut trailing_users = Vec::new();
+    while out
+        .last()
+        .is_some_and(|m| m["role"].as_str() == Some("user"))
+    {
+        if let Some(u) = out.pop() {
+            trailing_users.push(u);
+        }
+    }
     loop {
         if let Some(last) = out.last() {
             let is_dangling_tc = last["role"].as_str() == Some("assistant")
@@ -67,7 +76,6 @@ pub fn sanitize_live_transcript(messages: &[Value]) -> Vec<Value> {
                 continue;
             }
         }
-        // Scan backwards past trailing `tool` responses to verify their owning `assistant`.
         let mut tool_end = out.len();
         let mut seen_ids = std::collections::HashSet::new();
         while tool_end > 0 && out[tool_end - 1]["role"].as_str() == Some("tool") {
@@ -76,25 +84,31 @@ pub fn sanitize_live_transcript(messages: &[Value]) -> Vec<Value> {
             }
             tool_end -= 1;
         }
-        if tool_end > 0
-            && tool_end < out.len()
-            && out[tool_end - 1]["role"].as_str() == Some("assistant")
-        {
-            if let Some(tcs) = out[tool_end - 1]
-                .get("tool_calls")
-                .and_then(|v| v.as_array())
-            {
-                let all_answered = tcs
-                    .iter()
-                    .all(|tc| tc["id"].as_str().is_some_and(|id| seen_ids.contains(id)));
-                if !all_answered {
+        if tool_end < out.len() {
+            let valid_owner = tool_end > 0
+                && out[tool_end - 1]["role"].as_str() == Some("assistant")
+                && out[tool_end - 1]
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|tcs| {
+                        !tcs.is_empty()
+                            && tcs
+                                .iter()
+                                .all(|tc| tc["id"].as_str().is_some_and(|id| seen_ids.contains(id)))
+                    });
+            if !valid_owner {
+                if tool_end > 0 && out[tool_end - 1]["role"].as_str() == Some("assistant") {
                     out.truncate(tool_end - 1);
-                    continue;
+                } else {
+                    out.truncate(tool_end);
                 }
+                continue;
             }
         }
         break;
     }
+    trailing_users.reverse();
+    out.extend(trailing_users);
     out
 }
 

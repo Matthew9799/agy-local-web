@@ -152,12 +152,52 @@ pub fn extract_file_path_from_args(args: &Value, workspace: &str) -> Option<Path
     Some(canonicalize_partial_strict(&full).unwrap_or(full))
 }
 
+pub fn spill_subdir_name(cid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let trimmed = cid.trim();
+    if trimmed.is_empty() {
+        return "default".to_string();
+    }
+    let safe_prefix: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    let mut h = Sha256::new();
+    h.update(trimmed.as_bytes());
+    let hex_d = hex::encode(h.finalize());
+    let short = &hex_d[..12];
+    if safe_prefix.is_empty() {
+        short.to_string()
+    } else {
+        format!("{safe_prefix}_{short}")
+    }
+}
+
 pub fn resolve_workspace_path(
     raw: &str,
     workspace: &str,
     allow_outside_reads: bool,
     for_write: bool,
     skills_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    resolve_workspace_path_for_conv(
+        raw,
+        workspace,
+        allow_outside_reads,
+        for_write,
+        skills_dir,
+        None,
+    )
+}
+
+pub fn resolve_workspace_path_for_conv(
+    raw: &str,
+    workspace: &str,
+    allow_outside_reads: bool,
+    for_write: bool,
+    skills_dir: Option<&Path>,
+    current_cid: Option<&str>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -185,15 +225,12 @@ pub fn resolve_workspace_path(
             let spill_dir = std::fs::canonicalize(sk_dir.join("tool_spill")).ok();
             let in_skills =
                 !for_write && shared_sk.as_ref().is_some_and(|s| resolved.starts_with(s));
-            let in_spill_root = spill_dir.as_ref().is_some_and(|s| resolved == *s);
-            let in_spill_file = !for_write
-                && !in_spill_root
-                && spill_dir.as_ref().is_some_and(|s| {
-                    resolved
-                        .strip_prefix(s)
-                        .ok()
-                        .is_some_and(|rel| rel.components().count() >= 2)
-                });
+            let own_spill = current_cid
+                .filter(|c| !c.trim().is_empty())
+                .and_then(|c| spill_dir.as_ref().map(|s| s.join(spill_subdir_name(c))));
+            let in_spill_any = spill_dir.as_ref().is_some_and(|s| resolved.starts_with(s));
+            let in_own_spill =
+                !for_write && own_spill.as_ref().is_some_and(|s| resolved.starts_with(s));
             let in_sensitive_subdir = ["file_backups", "uploads", "shared", "sdk_sessions"]
                 .iter()
                 .any(|sub| resolved.starts_with(db_canon.join(sub)));
@@ -201,10 +238,10 @@ pub fn resolve_workspace_path(
             // still blocking sensitive subdirectories and any path outside that workspace.
             let inside_nested_ws = ws_root.starts_with(&db_canon) && resolved.starts_with(&ws_root);
             if in_sensitive_subdir
-                || in_spill_root
+                || (in_spill_any && !in_own_spill)
                 || (resolved.starts_with(&db_canon)
                     && !in_skills
-                    && !in_spill_file
+                    && !in_own_spill
                     && !inside_nested_ws)
             {
                 return Err("Error: access to application data directory is forbidden.".to_string());
@@ -218,11 +255,9 @@ pub fn resolve_workspace_path(
                 if let Ok(sk) = std::fs::canonicalize(get_shared_skills_dir(sk_dir)) {
                     allowed.push(sk);
                 }
-                if let Ok(sp) = std::fs::canonicalize(sk_dir.join("tool_spill")) {
-                    if let Ok(rel) = resolved.strip_prefix(&sp) {
-                        if rel.components().count() >= 2 {
-                            allowed.push(sp);
-                        }
+                if let Some(cid) = current_cid.filter(|c| !c.trim().is_empty()) {
+                    if let Ok(sp) = std::fs::canonicalize(sk_dir.join("tool_spill")) {
+                        allowed.push(sp.join(spill_subdir_name(cid)));
                     }
                 }
             }

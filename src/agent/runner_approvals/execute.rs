@@ -44,16 +44,7 @@ fn spill_oversized_tool_output(
     raw: &str,
 ) -> Option<std::path::PathBuf> {
     const MAX_SPILL_BYTES: usize = 2 * 1024 * 1024;
-    let safe_cid: String = cid
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(48)
-        .collect();
-    let cid_dir = if safe_cid.is_empty() {
-        "default"
-    } else {
-        &safe_cid
-    };
+    let cid_dir = crate::tools::spill_subdir_name(cid);
     let spill_dir = db_dir.join("tool_spill").join(cid_dir);
     std::fs::create_dir_all(&spill_dir).ok()?;
     let safe_tc: String = tc_id

@@ -399,9 +399,13 @@
     } catch (e) { list.innerHTML = `<div class="muted small">${escapeHtml(e.message)}</div>`; }
   }
 
+  let _filesSeq = 0;
   async function loadFiles(path) {
+    const mySeq = ++_filesSeq;
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const data = await api(`/api/files?path=${encodeURIComponent(path)}`);
+      if (mySeq !== _filesSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       state.filesPath = data.path;
       $("files-path").textContent = data.path;
       $("files-path").dataset.parent = data.parent;
@@ -415,7 +419,9 @@
         row.addEventListener("click", () => (e.is_dir ? loadFiles(e.path) : openFilePreview(e.path)));
         list.appendChild(row);
       }
-    } catch (e) { showToast(e.message); }
+    } catch (e) {
+      if (mySeq === _filesSeq && (epoch == null || Agy.getSessionEpoch?.() === epoch)) showToast(e.message);
+    }
   }
 
   function isPreviewPartialChunk() {

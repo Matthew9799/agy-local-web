@@ -61,12 +61,12 @@ jobs:
 
       - name: Optional external linters (when installed on runner)
         run: |
-          command -v gitleaks >/dev/null 2>&1 && gitleaks detect --no-git --source . --redact || echo "skip: gitleaks not installed"
-          command -v actionlint >/dev/null 2>&1 && actionlint || echo "skip: actionlint not installed"
-          command -v ruff >/dev/null 2>&1 && ruff check salvage.py web_search_mcp.py scripts/ tests/ || echo "skip: ruff not installed"
-          command -v shellcheck >/dev/null 2>&1 && shellcheck scripts/*.sh .githooks/pre-commit || echo "skip: shellcheck not installed"
-          command -v hadolint >/dev/null 2>&1 && hadolint Dockerfile || echo "skip: hadolint not installed"
-          command -v cargo-deny >/dev/null 2>&1 && cargo deny check || echo "skip: cargo-deny not installed"
+          if command -v gitleaks >/dev/null 2>&1; then gitleaks detect --no-git --source . --redact; else echo "skip: gitleaks not installed"; fi
+          if command -v actionlint >/dev/null 2>&1; then actionlint; else echo "skip: actionlint not installed"; fi
+          if command -v ruff >/dev/null 2>&1; then ruff check salvage.py web_search_mcp.py scripts/ tests/; else echo "skip: ruff not installed"; fi
+          if command -v shellcheck >/dev/null 2>&1; then shellcheck scripts/*.sh .githooks/pre-commit; else echo "skip: shellcheck not installed"; fi
+          if command -v hadolint >/dev/null 2>&1; then hadolint Dockerfile; else echo "skip: hadolint not installed"; fi
+          if command -v cargo-deny >/dev/null 2>&1; then cargo deny check; else echo "skip: cargo-deny not installed"; fi
 
       # cargo-audit is persistent on this runner; the install fallback exists
       # only so a wiped runner still bootstraps (rare).
@@ -87,15 +87,15 @@ jobs:
             -e POSTGRES_DB=agy \
             --tmpfs /var/lib/postgresql/data \
             -p 127.0.0.1:54330:5432 \
-            postgres:16-alpine \
+            postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 \
             postgres -c max_connections=300
           for i in $(seq 1 30); do
-            if docker exec agy-ci-pg pg_isready -U agy -d agy >/dev/null 2>&1; then
+            if docker exec agy-ci-pg pg_isready -h 127.0.0.1 -p 5432 -U agy -d agy >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          docker exec agy-ci-pg pg_isready -U agy -d agy
+          docker exec agy-ci-pg pg_isready -h 127.0.0.1 -p 5432 -U agy -d agy
           echo "AGY_PG_URL=postgres://agy:agytest@127.0.0.1:54330/agy" >> "$GITHUB_ENV"
           echo "AGY_PG_TEST_URL=postgres://agy:agytest@127.0.0.1:54330/agy" >> "$GITHUB_ENV"
           echo "AGY_PG_POOL_SIZE=2" >> "$GITHUB_ENV"

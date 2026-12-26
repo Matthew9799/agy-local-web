@@ -175,13 +175,6 @@ pub(super) fn walk_workspace_filtered_tracked(
         .follow_links(false)
         .into_iter()
         .filter_entry(move |e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let n = e.file_name().to_string_lossy();
-            if matches!(n.as_ref(), ".agy_web_secret" | "initial_password.txt") {
-                return false;
-            }
             if let Some(ref dbc) = db_canon {
                 let p = e.path();
                 if [
@@ -196,6 +189,13 @@ pub(super) fn walk_workspace_filtered_tracked(
                 {
                     return false;
                 }
+            }
+            if e.depth() == 0 {
+                return true;
+            }
+            let n = e.file_name().to_string_lossy();
+            if matches!(n.as_ref(), ".agy_web_secret" | "initial_password.txt") {
+                return false;
             }
             let is_dir = e.file_type().is_dir();
             if is_dir && DEFAULT_IGNORED_DIRS.contains(&n.as_ref()) {

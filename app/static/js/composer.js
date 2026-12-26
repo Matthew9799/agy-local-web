@@ -94,6 +94,11 @@
     const trimmed = raw.trim();
     if (!trimmed.startsWith("/") && !trimmed.startsWith("!")) return false;
     hideSlashPopover();
+    const slashEpoch = Agy.getSessionEpoch?.();
+    const slashCid = state.activeConvId;
+    const isStaleSlash = () =>
+      (slashEpoch != null && Agy.getSessionEpoch?.() !== slashEpoch) ||
+      state.activeConvId !== slashCid;
 
     if (trimmed.startsWith("!")) {
       const shellCmd = trimmed.slice(1).trim();
@@ -106,10 +111,12 @@
           method: "POST",
           body: JSON.stringify({ command: shellCmd, cwd: getSelectedWorkspace() }),
         });
+        if (isStaleSlash()) return true;
         const out = [res.stdout, res.stderr ? `[stderr]\n${res.stderr}` : ""].filter(Boolean).join("\n") || "(no output)";
         if (lastPre) lastPre.textContent = out;
         if (lastTag) lastTag.textContent = `exit ${res.exit_code}`;
       } catch (e) {
+        if (isStaleSlash()) return true;
         if (lastPre) lastPre.textContent = `Error: ${e.message}`;
         if (lastTag) lastTag.textContent = "error";
       }
@@ -129,6 +136,7 @@
 
     if (cmd === "/status") {
       const st = await refreshStatus({ force: true });
+      if (isStaleSlash()) return true;
       if (!st) { appendTerminalOutput("/status", "Failed to query status.", "error"); return true; }
       const ptype = st.provider_type || "strata";
       const engineState = !st.desktop_reachable ? (st.auth_error ? "AUTH ERROR" : "OFFLINE") : st.loading ? "LOADING" : st.sleeping ? "SLEEPING" : st.loaded ? "LOADED" : "STANDBY";
@@ -167,6 +175,7 @@
       let live = null;
       if (state.activeConvId) {
         try { live = await api(`/api/conversations/${encodeURIComponent(state.activeConvId)}/context`); } catch {}
+        if (isStaleSlash()) return true;
       }
       const last = [...state.messages].reverse().find((m) => m.usage && m.usage.prompt_tokens);
       const used = live ? Number(live.prompt_tokens ?? live.tokens_used ?? 0) : (last ? Number(last.usage.prompt_tokens || 0) : 0);

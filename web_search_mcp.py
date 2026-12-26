@@ -685,7 +685,7 @@ def fetch_url(url, max_chars=MAX_CONTENT_CHARS):
                     )
                 location = resp.headers["location"].strip()
                 if not location:
-                    resp.raise_for_status()
+                    raise ValueError("redirect response missing Location header")
                 next_url = urllib.parse.urljoin(current_url, location)
                 try:
                     next_parsed = httpx.URL(next_url)
@@ -817,7 +817,8 @@ def web_search(query: str, category: str = "", engines: str = "",
     if total == 0:
         notes.append("no results; try a different query or category")
     if page > 1:
-        notes.append(f"page {page} of {total}")
+        total_pages = max(1, (total + max_results - 1) // max_results)
+        notes.append(f"page {page} of {total_pages}")
 
     record_history("web_search", query, "ok" if chunk else "warn", len(chunk))
     return envelope(

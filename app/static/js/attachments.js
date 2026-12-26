@@ -53,6 +53,18 @@
   let _activeUploadViewerName = "";
   let _uploadViewerSeq = 0;
 
+  function clearUploadViewerState() {
+    _uploadViewerSeq += 1;
+    _activeUploadViewerUrl = "";
+    _activeUploadViewerName = "";
+    const body = $("uv-body");
+    if (body) body.innerHTML = "";
+    const titleEl = $("uv-title");
+    if (titleEl) titleEl.textContent = "";
+    const metaEl = $("uv-meta");
+    if (metaEl) metaEl.textContent = "";
+  }
+
   async function openUploadViewer(fileMeta) {
     const modal = $("upload-viewer-modal");
     const body = $("uv-body");
@@ -62,6 +74,7 @@
     if (!modal || !body) return;
 
     const mySeq = ++_uploadViewerSeq;
+    const epoch = Agy.getSessionEpoch?.();
     const isSafeAssetUrl = typeof Agy.isSafeAssetUrl === "function" ? Agy.isSafeAssetUrl : (() => false);
     const name = fileMeta.name || fileMeta.original_name || "Uploaded file";
     const info = getUploadBadgeInfo(name);
@@ -90,7 +103,7 @@
         preview = await api(previewEndpoint);
       } catch {}
     }
-    if (mySeq !== _uploadViewerSeq || modal.classList.contains("hidden")) return;
+    if (mySeq !== _uploadViewerSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch) || modal.classList.contains("hidden")) return;
 
     const isPdf = Boolean(preview?.is_pdf || fileMeta.is_pdf || info.label === "PDF");
     const isImage = Boolean(preview?.is_image || isRasterImg);
@@ -295,8 +308,12 @@
             text,
           });
         }
-      } catch (e) { showToast(`Upload failed (${file.name}): ${e.message}`); }
+      } catch (e) {
+        if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
+        showToast(`Upload failed (${file.name}): ${e.message}`);
+      }
     }
+    if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
     renderAttachments();
   }
 
@@ -304,6 +321,7 @@
     addContextConversation,
     getUploadBadgeInfo,
     openUploadViewer,
+    clearUploadViewerState,
     downloadActiveUpload,
     formatSharedFileSize,
     buildSharedFilesCardEl,

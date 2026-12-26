@@ -172,10 +172,20 @@ async fn spawn_stdio_session(server: &Value) -> Result<StdioMcpSession> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if is_builtin_web_search_server(server) {
-        if let Ok(key) = std::env::var("TAVILY_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                cmd.env("TAVILY_API_KEY", trimmed);
+        for key in [
+            "TAVILY_API_KEY",
+            "TAVILY_API_BASE",
+            "WEB_SEARCH_DEFAULT",
+            "ALLOW_LOCAL_FETCH",
+            "SEARXNG_ENGINES",
+            "SEARCH_TIMEOUT",
+            "FETCH_TIMEOUT",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    cmd.env(key, trimmed);
+                }
             }
         }
     }

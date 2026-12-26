@@ -77,7 +77,6 @@ services:
       - AGY_ENABLE_WEB_SEARCH=1
       - AGY_ENABLE_AGENT_NOTES=1
       - MALLOC_ARENA_MAX=2
-      - MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1
       - _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
       - TZ=America/New_York
       # Postgres primary database (v5.15.0: SQLite removed completely).

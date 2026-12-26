@@ -343,6 +343,7 @@
     state.goldenPrefillBusy = false;
     if (typeof Agy.clearWorkflowCache === "function") Agy.clearWorkflowCache();
     if (typeof Agy.clearSubagentCache === "function") Agy.clearSubagentCache();
+    if (typeof Agy.clearUploadViewerState === "function") Agy.clearUploadViewerState();
     if (typeof Agy.resetDrawersState === "function") Agy.resetDrawersState();
     if ($("log-source-select")) $("log-source-select").innerHTML = "";
     if ($("log-output")) $("log-output").textContent = "";

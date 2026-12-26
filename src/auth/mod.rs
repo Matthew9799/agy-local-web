@@ -21,6 +21,8 @@ const LOGIN_GLOBAL_MAX_FAILURES: usize = 100;
 const MAX_GLOBAL_RATE_LIMIT_ENTRIES: usize = 4096;
 
 static RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
+static TOTP_PROMPT_RATE_LIMIT: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> =
+    OnceLock::new();
 static GLOBAL_RATE_LIMIT: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
 
 pub(crate) use password::get_secret;
@@ -327,8 +329,71 @@ pub fn clear_login_failures(ip: &str) {
     lock_unpoison(lock).remove(&key);
 }
 
+fn totp_prompt_key(ip: &str, username: &str) -> String {
+    format!(
+        "{}|{}",
+        rate_limit_key(ip),
+        username.trim().to_ascii_lowercase()
+    )
+}
+
+/// Separate per-(IP/64, username) rate limiter for empty-TOTP step-1 prompts so
+/// legitimate 2-step logins never poison `GLOBAL_RATE_LIMIT` server-wide.
+pub fn check_totp_prompt_rate_limit(ip: &str, username: &str) -> Result<(), u64> {
+    let key = totp_prompt_key(ip, username);
+    let now = Instant::now();
+    let lock = TOTP_PROMPT_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = lock_unpoison(lock);
+    if let Some(q) = map.get_mut(&key) {
+        while let Some(&front) = q.front() {
+            if now.duration_since(front).as_secs_f64() > LOGIN_WINDOW_SECONDS {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= LOGIN_MAX_FAILURES {
+            if let Some(&oldest) = q.front() {
+                let rem = (LOGIN_WINDOW_SECONDS - now.duration_since(oldest).as_secs_f64())
+                    .max(1.0)
+                    .ceil() as u64;
+                return Err(rem);
+            }
+        }
+        if q.is_empty() {
+            map.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+pub fn record_totp_prompt_attempt(ip: &str, username: &str) {
+    const MAX_ENTRIES: usize = 4096;
+    let key = totp_prompt_key(ip, username);
+    let now = Instant::now();
+    let lock = TOTP_PROMPT_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = lock_unpoison(lock);
+    if map.len() >= MAX_ENTRIES && !map.contains_key(&key) {
+        map.retain(|_, q| {
+            q.back()
+                .map(|t| now.duration_since(*t).as_secs_f64() <= LOGIN_WINDOW_SECONDS)
+                .unwrap_or(false)
+        });
+    }
+    map.entry(key).or_default().push_back(now);
+}
+
+pub fn clear_totp_prompt_attempts(ip: &str, username: &str) {
+    let key = totp_prompt_key(ip, username);
+    let lock = TOTP_PROMPT_RATE_LIMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    lock_unpoison(lock).remove(&key);
+}
+
 pub fn reset_rate_limits_and_caches() {
     if let Some(m) = RATE_LIMIT.get() {
+        lock_unpoison(m).clear();
+    }
+    if let Some(m) = TOTP_PROMPT_RATE_LIMIT.get() {
         lock_unpoison(m).clear();
     }
     if let Some(g) = GLOBAL_RATE_LIMIT.get() {

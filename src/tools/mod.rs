@@ -20,7 +20,10 @@ pub use diff::{
 pub use fs::{execute_sync_fs_tool, execute_sync_fs_tool_with_turn_scope};
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};
 pub(crate) use path::extract_raw_path;
-pub use path::{canonicalize_partial_strict, extract_file_path_from_args, resolve_workspace_path};
+pub use path::{
+    canonicalize_partial_strict, extract_file_path_from_args, resolve_workspace_path,
+    resolve_workspace_path_for_conv, spill_subdir_name,
+};
 pub use plan_steps::{
     apply_step_operations, auto_start_first_step, auto_start_next_pending_step, finalize_steps,
     format_plan_status, format_plan_sync_reminder, is_complete_step_status, normalize_step_status,

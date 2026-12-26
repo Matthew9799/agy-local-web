@@ -16,9 +16,10 @@ use serde_json::{json, Value};
 use crate::agent::get_gemini_api_key;
 
 use crate::auth::{
-    check_login_rate_limit, clear_login_failures, create_session_token, extract_session_token,
-    get_client_ip, get_user_totp_secret, hash_password, is_registration_enabled,
-    is_user_totp_enabled, record_login_failure, set_user_password, verify_password,
+    check_login_rate_limit, check_totp_prompt_rate_limit, clear_login_failures,
+    clear_totp_prompt_attempts, create_session_token, extract_session_token, get_client_ip,
+    get_user_totp_secret, hash_password, is_registration_enabled, is_user_totp_enabled,
+    record_login_failure, record_totp_prompt_attempt, set_user_password, verify_password,
     verify_session_token, verify_totp_code_for_db,
 };
 
@@ -143,7 +144,7 @@ pub(super) async fn login_handler(
     }
     let uname = body.username.trim().to_ascii_lowercase();
     if body.totp_code.as_deref().unwrap_or("").trim().is_empty() {
-        if let Err(wait) = check_login_rate_limit(&format!("totp_prompt:{ip}:{uname}")) {
+        if let Err(wait) = check_totp_prompt_rate_limit(&ip, &uname) {
             return Err(api_err(
                 StatusCode::TOO_MANY_REQUESTS,
                 format!("Too many login attempts. Try again in {wait}s."),
@@ -166,7 +167,7 @@ pub(super) async fn login_handler(
     if is_user_totp_enabled(&st.db, &uname) {
         let code = body.totp_code.as_deref().unwrap_or("").trim();
         if code.is_empty() {
-            record_login_failure(&format!("totp_prompt:{ip}:{uname}"));
+            record_totp_prompt_attempt(&ip, &uname);
             return Ok((
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"detail": "Authenticator 2FA code required", "totp_required": true})),
@@ -184,6 +185,7 @@ pub(super) async fn login_handler(
         }
     }
     clear_login_failures(&ip);
+    clear_totp_prompt_attempts(&ip, &uname);
     // Preserve canonical username casing stored in `users` (fallback to trimmed input).
     let canonical_user = st
         .db

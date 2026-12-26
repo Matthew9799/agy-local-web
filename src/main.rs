@@ -238,7 +238,16 @@ async fn async_main() {
                                                 }
                                             }
                                         }
-                                        let _ = std::fs::remove_dir(&p);
+                                        if md
+                                            .modified()
+                                            .ok()
+                                            .and_then(|mt| mt.duration_since(UNIX_EPOCH).ok())
+                                            .map(|d| d.as_secs_f64())
+                                            .unwrap_or(0.0)
+                                            < cutoff
+                                        {
+                                            let _ = std::fs::remove_dir(&p);
+                                        }
                                     }
                                 }
                             }
@@ -273,7 +282,7 @@ async fn async_main() {
                     .get_setting("idle_unload_minutes")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(30.0);
-                if idle_mins <= 0.0 {
+                if !idle_mins.is_finite() || idle_mins <= 0.0 {
                     continue;
                 }
                 let now = SystemTime::now()

@@ -292,14 +292,28 @@ fn apply_db_layer(cfg: &mut Value, db: &Database) {
         if let Some(k) = saved.get("api_key").and_then(|v| v.as_str()) {
             cfg["strata"]["api_key"] = json!(k);
         }
-        let direct = format!(
-            "http://{}:{}/v1",
-            cfg["desktop"]["host"]
-                .as_str()
-                .unwrap_or("host.docker.internal"),
-            cfg["desktop"]["port"].as_u64().unwrap_or(1234)
-        );
-        cfg["proxy"]["direct_url"] = json!(direct);
+        let raw_host = cfg["desktop"]["host"]
+            .as_str()
+            .unwrap_or("host.docker.internal")
+            .trim()
+            .trim_matches(['[', ']']);
+        let safe_host = !raw_host.is_empty()
+            && raw_host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+        if safe_host {
+            let formatted_host = if raw_host.contains(':') {
+                format!("[{raw_host}]")
+            } else {
+                raw_host.to_string()
+            };
+            let direct = format!(
+                "http://{}:{}/v1",
+                formatted_host,
+                cfg["desktop"]["port"].as_u64().unwrap_or(1234)
+            );
+            cfg["proxy"]["direct_url"] = json!(direct);
+        }
     }
 }
 

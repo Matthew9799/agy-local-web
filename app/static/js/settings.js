@@ -407,7 +407,7 @@
     if (state.isRoot) {
       tasks.push(loadAdminUsers(), loadAdminDbStatus());
     }
-    await Promise.all(tasks);
+    await Promise.allSettled(tasks);
   }
 
   async function loadAdminUsers() {
@@ -535,9 +535,22 @@
     gb.className = "badge " + (state.geminiConfigured ? "badge-green" : "");
   }
 
+  let _sessionsSeq = 0;
   async function loadSessions() {
-    const data = await api("/api/security/sessions");
     const list = $("sessions-list");
+    if (!list) return;
+    const mySeq = ++_sessionsSeq;
+    const epoch = Agy.getSessionEpoch?.();
+    let data;
+    try {
+      data = await api("/api/security/sessions");
+    } catch (e) {
+      if (mySeq === _sessionsSeq && (epoch == null || Agy.getSessionEpoch?.() === epoch)) {
+        showToast(e?.message || "Failed to load sessions", 4000);
+      }
+      return;
+    }
+    if (mySeq !== _sessionsSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
     list.innerHTML = "";
     for (const s of data.sessions || []) {
       const row = document.createElement("div");

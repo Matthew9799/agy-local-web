@@ -113,10 +113,22 @@
     }
   }
 
+  let _passkeysSeq = 0;
   async function loadPasskeys() {
     const list = $("passkeys-list");
     if (!list) return;
-    const data = await api("/api/security/passkeys");
+    const mySeq = ++_passkeysSeq;
+    const epoch = Agy.getSessionEpoch?.();
+    let data;
+    try {
+      data = await api("/api/security/passkeys");
+    } catch (e) {
+      if (mySeq === _passkeysSeq && (epoch == null || Agy.getSessionEpoch?.() === epoch)) {
+        showToast(e?.message || "Failed to load passkeys", 4000);
+      }
+      return;
+    }
+    if (mySeq !== _passkeysSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
     list.innerHTML = "";
     const pks = data.passkeys || [];
     if (!pks.length) {
