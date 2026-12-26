@@ -14,6 +14,10 @@ def test_golden_panel_hidden_for_non_llama_provider(page, e2e_env):
     # The e2e env is configured with provider.type=llama_cpp, so the panel
     # should be visible after boot.
     page.wait_for_selector("#golden-prefill-panel", state="attached", timeout=5000)
+    page.wait_for_function(
+        "() => { const el = document.getElementById('golden-prefill-panel'); return el && !el.classList.contains('hidden'); }",
+        timeout=5000,
+    )
     is_hidden = page.evaluate(
         "document.getElementById('golden-prefill-panel')?.classList.contains('hidden')"
     )
