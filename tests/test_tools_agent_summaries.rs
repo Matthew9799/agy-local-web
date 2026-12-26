@@ -1808,6 +1808,83 @@ fn test_strip_chat_meta_tags_v5_3_8() {
 }
 
 #[test]
+fn test_chat_meta_single_closing_bracket_leak_stripped() {
+    let leaked = "[[CHAT_META: title=\"Docker Container Health Summary\" | summary=\"All 33 containers running and healthy; none unhealthy or stopped.\"]\n\nSummary\n33 containers, all running — 0 stopped/exited";
+
+    // 1. Live StreamMetaParser extracts meta and strips the single-`]` header cleanly.
+    let mut parser = StreamMetaParser::new(true);
+    let (meta, vis) = parser.push(leaked);
+    assert_eq!(
+        meta,
+        Some((
+            "Docker Container Health Summary".to_string(),
+            "All 33 containers running and healthy; none unhealthy or stopped.".to_string(),
+        ))
+    );
+    assert_eq!(
+        vis,
+        "Summary\n33 containers, all running — 0 stopped/exited"
+    );
+    assert!(parser.finish().is_empty());
+
+    // 2. Split SSE chunk boundary: single `]` at chunk end waits for next delta.
+    let mut split_double = StreamMetaParser::new(true);
+    let (m1, v1) = split_double.push("[[CHAT_META: title=\"Docker Health\" | summary=\"OK\"]");
+    assert!(m1.is_none() && v1.is_empty());
+    let (m2, v2) = split_double.push("]\nAll good.");
+    assert_eq!(m2, Some(("Docker Health".to_string(), "OK".to_string())));
+    assert_eq!(v2, "All good.");
+    assert!(split_double.finish().is_empty());
+
+    let mut split_single = StreamMetaParser::new(true);
+    let (s1, sv1) = split_single.push("[[CHAT_META: title=\"Docker Health\" | summary=\"OK\"]");
+    assert!(s1.is_none() && sv1.is_empty());
+    let (s2, sv2) = split_single.push("\nAll good.");
+    assert_eq!(s2, Some(("Docker Health".to_string(), "OK".to_string())));
+    assert_eq!(sv2, "All good.");
+    assert!(split_single.finish().is_empty());
+
+    // 3. Backtick-wrapped single-`]` tag.
+    let mut bt = StreamMetaParser::new(true);
+    let (bm, bv) = bt.push("`[[CHAT_META: title=\"docker health\" | summary=\"ok\"]`\nAll good.");
+    assert_eq!(bm, Some(("Docker Health".to_string(), "ok".to_string())));
+    assert_eq!(bv, "All good.");
+
+    // 4. Brackets inside quoted fields must not truncate early.
+    let mut inner_br = StreamMetaParser::new(true);
+    let (ibm, ibv) =
+        inner_br.push("[[CHAT_META: title=\"[Bug] Fix login\" | summary=\"Fixed [v2] bug\"]\nDone");
+    assert_eq!(
+        ibm,
+        Some(("[Bug] Fix Login".to_string(), "Fixed [v2] bug".to_string()))
+    );
+    assert_eq!(ibv, "Done");
+
+    // 5. Defense-in-depth strip_chat_meta_tags catches exact leak, EOF, and avoids eating later lines.
+    assert_eq!(
+        strip_chat_meta_tags(leaked),
+        "Summary\n33 containers, all running — 0 stopped/exited"
+    );
+    assert_eq!(
+        strip_chat_meta_tags("[[CHAT_META: title=\"Docker Health\" | summary=\"All up\"]"),
+        ""
+    );
+    assert_eq!(
+        strip_chat_meta_tags("[[CHAT_META: title=\"T\" | summary=\"S\"]\nCode: `a[b[0]]`"),
+        "Code: `a[b[0]]`"
+    );
+    assert_eq!(
+        strip_chat_meta_tags("[[CHAT_TITLE: Docker Health]\nBody"),
+        "Body"
+    );
+    // Single-`]` tag flushed at EOF by StreamMetaParser::finish() must not leak.
+    let mut eof_single = StreamMetaParser::new(true);
+    let (em, ev) = eof_single.push("[[CHAT_META: title=\"Docker Health\" | summary=\"All up\"]");
+    assert!(em.is_none() && ev.is_empty());
+    assert!(eof_single.finish().is_empty());
+}
+
+#[test]
 fn test_strip_and_stream_leaked_plan_tags() {
     // Exact pattern observed when LLM mimics [[CHAT_TITLE:...]] with [[PLAN:...]]
     let leaked = "\n\n[[PLAN: 1 Locate agy web repo done · 2 Inspect latest commit done · 3 Verify refactor details done · 4 Write summary done]]\n\nHere's a detailed review:";

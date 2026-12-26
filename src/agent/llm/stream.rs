@@ -79,7 +79,11 @@ impl AgentManager {
         let mut search_from = 0usize;
         while let Some(rel) = low[search_from..].find("[[chat_meta:") {
             let start = search_from + rel + "[[chat_meta:".len();
-            let Some(end_rel) = low[start..].find("]]") else {
+            let Some((end_rel, close_len)) = super::super::sanitize::find_meta_tag_close(
+                &meta_ctx.thought_meta_buf[start..],
+                true,
+                false,
+            ) else {
                 break;
             };
             let end = start + end_rel;
@@ -110,7 +114,7 @@ impl AgentManager {
                 meta_ctx.thought_meta_buf.clear();
                 return;
             }
-            search_from = end + 2;
+            search_from = end + close_len;
         }
     }
 

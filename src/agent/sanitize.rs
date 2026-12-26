@@ -350,6 +350,48 @@ fn find_next_meta_tag(low: &str) -> Option<(usize, usize)> {
     best
 }
 
+/// Locate the closing delimiter of a `[[CHAT_META: ...]]`, `[[CHAT_TITLE: ...]]`,
+/// `[[PLAN: ...]]`, or `[[STEPS: ...]]` tag body (`s` starts right after the prefix).
+///
+/// Accepts the standard `]]` closer anywhere, and also tolerates a single `]`
+/// when a model drops one closing bracket at the end of a line (e.g.
+/// `[[CHAT_META: title="..." | summary="..."]\nSummary...`), or at EOF when
+/// `streaming` is false. In `streaming` mode, a trailing single `]` waits for
+/// the next chunk so a split `]` + `]` across SSE deltas is never misread.
+///
+/// Returns `(inner_end_byte_idx, close_delim_byte_len)`.
+pub(in crate::agent) fn find_meta_tag_close(
+    s: &str,
+    streaming: bool,
+    has_leading_bt: bool,
+) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b']' {
+            if i + 1 < b.len() && b[i + 1] == b']' {
+                return Some((i, 2));
+            }
+            let mut k = i + 1;
+            if has_leading_bt && k < b.len() && b[k] == b'`' {
+                k += 1;
+            }
+            while k < b.len() && matches!(b[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k < b.len() {
+                if matches!(b[k], b'\r' | b'\n') {
+                    return Some((i, 1));
+                }
+            } else if !streaming {
+                return Some((i, 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Fast check for leaked `[[CHAT_TITLE:...]]`, `[[CHAT_META:...]]`, or `[[PLAN:...]]` tags.
 pub fn contains_leaked_meta_tag(raw: &str) -> bool {
     raw.contains("[[") && find_next_meta_tag(&raw.to_ascii_lowercase()).is_some()
@@ -379,6 +421,10 @@ impl StreamMetaParser {
             return (None, delta.to_string());
         }
         self.buf.push_str(delta);
+        self.drain(true)
+    }
+
+    fn drain(&mut self, streaming: bool) -> (Option<(String, String)>, String) {
         let mut parsed_meta: Option<(String, String)> = None;
 
         loop {
@@ -390,7 +436,7 @@ impl StreamMetaParser {
             }
             let trimmed = self.buf.trim_start();
             if trimmed.is_empty() {
-                if self.buf.len() >= 24 {
+                if !streaming || self.buf.len() >= 24 {
                     self.decided = true;
                     return (parsed_meta, std::mem::take(&mut self.buf));
                 }
@@ -407,7 +453,7 @@ impl StreamMetaParser {
                 trimmed
             };
             if has_leading_bt && candidate.is_empty() {
-                if self.buf.len() < 48 {
+                if streaming && self.buf.len() < 48 {
                     return (parsed_meta, String::new());
                 }
                 self.decided = true;
@@ -432,7 +478,7 @@ impl StreamMetaParser {
                 let could_match = STREAM_META_PREFIXES
                     .iter()
                     .any(|(p, _, _)| p.starts_with(&low_head));
-                if could_match && self.buf.len() < 48 {
+                if streaming && could_match && self.buf.len() < 48 {
                     return (parsed_meta, String::new());
                 }
                 self.decided = true;
@@ -455,7 +501,9 @@ impl StreamMetaParser {
                 self.stripped_any = true;
                 continue;
             }
-            if let Some(rel_end) = candidate[prefix_byte_len..].find("]]") {
+            if let Some((rel_end, close_len)) =
+                find_meta_tag_close(&candidate[prefix_byte_len..], streaming, has_leading_bt)
+            {
                 let inner = &candidate[prefix_byte_len..prefix_byte_len + rel_end];
                 match kind {
                     MetaTagKind::Title if parsed_meta.is_none() => {
@@ -467,7 +515,7 @@ impl StreamMetaParser {
                     }
                     MetaTagKind::Title | MetaTagKind::Meta | MetaTagKind::Strip => {}
                 }
-                let mut after = &candidate[prefix_byte_len + rel_end + 2..];
+                let mut after = &candidate[prefix_byte_len + rel_end + close_len..];
                 if has_leading_bt {
                     if let Some(stripped) = after.strip_prefix('`') {
                         after = stripped;
@@ -477,7 +525,7 @@ impl StreamMetaParser {
                 self.stripped_any = true;
                 continue;
             }
-            if self.buf.len() > *max_len {
+            if !streaming || self.buf.len() > *max_len {
                 self.decided = true;
                 return (parsed_meta, std::mem::take(&mut self.buf));
             }
@@ -488,9 +536,11 @@ impl StreamMetaParser {
     pub fn finish(&mut self) -> String {
         if self.buf.is_empty() {
             String::new()
-        } else {
+        } else if !self.enabled || self.decided {
             self.decided = true;
             std::mem::take(&mut self.buf)
+        } else {
+            self.drain(false).1
         }
     }
 }
@@ -518,11 +568,13 @@ pub fn strip_chat_meta_tags(raw: &str) -> String {
         let tag_close_end = if low[tag_end_rel..tag_end_rel + plen].ends_with("]]") {
             tag_start + plen
         } else {
-            let Some(rel_close) = low[tag_end_rel + plen..].find("]]") else {
+            let Some((rel_close, close_len)) =
+                find_meta_tag_close(&raw[tag_start + plen..], false, false)
+            else {
                 out.push_str(&raw[i..]);
                 return out;
             };
-            tag_start + plen + rel_close + 2
+            tag_start + plen + rel_close + close_len
         };
         let only_ws_before = raw[i..tag_start]
             .bytes()
