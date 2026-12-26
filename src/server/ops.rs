@@ -22,13 +22,6 @@ use crate::AppState;
 
 use super::common::{api_err, ApiErr, RequireRoot};
 
-struct TempFileCleanup(std::path::PathBuf);
-impl Drop for TempFileCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/ops/summary", get(ops_summary_handler))
@@ -295,6 +288,24 @@ async fn ops_run_script_handler(
         .spawn()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let child_pid = child.id();
+    #[cfg(unix)]
+    struct ScriptPgidGuard(Option<u32>);
+    #[cfg(unix)]
+    impl Drop for ScriptPgidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                if pid > 1 && pid <= i32::MAX as u32 {
+                    // SAFETY: `pid` is validated in `2..=i32::MAX`; `-pid`
+                    // signals only this spawned script's own process group.
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    let mut pgid_guard = ScriptPgidGuard(child_pid);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
@@ -326,18 +337,16 @@ async fn ops_run_script_handler(
     })
     .await;
     let run_res = match run_res {
-        Ok(r) => r,
+        Ok(r) => {
+            #[cfg(unix)]
+            {
+                pgid_guard.0 = None;
+            }
+            r
+        }
         Err(_) => {
             #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                if pid > 1 && pid <= i32::MAX as u32 {
-                    // SAFETY: `pid` is validated in `2..=i32::MAX`; `-pid`
-                    // signals only the timed-out script's own process group.
-                    unsafe {
-                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                    }
-                }
-            }
+            drop(pgid_guard);
             let _ = child.kill().await;
             return Err(api_err(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -363,12 +372,24 @@ async fn backup_export_handler(
         .db
         .db_dir()
         .join(format!(".agy_backup_{}.json", Uuid::new_v4().simple()));
-    // Construct guard BEFORE spawn_blocking so client disconnect/cancel removes the file.
-    let cleanup = TempFileCleanup(tmp.clone());
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct CancelAndCleanup(
+        std::path::PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+    impl Drop for CancelAndCleanup {
+        fn drop(&mut self) {
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    // Construct guard BEFORE spawn_blocking so client disconnect cancels rename & removes temp file.
+    let cleanup = CancelAndCleanup(tmp.clone(), cancelled.clone());
     let db_c = st.db.clone();
     let tmp_for_backup = tmp.clone();
+    let cancelled_bg = cancelled.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        db_c.backup_pg_to_file(&tmp_for_backup)
+        db_c.backup_pg_to_file_cancellable(&tmp_for_backup, Some(&cancelled_bg))
             .map_err(|e| e.to_string())
     })
     .await

@@ -65,7 +65,7 @@ pub fn find_file_tool(
     let mut found: Vec<(u64, String)> = Vec::new();
     const MAX_CANDIDATES: usize = 2_000;
     let mut candidate_capped = false;
-    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone()) {
+    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone(), db_dir) {
         if entry.depth() == 0 {
             continue;
         }
@@ -221,7 +221,7 @@ pub fn search_directory_tool(
     let mut results = Vec::new();
     let mut truncated = false;
 
-    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone()) {
+    for entry in walk_workspace_filtered_tracked(&rp, hit_walk_limit.clone(), db_dir) {
         if !entry.file_type().is_file() {
             continue;
         }

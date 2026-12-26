@@ -114,7 +114,7 @@ impl IpNet {
         let canon = ip.to_canonical();
         let eff_bits = if !ip.is_ipv4() && canon.is_ipv4() {
             if bits < 96 {
-                return Some(Self { net: ip, bits });
+                return None;
             }
             bits - 96
         } else {

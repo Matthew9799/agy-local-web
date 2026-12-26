@@ -403,7 +403,7 @@
       }
     }
     updateSecurityBadges();
-    const tasks = [loadSessions(), loadPasskeys(), loadMcpSettings(defaultTab === "mcp"), syncPushUiState()];
+    const tasks = [loadSessions(), loadPasskeys(), loadMcpSettings(false), syncPushUiState()];
     if (state.isRoot) {
       tasks.push(loadAdminUsers(), loadAdminDbStatus());
     }
@@ -456,7 +456,7 @@
           </div>
         `;
         row.querySelector(".btn-u-pw")?.addEventListener("click", async () => {
-          const pw = await (Agy.promptPassword ? Agy.promptPassword(`New password for "${u.username}" (min 8 characters):`) : prompt(`New password for "${u.username}" (min 8 characters):`));
+          const pw = await (Agy.promptPassword ? Agy.promptPassword(`New password for "${u.username}" (min 8 characters):`, { autocomplete: "new-password" }) : prompt(`New password for "${u.username}" (min 8 characters):`));
           if (!pw) return;
           try {
             await api(`/api/admin/users/${encodeURIComponent(u.username)}`, {

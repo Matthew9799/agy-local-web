@@ -50,20 +50,50 @@ pub fn is_pinned_root_message(m: &Value) -> bool {
 }
 
 /// v5.4.0: strip trailing dangling `assistant` messages with unfulfilled `tool_calls`.
+/// Round 4: also strips an `assistant(tool_calls)` block whose trailing `role: "tool"`
+/// responses cover only a subset of the emitted `tool_call_id`s (e.g., mid-step steer).
 pub fn sanitize_live_transcript(messages: &[Value]) -> Vec<Value> {
     let mut out = messages.to_vec();
-    while let Some(last) = out.last() {
-        let is_dangling_tc = last["role"].as_str() == Some("assistant")
-            && last
+    loop {
+        if let Some(last) = out.last() {
+            let is_dangling_tc = last["role"].as_str() == Some("assistant")
+                && last
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+            if is_dangling_tc {
+                out.pop();
+                continue;
+            }
+        }
+        // Scan backwards past trailing `tool` responses to verify their owning `assistant`.
+        let mut tool_end = out.len();
+        let mut seen_ids = std::collections::HashSet::new();
+        while tool_end > 0 && out[tool_end - 1]["role"].as_str() == Some("tool") {
+            if let Some(id) = out[tool_end - 1]["tool_call_id"].as_str() {
+                seen_ids.insert(id.to_string());
+            }
+            tool_end -= 1;
+        }
+        if tool_end > 0
+            && tool_end < out.len()
+            && out[tool_end - 1]["role"].as_str() == Some("assistant")
+        {
+            if let Some(tcs) = out[tool_end - 1]
                 .get("tool_calls")
                 .and_then(|v| v.as_array())
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
-        if is_dangling_tc {
-            out.pop();
-        } else {
-            break;
+            {
+                let all_answered = tcs
+                    .iter()
+                    .all(|tc| tc["id"].as_str().is_some_and(|id| seen_ids.contains(id)));
+                if !all_answered {
+                    out.truncate(tool_end - 1);
+                    continue;
+                }
+            }
         }
+        break;
     }
     out
 }

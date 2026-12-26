@@ -411,7 +411,7 @@ pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<St
         .enumerate()
         .find(|(_, s)| s["status"].as_str() == Some("in_progress"))
     {
-        let title = s["title"].as_str().unwrap_or("");
+        let title = crate::agent::neutralize_harness_tags(s["title"].as_str().unwrap_or(""));
         return Some(format!(
             "[Plan sync: Step {}/{} (\"{}\") has been in_progress for {} tool steps. Finish or transition it via `update_steps` in parallel with your next call before starting pending work.\n{}]",
             idx + 1,
@@ -426,7 +426,7 @@ pub fn format_plan_sync_reminder(steps: &[Value], stale_turns: u32) -> Option<St
         .enumerate()
         .find(|(_, s)| s["status"].as_str() == Some("pending"))
     {
-        let title = s["title"].as_str().unwrap_or("");
+        let title = crate::agent::neutralize_harness_tags(s["title"].as_str().unwrap_or(""));
         return Some(format!(
             "[Plan sync: Step {}/{} (\"{}\") is still pending. Call `update_steps` in parallel with your next tool call to keep the live task card up to date.]",
             idx + 1,
@@ -498,7 +498,7 @@ pub fn format_plan_status(steps: &[Value]) -> String {
         "Persisted plan for this conversation — {done}/{total} steps done, {open} still open (authoritative state from the database):"
     )];
     for (i, s) in steps.iter().enumerate() {
-        let title = s["title"].as_str().unwrap_or("");
+        let title = crate::agent::neutralize_harness_tags(s["title"].as_str().unwrap_or(""));
         let st = s["status"].as_str().unwrap_or("pending");
         let icon = match st {
             "done" => "[x]",

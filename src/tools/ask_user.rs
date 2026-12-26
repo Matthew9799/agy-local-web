@@ -228,9 +228,13 @@ pub fn format_ask_user_answer_result(questions: &[Value], submission: &Value) ->
         let selected: Vec<String> = selected
             .into_iter()
             .take(32)
-            .map(|s| s.chars().take(MAX_ANSWER_CHARS).collect())
+            .map(|s| {
+                let clipped: String = s.chars().take(MAX_ANSWER_CHARS).collect();
+                crate::agent::neutralize_user_harness_tags(&clipped)
+            })
             .collect();
-        let custom_text: String = custom_text.chars().take(MAX_ANSWER_CHARS).collect();
+        let custom_text_raw: String = custom_text.chars().take(MAX_ANSWER_CHARS).collect();
+        let custom_text = crate::agent::neutralize_user_harness_tags(&custom_text_raw);
         let mut parts = selected.clone();
         if !custom_text.is_empty() && !parts.iter().any(|p| p == &custom_text) {
             parts.push(custom_text.clone());

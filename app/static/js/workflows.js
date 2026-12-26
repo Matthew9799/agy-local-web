@@ -38,7 +38,7 @@
     const body = $("wf-list-body");
     if (!body) return;
     if (!_wfCache.length) {
-      body.innerHTML = `<div class="muted small">No workflows yet. Use <b>⧉ Workflow</b> above the composer to build one.</div>`;
+      body.innerHTML = `<div class="muted small">No workflows yet. Use <b>⧉ Workflow</b> in the top bar to build one.</div>`;
       return;
     }
     body.innerHTML = _wfCache.map(({ workflow: wf, steps, stats }) => {

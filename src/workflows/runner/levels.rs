@@ -198,7 +198,17 @@ pub(super) async fn run_levels(
                 for idx in group {
                     if !run_step(&mgr_c, &db_c, &wid_c, idx).await {
                         all_ok = false;
-                        break;
+                        if mgr_c.is_workflow_cancelled(&wid_c) {
+                            break;
+                        }
+                        let on_err = db_c
+                            .workflow_steps_list(&wid_c)
+                            .get(idx)
+                            .and_then(|sr| sr["on_error"].as_str().map(str::to_string))
+                            .unwrap_or_else(|| "stop".to_string());
+                        if on_err != "continue" {
+                            break;
+                        }
                     }
                 }
                 all_ok

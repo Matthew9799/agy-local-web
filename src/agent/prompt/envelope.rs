@@ -74,7 +74,9 @@ pub(super) fn build_session_envelope(
         format!("reasoning_level: {r_level}"),
     ];
     if let Some(branch) = detect_git_branch(workspace) {
-        ctx_lines.push(format!("git_branch_at_start: {branch}"));
+        let clean_branch =
+            crate::agent::neutralize_harness_tags(&branch.replace(['\r', '\n'], " "));
+        ctx_lines.push(format!("git_branch_at_start: {clean_branch}"));
     }
     if !subagent_role.is_empty() {
         ctx_lines.push(format!(

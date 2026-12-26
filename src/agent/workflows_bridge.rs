@@ -73,8 +73,8 @@ impl AgentManager {
                         None,
                         None,
                         None,
-                        None,
                         Some(&clip),
+                        None,
                     );
                     return Ok(self
                         .db
@@ -96,8 +96,8 @@ impl AgentManager {
                 None,
                 None,
                 None,
-                None,
                 Some(&clip),
+                None,
             );
             return Ok(self
                 .db

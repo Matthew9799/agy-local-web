@@ -630,7 +630,10 @@
     });
   }
 
-  function promptPassword(titleText) {
+  function promptPassword(titleText, opts = {}) {
+    const autocomplete = opts && typeof opts.autocomplete === "string" && opts.autocomplete
+      ? opts.autocomplete
+      : "current-password";
     return new Promise((resolve) => {
       if (typeof document === "undefined" || !document.body) {
         resolve(typeof prompt === "function" ? prompt(titleText) : null);
@@ -644,7 +647,7 @@
         <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-label="${escapeHtml(titleText)}">
           <div class="modal-head"><h3>${escapeHtml(titleText)}</h3></div>
           <form class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
-            <input type="password" class="input-text" autocomplete="current-password" placeholder="Enter password" required />
+            <input type="password" class="input-text" autocomplete="${escapeHtml(autocomplete)}" placeholder="Enter password" required />
             <div style="display:flex;justify-content:flex-end;gap:8px;">
               <button type="button" class="btn btn-ghost btn-sm pw-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary btn-sm pw-ok">Confirm</button>

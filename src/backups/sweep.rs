@@ -161,6 +161,7 @@ pub fn sweep_backups(db: &Database) -> usize {
     let Ok(conv_dirs) = std::fs::read_dir(&root) else {
         return removed;
     };
+    let mut removed_dirs: HashSet<PathBuf> = HashSet::new();
     let mut kept_global: Vec<(f64, u64, PathBuf, PathBuf)> = Vec::new();
     let mut total_bytes = 0u64;
     for conv in conv_dirs.flatten() {
@@ -203,6 +204,7 @@ pub fn sweep_backups(db: &Database) -> usize {
         let excess = set_dirs.len().saturating_sub(MAX_SETS_PER_CONV);
         for (_, dir) in set_dirs.iter().take(excess) {
             if is_safe_child_dir(&root, dir) && std::fs::remove_dir_all(dir).is_ok() {
+                removed_dirs.insert(dir.clone());
                 removed += 1;
             }
         }
@@ -213,7 +215,6 @@ pub fn sweep_backups(db: &Database) -> usize {
         }
         let _ = std::fs::remove_dir(&conv_path);
     }
-    let mut removed_dirs: HashSet<PathBuf> = HashSet::new();
     if total_bytes > MAX_TOTAL_BACKUP_BYTES {
         kept_global.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for (_, sz, dir, conv_path) in kept_global {

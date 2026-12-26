@@ -571,6 +571,7 @@
 
   async function selectConversation(cid, prefetchedData = null, parentHint = null) {
     const mySeq = ++_selectConvSeq;
+    const epoch = Agy.getSessionEpoch?.();
     if (state.abortController) { state.abortController.abort(); state.abortController = null; }
     Agy.setStreamingUi?.(false);
     const dock = $("approval-dock");
@@ -580,7 +581,7 @@
       try {
         data = await api(`/api/conversations/${encodeURIComponent(cid)}?limit=25`);
       } catch (e) {
-        if (mySeq !== _selectConvSeq) return;
+        if (mySeq !== _selectConvSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
         if (e?.status === 404) {
           state.conversations = state.conversations.filter((x) => x.id !== cid);
           renderConversations();
@@ -596,7 +597,7 @@
         return;
       }
     }
-    if (mySeq !== _selectConvSeq) return;
+    if (mySeq !== _selectConvSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
     const conv = data.conversation;
     state.activeConvId = conv.id;
     Agy.resetContextPillState(conv.id);

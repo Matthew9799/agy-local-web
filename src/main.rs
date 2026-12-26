@@ -216,6 +216,29 @@ async fn async_main() {
                                                 let _ = std::fs::remove_file(p);
                                             }
                                         }
+                                    } else if md.file_type().is_dir() {
+                                        if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                                            for sub_e in sub_rd.flatten() {
+                                                let sp = sub_e.path();
+                                                if let Ok(smd) = std::fs::symlink_metadata(&sp) {
+                                                    if (smd.file_type().is_file()
+                                                        || smd.file_type().is_symlink())
+                                                        && smd
+                                                            .modified()
+                                                            .ok()
+                                                            .and_then(|mt| {
+                                                                mt.duration_since(UNIX_EPOCH).ok()
+                                                            })
+                                                            .map(|d| d.as_secs_f64())
+                                                            .unwrap_or(0.0)
+                                                            < cutoff
+                                                    {
+                                                        let _ = std::fs::remove_file(sp);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let _ = std::fs::remove_dir(&p);
                                     }
                                 }
                             }

@@ -271,10 +271,15 @@ impl AgentManager {
         let untrusted_nonce = if profile == PromptProfile::LocalQuantized {
             None
         } else {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(cid.as_bytes());
-            let d = h.finalize();
+            use hmac::{Hmac, Mac};
+            use sha2::Sha256;
+            let secret = crate::auth::get_secret(&self.db);
+            let mut mac = match Hmac::<Sha256>::new_from_slice(&secret) {
+                Ok(m) => m,
+                Err(_) => Hmac::<Sha256>::new_from_slice(b"agy-fallback").expect("non-empty key"),
+            };
+            mac.update(cid.as_bytes());
+            let d = mac.finalize().into_bytes();
             Some(format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]))
         };
         let run_ctx = TurnRunCtx {
@@ -323,9 +328,11 @@ impl AgentManager {
         // compaction matches stream_openai_step's reasoning configuration.
         if !is_gemini {
             let root = crate::engines::root_url_from_base(&base_url);
-            let ckey = crate::strata::reasoning_caps_cache_key(
+            let extra_hdrs_map = crate::util::json_string_map(&extra_headers);
+            let ckey = crate::strata::reasoning_caps_cache_key_with_headers(
                 &root,
                 crate::strata::effective_api_key(&api_key),
+                &extra_hdrs_map,
             );
             crate::cache::cache_set(
                 &ckey,

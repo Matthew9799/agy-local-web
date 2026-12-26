@@ -38,12 +38,23 @@ fn file_mtime_len_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
 
 fn spill_oversized_tool_output(
     db_dir: &std::path::Path,
+    cid: &str,
     turn_id: &str,
     tc_id: &str,
     raw: &str,
 ) -> Option<std::path::PathBuf> {
     const MAX_SPILL_BYTES: usize = 2 * 1024 * 1024;
-    let spill_dir = db_dir.join("tool_spill");
+    let safe_cid: String = cid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    let cid_dir = if safe_cid.is_empty() {
+        "default"
+    } else {
+        &safe_cid
+    };
+    let spill_dir = db_dir.join("tool_spill").join(cid_dir);
     std::fs::create_dir_all(&spill_dir).ok()?;
     let safe_tc: String = tc_id
         .chars()
@@ -191,6 +202,7 @@ impl AgentManager {
                 let turn_id = lock_unpoison(ctx.turn).turn_id.clone();
                 let spill_note = spill_oversized_tool_output(
                     self.db.db_dir(),
+                    ctx.cid,
                     &turn_id,
                     tc_id,
                     &tool_result,

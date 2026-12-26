@@ -445,7 +445,10 @@
         try {
           await api("/api/settings", { method: "PATCH", body: JSON.stringify({ llama_slot_caching: on }) });
           showToast(on ? "Slot caching enabled (golden prefill + conversation snapshots)" : "Slot caching disabled — engine will re-prefill prefixes");
-        } catch (e) { showToast(e.message, 4500); }
+        } catch (e) {
+          llamaSlotsToggle.checked = !on;
+          showToast(e.message, 4500);
+        }
       });
     }
     const mandatoryNotesToggle = $("toggle-mandatory-notes");
@@ -460,7 +463,10 @@
           // v5.10.0: the static prefix changed — mark the golden slot stale so
           // the panel prompts a re-bake (the next message re-bakes automatically).
           Agy.refreshGoldenPrefillPanel?.();
-        } catch (e) { showToast(e.message, 4500); }
+        } catch (e) {
+          mandatoryNotesToggle.checked = !on;
+          showToast(e.message, 4500);
+        }
       });
     }
 
@@ -692,7 +698,7 @@
     document.querySelectorAll(".settings-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         switchSettingsTab(btn.dataset.stab);
-        if (btn.dataset.stab === "mcp") loadMcpSettings(true);
+        if (btn.dataset.stab === "mcp") loadMcpSettings(false);
         if (btn.dataset.stab === "subagents") loadSubagentSettings();
         if (btn.dataset.stab === "general") {
           loadAutoResumeSetting();
@@ -708,7 +714,10 @@
         const badge = $("auto-resume-badge");
         if (badge) badge.textContent = enabled ? "On" : "Off";
         showToast(enabled ? "Auto Resume enabled" : "Auto Resume disabled");
-      } catch (e) { showToast(e.message); }
+      } catch (e) {
+        ev.target.checked = !enabled;
+        showToast(e.message);
+      }
     });
 
     $("skill-form")?.addEventListener("submit", async (ev) => {
@@ -1154,6 +1163,7 @@
       ev.preventDefault();
       if (_sending && !state.streaming) return;
       const submitCid = state.activeConvId;
+      const submitEpoch = Agy.getSessionEpoch?.();
       const text = input.value.trim();
       const prevDraft = input.value;
       _sending = true;
@@ -1163,13 +1173,14 @@
       try {
         await sendPrompt(text);
       } catch (e) {
+        if (!state.user || (submitEpoch != null && Agy.getSessionEpoch?.() !== submitEpoch)) return;
         if (state.activeConvId === submitCid && !input.value) {
           input.value = prevDraft;
           saveDraft(submitCid, prevDraft);
         } else if (submitCid) {
           saveDraft(submitCid, prevDraft);
         }
-        throw e;
+        showToast(e?.message || "Failed to send message", 4500);
       } finally {
         _sending = false;
       }

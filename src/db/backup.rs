@@ -14,6 +14,14 @@ impl Database {
     /// Export every application table inside a single `REPEATABLE READ`
     /// read-only Postgres transaction as JSON (mode `0600`).
     pub fn backup_pg_to_file(&self, dest: &Path) -> Result<()> {
+        self.backup_pg_to_file_cancellable(dest, None)
+    }
+
+    pub fn backup_pg_to_file_cancellable(
+        &self,
+        dest: &Path,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let snapshot: Value = self.with_client(|c| {
             let mut tx = c
                 .build_transaction()
@@ -68,7 +76,14 @@ impl Database {
                 f.write_all(&bytes)?;
                 f.sync_all()?;
             }
+            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                anyhow::bail!("Backup export cancelled by client disconnect");
+            }
             std::fs::rename(&tmp_path, dest)?;
+            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                let _ = std::fs::remove_file(dest);
+                anyhow::bail!("Backup export cancelled by client disconnect");
+            }
             Ok(())
         })();
         if write_res.is_err() {

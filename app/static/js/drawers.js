@@ -355,7 +355,7 @@
       list.innerHTML = "";
       for (const c of data.containers || []) {
         const up = c.state === "running";
-        const healthy = c.status.includes("unhealthy") ? "offline" : up ? "online" : "offline";
+        const healthy = String(c.status || "").includes("unhealthy") ? "offline" : up ? "online" : "offline";
         const card = document.createElement("div");
         card.className = "docker-card";
         card.innerHTML = `
@@ -602,9 +602,21 @@
     finally { if (state.logAbort === ac) stopLogStream(); }
   }
 
+  let _artifactsSeq = 0;
   async function loadArtifacts() {
+    const mySeq = ++_artifactsSeq;
+    const epoch = Agy.getSessionEpoch?.();
     const url = state.activeConvId ? `/api/artifacts?conversation_id=${encodeURIComponent(state.activeConvId)}` : "/api/artifacts";
-    const data = await api(url);
+    let data;
+    try {
+      data = await api(url);
+    } catch (e) {
+      if (mySeq === _artifactsSeq && (epoch == null || Agy.getSessionEpoch?.() === epoch)) {
+        showToast(e?.message || "Failed to load artifacts", 4000);
+      }
+      return;
+    }
+    if (mySeq !== _artifactsSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
     state.artifacts = data.artifacts || [];
     const list = $("artifacts-list");
     if (!list) return;

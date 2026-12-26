@@ -340,6 +340,17 @@ impl AgentManager {
                         g.emit("tool_result", emitted);
                     }
                 }
+                drop(g);
+                // Keep transcript valid for warm continuation: every remaining tool_call
+                // must have a matching `role: "tool"` response.
+                for rem_tc in &step.tool_calls[tc_pos..] {
+                    let rem_id = rem_tc["id"].as_str().unwrap_or("call_1");
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": rem_id,
+                        "content": reason,
+                    }));
+                }
                 break;
             }
             let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();

@@ -214,7 +214,7 @@
     ["workflow-list-pop", "floating-agent-pill", "templates-popover", "slash-popover", "tools-drawer", "file-preview", "artifact-viewer"].forEach((id) => {
       $(id)?.classList.add("hidden");
     });
-    ["uv-body", "diff-review-body", "sessions-list", "passkeys-list", "totp-qr", "totp-secret-text", "admin-users-list", "shared-skills-list", "mcp-table-body", "conn-profiles-list"].forEach((id) => {
+    ["uv-body", "diff-review-body", "sessions-list", "passkeys-list", "totp-qr", "totp-secret-text", "admin-users-list", "admin-db-status-detail", "shared-skills-list", "mcp-table-body", "mcp-scan-dirs-list", "conn-profiles-list", "conn-test-result", "conn-model-datalist", "automations-summary", "automations-body", "docker-list", "preview-name", "preview-content", "artifact-title", "artifact-body", "wf-list-body", "wf-tpl-list", "wf-template-select", "templates-list", "subagents-runs-list", "topbar-conv-title"].forEach((id) => {
       const el = $(id);
       if (el) el.innerHTML = "";
     });
@@ -225,7 +225,7 @@
         history.replaceState({}, "", u.pathname + (u.search || "") + (u.hash || ""));
       }
     } catch {}
-    ["conn-api-key", "conn-extra-headers", "conn-base-url", "conn-strata-host", "conn-lms2-url", "conn-lms-url", "conn-model", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input", "admin-new-password", "reg-pass", "reg-pass-confirm"].forEach((id) => {
+    ["conn-api-key", "conn-extra-headers", "conn-base-url", "conn-strata-host", "conn-lms2-url", "conn-lms-url", "conn-model", "gemini-key-input", "pw-current", "pw-new", "totp-disable-pw", "totp-disable-code", "totp-verify-input", "admin-new-password", "reg-pass", "reg-pass-confirm", "conv-search", "mcp-search", "preview-editor"].forEach((id) => {
       const el = $(id);
       if (el && "value" in el) el.value = "";
     });

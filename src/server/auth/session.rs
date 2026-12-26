@@ -142,6 +142,14 @@ pub(super) async fn login_handler(
         ));
     }
     let uname = body.username.trim().to_ascii_lowercase();
+    if body.totp_code.as_deref().unwrap_or("").trim().is_empty() {
+        if let Err(wait) = check_login_rate_limit(&format!("totp_prompt:{ip}:{uname}")) {
+            return Err(api_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Too many login attempts. Try again in {wait}s."),
+            ));
+        }
+    }
     let pw = body.password.clone();
     let db_chk = st.db.clone();
     let uname_chk = uname.clone();
@@ -158,6 +166,7 @@ pub(super) async fn login_handler(
     if is_user_totp_enabled(&st.db, &uname) {
         let code = body.totp_code.as_deref().unwrap_or("").trim();
         if code.is_empty() {
+            record_login_failure(&format!("totp_prompt:{ip}:{uname}"));
             return Ok((
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"detail": "Authenticator 2FA code required", "totp_required": true})),

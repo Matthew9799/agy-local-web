@@ -185,16 +185,27 @@ pub fn resolve_workspace_path(
             let spill_dir = std::fs::canonicalize(sk_dir.join("tool_spill")).ok();
             let in_skills =
                 !for_write && shared_sk.as_ref().is_some_and(|s| resolved.starts_with(s));
-            let in_spill =
-                !for_write && spill_dir.as_ref().is_some_and(|s| resolved.starts_with(s));
+            let in_spill_root = spill_dir.as_ref().is_some_and(|s| resolved == *s);
+            let in_spill_file = !for_write
+                && !in_spill_root
+                && spill_dir.as_ref().is_some_and(|s| {
+                    resolved
+                        .strip_prefix(s)
+                        .ok()
+                        .is_some_and(|rel| rel.components().count() >= 2)
+                });
             let in_sensitive_subdir = ["file_backups", "uploads", "shared", "sdk_sessions"]
                 .iter()
                 .any(|sub| resolved.starts_with(db_canon.join(sub)));
             // Allow workspaces nested inside db_dir (e.g. integration test harnesses) while
             // still blocking sensitive subdirectories and any path outside that workspace.
             let inside_nested_ws = ws_root.starts_with(&db_canon) && resolved.starts_with(&ws_root);
-            if (in_sensitive_subdir)
-                || (resolved.starts_with(&db_canon) && !in_skills && !in_spill && !inside_nested_ws)
+            if in_sensitive_subdir
+                || in_spill_root
+                || (resolved.starts_with(&db_canon)
+                    && !in_skills
+                    && !in_spill_file
+                    && !inside_nested_ws)
             {
                 return Err("Error: access to application data directory is forbidden.".to_string());
             }
@@ -208,7 +219,11 @@ pub fn resolve_workspace_path(
                     allowed.push(sk);
                 }
                 if let Ok(sp) = std::fs::canonicalize(sk_dir.join("tool_spill")) {
-                    allowed.push(sp);
+                    if let Ok(rel) = resolved.strip_prefix(&sp) {
+                        if rel.components().count() >= 2 {
+                            allowed.push(sp);
+                        }
+                    }
                 }
             }
         }

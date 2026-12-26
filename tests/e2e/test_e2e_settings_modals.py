@@ -71,19 +71,26 @@ def test_connection_save_persists_and_reflects(page, client):
     _open_settings(page)
     _stab(page, "conn")
     before = client.get("/api/settings/connection").json()
+    orig_url = before.get("connection", {}).get("base_url") or before.get("base_url") or ""
     url_input = page.query_selector("#conn-base-url")
     assert url_input is not None
     original = url_input.input_value()
     url_input.fill("http://127.0.0.1:9/v1")
-    page.click("#btn-conn-save")
-    page.wait_for_timeout(750)
-    # server accepted the save attempt (no crash); restore the original value
-    if original:
-        url_input.fill(original)
+    with page.expect_response(lambda r: "/api/settings/connection" in r.url and r.request.method in ("PUT", "POST", "PATCH")) as resp_info:
         page.click("#btn-conn-save")
-        page.wait_for_timeout(600)
+    assert resp_info.value.status == 200
+    saved = client.get("/api/settings/connection").json()
+    saved_url = saved.get("connection", {}).get("base_url") or saved.get("base_url") or ""
+    assert saved_url == "http://127.0.0.1:9/v1", f"expected persisted base_url, got {saved}"
+    # restore the original value
+    if original or orig_url:
+        url_input.fill(original or orig_url)
+        with page.expect_response(lambda r: "/api/settings/connection" in r.url and r.request.method in ("PUT", "POST", "PATCH")) as resp_info2:
+            page.click("#btn-conn-save")
+        assert resp_info2.value.status == 200
     after = client.get("/api/settings/connection").json()
-    assert after is not None
+    after_url = after.get("connection", {}).get("base_url") or after.get("base_url") or ""
+    assert after_url == (original or orig_url)
 
 
 # ---------------------------------------------------------------- MCP tab
@@ -96,20 +103,26 @@ def test_mcp_tab_lists_servers_and_controls(page):
         assert page.query_selector(sel) is not None, sel
 
 
-def test_mcp_search_filters_list(page):
+def test_mcp_search_filters_list(page, client):
     """Typing in #mcp-search narrows the visible server rows."""
+    client.post(
+        "/api/mcp/servers",
+        json={"id": "e2e-filter-srv", "name": "E2E Filter Match", "transport": "stdio", "command": "echo", "enabled": False},
+    )
     _open_settings(page)
     _stab(page, "mcp")
-    page.wait_for_timeout(250)
+    page.wait_for_timeout(300)
     before = page.evaluate(
         "document.querySelectorAll('#mcp-table-body tr').length"
     )
+    assert before >= 1, "expected at least one seeded MCP server row"
     page.fill("#mcp-search", "zzz-no-match-xyz")
     page.wait_for_timeout(200)
     after = page.evaluate(
         "document.querySelectorAll('#mcp-table-body tr').length"
     )
-    assert after <= before
+    assert after < before, f"expected search to filter rows (before={before}, after={after})"
+    client.delete("/api/mcp/servers/e2e-filter-srv")
 
 
 def test_mcp_add_form_toggles(page):
@@ -125,12 +138,12 @@ def test_mcp_add_form_toggles(page):
 
 
 def test_mcp_scan_button(page):
-    """#btn-mcp-scan triggers a rescan without crashing."""
+    """#btn-mcp-scan triggers POST /api/mcp/scan and completes cleanly."""
     _open_settings(page)
     _stab(page, "mcp")
-    page.click("#btn-mcp-scan")
-    page.wait_for_timeout(1000)
-    assert page.evaluate("!!document.getElementById('mcp-search')")
+    with page.expect_response(lambda r: "/api/mcp/scan" in r.url and r.request.method == "POST") as resp_info:
+        page.click("#btn-mcp-scan")
+    assert resp_info.value.status == 200
 
 
 # ---------------------------------------------------------------- Security tab
@@ -148,14 +161,14 @@ def test_password_form_rejects_short_password(page):
     _open_settings(page)
     _stab(page, "security")
     inputs = page.query_selector_all("#pw-form input")
-    assert len(inputs) >= 2
+    assert len(inputs) == 2
     inputs[0].fill("CurrentWrongPass1!")
     inputs[1].fill("short")
-    if len(inputs) >= 3:
-        inputs[2].fill("short")
     page.click("#pw-form button[type=submit]")
-    page.wait_for_timeout(600)
-    # still logged in & modal open (submission rejected gracefully)
+    page.wait_for_timeout(400)
+    invalid = inputs[1].evaluate("el => !el.validity.valid")
+    toast_txt = page.evaluate("document.getElementById('toast')?.classList.contains('hidden') ? '' : (document.getElementById('toast')?.textContent || '')")
+    assert invalid or toast_txt, "short password must fail HTML5 validation or show an error toast"
     assert page.evaluate("!document.getElementById('app-view').classList.contains('hidden')")
 
 
@@ -201,18 +214,18 @@ def test_persona_creation_appears_in_list(page, client):
 
 
 def test_push_test_button_shows_toast(page):
-    """#btn-push-test produces a toast (no subscriptions => informative message)."""
+    """#btn-push-test produces a visible toast message."""
     _open_settings(page)
     _stab(page, "general")
     page.click("#btn-push-test")
-    page.wait_for_timeout(750)
-    assert page.evaluate("!!document.getElementById('toast')")
+    page.wait_for_selector("#toast:not(.hidden)", timeout=5000)
+    assert (page.text_content("#toast") or "").strip()
 
 
 def test_download_backup_button(page):
-    """#btn-download-backup exists and clicking does not crash the page."""
+    """#btn-download-backup triggers GET /api/backup/export returning 200."""
     _open_settings(page)
     _stab(page, "general")
-    page.click("#btn-download-backup")
-    page.wait_for_timeout(750)
-    assert page.evaluate("!!document.getElementById('security-modal')")
+    with page.expect_response(lambda r: "/api/backup/export" in r.url) as resp_info:
+        page.click("#btn-download-backup")
+    assert resp_info.value.status == 200

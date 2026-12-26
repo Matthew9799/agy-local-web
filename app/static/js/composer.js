@@ -341,10 +341,13 @@
     if (_preSendInFlight) return;
 
     let targetCidBeforeAwait = state.activeConvId;
+    const epoch = Agy.getSessionEpoch?.();
+    const isStaleSession = () => !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch);
     const prevDraftRaw = rawPrompt;
     let forceCompact = false;
     if (prompt) {
       const slashRes = await handleSlashCommand(prompt);
+      if (isStaleSession()) return;
       if (slashRes === true) return;
       if (slashRes && typeof slashRes === "object") {
         if (slashRes.rewrittenPrompt) prompt = slashRes.rewrittenPrompt;
@@ -370,6 +373,7 @@
       } finally {
         _preSendInFlight = false;
       }
+      if (isStaleSession()) return;
       if (state.activeConvId !== targetCidBeforeAwait) {
         if (targetCidBeforeAwait && prevDraftRaw) Agy.saveDraft?.(targetCidBeforeAwait, prevDraftRaw);
         return;
@@ -379,6 +383,7 @@
     const prevAttachments = [...state.attachments];
     const prevContexts = [...state.contextConversations];
     const restoreComposer = () => {
+      if (isStaleSession()) return;
       if (state.activeConvId !== targetCidBeforeAwait) {
         if (targetCidBeforeAwait && prevDraftRaw) Agy.saveDraft?.(targetCidBeforeAwait, prevDraftRaw);
         return;
@@ -416,10 +421,12 @@
     if (!state.activeConvId) {
       try {
         await createNewConversation();
+        if (isStaleSession()) return;
         if (targetCidBeforeAwait === null && state.activeConvId) {
           targetCidBeforeAwait = state.activeConvId;
         }
       } catch (e) {
+        if (isStaleSession()) return;
         restoreComposer();
         showToast(e.message || "Failed to create conversation", 4500);
         return;

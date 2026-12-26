@@ -354,7 +354,7 @@
     if (!wrap) return;
 
     const thoughtSummary = wrap.querySelector(".thought-card > summary span:first-child");
-    if (thoughtSummary) thoughtSummary.textContent = "Thinking";
+    if (thoughtSummary) thoughtSummary.textContent = "Thought";
 
     wrap.querySelectorAll(".md-body").forEach((el) => {
       if (!el.dataset.enhanced) {

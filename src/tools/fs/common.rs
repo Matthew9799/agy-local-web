@@ -166,8 +166,10 @@ impl GitIgnoreMatcher {
 pub(super) fn walk_workspace_filtered_tracked(
     root: &Path,
     hit_limit: Arc<AtomicBool>,
+    db_dir: Option<&Path>,
 ) -> impl Iterator<Item = walkdir::DirEntry> {
     let gitignore = Arc::new(GitIgnoreMatcher::load_for_root(root));
+    let db_canon = db_dir.and_then(|d| std::fs::canonicalize(d).ok());
     let mut seen = 0usize;
     WalkDir::new(root)
         .follow_links(false)
@@ -177,6 +179,24 @@ pub(super) fn walk_workspace_filtered_tracked(
                 return true;
             }
             let n = e.file_name().to_string_lossy();
+            if matches!(n.as_ref(), ".agy_web_secret" | "initial_password.txt") {
+                return false;
+            }
+            if let Some(ref dbc) = db_canon {
+                let p = e.path();
+                if [
+                    "file_backups",
+                    "uploads",
+                    "shared",
+                    "sdk_sessions",
+                    "tool_spill",
+                ]
+                .iter()
+                .any(|sub| p.starts_with(dbc.join(sub)))
+                {
+                    return false;
+                }
+            }
             let is_dir = e.file_type().is_dir();
             if is_dir && DEFAULT_IGNORED_DIRS.contains(&n.as_ref()) {
                 return false;

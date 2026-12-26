@@ -12,6 +12,7 @@ const SHELL = [
   "/static/css/modals.css?v=99",
   "/static/css/responsive.css?v=99",
   "/static/vendor/purify.min.js",
+  "/static/vendor/highlight-dark.min.css",
   "/static/js/core.js?v=99",
   "/static/js/contracts.js?v=99",
   "/static/js/markdown.js?v=99",
@@ -92,7 +93,7 @@ self.addEventListener("fetch", (ev) => {
             caches.open(CACHE).then((c) => c.put(cacheKey, clone));
           }
           return res;
-        });
+        }).catch(() => Response.error());
       })
     );
     return;

@@ -111,7 +111,7 @@ impl ShellPool {
             return (out, Some(tid));
         }
 
-        let wrapped = wrap_host_command(cmd, if explicit_cwd.is_some() { cwd } else { "" });
+        let wrapped = wrap_host_command(cmd, cwd);
         let mut command = Command::new("/bin/bash");
         command.env_clear();
         for var in [
