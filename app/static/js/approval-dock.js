@@ -84,6 +84,7 @@
   // user hasn't sent a message. The banner only appears for user-initiated sends.
   async function runGoldenPrefillEnsure(opts = {}) {
     const showBanner = !opts.silent;
+    const epoch = Agy.getSessionEpoch?.();
     if (_goldenEnsurePromise && !opts.force) return _goldenEnsurePromise;
     if (state.goldenPrefillBusy && !opts.force) return { ok: true, in_flight: true };
     if (showBanner) {
@@ -94,12 +95,15 @@
     const p = (async () => {
       try {
         const res = await api("/api/llama-slots/ensure", { method: "POST" });
+        const superseded = _goldenEnsurePromise !== p;
+        const staleSession = epoch != null && Agy.getSessionEpoch?.() !== epoch;
         const ok = res && res.ok !== false && !res.error;
-        if (showBanner) {
+        if (showBanner && !superseded) {
           state.goldenPrefillBusy = false;
           syncSendDisabled();
           setGoldenBanner(null);
         }
+        if (superseded || staleSession) return res || {};
         if (!ok) {
           const err = (res && (res.error || res.reason)) || "golden prefill unavailable";
           if (!opts.silent) showToast(`Golden prefill: ${err}`, 5000);
@@ -109,12 +113,15 @@
         Agy.refreshGoldenPrefillPanel?.();
         return res || {};
       } catch (e) {
-        if (showBanner) {
+        const superseded = _goldenEnsurePromise !== p;
+        if (showBanner && !superseded) {
           state.goldenPrefillBusy = false;
           syncSendDisabled();
           setGoldenBanner(null);
         }
-        if (!opts.silent) showToast(`Golden prefill check failed: ${e.message}`, 4500);
+        if (!superseded && !opts.silent && (epoch == null || Agy.getSessionEpoch?.() === epoch)) {
+          showToast(`Golden prefill check failed: ${e.message}`, 4500);
+        }
         return { ok: false, error: e.message };
       } finally {
         if (_goldenEnsurePromise === p) _goldenEnsurePromise = null;
@@ -127,6 +134,15 @@
   function updateLiveThoughtPeek() {}
 
   let _approvalPollTimer = null;
+  const _recentlyResolvedApprovals = new Map();
+  const _recentlyResolvedQuestions = new Map();
+  const RESOLVED_TTL_MS = 30000;
+  function _pruneResolved(map) {
+    const cutoff = Date.now() - RESOLVED_TTL_MS;
+    for (const [k, ts] of map) {
+      if (ts < cutoff) map.delete(k);
+    }
+  }
   function syncApprovalDockState(dock) {
     if (!dock) return;
     dock.classList.toggle("has-question", Boolean(dock.querySelector(".question-card")));
@@ -156,6 +172,8 @@
       const questionIds = new Set(pendingQuestions.map((q) => q.question_id));
       const dock = $("approval-dock");
       if (dock) {
+        _pruneResolved(_recentlyResolvedApprovals);
+        _pruneResolved(_recentlyResolvedQuestions);
         dock.querySelectorAll(".approval-card").forEach((el) => {
           if (!pendingIds.has(el.dataset.approvalId)) el.remove();
         });
@@ -163,12 +181,14 @@
           if (!questionIds.has(el.dataset.questionId)) el.remove();
         });
         for (const p of pendingList) {
+          if (_recentlyResolvedApprovals.has(p.approval_id)) continue;
           if (!dock.querySelector(`[data-approval-id="${Agy.cssEscape(p.approval_id)}"]`)) {
             showPendingApprovalInDock(p);
             showToast(`Approval needed: ${p.name}`, 4500);
           }
         }
         for (const q of pendingQuestions) {
+          if (_recentlyResolvedQuestions.has(q.question_id)) continue;
           if (!dock.querySelector(`[data-question-id="${Agy.cssEscape(q.question_id)}"]`)) {
             showPendingQuestionInDock(q);
             showToast(q.title ? `Input needed: ${q.title}` : "Antigravity has a question", 4500);
@@ -477,6 +497,8 @@
 
   function markApprovalResolved(approvalId, _approved, _timeout = false) {
     if (!approvalId) return;
+    _pruneResolved(_recentlyResolvedApprovals);
+    _recentlyResolvedApprovals.set(approvalId, Date.now());
     const dock = $("approval-dock");
     if (dock) {
       dock.querySelector(`[data-approval-id="${Agy.cssEscape(approvalId)}"]`)?.remove();
@@ -693,6 +715,8 @@
 
   function markQuestionResolved(questionId) {
     if (!questionId) return;
+    _pruneResolved(_recentlyResolvedQuestions);
+    _recentlyResolvedQuestions.set(questionId, Date.now());
     const dock = $("approval-dock");
     if (dock) {
       dock.querySelector(`[data-question-id="${Agy.cssEscape(questionId)}"]`)?.remove();

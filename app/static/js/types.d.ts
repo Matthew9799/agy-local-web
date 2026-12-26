@@ -3,30 +3,30 @@
 // Enforced byte-for-byte by tests/test_contracts.rs.
 
 export interface ChatReq {
-  compact?: boolean;
-  context_conversation_ids?: string[];
-  force_compact?: boolean;
-  message?: string;
-  prompt?: string;
+  compact?: boolean | null;
+  context_conversation_ids?: string[] | null;
+  force_compact?: boolean | null;
+  message?: string | null;
+  prompt?: string | null;
 }
 
 export interface ConnectionConfigReq {
-  api_key?: string;
-  base_url?: string;
-  clear_api_key?: boolean;
-  compaction_token_threshold?: number;
-  extra_headers?: unknown;
-  label?: string;
-  lms2_proxy_url?: string;
-  lms_proxy_url?: string;
-  model?: string;
-  proxy_mode?: string;
-  strata_host?: string;
-  strata_mac?: string;
-  strata_port?: number;
-  type?: string;
-  wol_broadcasts?: string[];
-  wol_enabled?: boolean;
+  api_key?: string | null;
+  base_url?: string | null;
+  clear_api_key?: boolean | null;
+  compaction_token_threshold?: number | null;
+  extra_headers?: unknown | null;
+  label?: string | null;
+  lms2_proxy_url?: string | null;
+  lms_proxy_url?: string | null;
+  model?: string | null;
+  proxy_mode?: string | null;
+  strata_host?: string | null;
+  strata_mac?: string | null;
+  strata_port?: number | null;
+  type?: string | null;
+  wol_broadcasts?: string[] | null;
+  wol_enabled?: boolean | null;
 }
 
 export interface ConversationRow {
@@ -54,74 +54,74 @@ export interface ConversationRow {
 }
 
 export interface CreateConversationReq {
-  allow_all_tools?: boolean;
-  allow_outside_reads?: boolean;
-  backend?: string;
-  lightweight?: boolean;
-  mcp_servers?: string[];
-  model?: string;
-  persona_id?: string;
-  proxy_mode?: string;
-  reasoning_level?: string;
-  review_file_edits?: boolean;
-  title?: string;
-  workspace?: string;
+  allow_all_tools?: boolean | null;
+  allow_outside_reads?: boolean | null;
+  backend?: string | null;
+  lightweight?: boolean | null;
+  mcp_servers?: string[] | null;
+  model?: string | null;
+  persona_id?: string | null;
+  proxy_mode?: string | null;
+  reasoning_level?: string | null;
+  review_file_edits?: boolean | null;
+  title?: string | null;
+  workspace?: string | null;
 }
 
 export interface CreateScheduleReq {
-  backend?: string;
-  cron?: string;
-  cron_expr?: string;
-  enabled?: boolean;
-  name?: string;
-  persona_id?: string;
-  prompt?: string;
-  steps?: unknown[];
-  workspace?: string;
+  backend?: string | null;
+  cron?: string | null;
+  cron_expr?: string | null;
+  enabled?: boolean | null;
+  name?: string | null;
+  persona_id?: string | null;
+  prompt?: string | null;
+  steps?: unknown[] | null;
+  workspace?: string | null;
 }
 
 export interface CreateSubagentBatchReq {
-  items?: unknown[];
-  max_parallel?: number;
-  tasks?: unknown[];
+  items?: unknown[] | null;
+  max_parallel?: number | null;
+  tasks?: unknown[] | null;
 }
 
 export interface CreateSubagentReq {
-  batch_id?: string;
-  model?: string;
-  prompt?: string;
-  read_only?: boolean;
-  role?: string;
-  title?: string;
-  workspace?: string;
+  batch_id?: string | null;
+  model?: string | null;
+  prompt?: string | null;
+  read_only?: boolean | null;
+  role?: string | null;
+  title?: string | null;
+  workspace?: string | null;
 }
 
 export interface CreateWfTemplateReq {
-  name?: string;
-  steps?: unknown[];
+  name?: string | null;
+  steps?: unknown[] | null;
 }
 
 export interface CreateWorkflowReq {
-  steps?: unknown[];
-  title?: string;
+  steps?: unknown[] | null;
+  title?: string | null;
 }
 
 export interface Fail2BanUnbanReq {
-  ip?: string;
-  jail?: string;
+  ip?: string | null;
+  jail?: string | null;
 }
 
 export interface ForkConversationReq {
-  message_id?: string;
+  message_id?: string | null;
 }
 
 export interface LaunchWfTemplateReq {
-  conversation_id?: string;
+  conversation_id?: string | null;
 }
 
 export interface McpScanDirsReq {
-  dirs?: string[];
-  scan_dirs?: string[];
+  dirs?: string[] | null;
+  scan_dirs?: string[] | null;
 }
 
 export interface MessageRow {
@@ -140,72 +140,72 @@ export interface MessageRow {
 }
 
 export interface OpsRunScriptReq {
-  name?: string;
-  script?: string;
+  name?: string | null;
+  script?: string | null;
 }
 
 export interface PasskeyLoginBeginReq {
-  username?: string;
+  username?: string | null;
 }
 
 export interface PasskeyLoginCompleteReq {
-  challenge_id?: string;
-  credential?: Record<string, unknown>;
-  username?: string;
+  challenge_id?: string | null;
+  credential?: Record<string, unknown> | null;
+  username?: string | null;
 }
 
 export interface PasskeyRegBeginReq {
-  current_password?: string;
-  password?: string;
-  totp_code?: string;
+  current_password?: string | null;
+  password?: string | null;
+  totp_code?: string | null;
 }
 
 export interface PasskeyRegCompleteReq {
-  credential?: Record<string, unknown>;
-  name?: string;
+  credential?: Record<string, unknown> | null;
+  name?: string | null;
 }
 
 export interface PatchAutoResumeReq {
-  enabled?: boolean;
+  enabled?: boolean | null;
 }
 
 export interface PatchConversationReq {
-  allow_all_tools?: boolean;
-  allow_outside_reads?: boolean;
-  backend?: string;
-  lightweight?: boolean;
-  mcp_servers?: string[];
-  model?: string;
-  persona_id?: string;
-  pinned?: boolean;
-  proxy_mode?: string;
-  reasoning_level?: string;
-  review_file_edits?: boolean;
-  title?: string;
-  workspace?: string;
+  allow_all_tools?: boolean | null;
+  allow_outside_reads?: boolean | null;
+  backend?: string | null;
+  lightweight?: boolean | null;
+  mcp_servers?: string[] | null;
+  model?: string | null;
+  persona_id?: string | null;
+  pinned?: boolean | null;
+  proxy_mode?: string | null;
+  reasoning_level?: string | null;
+  review_file_edits?: boolean | null;
+  title?: string | null;
+  workspace?: string | null;
 }
 
 export interface PatchScheduleReq {
-  backend?: string;
-  cron?: string;
-  cron_expr?: string;
-  enabled?: boolean;
-  name?: string;
-  persona_id?: string;
-  prompt?: string;
-  steps?: unknown[];
-  workspace?: string;
+  backend?: string | null;
+  cron?: string | null;
+  cron_expr?: string | null;
+  enabled?: boolean | null;
+  name?: string | null;
+  persona_id?: string | null;
+  prompt?: string | null;
+  steps?: unknown[] | null;
+  workspace?: string | null;
 }
 
 export interface PatchSkillReq {
-  content?: string;
-  description?: string;
-  enabled?: boolean;
+  content?: string | null;
+  description?: string | null;
+  enabled?: boolean | null;
 }
 
 export interface PatchWfTemplateReq {
-  name?: string;
-  steps?: unknown[];
+  name?: string | null;
+  steps?: unknown[] | null;
 }
 
 export interface PushKeysDto {
@@ -215,11 +215,11 @@ export interface PushKeysDto {
 
 export interface PushSubscribeReq {
   endpoint: string;
-  keys?: Record<string, unknown>;
+  keys?: Record<string, unknown> | null;
 }
 
 export interface PushUnsubscribeReq {
-  endpoint?: string;
+  endpoint?: string | null;
 }
 
 export interface PutResumeNoteReq {
@@ -227,27 +227,27 @@ export interface PutResumeNoteReq {
 }
 
 export interface PutSubagentSettingsReq {
-  enabled?: boolean;
-  max_parallel?: number;
-  native_enabled?: boolean;
-  orchestrator_only?: boolean;
+  enabled?: boolean | null;
+  max_parallel?: number | null;
+  native_enabled?: boolean | null;
+  orchestrator_only?: boolean | null;
 }
 
 export interface RefreshSummaryReq {
-  force?: boolean;
+  force?: boolean | null;
 }
 
 export interface ResolveApprovalReq {
-  allow?: boolean;
-  approved?: boolean;
+  allow?: boolean | null;
+  approved?: boolean | null;
 }
 
 export interface ResolveQuestionReq {
-  answer?: unknown;
-  answers?: unknown;
-  skip?: boolean;
-  skipped?: boolean;
-  text?: string;
+  answer?: unknown | null;
+  answers?: unknown | null;
+  skip?: boolean | null;
+  skipped?: boolean | null;
+  text?: string | null;
 }
 
 export interface ScheduleRow {
@@ -265,26 +265,27 @@ export interface ScheduleRow {
   persona_id: string;
   prompt: string;
   steps: unknown[];
+  steps_json: string;
   workflow_id: string;
   workspace: string;
 }
 
 export interface SteerTextReq {
-  text?: string;
+  text?: string | null;
 }
 
 export interface StrataLoadReq {
-  idle_unload_minutes?: number;
-  model?: string;
+  idle_unload_minutes?: number | null;
+  model?: string | null;
 }
 
 export interface StrataUnloadReq {
-  model?: string;
+  model?: string | null;
 }
 
 export interface TerminalRunReq {
-  command?: string;
-  cwd?: string;
+  command?: string | null;
+  cwd?: string | null;
 }
 
 export interface WriteFileReq {

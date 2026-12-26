@@ -21,6 +21,9 @@
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
 }
 .modal-card-wide { max-width: 640px; width: min(94vw, 640px); }
+.modal-sm { max-width: 400px; width: min(92vw, 400px); }
+.modal-head { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+.modal-head h3 { margin: 0; font-size: 15px; }
 .modal-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); }
 .modal-header h3 { margin: 0; font-size: 16px; }
 .modal-body { flex: 1; min-height: 0; padding: 16px 18px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }

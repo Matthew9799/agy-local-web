@@ -451,11 +451,8 @@ def test_templates_button_renders_template_menu(page, client):
     client.post("/api/templates", json={"name": "Chunk2 Tpl", "prompt": "tpl body"})
     page.click("#btn-templates")
     page.wait_for_timeout(250)
-    # some menu/popover became visible containing the template name
     body = page.evaluate("document.body.textContent")
-    assert "Chunk2 Tpl" in body or page.evaluate(
-        "!!document.querySelector('.template-menu, .templates-popover, #templates-popover')"
-    )
+    assert "Chunk2 Tpl" in body
     page.keyboard.press("Escape")
 
 
@@ -469,14 +466,12 @@ def test_jump_bottom_button_appears_on_scroll(page):
             for (let i = 0; i < 60; i++) { const d = document.createElement('div');
               d.style.height = '60px'; d.textContent = 'filler ' + i; box.appendChild(d); } }"""
     )
-    page.evaluate("document.getElementById('messages').scrollTop = 0")
+    page.evaluate("const b = document.getElementById('messages'); b.scrollTop = b.scrollHeight; b.dispatchEvent(new Event('scroll')); b.scrollTop = 0; b.dispatchEvent(new Event('scroll'));")
+    page.wait_for_timeout(250)
+    assert page.evaluate("!document.getElementById('btn-jump-bottom').classList.contains('hidden')")
+    page.click("#btn-jump-bottom")
     page.wait_for_timeout(200)
-    if page.evaluate("!document.getElementById('btn-jump-bottom').classList.contains('hidden')"):
-        page.click("#btn-jump-bottom")
-        page.wait_for_timeout(200)
-        assert page.evaluate(
-            "document.getElementById('messages').scrollTop > 0 || document.getElementById('btn-jump-bottom').classList.contains('hidden')"
-        )
+    assert page.evaluate("document.getElementById('messages').scrollTop > 0")
 
 
 def test_prompt_history_arrow_up(page):

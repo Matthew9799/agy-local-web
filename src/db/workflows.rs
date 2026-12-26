@@ -240,7 +240,7 @@ impl Database {
             builder.push_i64("attempt", a);
         }
         if let Some(t) = tokens {
-            builder.push_i64("tokens", t as i64);
+            builder.push_i64("tokens", t.min(i64::MAX as u64) as i64);
         }
         if let Some(s) = steer_text {
             builder.push_str("steer_text", s.chars().take(2000).collect::<String>());

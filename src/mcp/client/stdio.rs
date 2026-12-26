@@ -323,6 +323,7 @@ pub(super) async fn query_stdio_mcp(
         entry.session = Some(spawn_stdio_session(server).await?);
     }
 
+    let is_tool_call = request_payload.is_some();
     let first_payload = request_payload
         .as_ref()
         .map(|(name, args)| (*name, args.clone()));
@@ -335,11 +336,18 @@ pub(super) async fn query_stdio_mcp(
             entry.last_used = Instant::now();
             Ok(v)
         }
-        Err(err) if reused => {
+        Err(err)
+            if reused
+                && (!is_tool_call
+                    || err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+                    || err.to_string().contains("MCP stdio stdin closed")) =>
+        {
             tracing::debug!(
                 server = %server["id"].as_str().unwrap_or("mcp"),
                 error = %err,
-                "pooled stdio MCP call failed; respawning once"
+                "pooled stdio MCP call failed before execution; respawning once"
             );
             if let Some(dead) = entry.session.take() {
                 dead.shutdown().await;

@@ -20,12 +20,24 @@ pub struct StaleSet {
     pub created_at: f64,
 }
 
-/// Delete a backup set directory immediately.
+/// Delete a backup set directory immediately and prune its ledger entry.
 pub fn purge_set(db: &Database, cid: &str, turn_id: &str) -> bool {
     let root = backups_root_for_db(db);
     let dir = turn_set_dir_for_db(db, cid, turn_id);
     if is_safe_child_dir(&root, &dir) {
-        return std::fs::remove_dir_all(&dir).is_ok();
+        let removed = std::fs::remove_dir_all(&dir).is_ok();
+        if removed {
+            let _lg = lock_unpoison(ledger_lock());
+            let mut ledger = load_ledger(db);
+            let before = ledger.len();
+            ledger.retain(|e| {
+                !(e["cid"].as_str() == Some(cid) && e["turn_id"].as_str() == Some(turn_id))
+            });
+            if ledger.len() != before {
+                let _ = db.set_setting(LEDGER_KEY, &Value::Array(ledger));
+            }
+        }
+        return removed;
     }
     false
 }
@@ -201,6 +213,7 @@ pub fn sweep_backups(db: &Database) -> usize {
         }
         let _ = std::fs::remove_dir(&conv_path);
     }
+    let mut removed_dirs: HashSet<PathBuf> = HashSet::new();
     if total_bytes > MAX_TOTAL_BACKUP_BYTES {
         kept_global.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for (_, sz, dir, conv_path) in kept_global {
@@ -208,10 +221,28 @@ pub fn sweep_backups(db: &Database) -> usize {
                 break;
             }
             if is_safe_child_dir(&root, &dir) && std::fs::remove_dir_all(&dir).is_ok() {
+                removed_dirs.insert(dir);
                 removed += 1;
                 total_bytes = total_bytes.saturating_sub(sz);
                 let _ = std::fs::remove_dir(&conv_path);
             }
+        }
+    }
+    if !removed_dirs.is_empty() {
+        let _lg = lock_unpoison(ledger_lock());
+        let mut ledger = load_ledger(db);
+        let before = ledger.len();
+        ledger.retain(|e| {
+            let cid = e["cid"].as_str().unwrap_or("");
+            let tid = e["turn_id"].as_str().unwrap_or("");
+            if cid.is_empty() || tid.is_empty() {
+                return false;
+            }
+            let dir = turn_set_dir_for_db(db, cid, tid);
+            !removed_dirs.contains(&dir)
+        });
+        if ledger.len() != before {
+            let _ = db.set_setting(LEDGER_KEY, &Value::Array(ledger));
         }
     }
     removed

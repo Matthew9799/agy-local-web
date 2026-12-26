@@ -583,6 +583,7 @@ pub struct ScheduleRow {
     pub next_run_at: Option<f64>,
     pub created_at: f64,
     pub workflow_id: String,
+    pub steps_json: String,
     pub steps: Vec<Value>,
 }
 
@@ -931,6 +932,7 @@ pub fn contract_specs() -> BTreeMap<&'static str, BTreeMap<&'static str, FieldSp
             ("next_run_at", f("float", false)),
             ("created_at", f("float", true)),
             ("workflow_id", f("string", true)),
+            ("steps_json", f("string", true)),
             ("steps", f("array", true)),
         ],
     );

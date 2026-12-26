@@ -47,9 +47,33 @@ impl AgentManager {
                 "{}/v1beta/models/{safe_model}:generateContent",
                 crate::engines::gemini_api_base_url()
             );
-            let resp = self
-                .http
-                .post(&url)
+            let (validated_url, addrs) =
+                crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
+                    .await
+                    .ok()?;
+            let host_non_ip = validated_url.host_str().is_some_and(|h| {
+                h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+            });
+            if host_non_ip && addrs.is_empty() {
+                return None;
+            }
+            let pinned_holder;
+            let gem_client: &reqwest::Client = if host_non_ip {
+                pinned_holder = crate::util::build_pinned_client(
+                    &validated_url,
+                    &addrs,
+                    Duration::from_secs(10),
+                    Some(Duration::from_secs(30)),
+                )
+                .ok()?;
+                &pinned_holder
+            } else {
+                &self.http
+            };
+            let resp = gem_client
+                .post(validated_url.as_str())
                 .header("x-goog-api-key", eff_key.trim())
                 .json(&json!({
                     "contents": [{"parts": [{"text": prompt}]}],
@@ -77,10 +101,14 @@ impl AgentManager {
             return None;
         }
         let root = crate::engines::root_url_from_base(base_url);
-        let cached_caps = crate::cache::cache_get(&crate::strata::reasoning_caps_cache_key(
-            &root,
-            crate::strata::effective_api_key(api_key),
-        ));
+        let extra_headers = upstream["extra_headers"].clone();
+        let extra_hdrs_map = crate::util::json_string_map(&extra_headers);
+        let cached_caps =
+            crate::cache::cache_get(&crate::strata::reasoning_caps_cache_key_with_headers(
+                &root,
+                crate::strata::effective_api_key(api_key),
+                &extra_hdrs_map,
+            ));
         let none_rejected = cached_caps
             .as_ref()
             .and_then(|c| c["reasoning_effort_rejected"].as_array())
@@ -92,19 +120,22 @@ impl AgentManager {
                 })
             })
             .unwrap_or(false);
-        let extra_headers = upstream["extra_headers"].clone();
         let url = format!("{base_url}/chat/completions");
         let (validated_url, addrs) =
             crate::util::validate_outbound_url_resolved_addrs(&url, false, false)
                 .await
                 .ok()?;
+        let host_non_ip = validated_url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_err()
+        });
+        if host_non_ip && addrs.is_empty() {
+            tracing::warn!("one_shot_completion skipped: empty DNS resolution for host");
+            return None;
+        }
         let pinned_holder;
-        let one_shot_client: &reqwest::Client = if !addrs.is_empty()
-            && validated_url.host_str().is_some_and(|h| {
-                h.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_err()
-            }) {
+        let one_shot_client: &reqwest::Client = if host_non_ip {
             pinned_holder = crate::util::build_pinned_client(
                 &validated_url,
                 &addrs,
@@ -116,7 +147,6 @@ impl AgentManager {
         } else {
             &self.http
         };
-        let extra_hdrs_map = crate::util::json_string_map(&extra_headers);
         let eff_key = crate::strata::effective_api_key(api_key);
         let messages = json!([{"role": "user", "content": prompt}]);
         let send_chat = |with_no_think: bool| {

@@ -517,7 +517,21 @@
       if (ev.dataTransfer?.files?.length) uploadAttachments(ev.dataTransfer.files);
     });
 
-    $("btn-templates").addEventListener("click", () => $("templates-popover").classList.toggle("hidden"));
+    $("btn-templates").addEventListener("click", async () => {
+      const pop = $("templates-popover");
+      const opening = pop.classList.contains("hidden");
+      pop.classList.toggle("hidden");
+      if (opening && state.user) {
+        const epoch = Agy.getSessionEpoch?.();
+        try {
+          const data = await api("/api/templates");
+          if (state.user && (epoch == null || Agy.getSessionEpoch?.() === epoch) && Array.isArray(data?.templates)) {
+            state.templates = data.templates;
+            renderTemplates();
+          }
+        } catch {}
+      }
+    });
     $("btn-add-template").addEventListener("click", async () => {
       const name = await Agy.promptText("Template name:");
       if (!name) return;

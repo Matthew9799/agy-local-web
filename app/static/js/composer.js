@@ -370,7 +370,10 @@
       } finally {
         _preSendInFlight = false;
       }
-      if (state.activeConvId !== targetCidBeforeAwait) return;
+      if (state.activeConvId !== targetCidBeforeAwait) {
+        if (targetCidBeforeAwait && prevDraftRaw) Agy.saveDraft?.(targetCidBeforeAwait, prevDraftRaw);
+        return;
+      }
     }
 
     const prevAttachments = [...state.attachments];
@@ -423,10 +426,15 @@
       }
     }
     const cid = state.activeConvId;
+    if (!cid) {
+      restoreComposer();
+      return;
+    }
 
     if (state.streaming) {
       try {
         const res = await Agy.typedApi("ChatReq", `/api/conversations/${encodeURIComponent(cid)}/chat`, { prompt, force_compact: forceCompact, context_conversation_ids: contextConvIds }, { method: "POST" });
+        if (state.activeConvId !== cid) return;
         if (res && res.queued) {
           state.queue = res.queue || [];
           if (res.gen != null) state.turnGen = Number(res.gen);
@@ -434,7 +442,7 @@
           showToast("Follow-up queued");
         }
       } catch (e) {
-        restoreComposer();
+        if (state.activeConvId === cid) restoreComposer();
         showToast(`Steer/queue failed: ${e.message}`, 4500);
       }
       return;

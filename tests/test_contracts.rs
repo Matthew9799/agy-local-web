@@ -148,15 +148,10 @@ fn render_types_dts(specs: &BTreeMap<&'static str, BTreeMap<&'static str, FieldS
          // Enforced byte-for-byte by tests/test_contracts.rs.\n\n",
     );
     for (name, fields) in specs {
-        let is_row = name.ends_with("Row");
         out.push_str(&format!("export interface {name} {{\n"));
         for (field, spec) in fields {
             let opt = if spec.required { "" } else { "?" };
-            let null_union = if is_row && !spec.required {
-                " | null"
-            } else {
-                ""
-            };
+            let null_union = if !spec.required { " | null" } else { "" };
             out.push_str(&format!(
                 "  {field}{opt}: {}{null_union};\n",
                 ts_type(spec.ty)
@@ -328,6 +323,7 @@ fn test_db_row_dtos_match_live_postgres_columns_and_round_trip() {
         dto: &'a str,
         table: &'a str,
         renames: &'a [(&'a str, &'a str)],
+        extras: &'a [&'a str],
     }
 
     let cases = [
@@ -335,6 +331,7 @@ fn test_db_row_dtos_match_live_postgres_columns_and_round_trip() {
             dto: "ConversationRow",
             table: "conversations",
             renames: &[("mcp_servers_json", "mcp_servers")],
+            extras: &[],
         },
         DtoTableCase {
             dto: "MessageRow",
@@ -344,11 +341,13 @@ fn test_db_row_dtos_match_live_postgres_columns_and_round_trip() {
                 ("usage_json", "usage"),
                 ("segments_json", "segments"),
             ],
+            extras: &[],
         },
         DtoTableCase {
             dto: "ScheduleRow",
             table: "schedules",
-            renames: &[("steps_json", "steps")],
+            renames: &[],
+            extras: &["steps"],
         },
     ];
 
@@ -366,6 +365,9 @@ fn test_db_row_dtos_match_live_postgres_columns_and_round_trip() {
                 case.table
             );
             cols.insert(dto_field.to_string());
+        }
+        for &extra in case.extras {
+            cols.insert(extra.to_string());
         }
         let dto_fields: BTreeSet<String> = specs
             .get(case.dto)

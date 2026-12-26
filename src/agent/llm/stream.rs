@@ -369,7 +369,7 @@ impl AgentManager {
                                     "text": volatile_part.trim_start_matches('\n')
                                 }
                             ]);
-                        } else {
+                        } else if !sys_txt.is_empty() {
                             sys["content"] = json!([{
                                 "type": "text",
                                 "text": sys_txt,
@@ -392,7 +392,11 @@ impl AgentManager {
                         .rev()
                         .find(|m| matches!(m["role"].as_str(), Some("user" | "tool")))
                     {
-                        if let Some(txt) = tail_msg["content"].as_str().map(str::to_string) {
+                        if let Some(txt) = tail_msg["content"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                        {
                             tail_msg["content"] = json!([{
                                 "type": "text",
                                 "text": txt,

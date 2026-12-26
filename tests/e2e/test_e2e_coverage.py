@@ -75,7 +75,17 @@ def _interactive_ids(html: str) -> set[str]:
 
 
 def _e2e_source() -> str:
-    return "\n".join(p.read_text() for p in sorted(E2E_DIR.glob("test_e2e_*.py")))
+    parts = []
+    for p in sorted(E2E_DIR.glob("test_e2e_*.py")):
+        txt = p.read_text()
+        if p.name == "test_e2e_coverage.py":
+            # Exclude EXCLUDED dict and meta-tests themselves so self-references
+            # never inflate coverage, while keeping real Playwright test bodies.
+            marker = "def test_sidebar_and_composer_controls_covered("
+            idx = txt.find(marker)
+            txt = txt[idx:] if idx >= 0 else ""
+        parts.append(txt)
+    return "\n".join(parts)
 
 
 def test_every_button_is_covered_by_a_test():

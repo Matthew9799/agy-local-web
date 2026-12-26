@@ -146,11 +146,13 @@ def test_artifacts_tab_refresh(page, client):
             "kind": "markdown",
         },
     )
+    page.goto(f"{page.url.split('?')[0]}?cid={conv['id']}")
+    page.wait_for_selector("#composer", timeout=10000)
     _open_drawer(page)
     _select_tab(page, "artifacts")
     page.click("#btn-refresh-artifacts")
     page.wait_for_timeout(600)
-    assert (page.text_content("#tab-artifacts") or "").strip()
+    assert "Chunk3 Artifact" in (page.text_content("#tab-artifacts") or "")
 
 
 def test_artifact_action_buttons_present(page):

@@ -100,7 +100,7 @@ pub fn get_rp_info(headers: &HeaderMap) -> (String, String) {
     } else {
         "https"
     };
-    let origin = format!("{}://{}", proto, host);
+    let origin = format!("{}://{}", proto, host.to_ascii_lowercase());
     (rp_id, origin)
 }
 

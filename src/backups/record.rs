@@ -60,7 +60,7 @@ pub fn record_backup(
     let orig_path = set_dir.join(format!("{name}.orig"));
 
     // Copy original bytes once per file per turn so multiple edits preserve the pre-turn state.
-    let write_0600_nofollow = |path: &Path, bytes: &[u8]| {
+    let write_0600_nofollow = |path: &Path, bytes: &[u8]| -> bool {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -68,18 +68,31 @@ pub fn record_backup(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        if let Ok(mut f) = opts.open(path) {
-            let _ = std::io::Write::write_all(&mut f, bytes);
+        match opts.open(path) {
+            Ok(mut f) => {
+                if let Err(e) = std::io::Write::write_all(&mut f, bytes) {
+                    tracing::warn!(path = %path.display(), error = %e, "backup orig write failed");
+                    let _ = std::fs::remove_file(path);
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "backup orig open failed");
+                false
+            }
         }
     };
+    let mut orig_ok = orig_path.is_file() && !is_symlink_path(&orig_path);
     if matches!(op, "delete" | "edit" | "overwrite" | "append")
         && !orig_path.exists()
         && !is_symlink_path(&orig_path)
     {
         if let Some(text) = pre_text {
-            write_0600_nofollow(&orig_path, text.as_bytes());
+            orig_ok = write_0600_nofollow(&orig_path, text.as_bytes());
         } else if let Some(bytes) = read_regular_file_capped(target, MAX_BACKUP_BYTES) {
-            write_0600_nofollow(&orig_path, &bytes);
+            orig_ok = write_0600_nofollow(&orig_path, &bytes);
         }
     }
 
@@ -87,7 +100,7 @@ pub fn record_backup(
         "op": op,
         "path": target.display().to_string(),
         "backup_file": format!("{name}.orig"),
-        "has_orig": orig_path.is_file() && !is_symlink_path(&orig_path),
+        "has_orig": orig_ok && orig_path.is_file() && !is_symlink_path(&orig_path),
         "size": size,
         "ts": ts,
     });

@@ -363,6 +363,8 @@ async fn backup_export_handler(
         .db
         .db_dir()
         .join(format!(".agy_backup_{}.json", Uuid::new_v4().simple()));
+    // Construct guard BEFORE spawn_blocking so client disconnect/cancel removes the file.
+    let cleanup = TempFileCleanup(tmp.clone());
     let db_c = st.db.clone();
     let tmp_for_backup = tmp.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -373,7 +375,6 @@ async fn backup_export_handler(
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let cleanup = TempFileCleanup(tmp.clone());
     let file = tokio::fs::File::open(&tmp)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

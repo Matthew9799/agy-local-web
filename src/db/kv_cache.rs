@@ -94,7 +94,7 @@ impl Database {
         let key_s = key.to_string();
         let now = now_ts();
         let _ = self.with_client(move |c| {
-            if let Some(ms) = restore_ms {
+            if let Some(ms) = restore_ms.filter(|m| *m > 0.0) {
                 c.execute(
                     "UPDATE llama_kv_snapshots SET last_used_at = $2, restore_ms = $3, updated_at = $2 WHERE key = $1",
                     &[&key_s, &now, &ms],

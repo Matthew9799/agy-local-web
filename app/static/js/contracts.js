@@ -238,6 +238,7 @@ const CONTRACT_SPECS = Object.freeze({
       persona_id: { ty: "string", required: true },
       prompt: { ty: "string", required: true },
       steps: { ty: "array", required: true },
+      steps_json: { ty: "string", required: true },
       workflow_id: { ty: "string", required: true },
       workspace: { ty: "string", required: true },
     },

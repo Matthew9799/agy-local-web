@@ -38,7 +38,9 @@ pub async fn ensure_golden_prefill_for(db: &Database, client: &reqwest::Client, 
     let force_restore = GOLDEN_FORCE_RESTORE.load(Ordering::SeqCst);
     if golden_ready_for_level(db, &root, &hash, &norm_level) && !force_rebake && !force_restore {
         let expected_n = known_golden_n_saved(db, &root, &hash, &norm_level);
-        if slot_0_needs_restore(&root, expected_n, &api_key, &extra_headers).await != Some(true) {
+        if slot_0_needs_restore_for_golden(&root, &hash, expected_n, &api_key, &extra_headers).await
+            != Some(true)
+        {
             return;
         }
         tracing::info!(
@@ -76,9 +78,8 @@ async fn ensure_golden_prefill_inner_for(
     if !has_save_path {
         return None;
     }
-    let force_rebake = GOLDEN_FORCE_REBAKE.swap(false, Ordering::SeqCst);
-    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
     let stale = golden_stale_for(db, &norm_level);
+    let force_rebake = GOLDEN_FORCE_REBAKE.load(Ordering::SeqCst);
     if !force_rebake && !stale && golden_file_known_for(db, &norm_level) {
         if slot_0_status(root, &api_key, &extra_headers)
             .await
@@ -90,6 +91,7 @@ async fn ensure_golden_prefill_inner_for(
             );
             return None;
         }
+        GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
         // File is known (local or saved on remote llama-server) and hash matches:
         // restore into slot 0 so this boot's first request hits a warm KV prefix.
         if let Some(restored) = slot_action(
@@ -107,7 +109,7 @@ async fn ensure_golden_prefill_inner_for(
             if n > 0 {
                 let restore_ms = restored["timings"]["restore_ms"].as_f64();
                 db.kv_snapshot_touch(&golden_kv_key(&norm_level), restore_ms);
-                set_golden_ready(root, hash, n);
+                set_golden_ready(root, hash, &norm_level, n);
                 if let Some((_, _, Some(tid))) = slot_0_status(root, &api_key, &extra_headers).await
                 {
                     set_golden_task_id(root, hash, tid);
@@ -129,6 +131,7 @@ async fn ensure_golden_prefill_inner_for(
     // First run, hash drift, forced re-bake, or missing/invalid remote file: bake it now.
     let baked = bake_golden_slot_for(db, client, &norm_level).await;
     if baked["ok"].as_bool().unwrap_or(false) {
+        GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
         Some(baked)
     } else {
         None

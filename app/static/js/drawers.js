@@ -447,14 +447,23 @@
       showToast("Refusing to save partial chunk — load the full file first", 4500);
       return;
     }
+    const targetPath = state.previewPath;
+    const epoch = Agy.getSessionEpoch?.();
+    const saveBtn = $("btn-preview-save");
+    if (saveBtn) saveBtn.disabled = true;
     const content = $("preview-editor").value;
     try {
-      await Agy.typedApi("WriteFileReq", "/api/files/write", { path: state.previewPath, content }, { method: "PUT" });
+      await Agy.typedApi("WriteFileReq", "/api/files/write", { path: targetPath, content }, { method: "PUT" });
+      if (state.previewPath !== targetPath || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       state.previewText = content;
       $("preview-content").textContent = content;
       setFileEditMode(false);
-      showToast(`Saved ${state.previewPath}`);
-    } catch (e) { showToast(`Save failed: ${e.message}`, 4500); }
+      showToast(`Saved ${targetPath}`);
+    } catch (e) {
+      if (epoch == null || Agy.getSessionEpoch?.() === epoch) showToast(`Save failed: ${e.message}`, 4500);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
   }
 
   let _filePreviewSeq = 0;
@@ -462,11 +471,12 @@
   async function openFilePreview(path, offsetLine = 1, append = false) {
     if (append && _filePreviewAppendInFlight) return;
     const mySeq = ++_filePreviewSeq;
-    if (append) _filePreviewAppendInFlight = true;
+    const epoch = Agy.getSessionEpoch?.();
+    _filePreviewAppendInFlight = append;
     try {
       const limit = 400;
       const data = await api(`/api/files/read?path=${encodeURIComponent(path)}&offset_line=${offsetLine}&limit_lines=${limit}`);
-      if (mySeq !== _filePreviewSeq) return;
+      if (mySeq !== _filePreviewSeq || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       state.previewPath = data.path;
       state.previewBinary = Boolean(data.binary);
       if (append && !data.binary) {
@@ -501,9 +511,11 @@
       }
       setFileEditMode(false);
       $("file-preview").classList.remove("hidden");
-    } catch (e) { showToast(e.message); }
+    } catch (e) {
+      if (mySeq === _filePreviewSeq && (epoch == null || Agy.getSessionEpoch?.() === epoch)) showToast(e.message);
+    }
     finally {
-      if (append) _filePreviewAppendInFlight = false;
+      if (append && mySeq === _filePreviewSeq) _filePreviewAppendInFlight = false;
     }
   }
 
@@ -534,21 +546,25 @@
     } catch (e) { view.innerHTML = `<div class="muted small">${escapeHtml(e.message)}</div>`; }
   }
 
+  let _logSourcesSeq = 0;
   async function loadLogSources() {
     const sel = $("log-source-select");
     if (!sel) return;
     const prev = sel.value;
+    const mySeq = ++_logSourcesSeq;
     const epoch = Agy.getSessionEpoch?.();
     try {
       const data = await api("/api/logs/sources");
-      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
+      if (mySeq !== _logSourcesSeq || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       sel.innerHTML = "";
       for (const s of data.sources || []) {
         const opt = document.createElement("option");
         opt.value = s.id; opt.textContent = s.label; sel.appendChild(opt);
       }
       if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
-    } catch (e) { showToast(e.message); }
+    } catch (e) {
+      if (mySeq === _logSourcesSeq && (epoch == null || Agy.getSessionEpoch?.() === epoch)) showToast(e.message);
+    }
   }
 
   function stopLogStream() {

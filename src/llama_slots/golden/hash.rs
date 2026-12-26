@@ -175,7 +175,7 @@ pub(crate) fn record_golden_baked_for(
     let n_u64 = n_saved.as_u64().unwrap_or(0);
     let n_bytes = save_resp["n_written"].as_i64().unwrap_or(0);
     let save_ms = save_resp["timings"]["save_ms"].as_f64().unwrap_or(0.0);
-    set_golden_ready(root, &hash, n_u64);
+    set_golden_ready(root, &hash, &norm, n_u64);
     GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
     GOLDEN_FORCE_REBAKE.store(false, Ordering::SeqCst);
     GOLDEN_CONSECUTIVE_MISSES.store(0, Ordering::SeqCst);
@@ -211,7 +211,7 @@ pub(crate) fn record_golden_baked_for(
 }
 
 pub(crate) fn known_golden_n_saved(db: &Database, root: &str, hash: &str, level: &str) -> u64 {
-    if let Some(n) = golden_ready_n_saved(root, hash) {
+    if let Some(n) = golden_ready_n_saved(root, hash, level) {
         if n > 0 {
             return n;
         }
@@ -272,19 +272,6 @@ pub(crate) async fn slot_0_status(
 
 /// Fast liveness check against `GET {root}/slots` to detect whether slot 0 was
 /// erased, restarted, or overwritten with a shorter unrelated prompt since the
-/// golden slot was marked ready. Returns:
-/// - `Some(true)` if slot 0 is idle and holds fewer tokens than the golden prefix;
-/// - `Some(false)` if slot 0 is busy or already holds at least the golden length;
-/// - `None` if `/slots` could not be read (caller fails soft without blocking).
-pub(crate) async fn slot_0_needs_restore(
-    root: &str,
-    expected_n: u64,
-    api_key: &str,
-    extra_headers: &std::collections::BTreeMap<String, String>,
-) -> Option<bool> {
-    slot_0_needs_restore_for_golden(root, "", expected_n, api_key, extra_headers).await
-}
-
 pub(crate) async fn slot_0_needs_restore_for_golden(
     root: &str,
     prefix_hash: &str,

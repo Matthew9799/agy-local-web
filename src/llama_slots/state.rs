@@ -228,9 +228,10 @@ impl Drop for BusyGuard {
     }
 }
 
-/// Per-process marker: `(root_url, prefix_hash, n_saved)` for which the golden
+/// Per-process marker: `(root_url, prefix_hash, level, n_saved)` for which the golden
 /// slot has been baked or restored this run.
-pub(super) static GOLDEN_READY_STATE: Mutex<Option<(String, String, u64)>> = Mutex::new(None);
+pub(super) static GOLDEN_READY_STATE: Mutex<Option<(String, String, String, u64)>> =
+    Mutex::new(None);
 
 /// Monotonic llama-server `id_task` observed right after baking/restoring the
 /// golden slot, so idle `n_prompt_tokens: 0` on the same `id_task` is not
@@ -371,24 +372,30 @@ pub fn reset_golden_ready() {
     reset_golden_ready_with_reason("unknown");
 }
 
-pub(super) fn set_golden_ready(root: &str, prefix_hash: &str, n_saved: u64) {
+pub(super) fn set_golden_ready(root: &str, prefix_hash: &str, level: &str, n_saved: u64) {
+    let norm = normalize_golden_level(level);
     clear_active_slot_conversation();
-    *lock_unpoison(&GOLDEN_READY_STATE) =
-        Some((root.to_string(), prefix_hash.to_string(), n_saved));
+    *lock_unpoison(&GOLDEN_READY_STATE) = Some((
+        root.to_string(),
+        prefix_hash.to_string(),
+        norm.clone(),
+        n_saved,
+    ));
     *lock_unpoison(&GOLDEN_READY_TASK_ID) = None;
     record_slot_event(
         "set_golden_ready",
         format!(
-            "hash={} n_saved={n_saved}",
+            "hash={} level={norm} n_saved={n_saved}",
             &prefix_hash[..prefix_hash.len().min(12)]
         ),
     );
 }
 
-pub(super) fn golden_ready_n_saved(root: &str, prefix_hash: &str) -> Option<u64> {
+pub(super) fn golden_ready_n_saved(root: &str, prefix_hash: &str, level: &str) -> Option<u64> {
+    let norm = normalize_golden_level(level);
     lock_unpoison(&GOLDEN_READY_STATE)
         .as_ref()
-        .and_then(|(r, h, n)| (r == root && h == prefix_hash).then_some(*n))
+        .and_then(|(r, h, l, n)| (r == root && h == prefix_hash && l == &norm).then_some(*n))
 }
 
 pub(super) fn golden_ready_for(db: &Database, root: &str, prefix_hash: &str) -> bool {
@@ -401,10 +408,11 @@ pub(super) fn golden_ready_for_level(
     prefix_hash: &str,
     level: &str,
 ) -> bool {
+    let norm = normalize_golden_level(level);
     let matches = lock_unpoison(&GOLDEN_READY_STATE)
         .as_ref()
-        .is_some_and(|(r, h, _)| r == root && h == prefix_hash);
-    matches && !golden_stale_for(db, level)
+        .is_some_and(|(r, h, l, _)| r == root && h == prefix_hash && l == &norm);
+    matches && !golden_stale_for(db, &norm)
 }
 
 /// Normalize a conversation's reasoning level to a safe golden-slot key.
@@ -506,4 +514,25 @@ pub fn golden_recovery_pending() -> (bool, bool, u8) {
         GOLDEN_FORCE_REBAKE.load(Ordering::SeqCst),
         GOLDEN_CONSECUTIVE_MISSES.load(Ordering::SeqCst),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_ready_state_tracks_reasoning_level() {
+        reset_golden_ready_with_reason("unit_test");
+        set_golden_ready("http://127.0.0.1:8080", "abc123", "medium", 512);
+        assert_eq!(
+            golden_ready_n_saved("http://127.0.0.1:8080", "abc123", "medium"),
+            Some(512)
+        );
+        assert_eq!(
+            golden_ready_n_saved("http://127.0.0.1:8080", "abc123", "high"),
+            None,
+            "medium golden slot must not report ready for high reasoning level"
+        );
+        reset_golden_ready_with_reason("unit_test_cleanup");
+    }
 }

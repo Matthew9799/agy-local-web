@@ -60,7 +60,13 @@ pub(super) async fn run_step(
         prev_results.insert(id, (res, fin));
     }
     let prompt = interpolate(s["prompt"].as_str().unwrap_or(""), &prev_results);
-    let attempts = 1 + s["max_retries"].as_i64().unwrap_or(0).clamp(0, 3);
+    let raw_retries = s["max_retries"].as_i64().unwrap_or(0).clamp(0, 3);
+    let eff_retries = if s["on_error"].as_str() == Some("retry_step") && raw_retries == 0 {
+        1
+    } else {
+        raw_retries
+    };
+    let attempts = 1 + eff_retries;
     let mut last_err = String::new();
 
     for attempt in 1..=attempts {

@@ -113,7 +113,16 @@ pub(crate) fn is_blocked_mcp_env_key(k: &str) -> bool {
             | "GIT_CONFIG_VALUE_0"
             | "OPENSSL_CONF"
             | "NPM_CONFIG_SCRIPT_SHELL"
+            | "NPM_CONFIG_USERCONFIG"
             | "CARGO_HOME"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "VIRTUAL_ENV"
+            | "WGETRC"
+            | "CURL_HOME"
     ) || k.to_ascii_uppercase().starts_with("GIT_CONFIG_KEY_")
         || k.to_ascii_uppercase().starts_with("GIT_CONFIG_VALUE_")
 }
@@ -561,7 +570,13 @@ pub fn import_mcp_json_config(data: &Value, source_path: &str, auto_enable: bool
             let slug = slugify_server_id(k);
             if matches!(
                 slug.as_str(),
-                "web_search" | "audit" | "emailer" | "agent_notes" | "memory" | "overseerr"
+                "web_search"
+                    | "audit"
+                    | "emailer"
+                    | "agent_notes"
+                    | "memory"
+                    | "overseerr"
+                    | "serena"
             ) {
                 format!("imported_{slug}")
             } else {

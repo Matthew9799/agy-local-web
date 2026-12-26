@@ -270,7 +270,7 @@ pub fn build_resume_history_capped(
     if capped {
         const CHARS_PER_TOK: f64 = 3.3;
         let cap_chars = (((effective_budget as f64) * CHARS_PER_TOK) as usize).saturating_sub(420);
-        let anchor_present = msgs.len() > 1
+        let anchor_present = !msgs.is_empty()
             && msgs[0]["role"].as_str() == Some("assistant")
             && msgs[0]["content"]
                 .as_str()

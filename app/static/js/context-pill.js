@@ -58,10 +58,10 @@
     if (!fill || !label || !meter || !usage) return;
     const used = Number(usage.prompt_tokens ?? usage.tokens_used ?? 0);
     const rawCtx = Number(usage.context_native || usage.context_size || 0);
+    if (rawCtx > 0) state.contextNative = rawCtx;
     const ctx = rawCtx || Number(state.contextNative) || 262144;
     const telemetryStr = buildTelemetryParts(usage, used);
     if (!(used > 0)) {
-      if (rawCtx > 0) state.contextNative = rawCtx;
       if (_ctxPill.used === 0 || label.textContent.startsWith("0 / ")) {
         label.textContent = `0 / ${Math.round(ctx / 1024)}k (0%)`;
         if (telemetryStr) {
@@ -85,20 +85,15 @@
     let shownUsed = used;
     const shownCtx = ctx;
     if (fresh) {
-      const higherTrust = rank > _ctxPill.rank;
-      const monotonic = used > _ctxPill.used;
+      if (!estimated && rank < _ctxPill.rank) return;
       if (estimated) {
-        const base = _ctxPill.used > 0 ? _ctxPill.used : used;
-        const cap = base * 2 + 2000;
         if (used <= _ctxPill.used) return;
-        shownUsed = Math.min(used, cap);
-      } else if (!higherTrust) {
-        if (!monotonic) return;
-        shownUsed = used;
+        const base = _ctxPill.used > 0 ? _ctxPill.used : used;
+        shownUsed = Math.min(used, base * 2 + 2000);
       } else {
         shownUsed = used;
       }
-    } else if (estimated && _ctxPill.used > 0) {
+    } else if (estimated && sameConv && _ctxPill.used > 0) {
       shownUsed = Math.min(used, _ctxPill.used * 2 + 2000);
     }
 
@@ -158,9 +153,10 @@
     const now = Date.now();
     if (!force && now - _ctxLastFetch < 2500) return;
     _ctxLastFetch = now;
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const u = await api(`/api/conversations/${encodeURIComponent(cid)}/context`);
-      if (state.activeConvId !== cid) return;
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch) || state.activeConvId !== cid) return;
       renderContextPill({ source: "none", ...u });
     } catch {}
   }

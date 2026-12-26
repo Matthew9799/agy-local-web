@@ -103,7 +103,11 @@ impl Database {
                                 .map(|s| {
                                     let st = s["status"].as_str().unwrap_or("pending");
                                     if !crate::tools::is_complete_step_status(st) {
-                                        json!({"title": s["title"].as_str().unwrap_or(""), "status": "failed"})
+                                        let mut updated = s.clone();
+                                        if let Some(obj) = updated.as_object_mut() {
+                                            obj.insert("status".to_string(), json!("failed"));
+                                        }
+                                        updated
                                     } else {
                                         s.clone()
                                     }
@@ -170,20 +174,23 @@ impl Database {
             Ok((c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf, settled_plans, interrupted))
         });
 
-        let Ok((c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf, settled_plans, interrupted)) =
-            outcome
-        else {
-            return json!({
-                "subagent_runs": 0,
-                "schedules": 0,
-                "schedule_runs": 0,
-                "messages": 0,
-                "workflow_steps": 0,
-                "workflows": 0,
-                "settled_plans": [],
-                "interrupted_conversations": [],
-            });
-        };
+        let (c_sub, c_sched, c_sruns, c_msg, c_wf_steps, c_wf, settled_plans, interrupted) =
+            match outcome {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "recover_orphaned_state transaction failed");
+                    return json!({
+                        "subagent_runs": 0,
+                        "schedules": 0,
+                        "schedule_runs": 0,
+                        "messages": 0,
+                        "workflow_steps": 0,
+                        "workflows": 0,
+                        "settled_plans": [],
+                        "interrupted_conversations": [],
+                    });
+                }
+            };
 
         for item in &interrupted {
             if let Some(cid) = item["conversation_id"].as_str() {

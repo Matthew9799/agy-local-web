@@ -138,13 +138,45 @@ pub(super) async fn run_levels(
             continue;
         }
 
+        // Partition pending steps: serialize direct-mode steps targeting the same conversation
+        // to prevent concurrent self-conversation races, while still fanning out subagents and
+        // distinct target conversations in parallel (capped at 4).
+        let mut parallel_idxs = Vec::new();
+        let mut serial_by_conv: HashMap<String, Vec<usize>> = HashMap::new();
+        for &i in &pending {
+            let Some(srow) = steps_now.get(i) else {
+                continue;
+            };
+            let exec_mode = srow["exec_mode"]
+                .as_str()
+                .or_else(|| srow["exec"].as_str())
+                .unwrap_or("auto");
+            let use_sub_flag = srow["use_subagent"]
+                .as_bool()
+                .or_else(|| srow["use_subagent"].as_i64().map(|n| n != 0))
+                .unwrap_or(false);
+            let will_use_sub = (use_sub_flag || exec_mode == "subagent")
+                && exec_mode != "direct"
+                && mgr.subagents_enabled();
+            if will_use_sub {
+                parallel_idxs.push(i);
+            } else {
+                let conv_spec = srow["conversation"].as_str().unwrap_or("self");
+                let target_key = if conv_spec == "self" {
+                    parent_cid.clone()
+                } else {
+                    conv_spec.to_string()
+                };
+                serial_by_conv.entry(target_key).or_default().push(i);
+            }
+        }
+
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         let mut handles = Vec::new();
-        for i in &pending {
+        for idx in parallel_idxs {
             let mgr_c = mgr.clone();
             let db_c = db.clone();
             let wid_c = wf_id.to_string();
-            let idx = *i;
             let sem_c = sem.clone();
             handles.push(tokio::spawn(async move {
                 let Ok(_permit) = sem_c.acquire_owned().await else {
@@ -153,12 +185,35 @@ pub(super) async fn run_levels(
                 run_step(&mgr_c, &db_c, &wid_c, idx).await
             }));
         }
+        for (_target_conv, group) in serial_by_conv {
+            let mgr_c = mgr.clone();
+            let db_c = db.clone();
+            let wid_c = wf_id.to_string();
+            let sem_c = sem.clone();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return false;
+                };
+                let mut all_ok = true;
+                for idx in group {
+                    if !run_step(&mgr_c, &db_c, &wid_c, idx).await {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                all_ok
+            }));
+        }
 
         let mut level_failed = false;
         for h in handles {
             match h.await {
                 Ok(true) => {}
-                Ok(false) | Err(_) => level_failed = true,
+                Ok(false) => level_failed = true,
+                Err(e) => {
+                    tracing::warn!(workflow_id = %wf_id, error = %e, "workflow step task failed");
+                    level_failed = true;
+                }
             }
         }
 
@@ -174,6 +229,13 @@ pub(super) async fn run_levels(
                 };
                 let no = srow["step_no"].as_i64().unwrap_or((*i + 1) as i64);
                 if by_no.get(&no).and_then(|s| s["status"].as_str()) == Some("running") {
+                    if let Some(rid) = by_no
+                        .get(&no)
+                        .and_then(|s| s["run_id"].as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        mgr.cancel_subagent(rid);
+                    }
                     db.workflow_step_update(
                         wf_id,
                         no,

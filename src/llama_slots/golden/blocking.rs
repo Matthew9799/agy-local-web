@@ -105,8 +105,7 @@ async fn run_blocking_golden_for(
 ) -> Value {
     let norm_level = normalize_golden_level(level);
     let filename = golden_slot_filename_for(&norm_level);
-    let force_rebake = GOLDEN_FORCE_REBAKE.swap(false, Ordering::SeqCst);
-    GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
+    let force_rebake = GOLDEN_FORCE_REBAKE.load(Ordering::SeqCst);
     // Phase 1: wait for the engine to answer /slots (it may still be loading
     // the model when the app boots). Polling /slots directly is the readiness
     // signal this whole feature depends on.
@@ -193,6 +192,7 @@ async fn run_blocking_golden_for(
             return json!({"ok": true, "skipped": true, "reason": "slot 0 is busy"});
         }
         set_phase(GoldenPhase::Restoring);
+        GOLDEN_FORCE_RESTORE.store(false, Ordering::SeqCst);
         write_progress(
             db,
             GoldenPhase::Restoring,
@@ -215,7 +215,7 @@ async fn run_blocking_golden_for(
                 let n = v["n_restored"].as_u64().unwrap_or(0);
                 let restore_ms = v["timings"]["restore_ms"].as_f64();
                 db.kv_snapshot_touch(&golden_kv_key(&norm_level), restore_ms);
-                set_golden_ready(root, hash, n);
+                set_golden_ready(root, hash, &norm_level, n);
                 if let Some((_, _, Some(tid))) = slot_0_status(root, api_key, extra_headers).await {
                     set_golden_task_id(root, hash, tid);
                 }

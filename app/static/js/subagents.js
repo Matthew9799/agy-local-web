@@ -47,10 +47,14 @@
   }
 
   async function loadSubagentSettings() {
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const s = await api("/api/subagents/settings");
-      $("subagents-enabled").checked = Boolean(s.enabled);
-      $("subagents-max-parallel").value = String(s.max_parallel ?? 2);
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
+      const enEl = $("subagents-enabled");
+      const maxEl = $("subagents-max-parallel");
+      if (enEl) enEl.checked = Boolean(s.enabled);
+      if (maxEl) maxEl.value = String(s.max_parallel ?? 2);
       const nativeEl = $("subagents-native");
       if (nativeEl) nativeEl.checked = Boolean(s.native_enabled);
       const orchOnlyEl = $("subagents-orchestrator-only");
@@ -59,12 +63,15 @@
       _orchActiveCount = Number(s.active ?? 0);
       const badge = $("subagents-badge");
       const activeEffective = s.max_parallel > 0 && (s.enabled || s.native_enabled);
-      badge.textContent = s.max_parallel === 0
-        ? "Disabled (0 slots)"
-        : (activeEffective ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled");
-      badge.className = `badge ${activeEffective ? "badge-indigo" : ""}`;
+      if (badge) {
+        badge.textContent = s.max_parallel === 0
+          ? "Disabled (0 slots)"
+          : (activeEffective ? `Enabled · ${s.active}/${s.max_parallel} active` : "Disabled");
+        badge.className = `badge ${activeEffective ? "badge-indigo" : ""}`;
+      }
       await loadSubagentRuns();
     } catch (e) {
+      if (epoch != null && Agy.getSessionEpoch?.() !== epoch) return;
       showToast(`Subagent settings failed: ${e.message}`);
     }
   }
@@ -72,8 +79,10 @@
   async function loadSubagentRuns() {
     const listEl = $("subagents-runs-list");
     if (!listEl) return;
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const { runs } = await api("/api/subagents");
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       if (!runs.length) {
         listEl.innerHTML = `<p class="muted small">No subagent runs yet.</p>`;
         return;
@@ -134,12 +143,13 @@
   async function saveSubagentSettings() {
     const btn = $("btn-subagents-save");
     const statusEl = $("subagents-save-status");
-    btn.disabled = true;
+    const epoch = Agy.getSessionEpoch?.();
+    if (btn) btn.disabled = true;
     try {
-      const rawMax = parseInt($("subagents-max-parallel").value, 10);
+      const rawMax = parseInt($("subagents-max-parallel")?.value ?? "2", 10);
       const maxParallel = Number.isNaN(rawMax) ? 2 : Math.max(0, Math.min(32, rawMax));
       const body = {
-        enabled: $("subagents-enabled").checked,
+        enabled: Boolean($("subagents-enabled")?.checked),
         max_parallel: maxParallel,
       };
       const nativeEl = $("subagents-native");
@@ -147,22 +157,26 @@
       const orchOnlyEl = $("subagents-orchestrator-only");
       if (orchOnlyEl) body.orchestrator_only = orchOnlyEl.checked;
       const res = await Agy.typedApi("PutSubagentSettingsReq", "/api/subagents/settings", body, { method: "PUT" });
-      statusEl.textContent = "Saved ✓";
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
+      if (statusEl) statusEl.textContent = "Saved ✓";
       _orchMaxParallel = Number(res.max_parallel ?? 2);
       _orchActiveCount = Number(res.active ?? 0);
       const activeEffective = res.max_parallel > 0 && (res.enabled || res.native_enabled);
-      $("subagents-badge").textContent = res.max_parallel === 0
-        ? "Disabled (0 slots)"
-        : (activeEffective ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled");
-      $("subagents-badge").className = `badge ${activeEffective ? "badge-indigo" : ""}`;
+      const badge = $("subagents-badge");
+      if (badge) {
+        badge.textContent = res.max_parallel === 0
+          ? "Disabled (0 slots)"
+          : (activeEffective ? `Enabled · ${res.active}/${res.max_parallel} active` : "Disabled");
+        badge.className = `badge ${activeEffective ? "badge-indigo" : ""}`;
+      }
       state.subagentsEnabled = Boolean((res.enabled || res.native_enabled) && res.max_parallel > 0);
       updateSubagentBadge();
       if (state.subagentsEnabled) refreshOrchBoard();
-      setTimeout(() => { statusEl.textContent = ""; }, 2500);
+      setTimeout(() => { if (statusEl && (epoch == null || Agy.getSessionEpoch?.() === epoch)) statusEl.textContent = ""; }, 2500);
     } catch (e) {
-      statusEl.textContent = `Save failed: ${e.message}`;
+      if (statusEl && (epoch == null || Agy.getSessionEpoch?.() === epoch)) statusEl.textContent = `Save failed: ${e.message}`;
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -191,7 +205,7 @@
       const dotTxt = st === "done" ? "✓" : st === "error" ? "!" : "";
       const label = r.title || r.role || "Subagent";
       return `<button type="button" class="sub-insp-run-tab${activeCls}" data-insp-switch="${escapeHtml(r.id)}" title="${escapeHtml(label)} (${escapeHtml(st)})">
-        <span class="agent-state-dot ${escapeHtml(st)}">${dotTxt}</span>
+        <span class="agent-state-dot ${safeStatusClass(st)}">${dotTxt}</span>
         <span class="truncate">${escapeHtml(label)}</span>
       </button>`;
     }).join("");
@@ -217,10 +231,11 @@
 
   async function refreshOrchBoard() {
     const cid = state.activeConvId;
+    const epoch = Agy.getSessionEpoch?.();
     if (!cid) { _orchRunsCache = []; renderOrchBoard(); renderInspectorRunsBar(); stopOrchPoll(); stopOrchTick(); return; }
     try {
       const { runs } = await api(`/api/subagents?parent=${encodeURIComponent(cid)}`);
-      if (state.activeConvId !== cid) return;
+      if (!state.user || state.activeConvId !== cid || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       _orchRunsCache = runs || [];
       renderOrchBoard();
       renderInspectorRunsBar();
@@ -350,8 +365,10 @@
   }
 
   async function attachSubagentInspectorStream(run) {
+    stopSubagentInspectorStream();
     const bodyEl = $("sub-insp-body");
     if (!bodyEl || !run.child_conversation_id) return;
+    const epoch = Agy.getSessionEpoch?.();
     const ac = new AbortController();
     _inspAbort = ac;
     let accText = "";
@@ -389,15 +406,18 @@
           accTools.push({ id: p.id || "", name: p.name, status: "running" });
           scheduleLiveRender();
         } else if (ev === "tool_result" && p.name) {
-          const match = accTools.find((x) => (p.id && x.id === p.id) || (x.name === p.name && x.status === "running"));
+          const match = (p.id && accTools.find((x) => x.id === p.id))
+            || accTools.find((x) => x.name === p.name && x.status === "running");
           if (match) match.status = p.status || (p.error ? "error" : "done");
           scheduleLiveRender();
         } else if (ev === "done" || ev === "error" || ev === "cancelled") {
+          if (_inspAbort !== ac || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return false;
           if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
           refreshOrchBoard();
           if (_inspectedRunId === run.id) {
             try {
               const latest = await api(`/api/subagents/${encodeURIComponent(run.id)}`);
+              if (_inspAbort !== ac || !state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return false;
               if (latest?.run && _inspectedRunId === run.id) {
                 _inspectedRun = latest.run;
                 updateInspectorHeader(latest.run);
@@ -431,14 +451,18 @@
   }
 
   async function refreshSubagentsEnabled() {
+    const epoch = Agy.getSessionEpoch?.();
     try {
       const s = await api("/api/subagents/settings");
+      if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
       state.subagentsEnabled = Boolean((s.enabled || s.native_enabled) && (s.max_parallel ?? 2) > 0);
       _orchMaxParallel = Number(s.max_parallel ?? 2);
       _orchActiveCount = Number(s.active ?? 0);
       updateSubagentBadge();
       if (state.subagentsEnabled) refreshOrchBoard();
-    } catch { state.subagentsEnabled = false; }
+    } catch {
+      if (epoch == null || Agy.getSessionEpoch?.() === epoch) state.subagentsEnabled = false;
+    }
   }
 
   function clearSubagentCache() {
@@ -448,6 +472,19 @@
     _orchRunsCache = [];
     _inspectedRunId = null;
     _inspectedRun = null;
+    const bar = $("sub-insp-runs-bar");
+    if (bar) { bar.innerHTML = ""; bar.classList.add("hidden"); }
+    const bodyEl = $("sub-insp-body");
+    if (bodyEl) bodyEl.innerHTML = "";
+    const titleEl = $("sub-insp-title");
+    if (titleEl) titleEl.textContent = "";
+    const metaEl = $("sub-insp-meta");
+    if (metaEl) metaEl.innerHTML = "";
+    const prEl = $("sub-insp-prompt");
+    if (prEl) { prEl.innerHTML = ""; prEl.classList.add("hidden"); }
+    const thEl = $("sub-insp-thread");
+    if (thEl) { thEl.innerHTML = ""; thEl.classList.add("hidden"); }
+    renderOrchBoard();
   }
 
   Object.assign(Agy, {

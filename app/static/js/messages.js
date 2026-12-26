@@ -50,16 +50,20 @@
       const forkBtn = row.querySelector(".act-fork");
       forkBtn.addEventListener("click", async () => {
         if (state.streaming || !state.activeConvId || forkBtn.disabled) return;
+        const targetCid = state.activeConvId;
+        const epoch = Agy.getSessionEpoch?.();
         forkBtn.disabled = true;
         try {
-          const data = await Agy.typedApi("ForkConversationReq", `/api/conversations/${encodeURIComponent(state.activeConvId)}/fork`, { message_id: m.id }, { method: "POST" });
+          const data = await Agy.typedApi("ForkConversationReq", `/api/conversations/${encodeURIComponent(targetCid)}/fork`, { message_id: m.id }, { method: "POST" });
+          if (!state.user || state.activeConvId !== targetCid || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
           state.conversations.unshift(data.conversation);
           await Agy.selectConversation(data.conversation.id);
+          if (!state.user || (epoch != null && Agy.getSessionEpoch?.() !== epoch)) return;
           $("prompt-input").value = parsed.cleanText || m.content;
           $("prompt-input").focus();
           showToast("Forked conversation — edit and send!");
         } catch (e) {
-          showToast(e.message || "Failed to fork conversation");
+          if (epoch == null || Agy.getSessionEpoch?.() === epoch) showToast(e.message || "Failed to fork conversation");
         } finally {
           forkBtn.disabled = false;
         }
@@ -430,26 +434,30 @@
           try {
             const page = await api(`/api/conversations/${encodeURIComponent(reqCid)}?limit=25&before=${encodeURIComponent(state.oldestMsgId)}`);
             if (state.activeConvId !== reqCid || !btn.isConnected) return;
-            const older = page.messages || [];
+            const rawOlder = page.messages || [];
+            const seenIds = new Set(state.messages.map((x) => x && x.id).filter(Boolean));
+            const older = rawOlder.filter((om) => !om?.id || !seenIds.has(om.id));
+            if (typeof page.total_messages === "number") state.totalMessages = page.total_messages;
+            else if (typeof page.total === "number") state.totalMessages = page.total;
+            state.hasMoreMessages = Boolean(page.has_more);
             if (older.length) {
               state.messages = [...older, ...state.messages];
-              state.hasMoreMessages = Boolean(page.has_more);
               state.oldestMsgId = page.oldest_id || state.messages[0]?.id;
               const olderFrag = document.createDocumentFragment();
               older.forEach((om, idx) => olderFrag.appendChild(renderMessageNode(om, idx)));
               btn.after(olderFrag);
               const rem = Math.max(0, state.totalMessages - state.messages.length);
-              if (state.hasMoreMessages && rem > 0) {
+              if (state.hasMoreMessages) {
                 btn.disabled = false;
-                btn.textContent = `▲ Load earlier messages (${rem} older)`;
+                btn.textContent = rem > 0 ? `▲ Load earlier messages (${rem} older)` : "▲ Load earlier messages";
               } else {
                 btn.remove();
               }
               box.scrollTop = prevScrollTop + (box.scrollHeight - prevHeight);
               _lastProgrammaticTop = box.scrollTop;
             } else {
-              state.hasMoreMessages = false;
-              btn.remove();
+              if (!state.hasMoreMessages) btn.remove();
+              else { btn.disabled = false; btn.textContent = "▲ Load earlier messages"; }
             }
           } catch (e) {
             if (state.activeConvId !== reqCid || !btn.isConnected) return;

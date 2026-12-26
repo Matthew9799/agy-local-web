@@ -316,14 +316,14 @@
     const asstMsg = [...state.messages].reverse().find((m) => m.role === "assistant");
     const box = $("messages");
     const rows = box ? box.querySelectorAll(".msg-row.assistant") : [];
-    const lastRow = rows.length ? rows[rows.length - 1] : null;
+    const lastRow = [...rows].reverse().find((r) => r.querySelector(".msg-assistant")) || null;
     const wrapEl = lastRow && lastRow.querySelector(".msg-assistant");
     if (asstMsg) {
       asstMsg.status = "cancelled";
       if (Array.isArray(asstMsg.tools)) {
         asstMsg.tools.forEach((t) => { if (t.status === "running") t.status = "cancelled"; });
       }
-      const stepSeg = Array.isArray(asstMsg.segments) && asstMsg.segments.find((s) => s.type === "steps");
+      const stepSeg = Array.isArray(asstMsg.segments) && [...asstMsg.segments].reverse().find((s) => s.type === "steps");
       if (stepSeg && Array.isArray(stepSeg.steps)) {
         stepSeg.steps = stepSeg.steps.map((s) => (
           s.status === "in_progress" ? { ...s, status: "cancelled" } : s
@@ -339,7 +339,12 @@
         const titleEl = el.querySelector(":scope > summary .agy-activity-title");
         if (titleEl && titleEl.textContent === "Working") titleEl.textContent = "Cancelled";
       });
-      wrapEl.querySelectorAll(".agy-working-line, .agent-state-dot.running").forEach((el) => el.remove());
+      wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
+      wrapEl.querySelectorAll(".agent-state-dot.running").forEach((dot) => {
+        dot.classList.remove("running");
+        dot.classList.add("cancelled");
+        dot.textContent = "–";
+      });
       const tl = wrapEl.querySelector(".msg-timeline");
       if (tl && !tl.querySelector(".agy-cancelled-note")) {
         const note = document.createElement("div");

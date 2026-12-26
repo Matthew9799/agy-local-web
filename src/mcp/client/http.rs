@@ -289,6 +289,7 @@ pub(super) async fn query_http_mcp(
         entry.session = Some(establish_http_session(server).await?);
     }
 
+    let is_tool_call = request_payload.is_some();
     let first_payload = request_payload
         .as_ref()
         .map(|(name, args)| (*name, args.clone()));
@@ -302,7 +303,9 @@ pub(super) async fn query_http_mcp(
             entry.last_used = Instant::now();
             Ok(v)
         }
-        Err((status_opt, err)) if reused => {
+        Err((status_opt, err))
+            if reused && (!is_tool_call || matches!(status_opt, Some(404) | Some(410))) =>
+        {
             tracing::debug!(
                 server = %server["id"].as_str().unwrap_or("mcp"),
                 status = ?status_opt,
