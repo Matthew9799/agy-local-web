@@ -139,8 +139,8 @@ def test_ui_checkboxes_are_custom_themed():
     assert ":focus-visible" in prim, "focus ring must remain for keyboard users"
 
 
-def test_ui_assets_cache_version_bumped_to_99():
-    """Verify modular CSS/JS assets use v=99 in both index.html and sw.js.
+def test_ui_assets_cache_version_bumped_to_100():
+    """Verify modular CSS/JS assets use v=100 in both index.html and sw.js.
 
     Review fix v5.5.9 (P2-7): this lockstep test now also pins the SW cache
     key and the intentionally-divergent `manifest.json?v=23` so a version
@@ -149,23 +149,23 @@ def test_ui_assets_cache_version_bumped_to_99():
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sw_js = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
 
-    assert 'const CACHE = "agy-local-v99"' in sw_js
+    assert 'const CACHE = "agy-local-v100"' in sw_js
     assert not (STATIC_DIR / "styles.css").exists()
 
     for css_name in CSS_MODULES:
-        asset = f"/static/css/{css_name}?v=99"
+        asset = f"/static/css/{css_name}?v=100"
         assert f'href="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
     for js_name in JS_MODULES:
-        asset = f"/static/js/{js_name}?v=99"
+        asset = f"/static/js/{js_name}?v=100"
         assert f'src="{asset}"' in html, f"Missing {asset} in index.html"
         assert f'"{asset}"' in sw_js, f"Missing {asset} in sw.js"
 
     assert 'src="/static/vendor/purify.min.js"' in html
     assert '"/static/vendor/purify.min.js"' in sw_js
-    assert 'src="/static/app.js?v=99"' in html
-    assert '"/static/app.js?v=99"' in sw_js
+    assert 'src="/static/app.js?v=100"' in html
+    assert '"/static/app.js?v=100"' in sw_js
     # manifest.json keeps its own version line by design — pin it so drift is caught.
     assert "manifest.json?v=23" in html
     assert '"/static/manifest.json?v=23"' in sw_js

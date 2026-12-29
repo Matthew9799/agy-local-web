@@ -102,7 +102,8 @@
       if (!det) {
         det = document.createElement("details");
         det.className = "agy-activity is-live";
-        det.open = false;
+        det.dataset.agyAutoOpen = "1";
+        det.open = true;
         det.innerHTML = `<summary><span class="agy-activity-title">Working</span><span class="agy-activity-time">0s</span><span class="agy-activity-chev">›</span></summary><div class="agy-act-list"><div class="agy-working-line"><span class="agy-thought-shimmer">Working</span></div></div>`;
         const anchorCard = wrap.querySelector(":scope > .agy-subagents-panel") || wrap.querySelector(":scope > .agy-steps-card");
         if (anchorCard && anchorCard.nextSibling) wrap.insertBefore(det, anchorCard.nextSibling);
@@ -139,6 +140,7 @@
       }
       wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => {
         el.classList.remove("is-live");
+        delete el.dataset.agyAutoOpen;
         if (finalStatus === "done") el.open = false;
       });
       wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
@@ -323,6 +325,33 @@
       if (!textRenderTimer) {
         textRenderTimer = setTimeout(() => flushTextRender(false), 40);
       }
+    };
+
+    const allocateClientToolId = (rawId) => {
+      const base = String(rawId || "").trim() || "call";
+      if (!asstMsg.tools.some((t) => t.id === base)) return base;
+      let seq = asstMsg.tools.length + 1;
+      while (asstMsg.tools.some((t) => t.id === `${base}__${seq}`)) seq += 1;
+      return `${base}__${seq}`;
+    };
+
+    const findToolIdxForResult = (payload) => {
+      const pid = payload.id ? String(payload.id) : "";
+      for (let k = asstMsg.tools.length - 1; k >= 0; k--) {
+        const t = asstMsg.tools[k];
+        if (!t.status || t.status === "running") {
+          if (pid ? (t.id === pid || t.raw_id === pid) : (!payload.name || t.name === payload.name)) {
+            return k;
+          }
+        }
+      }
+      if (pid) {
+        for (let k = asstMsg.tools.length - 1; k >= 0; k--) {
+          const t = asstMsg.tools[k];
+          if (t.id === pid || t.raw_id === pid) return k;
+        }
+      }
+      return -1;
     };
 
     const appendToolNode = (tool) => {
@@ -625,11 +654,23 @@
             // text delta starts a fresh burst that replaces the prior one.
             closeTextBurst();
             const isStepsTool = String(payload.name || "").toLowerCase() === "update_steps";
-            if (!asstMsg.tools.some((t) => t.id === payload.id)) {
-              asstMsg.tools.push(payload);
-              if (!isStepsTool) appendToolNode(payload);
+            const alreadyRunning = Boolean(
+              payload.id &&
+              asstMsg.tools.some((t) => (t.raw_id || t.id) === payload.id && (!t.status || t.status === "running"))
+            );
+            let toolEntry = null;
+            if (!alreadyRunning) {
+              const uiId = allocateClientToolId(payload.id);
+              toolEntry = {
+                ...payload,
+                id: uiId,
+                raw_id: payload.id || uiId,
+                status: payload.status || "running",
+              };
+              asstMsg.tools.push(toolEntry);
+              if (!isStepsTool) appendToolNode(toolEntry);
             }
-            if (isSubagentTool(payload)) {
+            if (isSubagentTool(toolEntry || payload)) {
               const wrapEl = getLiveWrap();
               if (wrapEl) patchLiveSubagentsPanel(wrapEl, asstMsg.tools);
             }
@@ -640,29 +681,26 @@
                 $("compaction-banner")?.classList.add("hidden");
               }
               if (!isStepsTool) {
-                const argHint = summarizeToolArgs(payload.name, payload.args);
-                const td = describeActivityTool({ ...payload, status: "running" });
-                setLiveActivity([td.verb, td.target].filter(Boolean).join(" ").trim() || `Running ${payload.name}`, argHint);
+                const activeTool = toolEntry || payload;
+                const argHint = summarizeToolArgs(activeTool.name, activeTool.args);
+                const td = describeActivityTool({ ...activeTool, status: "running" });
+                setLiveActivity([td.verb, td.target].filter(Boolean).join(" ").trim() || `Running ${activeTool.name}`, argHint);
               }
             }
           } else if (evName === "tool_result") {
             closeTextBurst();
             const isStepsTool = String(payload.name || "").toLowerCase() === "update_steps";
-            let idx = payload.id ? asstMsg.tools.findIndex((t) => t.id === payload.id) : -1;
-            if (idx < 0) {
-              for (let k = asstMsg.tools.length - 1; k >= 0; k--) {
-                if (asstMsg.tools[k].status === "running" && (!payload.name || asstMsg.tools[k].name === payload.name)) {
-                  idx = k;
-                  break;
-                }
-              }
-            }
+            const idx = findToolIdxForResult(payload);
             if (idx >= 0) {
-              asstMsg.tools[idx] = { ...asstMsg.tools[idx], ...payload };
+              const keepId = asstMsg.tools[idx].id;
+              const keepRawId = asstMsg.tools[idx].raw_id || payload.id || keepId;
+              asstMsg.tools[idx] = { ...asstMsg.tools[idx], ...payload, id: keepId, raw_id: keepRawId };
               if (!isStepsTool) patchToolNode(asstMsg.tools[idx]);
             } else {
-              asstMsg.tools.push(payload);
-              if (!isStepsTool) appendToolNode(payload);
+              const uiId = allocateClientToolId(payload.id);
+              const toolEntry = { ...payload, id: uiId, raw_id: payload.id || uiId };
+              asstMsg.tools.push(toolEntry);
+              if (!isStepsTool) appendToolNode(toolEntry);
             }
             if (isSubagentTool(payload)) {
               const wrapEl = getLiveWrap();

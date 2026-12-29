@@ -268,3 +268,67 @@ def test_executed_shell_commands_render_hardcoded_icons_and_descriptions(page):
         assert "Inspect" in info["text"] or "Checked" in info["text"] or "Ran" in info["text"], info
     finally:
         MockAgent.reset()
+
+
+def test_live_tool_calls_open_activity_and_stack_while_generating(page, client):
+    """Live activity accordion opens during generation so tool rows appear visibly, then settles on done."""
+    from tests.e2e.mock_model import MockAgent, ToolCall
+
+    conv = client.post(
+        "/api/conversations",
+        json={"title": "LiveStackE2E", "allow_all_tools": True, "review_file_edits": False},
+    ).json()["conversation"]
+    page.fill("#conv-search", "LiveStackE2E")
+    page.wait_for_function(
+        "() => [...document.querySelectorAll('#conv-list .conv-item')].some(x => x.textContent.includes('LiveStackE2E'))",
+        timeout=8000,
+    )
+    page.evaluate(
+        "() => { const el = [...document.querySelectorAll('#conv-list .conv-item')].find(x => x.textContent.includes('LiveStackE2E')); if (el) el.click(); }"
+    )
+    page.wait_for_function(
+        "() => (document.getElementById('topbar-conv-title')?.textContent || '').includes('LiveStackE2E')",
+        timeout=8000,
+    )
+    page.fill("#conv-search", "")
+
+    def script(_prompt, _idx):
+        return [
+            ToolCall("call_1", "run_command", {"CommandLine": "sleep 0.6 && echo step1"}),
+        ]
+
+    MockAgent.instances[-1].set_script(script)
+    try:
+        page.fill("#prompt-input", "slow shell check")
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            "() => { const d = document.querySelector('.agy-activity.is-live'); return !!(d && d.open && d.querySelectorAll('.agy-act-row').length > 0); }",
+            timeout=15000,
+        )
+        live_info = page.evaluate(
+            """() => {
+                const det = document.querySelector('.agy-activity.is-live');
+                const row = det && det.querySelector('.agy-act-row');
+                return {
+                    open: Boolean(det && det.open),
+                    rowVisible: Boolean(row && row.offsetHeight > 0),
+                };
+            }"""
+        )
+        assert live_info["open"] is True and live_info["rowVisible"] is True, live_info
+        page.wait_for_function(
+            "() => !document.querySelector('.agy-activity.is-live')",
+            timeout=15000,
+        )
+        settled_info = page.evaluate(
+            """() => {
+                const det = document.querySelector('.agy-activity');
+                return {
+                    open: Boolean(det && det.open),
+                    rows: det ? det.querySelectorAll('.agy-act-row').length : 0,
+                };
+            }"""
+        )
+        assert settled_info["open"] is False and settled_info["rows"] == 1, settled_info
+    finally:
+        MockAgent.reset()

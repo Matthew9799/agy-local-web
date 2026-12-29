@@ -349,6 +349,10 @@
     msgBox.addEventListener("toggle", (ev) => {
       const det = ev.target;
       if (det && det.tagName === "DETAILS" && (det.classList.contains("agy-activity") || det.classList.contains("tool-card"))) {
+        if (det.dataset.agyAutoOpen) {
+          delete det.dataset.agyAutoOpen;
+          return;
+        }
         if (det.open) {
           setUserScrolledUp(true);
           state.autoScroll = false;

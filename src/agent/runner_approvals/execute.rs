@@ -98,11 +98,19 @@ impl AgentManager {
         messages: &mut Vec<Value>,
     ) {
         let result_preview = truncate_tool_result_preview(&tool_result);
-        {
+        let ui_tc_id = {
             let mut g = lock_unpoison(ctx.turn);
             g.running_tools = g.running_tools.saturating_sub(1);
+            let ui_tc_id = g
+                .tools
+                .get(tool_entry_idx)
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| tc_id.to_string());
             let mut entry = json!({
-                "id": tc_id,
+                "id": ui_tc_id,
                 "name": fn_name,
                 "args": args_val,
                 "status": if tool_err.is_empty() { "done" } else { "error" },
@@ -142,7 +150,8 @@ impl AgentManager {
                     Some("streaming"),
                 );
             }
-        }
+            ui_tc_id
+        };
 
         // Maintain per-turn read-file stamps for stale-edit detection.
         {
@@ -195,7 +204,7 @@ impl AgentManager {
                     self.db.db_dir(),
                     ctx.cid,
                     &turn_id,
-                    tc_id,
+                    &ui_tc_id,
                     &tool_result,
                 )
                 .map(|p| {

@@ -127,23 +127,12 @@ impl AgentManager {
                     ) {
                         let rid = run["id"].as_str().unwrap_or("").to_string();
                         let started = now_ts();
-                        let tool_entry_idx = {
-                            let mut g = lock_unpoison(ctx.turn);
-                            g.running_tools += 1;
-                            g.tools.push(json!({
-                                "id": sc.tc_id,
-                                "subagent_run_id": rid,
-                                "name": "invoke_subagent",
-                                "args": sc.args_val,
-                                "status": "running",
-                                "result": "",
-                                "error": "",
-                            }));
-                            let t_idx = g.tools.len() - 1;
-                            let ev_entry = g.tools[t_idx].clone();
-                            g.emit("tool_call", ev_entry);
-                            t_idx
-                        };
+                        let tool_entry_idx = lock_unpoison(ctx.turn).push_running_tool(
+                            &sc.tc_id,
+                            "invoke_subagent",
+                            &sc.args_val,
+                            Some(&rid),
+                        );
                         prelaunched_subs.insert(sc.idx, (rid, tool_entry_idx, started));
                     }
                 }
@@ -199,22 +188,8 @@ impl AgentManager {
                 {
                     break;
                 }
-                let tool_entry_idx = {
-                    let mut g = lock_unpoison(ctx.turn);
-                    g.running_tools += 1;
-                    g.tools.push(json!({
-                        "id": tc_id,
-                        "name": fn_name,
-                        "args": args_val,
-                        "status": "running",
-                        "result": "",
-                        "error": "",
-                    }));
-                    let t_idx = g.tools.len() - 1;
-                    let ev_entry = g.tools[t_idx].clone();
-                    g.emit("tool_call", ev_entry);
-                    t_idx
-                };
+                let tool_entry_idx =
+                    lock_unpoison(ctx.turn).push_running_tool(&tc_id, &fn_name, &args_val, None);
                 if let Some(mcp_spec) = ctx.mcp_map.get(&fn_name).cloned() {
                     let http_c = self.http.clone();
                     let args_c = args_val.clone();
@@ -387,20 +362,7 @@ impl AgentManager {
             } else if let Some((existing_idx, _)) = &prelaunched_par {
                 *existing_idx
             } else {
-                let mut g = lock_unpoison(ctx.turn);
-                g.running_tools += 1;
-                g.tools.push(json!({
-                    "id": tc_id,
-                    "name": fn_name,
-                    "args": args_val,
-                    "status": "running",
-                    "result": "",
-                    "error": "",
-                }));
-                let idx = g.tools.len() - 1;
-                let ev_entry = g.tools[idx].clone();
-                g.emit("tool_call", ev_entry);
-                idx
+                lock_unpoison(ctx.turn).push_running_tool(&tc_id, &fn_name, &args_val, None)
             };
 
             if !ctx.subagent_run_id.is_empty() {

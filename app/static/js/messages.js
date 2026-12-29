@@ -90,7 +90,19 @@
 
     const timeline = document.createElement("div");
     timeline.className = "msg-timeline";
-    const toolMap = new Map((m.tools || []).map((t) => [t.id, t]));
+    const toolBuckets = new Map();
+    for (const t of (m.tools || [])) {
+      if (!t) continue;
+      const key = t.id || "";
+      let bucket = toolBuckets.get(key);
+      if (!bucket) { bucket = []; toolBuckets.set(key, bucket); }
+      bucket.push(t);
+    }
+    const takeToolById = (tid) => {
+      const bucket = toolBuckets.get(tid || "");
+      if (!bucket || !bucket.length) return undefined;
+      return bucket.length > 1 ? bucket.shift() : bucket[0];
+    };
     let latestSteps = null;
     let latestFileChanges = null;
     let latestSharedFiles = null;
@@ -138,7 +150,7 @@
           continue;
         }
         if (seg.type === "tool") {
-          const t = toolMap.get(seg.tool_id);
+          const t = takeToolById(seg.tool_id);
           if (t && String(t.name || "").toLowerCase() === "update_steps") continue;
           if (t && isSubagentTool(t)) {
             pendingSubs.push(t);
@@ -244,6 +256,10 @@
       }
       const actDet = document.createElement("details");
       actDet.className = `agy-activity${anyActive ? " is-live" : ""}`;
+      if (anyActive) {
+        actDet.dataset.agyAutoOpen = "1";
+        actDet.open = true;
+      }
       const summaryLabel = anyActive
         ? (lastActionLabel || (subCount ? `Running ${subCount} subagents` : "Working"))
         : (subCount

@@ -258,6 +258,60 @@ impl LiveTurn {
         let _ = self.tx.send((event.to_string(), data));
     }
 
+    /// Allocate a unique UI/history tool ID within this turn so models or
+    /// fallback parsers that emit repeated IDs across steps (e.g. `call_1`,
+    /// `call_0`, `call_rec_1`, or empty) never collide in `tools` or `segments`.
+    pub fn allocate_unique_tool_id(&self, raw_id: &str) -> String {
+        let base = raw_id.trim();
+        let base = if base.is_empty() { "call" } else { base };
+        let exists = |cand: &str| {
+            self.tools
+                .iter()
+                .any(|t| t.get("id").and_then(|v| v.as_str()) == Some(cand))
+        };
+        if !exists(base) {
+            return base.to_string();
+        }
+        let mut seq = self.tools.len() + 1;
+        loop {
+            let candidate = format!("{base}#{seq}");
+            if !exists(&candidate) {
+                return candidate;
+            }
+            seq += 1;
+        }
+    }
+
+    /// Record a newly started tool call into `self.tools`, increment
+    /// `running_tools`, and emit the `tool_call` SSE event. Returns
+    /// `tool_entry_idx`.
+    pub fn push_running_tool(
+        &mut self,
+        raw_tc_id: &str,
+        name: &str,
+        args: &Value,
+        subagent_run_id: Option<&str>,
+    ) -> usize {
+        let ui_tc_id = self.allocate_unique_tool_id(raw_tc_id);
+        self.running_tools += 1;
+        let mut entry = json!({
+            "id": ui_tc_id,
+            "name": name,
+            "args": args,
+            "status": "running",
+            "result": "",
+            "error": "",
+        });
+        if let Some(rid) = subagent_run_id {
+            entry["subagent_run_id"] = json!(rid);
+        }
+        self.tools.push(entry);
+        let idx = self.tools.len() - 1;
+        let ev_entry = self.tools[idx].clone();
+        self.emit("tool_call", ev_entry);
+        idx
+    }
+
     pub fn build_live_segments(&self) -> Vec<Value> {
         let mut segments = Vec::new();
         if !self.thinking.is_empty() {
@@ -356,5 +410,36 @@ pub(crate) async fn wait_turn_cancel(turn: &Arc<Mutex<LiveTurn>>) {
             }
         }
         notified.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_running_tool_assigns_unique_ids_when_raw_ids_repeat() {
+        let mut turn = LiveTurn::new("cid-1", 1, "check files", false);
+        let idx0 = turn.push_running_tool("call_1", "read_file", &json!({"path": "a.rs"}), None);
+        turn.tools[idx0]["status"] = json!("done");
+        let idx1 = turn.push_running_tool("call_1", "edit_file", &json!({"path": "a.rs"}), None);
+        let idx2 = turn.push_running_tool("", "run_command", &json!({"CommandLine": "ls"}), None);
+
+        assert_eq!(turn.tools.len(), 3);
+        let id0 = turn.tools[idx0]["id"].as_str().unwrap();
+        let id1 = turn.tools[idx1]["id"].as_str().unwrap();
+        let id2 = turn.tools[idx2]["id"].as_str().unwrap();
+        assert_eq!(id0, "call_1");
+        assert_ne!(id1, id0);
+        assert_ne!(id2, id0);
+        assert_ne!(id2, id1);
+
+        let segs = turn.build_live_segments();
+        let tool_seg_ids: Vec<&str> = segs
+            .iter()
+            .filter(|s| s["type"].as_str() == Some("tool"))
+            .filter_map(|s| s["tool_id"].as_str())
+            .collect();
+        assert_eq!(tool_seg_ids, vec![id0, id1, id2]);
     }
 }
