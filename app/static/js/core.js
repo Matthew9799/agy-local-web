@@ -82,6 +82,9 @@
     reasoningLevel: "medium",
     reasoningLevels: [],
     defaultReasoningLevel: "",
+    // "live" = probed from the server, "db" = restored from last-live
+    // model_reasoning_caps snapshot while the server is idle/unloaded.
+    reasoningCapsSource: "live",
     liveModelName: "",
     availableModels: [],
     compactionThreshold: 96000,

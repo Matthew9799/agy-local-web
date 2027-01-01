@@ -139,6 +139,21 @@ export interface MessageRow {
   usage: Record<string, unknown>;
 }
 
+export interface ModelReasoningCapsRow {
+  base_url: string;
+  capabilities: Record<string, unknown>;
+  default_reasoning_level: string;
+  key: string;
+  model: string;
+  native_reasoning_effort: boolean;
+  provider_type: string;
+  reasoning_effort_rejected: string[];
+  reasoning_levels: string[];
+  source: string;
+  supports_thinking_toggle: boolean;
+  updated_at: number;
+}
+
 export interface OpsRunScriptReq {
   name?: string | null;
   script?: string | null;

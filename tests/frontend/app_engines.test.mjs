@@ -264,3 +264,68 @@ test("settings: populates #conn-model-datalist on open and save with force refre
     ctx.cleanup();
   }
 });
+
+test("engines: DB-restored reasoning levels survive an idle/unloaded poll", async () => {
+  const ctx = mountApp({ authed: true, initialCid: "c1" });
+  try {
+    await ctx.flush(10);
+    const doc = ctx.document;
+    // Live probe first: native caps with xhigh.
+    ctx.setRoute("GET /api/status", () =>
+      okJson({
+        provider_type: "llama_cpp",
+        provider_label: "llama.cpp",
+        desktop_reachable: true,
+        loaded: true,
+        model: "muse-glimmer-1.5",
+        reasoning_levels: ["off", "low", "xhigh"],
+        default_reasoning_level: "low",
+        reasoning_caps_source: "live",
+      })
+    );
+    await ctx.window.Agy.refreshStatus({ force: true });
+    assert.deepEqual(ctx.window.Agy.state.reasoningLevels, ["off", "low", "xhigh"]);
+    assert.equal(ctx.window.Agy.state.defaultReasoningLevel, "low");
+    assert.equal(ctx.window.Agy.state.reasoningCapsSource, "live");
+
+    // Idle poll: server sleeping, levels restored from DB (no heuristic default).
+    ctx.setRoute("GET /api/status", () =>
+      okJson({
+        provider_type: "llama_cpp",
+        provider_label: "llama.cpp",
+        desktop_reachable: true,
+        loaded: false,
+        sleeping: true,
+        model: "muse-glimmer-1.5",
+        reasoning_levels: ["off", "low", "xhigh"],
+        default_reasoning_level: "low",
+        reasoning_caps_source: "db",
+      })
+    );
+    await ctx.window.Agy.refreshStatus({ force: true });
+    assert.deepEqual(ctx.window.Agy.state.reasoningLevels, ["off", "low", "xhigh"]);
+    assert.equal(ctx.window.Agy.state.defaultReasoningLevel, "low");
+    assert.equal(ctx.window.Agy.state.reasoningCapsSource, "db");
+
+    // A live empty response (no stored snapshot) still clears the list.
+    ctx.setRoute("GET /api/status", () =>
+      okJson({
+        provider_type: "llama_cpp",
+        provider_label: "llama.cpp",
+        desktop_reachable: true,
+        loaded: false,
+        sleeping: true,
+        model: "muse-glimmer-1.5",
+        reasoning_levels: [],
+        default_reasoning_level: "",
+        reasoning_caps_source: "live",
+      })
+    );
+    await ctx.window.Agy.refreshStatus({ force: true });
+    assert.deepEqual(ctx.window.Agy.state.reasoningLevels, []);
+    assert.equal(ctx.window.Agy.state.defaultReasoningLevel, "");
+    void doc;
+  } finally {
+    ctx.cleanup();
+  }
+});

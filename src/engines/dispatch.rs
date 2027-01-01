@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::config::provider_presets;
+use crate::db::Database;
 use crate::providers::{clean_model_display_name, get_provider_upstream, normalize_v1_base_url};
 use crate::strata::effective_api_key;
 use crate::util::json_string_map;
@@ -13,7 +14,91 @@ use crate::util::json_string_map;
 use super::probe::probe_llama_cpp;
 use super::probe::{probe_gemini, probe_lm_studio, probe_ollama, probe_openai_compat, probe_vllm};
 
-pub async fn probe_engine_status(client: &reqwest::Client, cfg: &Value, gemini_key: &str) -> Value {
+/// Overlay last-live reasoning caps onto a probe result that reported no levels
+/// (idle/unloaded server), when a stored snapshot exists for the same
+/// (provider, base_url, model). Returns `None` when the probe already reported
+/// live levels or no snapshot exists — heuristics are never invented here.
+/// Marks the result `reasoning_caps_source = "db"` so the frontend and logs can
+/// distinguish restored caps from live ones.
+pub fn restore_reasoning_caps_from_db(
+    db: &Database,
+    provider_type: &str,
+    base_url: &str,
+    model: &str,
+    mut st: Value,
+) -> Value {
+    if st["reasoning_levels"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+    {
+        return st;
+    }
+    if let Some(stored) = db.reasoning_caps_get(provider_type, base_url, model) {
+        if stored["reasoning_levels"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+        {
+            st["reasoning_levels"] = stored["reasoning_levels"].clone();
+            st["default_reasoning_level"] = stored["default_reasoning_level"].clone();
+            st["native_reasoning_effort"] = stored["native_reasoning_effort"].clone();
+            st["reasoning_effort_rejected"] = stored["reasoning_effort_rejected"].clone();
+            st["supports_thinking_toggle"] = stored["supports_thinking_toggle"].clone();
+            if stored["capabilities"].is_object() {
+                st["capabilities"] = stored["capabilities"].clone();
+            }
+            st["reasoning_caps_source"] = json!("db");
+        }
+    }
+    st
+}
+
+/// Persist live-probed reasoning caps only when the probe actually reached the
+/// server and reported levels. Auth errors and empty/ heuristic results are
+/// never stored, so an idle poll can never overwrite real caps with guesses.
+/// Returns `st` marked `reasoning_caps_source = "live"` when caps were
+/// persisted, or `st` unchanged when the probe was unreachable, auth-errored,
+/// or reported no levels.
+pub fn persist_reasoning_caps_to_db(
+    db: &Database,
+    provider_type: &str,
+    base_url: &str,
+    st: &Value,
+) -> Value {
+    if !st["desktop_reachable"].as_bool().unwrap_or(false)
+        || st["auth_error"].as_bool().unwrap_or(false)
+    {
+        return st.clone();
+    }
+    let model = st["model"].as_str().unwrap_or("");
+    let levels = st["reasoning_levels"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if !levels {
+        return st.clone();
+    }
+    let caps = json!({
+        "reasoning_levels": st["reasoning_levels"].clone(),
+        "default_reasoning_level": st["default_reasoning_level"].clone(),
+        "native_reasoning_effort": st["native_reasoning_effort"].clone(),
+        "reasoning_effort_rejected": st["reasoning_effort_rejected"].clone(),
+        "supports_thinking_toggle": st["supports_thinking_toggle"].clone(),
+        "capabilities": st["capabilities"].clone(),
+    });
+    let _ = db.reasoning_caps_store(provider_type, base_url, model, &caps);
+    let mut out = st.clone();
+    out["reasoning_caps_source"] = json!("live");
+    out
+}
+
+pub async fn probe_engine_status(
+    client: &reqwest::Client,
+    cfg: &Value,
+    gemini_key: &str,
+    db: Option<&Database>,
+) -> Value {
     let up = get_provider_upstream(cfg);
     let ptype = up["type"].as_str().unwrap_or("llama_cpp");
     let label = up["label"].as_str().unwrap_or(ptype);
@@ -24,7 +109,7 @@ pub async fn probe_engine_status(client: &reqwest::Client, cfg: &Value, gemini_k
     let mac = cfg["desktop"]["mac"].as_str().unwrap_or("");
     let supports_wol = ptype == "strata" || !mac.trim().is_empty();
 
-    match ptype {
+    let mut st = match ptype {
         "strata" => {
             let mut st = crate::strata::get_full_status(client, cfg, false).await;
             st["provider_type"] = json!("strata");
@@ -84,7 +169,18 @@ pub async fn probe_engine_status(client: &reqwest::Client, cfg: &Value, gemini_k
             )
             .await
         }
+    };
+    if let Some(db) = db {
+        // Live hit: persist caps before returning so an idle poll can
+        // restore them later. The helpers gate on reachability and
+        // non-empty levels, so auth errors and heuristics never persist.
+        st = persist_reasoning_caps_to_db(db, ptype, bu, &st);
+        // Idle/unloaded: restore last-live caps instead of falling back
+        // to the heuristic low/medium/high default.
+        let model = st["model"].as_str().unwrap_or(mdl).to_string();
+        st = restore_reasoning_caps_from_db(db, ptype, bu, &model, st);
     }
+    st
 }
 
 pub async fn list_engine_models(
@@ -94,6 +190,7 @@ pub async fn list_engine_models(
     api_key: &str,
     extra_headers: &BTreeMap<String, String>,
     timeout_secs: f64,
+    db: Option<&Database>,
 ) -> Value {
     let ptype = provider_type.trim().to_lowercase();
     let presets = provider_presets();
@@ -103,8 +200,15 @@ pub async fn list_engine_models(
         .to_string();
 
     if ptype == "gemini" {
-        let st = probe_gemini(client, &label, "auto", api_key, timeout_secs, true).await;
+        let mut st = probe_gemini(client, &label, "auto", api_key, timeout_secs, true).await;
         let ok = st["desktop_reachable"].as_bool().unwrap_or(false);
+        let st = if let Some(db) = db {
+            st = persist_reasoning_caps_to_db(db, &ptype, "", &st);
+            let model = st["model"].as_str().unwrap_or("auto").to_string();
+            restore_reasoning_caps_from_db(db, &ptype, "", &model, st)
+        } else {
+            st
+        };
         return json!({
             "ok": ok,
             "auth_error": st["auth_error"],
@@ -120,6 +224,7 @@ pub async fn list_engine_models(
             "native_reasoning_effort": st["native_reasoning_effort"],
             "capabilities": st["capabilities"],
             "latency_ms": st["latency_ms"],
+            "reasoning_caps_source": st["reasoning_caps_source"].clone(),
             "error": st["error"],
         });
     }
@@ -137,7 +242,7 @@ pub async fn list_engine_models(
         5.0
     };
 
-    let st = match ptype.as_str() {
+    let mut st = match ptype.as_str() {
         "strata" => {
             let (h, p) = crate::strata::extract_url_host_port(&norm_base);
             let tmp_cfg = json!({
@@ -229,6 +334,13 @@ pub async fn list_engine_models(
 
     let ok = st["desktop_reachable"].as_bool().unwrap_or(false)
         && !st["auth_error"].as_bool().unwrap_or(false);
+    let st = if let Some(db) = db {
+        st = persist_reasoning_caps_to_db(db, &ptype, &norm_base, &st);
+        let model = st["model"].as_str().unwrap_or("auto").to_string();
+        restore_reasoning_caps_from_db(db, &ptype, &norm_base, &model, st)
+    } else {
+        st
+    };
     json!({
         "ok": ok,
         "auth_error": st["auth_error"],
@@ -249,6 +361,7 @@ pub async fn list_engine_models(
         "supports_load": st["supports_load"],
         "supports_unload": st["supports_unload"],
         "latency_ms": st["latency_ms"],
+        "reasoning_caps_source": st["reasoning_caps_source"].clone(),
         "error": if ok { Value::Null } else { st["error"].clone() },
     })
 }
@@ -260,6 +373,7 @@ pub async fn test_engine_connection(
     cfg: &Value,
     gemini_key: &str,
     timeout_secs: f64,
+    db: Option<&Database>,
 ) -> Value {
     let up = get_provider_upstream(cfg);
     let ptype = up["type"].as_str().unwrap_or("llama_cpp");
@@ -273,7 +387,7 @@ pub async fn test_engine_connection(
     } else {
         5.0
     };
-    let st = match ptype {
+    let mut st = match ptype {
         "gemini" => {
             let eff = effective_api_key(ak).unwrap_or(gemini_key);
             probe_gemini(client, label, mdl, eff, clamped, true).await
@@ -311,6 +425,13 @@ pub async fn test_engine_connection(
     };
     let ok = st["desktop_reachable"].as_bool().unwrap_or(false)
         && !st["auth_error"].as_bool().unwrap_or(false);
+    let st = if let Some(db) = db {
+        st = persist_reasoning_caps_to_db(db, ptype, bu, &st);
+        let model = st["model"].as_str().unwrap_or(mdl).to_string();
+        restore_reasoning_caps_from_db(db, ptype, bu, &model, st)
+    } else {
+        st
+    };
     json!({
         "ok": ok,
         "auth_error": st["auth_error"],
@@ -334,16 +455,21 @@ pub async fn test_engine_connection(
         "supports_load": st["supports_load"],
         "supports_unload": st["supports_unload"],
         "latency_ms": st["latency_ms"],
+        "reasoning_caps_source": st["reasoning_caps_source"].clone(),
         "error": if ok { Value::Null } else { st["error"].clone() },
     })
 }
 
 /// Strictly read-only, sleep-safe status check used by the idle-unload monitor
 /// and turn-start readiness fast-path. NEVER wakes or loads a model.
-pub async fn is_engine_loaded_readonly(client: &reqwest::Client, cfg: &Value) -> Value {
+pub async fn is_engine_loaded_readonly(
+    client: &reqwest::Client,
+    cfg: &Value,
+    db: Option<&Database>,
+) -> Value {
     let up = get_provider_upstream(cfg);
     let ptype = up["type"].as_str().unwrap_or("llama_cpp");
-    let st = probe_engine_status(client, cfg, "").await;
+    let st = probe_engine_status(client, cfg, "", db).await;
     json!({
         "provider_type": ptype,
         "reachable": st["desktop_reachable"].as_bool().unwrap_or(false),
@@ -357,6 +483,9 @@ pub async fn is_engine_loaded_readonly(client: &reqwest::Client, cfg: &Value) ->
         "models": st["models"].clone(),
         "engine_mode": st["engine_mode"].clone(),
         "model": st["model"].clone(),
+        "reasoning_levels": st["reasoning_levels"].clone(),
+        "default_reasoning_level": st["default_reasoning_level"].clone(),
+        "reasoning_caps_source": st["reasoning_caps_source"].clone(),
         "error": st["error"].clone(),
     })
 }

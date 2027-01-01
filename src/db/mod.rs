@@ -8,6 +8,7 @@ mod kv_cache;
 mod library;
 mod messages;
 pub mod pg_pool;
+mod reasoning_caps;
 mod recovery;
 mod row_map;
 mod schedules;
@@ -34,6 +35,7 @@ pub use agent_state::{
 };
 pub use kv_cache::KvSnapshotInput;
 pub use pg_pool::sanitize_schema_name;
+pub use reasoning_caps::reasoning_caps_key;
 pub use schema::pg_schema_ddl;
 pub use users::{normalize_role, normalize_username, ROLE_ROOT, ROLE_USER};
 

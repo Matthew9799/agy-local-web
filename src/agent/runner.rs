@@ -102,7 +102,7 @@ impl AgentManager {
             } else {
                 None
             };
-        let ro = crate::engines::is_engine_loaded_readonly(&self.http, cfg).await;
+        let ro = crate::engines::is_engine_loaded_readonly(&self.http, cfg, Some(&self.db)).await;
         let is_loaded = ro["loaded"].as_bool().unwrap_or(false);
         let is_sleeping = ro["sleeping"].as_bool().unwrap_or(false);
         if is_loaded && !is_sleeping {

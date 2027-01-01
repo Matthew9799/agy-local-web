@@ -567,6 +567,22 @@ pub struct MessageRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelReasoningCapsRow {
+    pub key: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub model: String,
+    pub reasoning_levels: Vec<String>,
+    pub default_reasoning_level: String,
+    pub native_reasoning_effort: bool,
+    pub reasoning_effort_rejected: Vec<String>,
+    pub supports_thinking_toggle: bool,
+    pub capabilities: Value,
+    pub source: String,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleRow {
     pub id: String,
     pub name: String,
@@ -594,6 +610,12 @@ impl ConversationRow {
 }
 
 impl MessageRow {
+    pub fn try_from_value(v: &Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(v.clone())
+    }
+}
+
+impl ModelReasoningCapsRow {
     pub fn try_from_value(v: &Value) -> Result<Self, serde_json::Error> {
         serde_json::from_value(v.clone())
     }
@@ -912,6 +934,23 @@ pub fn contract_specs() -> BTreeMap<&'static str, BTreeMap<&'static str, FieldSp
             ("created_at", f("float", true)),
             ("hidden", f("bool", true)),
             ("seq", f("int", true)),
+        ],
+    );
+    insert(
+        "ModelReasoningCapsRow",
+        &[
+            ("key", f("string", true)),
+            ("provider_type", f("string", true)),
+            ("base_url", f("string", true)),
+            ("model", f("string", true)),
+            ("reasoning_levels", f("string[]", true)),
+            ("default_reasoning_level", f("string", true)),
+            ("native_reasoning_effort", f("bool", true)),
+            ("reasoning_effort_rejected", f("string[]", true)),
+            ("supports_thinking_toggle", f("bool", true)),
+            ("capabilities", f("object", true)),
+            ("source", f("string", true)),
+            ("updated_at", f("float", true)),
         ],
     );
     insert(

@@ -82,12 +82,23 @@
       if (st.compaction_token_threshold) {
         state.compactionThreshold = Number(st.compaction_token_threshold);
       }
+      // Live and DB-restored (reasoning_caps_source === "db") levels are
+      // authoritative; only an empty live response clears the list. A
+      // heuristic fallback must never clobber stored caps.
       if (Array.isArray(st.reasoning_levels) && st.reasoning_levels.length) {
         state.reasoningLevels = st.reasoning_levels.map((x) => String(x).toLowerCase());
+      } else if (st.reasoning_caps_source === "db") {
+        // DB restore reported no levels (stored snapshot was empty): keep
+        // the previous list so the UI does not flash the generic default.
       } else {
         state.reasoningLevels = [];
       }
-      state.defaultReasoningLevel = st.default_reasoning_level ? String(st.default_reasoning_level).toLowerCase() : "";
+      state.reasoningCapsSource = st.reasoning_caps_source || "live";
+      if (st.default_reasoning_level) {
+        state.defaultReasoningLevel = String(st.default_reasoning_level).toLowerCase();
+      } else if (st.reasoning_caps_source !== "db") {
+        state.defaultReasoningLevel = "";
+      }
       state.contextNative = Number(st.context_native) || 0;
       state.loadedModels = Array.isArray(st.loaded_models) ? st.loaded_models.map(String) : [];
       state.engineCapabilities = (st.capabilities && typeof st.capabilities === "object") ? st.capabilities : {};

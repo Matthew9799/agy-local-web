@@ -301,7 +301,8 @@ async fn async_main() {
                 ) {
                     continue;
                 }
-                let st = agy_local_web::engines::is_engine_loaded_readonly(&http_c, &cfg).await;
+                let st =
+                    agy_local_web::engines::is_engine_loaded_readonly(&http_c, &cfg, None).await;
                 let has_loaded = st["loaded"].as_bool().unwrap_or(false)
                     || st["loaded_models"]
                         .as_array()

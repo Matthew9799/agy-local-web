@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use serde_json::{json, Value};
 
 use crate::config::load_config_cached;
-use crate::providers::{get_provider_upstream, get_unified_status};
+use crate::providers::{get_provider_upstream, get_unified_status_with_db};
 use crate::push::{list_subscriptions, send_push};
 use crate::strata::get_live_context;
 use crate::tools::truncate_chars;
@@ -244,7 +244,8 @@ impl AgentManager {
                 }
             }
         }
-        let status = get_unified_status(&self.http, &cfg, &gkey).await;
+        let status =
+            get_unified_status_with_db(&self.http, &cfg, &gkey, Some(&self.db), false).await;
         let native_max = status["context_native"]
             .as_i64()
             .or_else(|| status["context_size"].as_i64())

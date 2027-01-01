@@ -207,7 +207,8 @@ pub(in crate::server) async fn put_connection_handler(
     crate::strata::probe_clear();
     let cfg = load_config(&st.db);
     let gkey = get_gemini_api_key(&st.db);
-    let models = crate::engines::test_engine_connection(&st.http, &cfg, &gkey, 5.0).await;
+    let models =
+        crate::engines::test_engine_connection(&st.http, &cfg, &gkey, 5.0, Some(&st.db)).await;
     Ok(Json(json!({
         "ok": true,
         "connection": build_connection_view(&cfg),
@@ -385,6 +386,7 @@ pub(in crate::server) async fn test_connection_handler(
         }
     }
     let gkey = get_gemini_api_key(&st.db);
-    let res = crate::engines::test_engine_connection(&st.http, &cfg, &gkey, 5.0).await;
+    let res =
+        crate::engines::test_engine_connection(&st.http, &cfg, &gkey, 5.0, Some(&st.db)).await;
     Ok(Json(res))
 }

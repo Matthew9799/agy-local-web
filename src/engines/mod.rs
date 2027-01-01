@@ -30,7 +30,8 @@ const REASONING_ORDER: &[&str] = &[
 
 pub use caps::parse_reasoning_caps_from_props;
 pub use dispatch::{
-    is_engine_loaded_readonly, list_engine_models, probe_engine_status, test_engine_connection,
+    is_engine_loaded_readonly, list_engine_models, persist_reasoning_caps_to_db,
+    probe_engine_status, restore_reasoning_caps_from_db, test_engine_connection,
 };
 pub use errors::auth_error_message;
 pub use gemini::gemini_api_base_url;

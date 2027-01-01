@@ -216,6 +216,7 @@ async fn test_strata_and_providers_mock_endpoints() {
         "",
         &BTreeMap::new(),
         3.0,
+        None,
     )
     .await;
     assert_eq!(listed["ok"], json!(true));

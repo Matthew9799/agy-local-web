@@ -6,8 +6,8 @@ use anyhow::{anyhow, Result};
 
 use super::{now_ts, Database};
 
-const SCHEMA_VERSION: i32 = 3;
-const SCHEMA_VERSION_NAME: &str = "v5.15.0_postgres_only_agent_notes";
+const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION_NAME: &str = "v5.25.0_model_reasoning_caps";
 
 pub const PG_TABLE_NAMES: &[&str] = &[
     "users",
@@ -30,6 +30,7 @@ pub const PG_TABLE_NAMES: &[&str] = &[
     "agent_notes",
     "file_owners",
     "llama_kv_snapshots",
+    "model_reasoning_caps",
 ];
 
 const BUILTIN_PERSONAS: &[(&str, &str, &str)] = &[
@@ -438,6 +439,30 @@ const PG_TABLES: &[PgTable] = &[
         extra_constraints: &["UNIQUE(kind, stored_name)"],
     },
     PgTable {
+        name: "model_reasoning_caps",
+        pk: "key",
+        cols: &[
+            c("key", "TEXT", ""),
+            c("provider_type", "TEXT", "NOT NULL DEFAULT ''"),
+            c("base_url", "TEXT", "NOT NULL DEFAULT ''"),
+            c("model", "TEXT", "NOT NULL DEFAULT ''"),
+            c("reasoning_levels_json", "TEXT", "NOT NULL DEFAULT '[]'"),
+            c("default_reasoning_level", "TEXT", "NOT NULL DEFAULT ''"),
+            c("native_reasoning_effort", "BIGINT", "NOT NULL DEFAULT 0"),
+            c(
+                "reasoning_effort_rejected_json",
+                "TEXT",
+                "NOT NULL DEFAULT '[]'",
+            ),
+            c("supports_thinking_toggle", "BIGINT", "NOT NULL DEFAULT 0"),
+            c("capabilities_json", "TEXT", "NOT NULL DEFAULT '{}'"),
+            c("source", "TEXT", "NOT NULL DEFAULT 'live'"),
+            c("updated_at", "DOUBLE PRECISION", "NOT NULL DEFAULT 0"),
+        ],
+        fks: &[],
+        extra_constraints: &[],
+    },
+    PgTable {
         name: "llama_kv_snapshots",
         pk: "key",
         cols: &[
@@ -490,6 +515,7 @@ const PG_INDEXES: &[(&str, &str)] = &[
     ("idx_subagent_runs_active", "CREATE INDEX IF NOT EXISTS idx_subagent_runs_active ON subagent_runs(parent_conversation_id, status) WHERE status IN ('queued', 'running')"),
     ("idx_agent_notes_updated", "CREATE INDEX IF NOT EXISTS idx_agent_notes_updated ON agent_notes(updated_at DESC)"),
     ("idx_file_owners_owner", "CREATE INDEX IF NOT EXISTS idx_file_owners_owner ON file_owners(owner_username)"),
+    ("idx_model_reasoning_caps_updated", "CREATE INDEX IF NOT EXISTS idx_model_reasoning_caps_updated ON model_reasoning_caps(updated_at DESC)"),
     ("idx_llama_kv_kind_used", "CREATE INDEX IF NOT EXISTS idx_llama_kv_kind_used ON llama_kv_snapshots(kind, last_used_at)"),
     ("idx_llama_kv_conv", "CREATE INDEX IF NOT EXISTS idx_llama_kv_conv ON llama_kv_snapshots(conversation_id) WHERE conversation_id <> ''"),
     ("idx_users_lower_username", "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_lower_username ON users(lower(username))"),

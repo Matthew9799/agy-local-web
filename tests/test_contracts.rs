@@ -328,6 +328,19 @@ fn test_db_row_dtos_match_live_postgres_columns_and_round_trip() {
 
     let cases = [
         DtoTableCase {
+            dto: "ModelReasoningCapsRow",
+            table: "model_reasoning_caps",
+            renames: &[
+                ("reasoning_levels_json", "reasoning_levels"),
+                (
+                    "reasoning_effort_rejected_json",
+                    "reasoning_effort_rejected",
+                ),
+                ("capabilities_json", "capabilities"),
+            ],
+            extras: &[],
+        },
+        DtoTableCase {
             dto: "ConversationRow",
             table: "conversations",
             renames: &[("mcp_servers_json", "mcp_servers")],

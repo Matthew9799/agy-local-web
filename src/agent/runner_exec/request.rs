@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::providers::get_unified_status;
+use crate::providers::get_unified_status_with_db;
 use crate::tools::builtin_tool_schemas;
 use crate::util::lock_unpoison;
 
@@ -134,7 +134,9 @@ impl AgentManager {
         let extra_headers = upstream["extra_headers"].clone();
         let mut model_id = upstream["model"].as_str().unwrap_or("default").to_string();
         let gkey_for_status = super::super::llm::get_gemini_api_key(&self.db);
-        let turn_status = get_unified_status(&self.http, cfg, &gkey_for_status).await;
+        let turn_status =
+            get_unified_status_with_db(&self.http, cfg, &gkey_for_status, Some(&self.db), false)
+                .await;
         if lock_unpoison(turn).cancelled {
             self.finish_turn_cancelled_early(
                 cid,

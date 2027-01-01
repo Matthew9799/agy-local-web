@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{cache_get, cache_set};
 use crate::config::provider_presets;
+use crate::db::Database;
 
 static INTERNAL_TOKEN: OnceLock<String> = OnceLock::new();
 
@@ -190,6 +191,7 @@ pub async fn list_provider_models(
     api_key: &str,
     extra_headers: &BTreeMap<String, String>,
     timeout_secs: f64,
+    db: Option<&Database>,
 ) -> Value {
     crate::engines::list_engine_models(
         client,
@@ -198,12 +200,25 @@ pub async fn list_provider_models(
         api_key,
         extra_headers,
         timeout_secs,
+        db,
     )
     .await
 }
 
 pub async fn get_unified_status(client: &reqwest::Client, cfg: &Value, gemini_key: &str) -> Value {
-    get_unified_status_impl(client, cfg, gemini_key, false).await
+    get_unified_status_impl(client, cfg, gemini_key, None, false).await
+}
+
+/// DB-aware variant: live probes persist reasoning caps, idle polls restore
+/// last-live caps from `model_reasoning_caps` instead of heuristic defaults.
+pub async fn get_unified_status_with_db(
+    client: &reqwest::Client,
+    cfg: &Value,
+    gemini_key: &str,
+    db: Option<&Database>,
+    force: bool,
+) -> Value {
+    get_unified_status_impl(client, cfg, gemini_key, db, force).await
 }
 
 /// `force = true` bypasses the (short) status cache and always probes live.
@@ -214,13 +229,24 @@ pub async fn get_unified_status_fresh(
     cfg: &Value,
     gemini_key: &str,
 ) -> Value {
-    get_unified_status_impl(client, cfg, gemini_key, true).await
+    get_unified_status_impl(client, cfg, gemini_key, None, true).await
+}
+
+/// DB-aware `force` variant used by the HTTP status handler.
+pub async fn get_unified_status_fresh_with_db(
+    client: &reqwest::Client,
+    cfg: &Value,
+    gemini_key: &str,
+    db: Option<&Database>,
+) -> Value {
+    get_unified_status_impl(client, cfg, gemini_key, db, true).await
 }
 
 async fn get_unified_status_impl(
     client: &reqwest::Client,
     cfg: &Value,
     gemini_key: &str,
+    db: Option<&Database>,
     force: bool,
 ) -> Value {
     let up = get_provider_upstream(cfg);
@@ -265,7 +291,7 @@ async fn get_unified_status_impl(
         // cached value (used when the UI recovers from offline/standby).
     }
 
-    let out = crate::engines::probe_engine_status(client, cfg, gemini_key).await;
+    let out = crate::engines::probe_engine_status(client, cfg, gemini_key, db).await;
 
     if out["desktop_reachable"].as_bool().unwrap_or(false)
         || out["auth_error"].as_bool().unwrap_or(false)

@@ -17,7 +17,8 @@ use crate::agent::get_gemini_api_key;
 use crate::auth::constant_time_eq;
 use crate::config::{load_config, load_config_cached};
 use crate::providers::{
-    get_provider_upstream, get_unified_status, get_unified_status_fresh, internal_proxy_token,
+    get_provider_upstream, get_unified_status_fresh_with_db, get_unified_status_with_db,
+    internal_proxy_token,
 };
 use crate::strata::send_wol;
 use crate::util::json_string_map;
@@ -203,9 +204,9 @@ async fn status_handler(
     }
     let fresh = q.force.is_some();
     let mut unified = if fresh {
-        get_unified_status_fresh(&st.http, &cfg, &gkey).await
+        get_unified_status_fresh_with_db(&st.http, &cfg, &gkey, Some(&st.db)).await
     } else {
-        get_unified_status(&st.http, &cfg, &gkey).await
+        get_unified_status_with_db(&st.http, &cfg, &gkey, Some(&st.db), false).await
     };
     if let Some(obj) = unified.as_object_mut() {
         obj.insert("gemini_configured".to_string(), json!(!gkey.is_empty()));
