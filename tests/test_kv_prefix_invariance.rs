@@ -429,8 +429,9 @@ async fn kv_08_error_recovery_and_tool_loop_breaker_preserve_kv() {
     }
 }
 
-/// 9. Thinking-loop detection (`LOOP_RESTART_NOTICE`) appends recovery notice
-///    without mutating any prior KV tokens.
+/// 9. Thinking-loop detection is permanently disabled (v5.26.0): a repeated
+///    reasoning stream no longer appends a LOOP_RESTART_NOTICE, and the
+///    following step still strictly continues the KV prefix.
 #[tokio::test]
 async fn kv_09_thinking_loop_recovery_preserves_kv() {
     let _guard = common::ENV_LOCK.lock().await;
@@ -441,9 +442,10 @@ async fn kv_09_thinking_loop_recovery_preserves_kv() {
     let ws = env.dir.path().join("workspace");
     let cid = create_conv(&env, "LoopDetect KV", ws.to_str().unwrap(), "");
 
-    // Repeat the same reasoning sentence enough times to trip the thinking loop
-    // detector during a tool-using step; Step 2 must receive LOOP_RESTART_NOTICE
-    // appended cleanly without mutating any prior KV prefix tokens.
+    // Repeat the same reasoning sentence enough times that it WOULD have tripped
+    // the thinking loop detector; detection is disabled (v5.26.0), so Step 2
+    // must NOT receive a LOOP_RESTART_NOTICE and must still continue the KV
+    // prefix cleanly.
     let loop_thought = "Let me think carefully about the exact next step here. ".repeat(24);
     mock.push_replies([
         MockReply::ToolCalls {
@@ -461,15 +463,15 @@ async fn kv_09_thinking_loop_recovery_preserves_kv() {
     run_turn(&env, &cid, "Inspect workspace and summarize.").await;
 
     let steps = mock.slot0_steps();
-    assert_eq!(steps.len(), 2, "expected 2 steps with loop recovery notice");
+    assert_eq!(steps.len(), 2, "expected 2 steps");
     let saw_notice = steps[1].messages.iter().any(|m| {
         m["content"]
             .as_str()
             .is_some_and(|c| c.contains("<agy_harness_notice>") && c.contains("LOOP"))
     });
     assert!(
-        saw_notice,
-        "Step 2 must receive the harness loop-recovery notice"
+        !saw_notice,
+        "Loop detection is disabled (v5.26.0): Step 2 must NOT receive a loop-recovery notice"
     );
     KvAssertions::assert_strict_continuation(&steps[0], &steps[1], "kv_09 loop recovery");
 }
