@@ -33,8 +33,8 @@ impl AgentManager {
         let mut g = lock_unpoison(turn);
         g.thinking.push_str(rc);
         g.emit("thought", json!({"delta": rc}));
-        // Profile-aware loop detection: defaults ON for LocalQuantized turns,
-        // OFF for remote APIs unless AGY_LOOP_DETECTION overrides.
+        // Loop detection is permanently disabled (v5.26.0): the gate always
+        // returns false, so the feed/scan/report wiring never runs.
         if !super::super::loop_detector::loop_detection_enabled_for(g.loop_detection_local) {
             return;
         }
@@ -167,8 +167,8 @@ impl AgentManager {
         visible: &str,
         reported: &mut bool,
     ) -> bool {
-        // Profile-aware loop detection: defaults ON for LocalQuantized turns,
-        // OFF for remote APIs unless AGY_LOOP_DETECTION overrides.
+        // Loop detection is permanently disabled (v5.26.0): the gate always
+        // returns false, so the feed/scan/report wiring never runs.
         if !super::super::loop_detector::loop_detection_enabled_for(g.loop_detection_local) {
             return false;
         }

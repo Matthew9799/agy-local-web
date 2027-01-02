@@ -46,7 +46,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # --- Stage 2: Minimal Debian Bookworm runtime ---------------------------------
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
-ARG VERSION=5.25.0
+ARG VERSION=5.26.0
 LABEL org.opencontainers.image.title="agy-local-web" \
       org.opencontainers.image.description="Memory-efficient Rust self-hosted Antigravity agentic web console for llama.cpp, Ollama, LM Studio, OpenAI-compatible APIs, Strata, and Gemini." \
       org.opencontainers.image.version="${VERSION}"

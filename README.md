@@ -94,7 +94,7 @@ Built-in auth with first-boot random password generation, Passkeys (Face ID / To
 
 ### Agent Runtime That Actually Finishes Work
 - **Multi-provider freedom:** Switch between `llama.cpp`, `Ollama`, `LM Studio`, `OpenAI-Compatible` (vLLM, OpenAI, OpenRouter, Groq, DeepSeek, LiteLLM, custom), `Strata`, and `Google Gemini` live in **Settings → LLM Connection** with model discovery (`↻ Fetch`), live connection tests, and probed reasoning levels.
-- **Parallel tool execution & persistent shells:** Concurrent tool calling, persistent shell sessions for snappy chaining, bounded blocking-pool concurrency, background command auto-wait, loop detection, and leaked `<tool_call>` recovery.
+- **Parallel tool execution & persistent shells:** Concurrent tool calling, persistent shell sessions for snappy chaining, bounded blocking-pool concurrency, background command auto-wait, and leaked `<tool_call>` recovery.
 - **Tiered, KV-cache-safe prompting:** Static immutable core prefix, conditional semi-static capability modules, and late-bound volatile envelope — paired with model-class profiles for frontier reasoning, fast non-reasoning, and quantized local models.
 - **Threshold-only compaction:** Never quietly drops tool definitions or your root prompt. Keeps later user messages verbatim, tracks real compaction throughput for live ETAs, and preserves warm KV state across post-turn title/summary bookkeeping.
 - **Plan steps, `ask_user`, and `share_file`:** Persisted task plan cards survive restarts and compactions; `ask_user` pauses mid-turn for crisp single/multi-select or free-text input; `share_file` drops downloadable, previewable artifacts directly in chat.

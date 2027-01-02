@@ -2959,9 +2959,8 @@ fn test_thinking_loop_sentence_volume_gate_v5_10_19() {
 
 #[tokio::test]
 async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_1() {
-    // v5.11.0: detection is disabled by default; this integration test drives
-    // the live streaming path, so enable it for the whole run.
-    std::env::set_var("AGY_LOOP_DETECTION", "1");
+    // Loop detection is permanently disabled (v5.26.0): this integration test
+    // verifies the live streaming path no longer emits loop_detected.
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
     let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2992,10 +2991,11 @@ async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_
                 sse.push_str(&format!("data: {c}\n\ndata: [DONE]\n\n"));
                 (200, "text/event-stream", sse)
             } else if n == 1 {
-                // Round 2: assert the hidden restart notice reached the model.
+                // Round 2: loop detection is permanently disabled (v5.26.0), so
+                // no LOOP-RECOVERY notice is injected even for a looped stream.
                 assert!(
-                    body.contains("LOOP-RECOVERY NOTICE"),
-                    "second request must carry the hidden loop-recovery notice"
+                    !body.contains("LOOP-RECOVERY NOTICE"),
+                    "second request must NOT carry a hidden loop-recovery notice"
                 );
                 let c = json!({"choices": [{"index": 0, "delta": {"content": "Recovered and finished."}}]});
                 let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
@@ -3048,24 +3048,20 @@ async fn test_thinking_loop_detected_emits_banner_event_and_restart_notice_v5_2_
     }
 
     let events = turn.lock().unwrap().history.clone();
-    let idx_loop = events
-        .iter()
-        .position(|(k, _)| k == "loop_detected")
-        .expect("loop_detected event must be emitted");
-    let idx_done = events
-        .iter()
-        .position(|(k, _)| k == "done")
-        .expect("done event");
+    // Loop detection is permanently disabled (v5.26.0): no loop_detected event
+    // is emitted and no LOOP-RECOVERY notice reaches the second request, even
+    // for a repetition-trap stream. The turn still completes normally.
     assert!(
-        idx_loop < idx_done,
-        "loop_detected must fire before the turn ends"
+        !events.iter().any(|(k, _)| k == "loop_detected"),
+        "loop detection is disabled — loop_detected must not be emitted"
     );
-    let (_, payload) = &events[idx_loop];
-    assert_eq!(payload["active"], json!(true));
-    assert!(payload["confidence"].as_f64().unwrap_or(0.0) >= LOOP_DETECTION_THRESHOLD);
+    assert!(
+        events.iter().any(|(k, _)| k == "done"),
+        "turn must still complete"
+    );
     assert!(
         call_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "turn must continue into a second LLM round after detection"
+        "turn must continue into a second LLM round"
     );
     let msgs = env.db.get_messages(&cid);
     assert!(msgs.iter().any(|m| m["content"]
@@ -3081,9 +3077,8 @@ async fn test_thinking_loop_near_identical_stream_detection_v5_6_9() {
     // repeats 5+ times). The OLD exact-match detector never fired on this and
     // the loop ran for minutes; the fuzzy detector must catch it mid-stream and
     // arm the hidden recovery notice for the next request.
-    // v5.11.0: detection is disabled by default; this integration test drives
-    // the live streaming path, so enable it for the whole run.
-    std::env::set_var("AGY_LOOP_DETECTION", "1");
+    // Loop detection is permanently disabled (v5.26.0): this integration test
+    // verifies the live streaming path no longer emits loop_detected.
     let _guard = common::ENV_LOCK.lock().await;
     let env = common::TestEnv::new();
     let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3116,10 +3111,11 @@ async fn test_thinking_loop_near_identical_stream_detection_v5_6_9() {
                 sse.push_str(&format!("data: {c}\n\ndata: [DONE]\n\n"));
                 (200, "text/event-stream", sse)
             } else if n == 1 {
-                // Round 2: the hidden restart notice must have been injected.
+                // Round 2: loop detection is permanently disabled (v5.26.0), so
+                // no LOOP-RECOVERY notice is injected even for a looped stream.
                 assert!(
-                    body.contains("LOOP-RECOVERY NOTICE"),
-                    "second request must carry the hidden loop-recovery notice"
+                    !body.contains("LOOP-RECOVERY NOTICE"),
+                    "second request must NOT carry a hidden loop-recovery notice"
                 );
                 let c = json!({"choices": [{"index": 0, "delta": {"content": "Recovered from fuzzy loop."}}]});
                 let sse = format!("data: {c}\n\ndata: [DONE]\n\n");
@@ -3174,23 +3170,19 @@ async fn test_thinking_loop_near_identical_stream_detection_v5_6_9() {
     }
 
     let events = turn.lock().unwrap().history.clone();
-    let idx_loop = events
-        .iter()
-        .position(|(k, _)| k == "loop_detected")
-        .expect("loop_detected must fire for the near-identical loop text");
-    let idx_done = events
-        .iter()
-        .position(|(k, _)| k == "done")
-        .expect("done event");
+    // Loop detection is permanently disabled (v5.26.0): near-identical
+    // reworded loops no longer emit loop_detected or arm a recovery notice.
     assert!(
-        idx_loop < idx_done,
-        "loop_detected must fire before the turn ends"
+        !events.iter().any(|(k, _)| k == "loop_detected"),
+        "loop detection is disabled — loop_detected must not be emitted"
     );
-    let (_, payload) = &events[idx_loop];
-    assert_eq!(payload["active"], json!(true));
+    assert!(
+        events.iter().any(|(k, _)| k == "done"),
+        "turn must still complete"
+    );
     assert!(
         call_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "turn must continue into a second LLM round after detection"
+        "turn must continue into a second LLM round"
     );
     let msgs = env.db.get_messages(&cid);
     assert!(msgs.iter().any(|m| m["content"]

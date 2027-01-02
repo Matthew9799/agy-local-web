@@ -680,7 +680,7 @@ test("artifact download/copy buttons and conv search with no results", async () 
 // and the live-turn history replay re-adds it without duplicating.
 // ---------------------------------------------------------------------------
 
-test("loop_detected SSE event shows a persistent inline divider that survives settle and new turns", async () => {
+test("loop_detected SSE event is ignored — no loop banner (disabled v5.26.0)", async () => {
   const ctx = mountApp({ authed: true, initialCid: "c1" });
   try {
     await ctx.flush(12);
@@ -703,30 +703,11 @@ test("loop_detected SSE event shows a persistent inline divider that survives se
     doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
     await ctx.flush(30);
 
-    // The notice must be an inline .loop-divider inside the assistant timeline
-    // (compaction-divider model), NOT the old floating #loop-banner element.
+    // Loop banner is permanently disabled (v5.26.0): no divider is rendered
+    // and no notice is persisted, even when a loop_detected event arrives.
     assert.ok(!doc.getElementById("loop-banner"), "floating loop-banner element must be gone");
-    const divider = doc.querySelector(".msg-timeline .loop-divider");
-    assert.ok(divider, "loop notice must render as an inline timeline divider");
-    assert.match(divider.textContent, /Loop detected at \d/, "divider shows roughly when it triggered");
-    assert.ok(
-      divider.title.includes("recovery notice queued"),
-      "divider carries the event detail as its tooltip"
-    );
-
-    // Turn settle must NOT remove the divider (persistent, like the compaction
-    // divider) — the final DOM state keeps it.
-    assert.ok(
-      doc.querySelector(".msg-timeline .loop-divider"),
-      "loop divider must persist once the turn settles"
-    );
-
-    // A persisted cid-scoped record must exist for the post-refresh re-notify.
-    const raw = ctx.window.sessionStorage.getItem("agy_loop_notice");
-    assert.ok(raw, "loop notice must be persisted to sessionStorage");
-    const rec = JSON.parse(raw);
-    assert.equal(rec.cid, "c1", "loop notice record is scoped to the active conversation");
-    assert.ok(typeof rec.ts === "number" && rec.ts > 0, "loop notice record carries a timestamp");
+    assert.equal(doc.querySelector(".msg-timeline .loop-divider"), null, "loop banner must not render a divider");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_loop_notice"), null, "loop banner must not persist a notice");
 
     // A fresh turn's start event must NOT clear the notice (same lifecycle as
     // the compaction divider): the divider survives into the next turn.
@@ -742,10 +723,7 @@ test("loop_detected SSE event shows a persistent inline divider that survives se
     doc.getElementById("prompt-input").value = "second turn";
     doc.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
     await ctx.flush(30);
-    assert.ok(
-      doc.querySelector(".loop-divider"),
-      "new turn start must not clear the persistent loop divider"
-    );
+    assert.equal(doc.querySelector(".loop-divider"), null, "loop divider must never render");
   } finally {
     ctx.cleanup();
   }
@@ -781,7 +759,7 @@ const submitPrompt = (ctx, text) => {
   ctx.document.getElementById("composer").dispatchEvent(new ctx.window.Event("submit", { cancelable: true }));
 };
 
-test("loop notice is a persistent inline divider — no auto-hide, no duplicate on replay", async () => {
+test("loop banner helpers are disabled — no persistence, no rendering (v5.26.0)", async () => {
   const ctx = mountApp({ authed: true, initialCid: "c1" });
   try {
     await ctx.flush(12);
@@ -793,38 +771,27 @@ test("loop notice is a persistent inline divider — no auto-hide, no duplicate 
     assert.equal(typeof Agy.hideLoopBanner, "function", "hideLoopBanner must be exported");
     assert.equal(typeof Agy.renotifyLoopNotice, "function", "renotifyLoopNotice must be exported");
 
-    // There is no live assistant row yet in this fixture, so showLoopBanner
-    // must still record the notice (toast path) without throwing.
+    // Disabled (v5.26.0): showLoopBanner must not persist a notice.
     Agy.showLoopBanner("standalone probe");
-    const raw = ctx.window.sessionStorage.getItem("agy_loop_notice");
-    assert.ok(raw, "showLoopBanner persists the notice record");
-    const rec = JSON.parse(raw);
-    assert.equal(rec.cid, "c1", "record is scoped to the active conversation");
-    assert.equal(rec.detail, "standalone probe", "record carries the detail");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_loop_notice"), null, "showLoopBanner must not persist a notice");
 
     // v5.7.1: the floating banner with its auto-hide timer is GONE. The notice
     // is persistent — waiting any amount of time must not dismiss anything.
     assert.ok(!doc.getElementById("loop-banner"), "floating loop-banner element removed");
     await new Promise((r) => setTimeout(r, 60));
     await ctx.flush(4);
-    assert.ok(
-      ctx.window.sessionStorage.getItem("agy_loop_notice"),
-      "loop notice record is never auto-dismissed (persistent, compaction-divider model)"
-    );
-
-    // hideLoopBanner is now a no-op kept for callers/tests: it must not throw
-    // and must not remove the persisted record.
+    // Disabled (v5.26.0): nothing is persisted, so waiting must not create
+    // a record either.
+    assert.equal(ctx.window.sessionStorage.getItem("agy_loop_notice"), null, "loop banner must not persist a notice");
+    // hideLoopBanner must not throw.
     Agy.hideLoopBanner();
-    assert.ok(
-      ctx.window.sessionStorage.getItem("agy_loop_notice"),
-      "hideLoopBanner no-op must not clear the persisted notice"
-    );
+    assert.equal(ctx.window.sessionStorage.getItem("agy_loop_notice"), null, "hideLoopBanner must not create a notice");
   } finally {
     ctx.cleanup();
   }
 });
 
-test("loop notice re-notify toast is cid-scoped, expires after 5 minutes, and clears corrupt records", async () => {
+test("disabled loop banner never re-notifies and clears stale records (v5.26.0)", async () => {
   const ctx = mountApp({ authed: true, initialCid: "c1" });
   try {
     await ctx.flush(12);
@@ -832,12 +799,14 @@ test("loop notice re-notify toast is cid-scoped, expires after 5 minutes, and cl
     const toast = doc.getElementById("toast");
     const Agy = ctx.window.Agy;
 
-    // Case 1: a matching, fresh record re-notifies with a toast.
+    // Case 1 (disabled v5.26.0): even a matching fresh record never re-notifies
+    // and is cleared.
     ctx.window.sessionStorage.setItem("agy_loop_notice", JSON.stringify({ cid: "c1", detail: "x", ts: Date.now() }));
     toast.classList.add("hidden");
     Agy.renotifyLoopNotice("c1");
     await ctx.flush(4);
-    assert.ok(!toast.classList.contains("hidden"), "fresh matching record re-notifies via toast");
+    assert.ok(toast.classList.contains("hidden"), "disabled loop banner must not re-notify");
+    assert.equal(ctx.window.sessionStorage.getItem("agy_loop_notice"), null, "disabled loop banner clears stale record");
 
     // Case 2: a record for a DIFFERENT conversation must not leak, and is cleared.
     ctx.window.sessionStorage.setItem("agy_loop_notice", JSON.stringify({ cid: "other", detail: "x", ts: Date.now() }));

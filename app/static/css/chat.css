@@ -314,10 +314,8 @@
 .pulse-dot.red { background: var(--red); }
 .pulse-dot.subtle { width: 7px; height: 7px; background: #94a3b8; box-shadow: none; animation: pulseSubtle 2.4s ease-in-out infinite; flex-shrink: 0; }
 
-/* v5.7.1: loop alert is now an inline timeline divider (compaction-divider
-   model) — persistent, shows roughly when it triggered, survives refresh via
-   the live-turn replay + sessionStorage re-notify. The old floating
-   #loop-banner element and its auto-hide timer were removed. */
+/* Loop banner disabled (v5.26.0): no loop divider is rendered. The rule is
+   retained only so legacy markup, if any, stays styled. */
 .loop-divider {
   display: flex;
   align-items: center;

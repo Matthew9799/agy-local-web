@@ -1,49 +1,26 @@
 //! v5.2.1 thinking-stream repetition-trap detector (v5.6.9: fuzzy sentence-level
 //! repetition for near-identical reworded loops).
 //!
-//! v5.11.0: detection is DISABLED by default at the streaming call sites
-//! (`llm.rs` / `runner.rs` gate on `loop_detection_enabled()`). The detector
-//! itself is unchanged and remains fully unit-tested as a pure library; only
-//! the feed/scan/report wiring is gated. Set `AGY_LOOP_DETECTION=1` to
-//! re-enable the historical behaviour.
+//! Disabled permanently (v5.26.0): `loop_detection_enabled*` always returns
+//! `false`, so the feed/scan/report wiring never runs and no `loop_detected`
+//! event or LOOP-RECOVERY notice is produced. The detector itself is kept
+//! only as a fully unit-tested pure library (tests feed it directly); there
+//! is deliberately no env override to re-enable it.
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::sanitize::floor_char_boundary;
 
-/// v5.11.0: master switch for the whole detector. Defaults to DISABLED
-/// (false); `AGY_LOOP_DETECTION=1|true|yes` (case-insensitive) re-enables it.
-/// Cached after first read so the hot streaming path does not re-read the
-/// environment on every delta. A mid-process env change therefore only
-/// takes effect on restart — acceptable for a kill-switch of this kind.
-/// Explicit env override (`AGY_LOOP_DETECTION=1|0`). Returns `None` when unset.
-fn loop_detection_env_override() -> Option<bool> {
-    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| match std::env::var("AGY_LOOP_DETECTION") {
-        Ok(v) => {
-            let t = v.trim();
-            if matches!(t, "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "on") {
-                Some(true)
-            } else if matches!(t, "0" | "false" | "FALSE" | "False" | "no" | "NO" | "off") {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
-    })
-}
-
+/// Master switch for the whole detector. Always disabled (v5.26.0): no
+/// env override exists. The pure detector remains unit-tested only.
 pub fn loop_detection_enabled() -> bool {
-    loop_detection_env_override().unwrap_or(false)
+    false
 }
 
-/// Profile-aware loop detection: defaults ON for `LocalQuantized` backends
-/// (where Q4_K_M tail rot causes repetition traps) and OFF for frontier APIs,
-/// unless `AGY_LOOP_DETECTION` explicitly overrides it.
-pub fn loop_detection_enabled_for(is_local_quantized: bool) -> bool {
-    loop_detection_env_override().unwrap_or(is_local_quantized)
+/// Profile-aware entry point kept for call-site compatibility. Always
+/// disabled (v5.26.0), regardless of backend profile.
+pub fn loop_detection_enabled_for(_is_local_quantized: bool) -> bool {
+    false
 }
 
 /// v5.2.1: anti-loop detection constants for streaming thinking output.

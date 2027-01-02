@@ -576,23 +576,10 @@
             }
             if (isActiveConv()) scrollToBottom(false);
           } else if (evName === "loop_detected") {
-            if (isActiveConv()) {
-              stopStartupProgress();
-              // v5.7.1: inline persistent divider (compaction-divider model).
-              // payload.gen is the live turn's generation id: a gen matching
-              // the stored record means this is a REPLAY of the same turn
-              // (reconnect/refresh) — the divider is re-added idempotently and
-              // the original timestamp is kept; any other gen is a NEW
-              // detection and records a fresh notice. The toast only fires on
-              // a fresh detection; the post-refresh toast is restored by
-              // renotifyLoopNotice() on conversation load.
-              const prior = readLoopNotice(cid);
-              const isReplay = Boolean(prior) && prior.gen === payload.gen;
-              showLoopBanner(payload.detail || "Thinking output is repeating itself — recovery queued", payload.gen);
-              if (!isReplay) {
-                showToast("Loop detected in thinking output — recovery notice queued", 5000);
-              }
-            }
+            // Loop banner permanently disabled (v5.26.0): ignore the event
+            // entirely — no divider, no toast, no persisted notice. The
+            // backend no longer emits this event.
+            if (isActiveConv()) stopStartupProgress();
           } else if (evName === "thought") {
             asstMsg.thoughts += payload.delta || "";
             if (isActiveConv()) {
